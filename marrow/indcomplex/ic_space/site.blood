@@ -1,0 +1,276 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(Copy, Eq, bind.Pack)
+pub enum PieceKind { Mount, Pad, Console, Dish, Tank, Deflector, Tower, Arm, Screen }
+
+pub fn piece_named(id: str) -> Option<PieceKind> {
+    match id {
+        "launch_mount" => .Some(.Mount),
+        "landing_pad" => .Some(.Pad),
+        "flight_console" => .Some(.Console),
+        "tracking_dish" => .Some(.Dish),
+        "propellant_tank" => .Some(.Tank),
+        "flame_deflector" => .Some(.Deflector),
+        "tower_section" => .Some(.Tower),
+        "catch_arm" => .Some(.Arm),
+        "mission_screen" => .Some(.Screen),
+        _ => .None,
+    }
+}
+
+/// One block of a launch site. It belongs to whoever owns the land under it.
+@derive(bind.Pack)
+pub struct Piece {
+    pub pos: Pos
+    pub kind: PieceKind
+    pub owner: str
+}
+
+/// A tower whose arms a hard catch bent; the mark stays when the tower is rebuilt close by.
+@derive(bind.Pack)
+pub struct Bent {
+    pub pos: Pos
+    pub owner: str
+}
+
+@derive(bind.Pack)
+pub struct Site {
+    pub pieces: Vec<Piece>
+    pub bent: Vec<Bent>
+}
+
+const PAD_MIN: i64 = 24
+const PAD_MAX: i64 = 200
+const TOWER_MIN: i64 = 7
+const TOWER_MAX: i64 = 16
+const TOWER_LEVEL: i64 = 6
+const SECTIONS: i64 = 8
+const ARMS: i64 = 2
+const BENT_REACH: i64 = 32
+const TEST_MIN: i64 = 4
+const TEST_MAX: i64 = 16
+const TEST_TANK: i64 = 32
+const MOUNT_MAX_Y: i64 = 200
+
+/// Distance on the map, squared.
+priv fn flat(a: Pos, b: Pos) -> i64 {
+    (a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z)
+}
+
+priv fn within(a: Pos, b: Pos, min: i64, max: i64) -> bool {
+    flat(a, b) >= min * min && flat(a, b) <= max * max
+}
+
+priv fn above(pos: Pos, up: i64) -> Pos {
+    Pos { x: pos.x, y: pos.y + up, z: pos.z }
+}
+
+priv fn beside(pos: Pos) -> [Pos; 4] {
+    [Pos { z: pos.z - 1, ..pos }, Pos { x: pos.x + 1, ..pos }, Pos { z: pos.z + 1, ..pos }, Pos { x: pos.x - 1, ..pos }]
+}
+
+pub fn Site.is(site: Site, pos: Pos, kind: PieceKind, owner: str) -> bool {
+    for piece in site.pieces {
+        if piece.pos == pos { return piece.kind == kind && piece.owner == owner }
+    }
+    false
+}
+
+/// Puts a piece down, or gives the one that stands there to the land's new owner.
+pub fn Site.place(mut site: Site, pos: Pos, kind: PieceKind, owner: str) {
+    for piece in mut site.pieces {
+        if piece.pos == pos {
+            piece.kind = kind
+            piece.owner = owner.clone()
+            return
+        }
+    }
+    site.pieces.push(Piece { pos, kind, owner: owner.clone() })
+}
+
+pub fn Site.remove(mut site: Site, pos: Pos) {
+    site.pieces.retain { piece => piece.pos != pos }
+}
+
+pub fn Site.count(site: Site, mount: Pos, owner: str, kind: PieceKind, min: i64, max: i64) -> i64 {
+    let count: i64 = 0
+    for piece in site.pieces {
+        if piece.kind == kind && piece.owner == owner && within(piece.pos, mount, min, max) { count += 1 }
+    }
+    count
+}
+
+/// The owner's nearest piece of a kind at that distance.
+priv fn nearest(site: Site, from: Pos, owner: str, kind: PieceKind, min: i64, max: i64, level: i64) -> Option<Pos> {
+    let best: Option<Pos> = .None
+    for piece in site.pieces {
+        if piece.kind != kind || piece.owner != owner || piece.pos == from { continue }
+        if !within(piece.pos, from, min, max) || (piece.pos.y - from.y).abs() > level { continue }
+        if best is .Some(found) && flat(found, from) <= flat(piece.pos, from) { continue }
+        best = .Some(piece.pos)
+    }
+    best
+}
+
+pub fn Site.pad(site: Site, mount: Pos, owner: str) -> Option<Pos> {
+    nearest(site, mount, owner, .Pad, PAD_MIN, PAD_MAX, 4096)
+}
+
+// ---- the tower
+
+/// A column of sections beside a mount and the arms on its top one.
+@derive(Copy)
+pub struct Tower {
+    pub base: Pos
+    pub sections: i64
+    pub arms: i64
+    pub bent: bool
+}
+
+pub fn Tower.complete(tower: Tower) -> bool {
+    tower.sections >= SECTIONS && tower.arms >= ARMS && !tower.bent
+}
+
+priv fn arms_on(site: Site, top: Pos, owner: str) -> i64 {
+    let count: i64 = 0
+    for side in beside(top) {
+        if site.is(side, .Arm, owner) { count += 1 }
+    }
+    count
+}
+
+/// The owner's tallest column near the mount; of equal ones the one with most arms, then the nearest.
+pub fn Site.tower(site: Site, mount: Pos, owner: str) -> Option<Tower> {
+    let best: Option<Tower> = .None
+    for piece in site.pieces {
+        let base = piece.pos
+        if piece.kind != .Tower || piece.owner != owner || !within(base, mount, TOWER_MIN, TOWER_MAX) { continue }
+        if (base.y - mount.y).abs() > TOWER_LEVEL || site.is(above(base, -1), .Tower, owner) { continue }
+        let sections = 1
+        while sections < SECTIONS && site.is(above(base, sections), .Tower, owner) { sections += 1 }
+        let arms = if sections == SECTIONS { arms_on(site, above(base, SECTIONS - 1), owner) } else { 0 }
+        let tower = Tower { base, sections, arms, bent: site.is_bent(base, owner) }
+        if best is .Some(found) && !better(tower, found, mount) { continue }
+        best = .Some(tower)
+    }
+    best
+}
+
+priv fn better(a: Tower, b: Tower, mount: Pos) -> bool {
+    if a.sections != b.sections { return a.sections > b.sections }
+    if a.arms != b.arms { return a.arms > b.arms }
+    let da = flat(a.base, mount) + (a.base.y - mount.y) * (a.base.y - mount.y)
+    let db = flat(b.base, mount) + (b.base.y - mount.y) * (b.base.y - mount.y)
+    if da != db { return da < db }
+    // the order of Minecraft's packed positions, so that it never depends on which was placed first
+    if a.base.x != b.base.x { return a.base.x < b.base.x }
+    if (a.base.z < 0) != (b.base.z < 0) { return b.base.z < 0 }
+    if a.base.z != b.base.z { return a.base.z < b.base.z }
+    a.base.y < b.base.y
+}
+
+pub fn Site.is_bent(site: Site, base: Pos, owner: str) -> bool {
+    for mark in site.bent {
+        if mark.owner == owner && within(mark.pos, base, 0, BENT_REACH) { return true }
+    }
+    false
+}
+
+/// Marks the tower a flight used, whether or not all of it still stands. False when it is marked already.
+pub fn Site.bend(mut site: Site, base: Pos, owner: str) -> bool {
+    if site.is_bent(base, owner) { return false }
+    site.bent.push(Bent { pos: base, owner: owner.clone() })
+    true
+}
+
+pub fn Site.straighten(mut site: Site, base: Pos, owner: str) {
+    site.bent.retain { mark => mark.owner != owner || !within(mark.pos, base, 0, BENT_REACH) }
+}
+
+/// Empty when the tower beside this mount can launch and catch, else what is wrong with it.
+pub fn Site.tower_problem(site: Site, catalog: Catalog, mount: Pos, owner: str) -> str {
+    let .Some(tower) = site.tower(mount, owner) else { return catalog.say("tower_none", []) }
+    if tower.sections < SECTIONS { return catalog.say("tower_short", ["${tower.sections}"]) }
+    if tower.arms < ARMS { return catalog.say("tower_arms", ["${tower.arms}"]) }
+    if tower.bent { return catalog.say("tower_bent", []) }
+    ""
+}
+
+/// For the player who just put down a section or an arm: does it count, and if not why.
+pub fn Site.placed(site: Site, catalog: Catalog, pos: Pos, owner: str) -> str {
+    if site.is(pos, .Arm, owner) {
+        for side in beside(pos) {
+            if !site.is(side, .Tower, owner) || section_number(site, side, owner) != SECTIONS { continue }
+            let arms = arms_on(site, side, owner)
+            return if arms > ARMS { catalog.say("arm_extra", []) } else { catalog.say("arm_ok", ["$arms"]) }
+        }
+        return catalog.say("arm_nowhere", [])
+    }
+    if !site.is(pos, .Tower, owner) { return "" }
+    let number = section_number(site, pos, owner)
+    let low = above(pos, 1 - number)
+    let near = false
+    let level = false
+    for piece in site.pieces {
+        if piece.kind != .Mount || piece.owner != owner || !within(pos, piece.pos, TOWER_MIN, TOWER_MAX) { continue }
+        near = true
+        if (low.y - piece.pos.y).abs() <= TOWER_LEVEL { level = true }
+    }
+    if !near { return catalog.say("section_far", []) }
+    if number == 1 {
+        for gap in 2..9 {
+            if site.is(above(pos, -gap.to_i64()), .Tower, owner) { return catalog.say("section_gap", []) }
+        }
+    }
+    if !level { return catalog.say("section_level", []) }
+    if number > SECTIONS { catalog.say("section_extra", []) } else { catalog.say("section_ok", ["$number"]) }
+}
+
+/// Which section of its column this one is, counted from the bottom.
+priv fn section_number(site: Site, pos: Pos, owner: str) -> i64 {
+    let number = 1
+    while site.is(above(pos, -number), .Tower, owner) { number += 1 }
+    number
+}
+
+// ---- what a rocket needs around its mount
+
+/// A row of `needs.tsv` and how many of it stand there now.
+pub struct SiteNeed {
+    pub label: str
+    pub need: i64
+    pub have: i64
+    pub reach: str
+}
+
+pub fn Site.needs(site: Site, catalog: Catalog, mount: Pos, owner: str, kind: Kind) -> Vec<SiteNeed> {
+    let out: Vec<SiteNeed> = []
+    let tower = site.tower(mount, owner)
+    for row in catalog.site_needs {
+        if row.rocket != kind { continue }
+        let have = match row.piece {
+            .Tower => if tower is .Some(found) { found.sections } else { 0 },
+            .Arm => if tower is .Some(found) { std.num.min(ARMS, found.arms) } else { 0 },
+            _ => site.count(mount, owner, row.piece, row.min, row.max),
+        }
+        out.push(SiteNeed { label: row.label.clone(), need: row.need, have, reach: row.reach.clone() })
+    }
+    out
+}
+
+// ---- the engine test site: two flame deflectors with a tank near them
+
+pub fn Site.test_partner(site: Site, deflector: Pos, owner: str) -> Option<Pos> {
+    nearest(site, deflector, owner, .Deflector, TEST_MIN, TEST_MAX, 3)
+}
+
+/// Where the rocket stands: between the two deflectors.
+pub fn test_spot(a: Pos, b: Pos) -> Pos {
+    Pos { x: (a.x + b.x) >> 1, y: std.num.min(a.y, b.y), z: (a.z + b.z) >> 1 }
+}
+
+pub fn Site.test_problem(site: Site, catalog: Catalog, deflector: Pos, owner: str) -> str {
+    let .Some(other) = site.test_partner(deflector, owner) else { return catalog.say("test_partner", []) }
+    let tanks = site.count(test_spot(deflector, other), owner, .Tank, 0, TEST_TANK)
+    if tanks > 0 { "" } else { catalog.say("test_tank", []) }
+}

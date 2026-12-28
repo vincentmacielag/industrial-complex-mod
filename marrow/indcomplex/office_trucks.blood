@@ -1,0 +1,492 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Trucks that come for goods and bring them, unloaded by hand, and the crate that is lifted off a full export dock.
+// Only something to look at: the goods themselves are booked by the market, whatever happens here.
+
+const MOST_SHOWS: u64 = 3
+const PICKUP_KIND: u8 = 2
+const SHOW_LASTS: i64 = 2000
+const SHOW_STARTS: i64 = 100
+const SHOW_STOPS: i64 = 320
+/// No new trip to the crate after this many ticks at the stop.
+const SHOW_CARRIES: i64 = 700
+const SHOW_NEAR: i64 = 12
+const DRIVER_WALK: f64 = 0.18
+const LIFT_TIME: i64 = 100
+
+@derive(Copy, Eq)
+enum ShowStep { Look, Park, Flood, Enter, Leave, Wait, In, Stop, Out }
+
+/// A truck that is asked for: at whose place, how many boxes, and whether it `brings` them. `from` is when one that waited may come.
+@derive(Copy)
+struct Visit { who: u64, x: i64, y: i64, z: i64, boxes: i64, brings: bool, from: i64 = 0 }
+
+struct TruckShow {
+    id: u64, visit: Visit, age: i64 = 0, step: ShowStep = .Look, ground: Ground, ways: Ways
+    spots: Vec<(i64, i64)> = [], next: u64 = 0
+    /// Parking places no way leads to, the places to come from or go to, and how many of those had room.
+    failed: Vec<(i64, i64)> = [], tries: Vec<u64> = [], fitted: u64 = 0, seen: Option<u64> = .None
+    /// The way it drives now, and the one it leaves by.
+    way_in: ic_rail.Path, way_out: ic_rail.Path
+    /// It leaves the way it came, tail first.
+    backs: bool = false
+    v: ic_rail.TrafficVehicle, rolled: f64 = 0.0, waited: i64 = 0, wall: bool = false, honked: bool = false
+    stop: i64 = 0, trips: i64 = 0, pause: i64 = 20, going: bool = true
+    tail: ic_people.Block, crate: ic_people.Block
+}
+
+/// A crate on its way up from a dock.
+@derive(Copy)
+struct Lifted { n: u64, x: i64, y: i64, z: i64, age: i64 = 0 }
+
+pub struct Shows {
+    next: u64
+    shows: Vec<TruckShow>
+    waits: Vec<Visit>
+    lifts: Vec<Lifted>
+    /// What was on its way or loaded when last looked at; nothing is shown for what was there before.
+    primed: bool, sent: u64, loaded: Vec<u64>
+    grumbled: Vec<(u64, i64)>
+}
+
+pub fn Shows.new() -> Shows { Shows { next: 0, shows: [], waits: [], lifts: [], primed: false, sent: 0, loaded: [], grumbled: [] } }
+
+fn show_prop(id: u64, part: u64) -> u64 { ic_scene.prop_id(Area.Office.number(), id << 2 | part) }
+
+fn trucks_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.clock % 20 == 17 && g.trade.market.seed != 0 { shows_ask(mut g, c) }
+    lifts_tick(mut g)
+    if g.offices.shows.shows.is_empty() && g.offices.shows.waits.is_empty() { return }
+    let shows = std.mem.replace(mut g.offices.shows.shows, [])
+    let crew: Vec<ic_people.Part> = []
+    let i: u64 = 0
+    while i < shows.len() {
+        if show_tick(mut g, c, mut shows[i], mut crew) {
+            i += 1
+            continue
+        }
+        let done = shows.swap_remove(i) ?? break
+        for part in 0u64..2 { g.scene.remove(show_prop(done.id, part)) }
+        for w in mut g.offices.shows.waits { if w.from == 0 && w.brings == done.visit.brings && same_stop(w, done.visit) { w.from = g.clock.to_i64() + 100 } }
+    }
+    g.offices.shows.shows = move shows
+    g.folk.show(.Office, crew)
+    let k: u64 = 0
+    while k < g.offices.shows.waits.len() {
+        let w = g.offices.shows.waits[k]
+        if w.from == 0 || g.clock.to_i64() < w.from || g.offices.shows.shows.len() >= MOST_SHOWS {
+            k += 1
+            continue
+        }
+        let _ = g.offices.shows.waits.swap_remove(k) ?? break
+        g.offices.shows.call(w)
+    }
+}
+
+// ---- what there is to show ----
+
+fn same_stop(a: Visit, b: Visit) -> bool { (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z) <= SHOW_NEAR * SHOW_NEAR }
+
+/// One truck for each place and direction: more goods are more boxes, and what comes while it drives off waits for the next.
+fn Shows.call(mut s: Shows, v: Visit) {
+    for i in 0..s.shows.len() {
+        if s.shows[i].visit.brings != v.brings || !same_stop(s.shows[i].visit, v) { continue }
+        if s.shows[i].step != .Out { s.shows[i].visit.boxes = std.num.min(4, s.shows[i].visit.boxes + v.boxes) }
+        else if !s.waits.any({ w => w.brings == v.brings && same_stop(w, v) }) { s.waits.push(Visit { from: 0, ..v }) }
+        return
+    }
+    if s.shows.len() >= MOST_SHOWS { return }
+    s.next += 1
+    let ground = Ground.new(v.x, v.y, v.z)
+    let ways = Ways.new(ground, v.x, v.y, v.z)
+    let at = ic_people.block(0, v.x.to_i32(), v.y.to_i32(), v.z.to_i32())
+    s.shows.push(TruckShow { id: s.next, visit: v, ground: move ground, ways: move ways, way_in: ic_rail.Path.new(), way_out: ic_rail.Path.new(), v: ic_rail.traffic_new(PICKUP_KIND, 0.5), tail: at, crate: at })
+}
+
+/// The truck comes to `x`, `y`, `z` for so many things, or with them, when somebody is there to see it.
+fn call_truck(mut g: Game, c: Crowd, who: u64, x: i64, y: i64, z: i64, things: i64, brings: bool) {
+    if nearest_player(c, x.to_f64(), z.to_f64()) > 96.0 { return }
+    g.offices.shows.call(Visit { who: who, x: x, y: y, z: z, boxes: std.num.clamp(1 + (things - 1) / 64, 1, 4), brings: brings })
+}
+
+/// Looks for goods that were just sent off, and for docks that were just filled. Whoever sets goods down calls for the truck
+/// that brings them.
+fn shows_ask(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let new = g.offices.shows.primed
+    let sent = g.offices.shows.sent
+    for i in 0..g.trade.market.ship.list.len() {
+        let s = g.trade.market.ship.list[i].clone()
+        if new && s.by_truck() && s.contract != 0 && s.stage != ic_market.ARRIVED && s.id >= sent { call_truck(mut g, c, s.owner, s.x0, s.y, s.z0, s.things(), false) }
+    }
+    g.offices.shows.sent = g.trade.market.ship.next
+    let full: Vec<u64> = []
+    for o in g.trade.market.board.contracts {
+        if o.kind != 3 || o.state != 6 { continue }
+        full.push(o.id)
+        if !new || g.offices.shows.loaded.contains(o.id) || g.offices.shows.lifts.len() >= MOST_SHOWS { continue }
+        for (dim, p) in g.work.dock_places() {
+            if dim != 0 || dock_spot(0, p.x.to_i32(), p.y.to_i32(), p.z.to_i32()) != o.dock || nearest_player(c, p.x.to_f64(), p.z.to_f64()) > 64.0 { continue }
+            g.offices.shows.next += 1
+            g.offices.shows.lifts.push(Lifted { n: g.offices.shows.next, x: p.x, y: p.y, z: p.z })
+        }
+    }
+    g.offices.shows.loaded = full
+    g.offices.shows.primed = true
+}
+
+fn box_prop(x: f64, y: f64, z: f64, yaw: f64) -> ic_scene.Prop {
+    ic_scene.Prop { model: ic_scene.model_key(RACK_ITEM), flags: short_name(item_hash("ship_crate")), x: x, y: y + 0.25, z: z, yaw: yaw / 360.0, far: 96.0 }
+}
+
+fn lifts_tick(mut g: Game) needs { marrow.WorldWrite } {
+    for i in 0..g.offices.shows.lifts.len() {
+        g.offices.shows.lifts[i].age += 1
+        let l = g.offices.shows.lifts[i]
+        let (x, y, z) = (l.x.to_f64() + 0.5, l.y.to_f64(), l.z.to_f64() + 0.5)
+        let up = std.f64.min(1.0, l.age.to_f64() / 60.0) * 3.0
+        let out = std.f64.max(0.0, (l.age - 60).to_f64() / 40.0) * 2.0
+        g.scene.put(show_prop(l.n, 0), box_prop(x + out, y + 1.0 + up, z, 0.0))
+        if l.age == 1 { ic_host.noise("minecraft:block.chain.place", 0, x, y, z, 1.4, 0.8) }
+        if l.age == 20 || l.age == 45 { ic_host.noise("minecraft:block.chain.step", 0, x, y, z, 1.0, 0.7) }
+        if l.age == 60 { ic_host.noise("minecraft:block.barrel.close", 0, x, y, z, 1.0, 0.8) }
+        if l.age >= LIFT_TIME { g.scene.remove(show_prop(l.n, 0)) }
+    }
+    g.offices.shows.lifts.retain({ l => l.age < LIFT_TIME })
+}
+
+// ---- one visit ----
+
+/// False when it is over.
+fn show_tick(mut g: Game, c: Crowd, mut t: TruckShow, mut crew: Vec<ic_people.Part>) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    t.age += 1
+    if t.age > SHOW_LASTS { return false }
+    match t.step {
+        .Look => if look_around_crate(mut g, mut t) { t.step = .Park },
+        .Park => if !t.park() { return no_way(mut g, t) },
+        .Flood => if t.ways.step(t.ground, 400) {
+            t.tries = t.ways.starts(t.ground, 22.0, .None)
+            t.next = 0
+            t.fitted = 0
+            t.seen = .None
+            t.step = .Enter
+        },
+        .Enter => if !show_enter(g, mut t) { return no_way(mut g, t) },
+        .Leave => t.leave_by(),
+        .Wait => if t.age >= SHOW_STARTS { pull_in(mut g, mut t) },
+        .In | .Out => {
+            if t.age % 40 == 0 && nearest_player(c, t.v.x, t.v.z) > 128.0 { return false }
+            return drive_show(mut g, mut t)
+        },
+        .Stop => unload_show(mut g, mut t, mut crew),
+    }
+    true
+}
+
+/// Reads eight rows of blocks a tick. True when all are known.
+fn look_around_crate(mut g: Game, mut t: TruckShow) -> bool needs { marrow.WorldRead } {
+    let states = Vec.filled<u32>((GROUND_WIDE * GROUND_TALL * 8).to_u64(), 0)
+    let known: Map<u32, u8> = Map.new()
+    let deep = std.num.min(8, GROUND_WIDE - t.ground.rows)
+    let (gx, gy, gz) = (t.ground.x, t.ground.y, t.ground.z + t.ground.rows)
+    let n = (GROUND_WIDE * GROUND_TALL * deep).to_u64()
+    if !ic_host.blocks(0, gx, gy, gz, GROUND_WIDE.to_u64(), GROUND_TALL.to_u64(), deep.to_u64(), mut states[0..n]) { return true }
+    let owner = if g.garage.rider_of(t.visit.who) is .Some(r) { r.id } else { 0 }
+    let who = who_is(g, owner, t.visit.who)
+    for row in 0..deep { for x in 0..GROUND_WIDE {
+        let col = ((t.ground.rows + row) * GROUND_WIDE + x).to_u64()
+        for y in 0..GROUND_TALL {
+            let state = states[((y * deep + row) * GROUND_WIDE + x).to_u64()]
+            let what = known.lookup(state) ?? 255
+            if what == 255 {
+                what = truck_ground(state)
+                known.insert(state, what)
+            }
+            t.ground.cells[y.to_u64() * GROUND_LAYER + col] = what
+            if what & G_TOP > 0 { t.ground.sky[col] = (y + 1).to_u8() }
+        }
+        t.ground.shut[col] = g.realty.asked && g.realty.land.refuses(who, gx + x, gz + row) != ""
+    } }
+    t.ground.rows += deep
+    if t.ground.rows < GROUND_WIDE { return false }
+    for i in 0..g.garage.m.len() { if g.garage.m.v[i].dim == 0 { t.ground.stands_there(g.garage.m.v[i].x, g.garage.m.v[i].z, g.garage.m.t.width[g.garage.m.v[i].profile.to_u64()] / 2.0 + 1.0) } }
+    for o in g.streets.cars { t.ground.stands_there(o.v.x, o.v.z, 3.5) }
+    for dx in -20i64..21 { for dz in -20i64..21 { if dx * dx + dz * dz >= 16 && dx * dx + dz * dz <= 400 { t.spots.push((dx, dz)) } } }
+    t.spots.sort_by { a, b => (a.0 * a.0 + a.1 * a.1).cmp(b.0 * b.0 + b.1 * b.1) }
+    true
+}
+
+fn Ground.stands_there(mut g: Ground, x: f64, z: f64, half: f64) {
+    for bx in cell(x - half)..cell(x + half) + 1 { for bz in cell(z - half)..cell(z + half) + 1 { if g.column(bx, bz) is .Some(c) { g.shut[c] = true } } }
+}
+
+fn truck_ground(state: u32) -> u8 needs { marrow.WorldRead } {
+    if state == 0 { return 0 }
+    if state == ic_host.UNLOADED { return G_WET }
+    let kind = ic_host.block_kind(state)
+    if kind.fluid { return G_WET }
+    let boxes: [f32; 48] = [0.0; 48]
+    let top = 0.0f64
+    for k in 0..ic_host.block_shape(state, mut boxes).1 { top = std.f64.max(top, boxes[k * 6 + 4].to_f64()) }
+    // A chest, a machine: neither a whole block of the ground nor a slab or path of it.
+    let thing = kind.name.starts_with("indcomplex:") || kind.name.ends_with("chest") || kind.name == "minecraft:barrel"
+    std.f64.ceil(std.f64.min(top, 1.5) * 16.0).to_u8() | (if is_road(kind.name) { G_ROAD } else { 0 }) | (if thing { G_THING } else { 0 })
+}
+
+/// Takes the nearest place to park that was not given up yet.
+fn TruckShow.park(mut t: TruckShow) -> bool {
+    while t.next < t.spots.len() {
+        let (x, z) = (t.visit.x + t.spots[t.next].0, t.visit.z + t.spots[t.next].1)
+        t.next += 1
+        if t.failed.any({ f => f.0 - x < 4 && x - f.0 < 4 && f.1 - z < 4 && z - f.1 < 4 }) { continue }
+        for dy in [0i64, 1, -1, 2, -2, -3] {
+            if !t.ground.parking(x, t.visit.y + dy, z) { continue }
+            t.ways = Ways.new(t.ground, x, t.visit.y + dy, z)
+            t.step = .Flood
+            return true
+        }
+    }
+    false
+}
+
+/// A few places to come from each tick; one that no player looks at is best. False when no parking place can be reached.
+fn show_enter(g: Game, mut t: TruckShow) -> bool needs { marrow.WorldRead } {
+    let pick: Option<u64> = .None
+    for _n in 0..4 {
+        if t.next >= std.num.min(t.tries.len(), 60) || t.fitted >= 12 {
+            pick = t.seen
+            if pick is .Some(_) { break }
+            // The truck does not get here from anywhere: another place a little further off.
+            t.failed.push((t.ways.x, t.ways.z))
+            t.next = 0
+            t.step = .Park
+            return t.failed.len() < 4
+        }
+        let start = t.tries[t.next]
+        t.next += 1
+        if !t.ground.lets_pass(t.ways.way(t.ground, start, false)) { continue }
+        t.fitted += 1
+        if t.seen is .None { t.seen = .Some(start) }
+        let (x, y, z) = t.ways.place(t.ground, start)
+        if !in_view(g, x.to_f64() + 0.5, y.to_f64() + 1.2, z.to_f64() + 0.5) {
+            pick = .Some(start)
+            break
+        }
+    }
+    let .Some(start) = pick else { return true }
+    t.way_in = t.ways.way(t.ground, start, false)
+    t.tries = t.ways.starts(t.ground, 20.0, .Some(way_heading(t.way_in, t.way_in.length())))
+    t.next = 0
+    t.step = .Leave
+    true
+}
+
+fn in_view(g: Game, x: f64, y: f64, z: f64) -> bool needs { marrow.WorldRead } {
+    for r in g.garage.riders {
+        let (dx, dy, dz) = (x - r.x, y - r.y - r.eyes, z - r.z)
+        let d = ic_core.sqrt(dx * dx + dy * dy + dz * dz)
+        if r.dim != 0 || d >= 50.0 || d < 0.01 { continue }
+        let (lx, lz) = flat_look(r)
+        if (dx * lx + dz * lz) / d >= 0.2 && ic_host.room_along(0, r.x, r.y + r.eyes, r.z, dx / d, dy / d, dz / d, d) >= d - 0.1 { return true }
+    }
+    false
+}
+
+/// Finds a way out ahead; without one it backs out the way it came.
+fn TruckShow.leave_by(mut t: TruckShow) {
+    for _n in 0..4 {
+        if t.next >= std.num.min(t.tries.len(), 40) {
+            t.backs = true
+            t.step = .Wait
+            return
+        }
+        t.way_out = t.ways.way(t.ground, t.tries[t.next], true)
+        t.next += 1
+        if t.ground.lets_pass(t.way_out) {
+            t.step = .Wait
+            return
+        }
+    }
+}
+
+fn no_way(mut g: Game, t: TruckShow) -> bool needs { marrow.WorldWrite } {
+    let .Some(r) = show_owner(g, t) else { return false }
+    let now = g.clock.to_i64()
+    g.offices.shows.grumbled.retain({ x => now - x.1 < 6000 })
+    if g.offices.shows.grumbled.any({ x => x.0 == r.key }) { return false }
+    g.offices.shows.grumbled.push((r.key, now))
+    let _ = ic_host.tell(r.id, "§7[Shipping] No truck could get to you, so there is no truck to see this time. Your shipment is not affected.")
+    false
+}
+
+/// Whoever it comes for, when they are here.
+fn show_owner(g: Game, t: TruckShow) -> Option<ic_host.Rider> {
+    let .Some(r) = g.garage.rider_of(t.visit.who) else { return .None }
+    if r.dim != 0 || ic_core.hypot(r.x - t.visit.x.to_f64(), r.z - t.visit.z.to_f64()) > 96.0 { .None } else { .Some(r) }
+}
+
+// ---- driving ----
+
+fn pull_in(mut g: Game, mut t: TruckShow) needs { marrow.WorldRead, marrow.WorldWrite } {
+    t.step = .In
+    t.place(0.0)
+    if ic_host.world_time(0) is .Some((_time, today)) { ic_rail.traffic_set_flag(mut t.v, ic_rail.TRAFFIC_FLAG_LIGHTS, is_dark(today)) }
+    if show_owner(g, t) is .Some(r) { let _ = ic_host.tell(r.id, "§a[Shipping] Your truck is pulling in.") }
+    car_horn(t.v)
+}
+
+fn TruckShow.place(mut t: TruckShow, s: f64) {
+    let (x, y, z) = way_point(t.way_in, s)
+    let (hx, hz) = way_heading(t.way_in, s)
+    let yaw = ic_rail.turned(hx, 0.0, hz).0
+    let turn = yaw - t.v.yaw.to_f64()
+    turn -= std.f64.floor((turn + 180.0) / 360.0) * 360.0
+    if t.step != .In || s > 0.0 { yaw = t.v.yaw.to_f64() + std.num.clamp(turn, -9.0, 9.0) }
+    t.v.s = s
+    t.v.x = x
+    t.v.y = y
+    t.v.z = z
+    t.v.yaw = yaw.to_f32()
+}
+
+/// Along its way, forwards or back out. Stops for whoever stands before it. False when it is gone.
+fn drive_show(mut g: Game, mut t: TruckShow) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let back = t.step == .Out && t.backs
+    let long = t.way_in.length()
+    let left = if back { t.v.s } else { long - t.v.s }
+    if t.age % 10 == 0 { t.wall = show_walled(t, back, left) }
+    if t.age % 2 == 0 {
+        if t.wall || show_blocked(g, t, back, left) {
+            if t.waited == 0 {
+                if !t.honked { car_horn(t.v) }
+                t.honked = true
+                t.waited = 1
+                t.v.speed = 0.0
+            }
+        } else { t.waited = 0 }
+    }
+    if t.waited > 0 {
+        t.waited += 1
+        ic_rail.traffic_set_flag(mut t.v, ic_rail.TRAFFIC_FLAG_BRAKE, true)
+        if t.waited > 160 {
+            if t.step == .Out || left >= 16.0 { return false }
+            t.backs = true
+            t.arrive()
+        }
+        show_truck(mut g, t, 0.0)
+        return true
+    }
+    let top = if back { 0.252 } else { 0.42 }
+    let want = if t.step == .In { std.f64.min(top, ic_core.sqrt(0.036 * std.f64.max(0.0, left)) + 0.03) } else { top }
+    t.v.speed = std.f64.min(want, t.v.speed + 0.02)
+    t.place(if back { std.f64.max(0.0, t.v.s - t.v.speed) } else { std.f64.min(long, t.v.s + t.v.speed) })
+    ic_rail.traffic_set_flag(mut t.v, ic_rail.TRAFFIC_FLAG_BRAKE, t.step == .In && left < 6.0)
+    let rolls = if back { -t.v.speed } else { t.v.speed }
+    t.rolled += rolls
+    show_truck(mut g, t, rolls)
+    if left - t.v.speed > 0.02 { return true }
+    if t.step == .Out { return false }
+    t.arrive()
+    true
+}
+
+/// `rolls` is in blocks a tick, below 0 for backwards.
+fn show_truck(mut g: Game, t: TruckShow, rolls: f64) {
+    // Cars of the street count their speed in blocks a second.
+    let v = ic_rail.TrafficVehicle { speed: rolls * 20.0, ..t.v }
+    g.show_car(show_prop(t.id, 0), v, t.way_in, t.rolled)
+}
+
+/// Something alive or another vehicle just ahead.
+fn show_blocked(g: Game, t: TruckShow, back: bool, left: f64) -> bool needs { marrow.WorldRead } {
+    let ids: [u64; 4] = [0; 4]
+    for d in [3.0f64, 4.0, 5.0] {
+        if d - 2.0 > left { return false }
+        let (x, y, z) = t.way_in.at(if back { t.v.s - d } else { t.v.s + d })
+        if ic_host.living_in(0, (x - 1.0, y - 0.5, z - 1.0), (x + 1.0, y + 2.0, z + 1.0), g.garage.hulls[0..g.garage.hulls.len()], mut ids) > 0 { return true }
+        for i in 0..g.garage.m.len() {
+            let o = g.garage.m.v[i]
+            let reach = 1.0 + g.garage.m.t.width[o.profile.to_u64()] / 2.0
+            if o.dim == 0 && std.f64.abs(o.x - x) < reach && std.f64.abs(o.z - z) < reach && std.f64.abs(o.y - y) < 3.0 { return true }
+        }
+        for o in g.streets.cars { if std.f64.abs(o.v.x - x) < 2.5 && std.f64.abs(o.v.z - z) < 2.5 && std.f64.abs(o.v.y - y) < 3.0 { return true } }
+    }
+    false
+}
+
+/// Somebody built or dug on the way since it was looked at.
+fn show_walled(t: TruckShow, back: bool, left: f64) -> bool needs { marrow.WorldRead } {
+    for d in [3.0f64, 4.0, 5.0] {
+        if d - 2.0 > left { return false }
+        let (x, y, z) = t.way_in.at(if back { t.v.s - d } else { t.v.s + d })
+        if blocks_in(0, (x - 0.2, y + 0.65, z - 0.2), (x + 0.2, y + 2.2, z + 0.2)) || blocks_in(0, (x - 0.8, y + 1.15, z - 0.8), (x + 0.8, y + 2.2, z + 0.8)) { return true }
+        if ic_host.floor_below(0, x, y + 0.6, z, 1.8) is .None { return true }
+    }
+    false
+}
+
+/// Finds where the driver gets out, tail first, else at a side, and where they reach the crate.
+fn TruckShow.arrive(mut t: TruckShow) {
+    t.step = .Stop
+    t.v.speed = 0.0
+    t.waited = 0
+    let (sin, cos) = ic_core.sin_cos(t.v.yaw.to_f64() * 0.017453292519943295)
+    let (hx, hz) = (-sin, cos)
+    for o in [(-3.4f64, 0.0f64), (-4.4, 0.0), (0.0, 2.4), (0.0, -2.4)] {
+        let (x, y, z) = (cell(t.v.x + hx * o.0 - hz * o.1), cell(t.v.y + 0.5), cell(t.v.z + hz * o.0 + hx * o.1))
+        t.tail = ic_people.block(0, x.to_i32(), y.to_i32(), z.to_i32())
+        if t.ground.walkable(x, y, z) { break }
+    }
+    let best = 1.0e9f64
+    t.crate = t.tail
+    for dx in -4i64..5 { for dz in -4i64..5 { for dy in -1i64..2 {
+        if dx == 0 && dz == 0 || !t.ground.walkable(t.visit.x + dx, t.visit.y + dy, t.visit.z + dz) { continue }
+        let (x, z) = (t.visit.x + dx, t.visit.z + dz)
+        // Beside the crate first, and of those places the one nearest to the truck.
+        let d = (dx * dx + dz * dz + dy * dy).to_f64() * 100.0 + ic_core.hypot(x.to_f64() - t.v.x, z.to_f64() - t.v.z)
+        if d >= best { continue }
+        best = d
+        t.crate = ic_people.block(0, x.to_i32(), (t.visit.y + dy).to_i32(), z.to_i32())
+    } } }
+}
+
+// ---- the driver and the boxes ----
+
+fn unload_show(mut g: Game, mut t: TruckShow, mut crew: Vec<ic_people.Part>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    t.stop += 1
+    let boxes = show_prop(t.id, 1)
+    if t.stop == 10 { ic_rail.traffic_set_flag(mut t.v, ic_rail.TRAFFIC_FLAG_NODRIVER, true) }
+    let works = t.trips < t.visit.boxes && t.stop < SHOW_CARRIES
+    if !works && t.stop >= SHOW_STOPS {
+        g.scene.remove(boxes)
+        ic_rail.traffic_set_flag(mut t.v, ic_rail.TRAFFIC_FLAG_NODRIVER, false)
+        ic_rail.traffic_set_flag(mut t.v, ic_rail.TRAFFIC_FLAG_BRAKE, false)
+        t.step = .Out
+        if !t.backs {
+            t.way_in = std.mem.replace(mut t.way_out, ic_rail.Path.new())
+            t.v.s = 0.0
+        }
+        show_truck(mut g, t, 0.0)
+        return
+    }
+    show_truck(mut g, t, 0.0)
+    if t.stop < 10 { return }
+    if t.pause > 0 { t.pause -= 1 }
+    let carries = works && t.pause == 0 && t.visit.brings == t.going
+    // While they load or unload they stand where they came to.
+    let to_crate = if t.pause > 0 { !t.going } else { t.going }
+    crew.push(ic_people.Part { key: t.id, name: g.folk.new_name(Area.Office.number(), t.id), look: "civilian", from: t.tail, safe: true,
+        order: ic_people.Order { role: ic_people.STEADY, place: if works && to_crate { t.crate } else { t.tail }, goal: if carries { .Carry } else { .Stand }, speed: DRIVER_WALK } })
+    if carries && g.folk.cast.body_of(g.folk.crowd, Area.Office.number(), t.id) is .Some(at) {
+        let b = g.folk.crowd.bodies[at]
+        let (sin, cos) = ic_core.sin_cos(b.yaw.to_f64() * 0.017453292519943295)
+        g.scene.put(boxes, box_prop(b.x - sin * 0.5, b.y + 0.85, b.z + cos * 0.5, b.yaw.to_f64()))
+    }
+    let goal = if t.going { t.crate } else { t.tail }
+    let there = g.folk.cast.body_of(g.folk.crowd, Area.Office.number(), t.id) is .Some(b) && ic_people.same_block(ic_people.body_block(g.folk.crowd.bodies[b]), goal)
+    if !works || t.pause > 0 || !there { return }
+    if carries { g.scene.remove(boxes) }
+    ic_host.noise(if carries { "minecraft:block.barrel.close" } else { "minecraft:block.barrel.open" }, 0, goal.x.to_f64() + 0.5, goal.y.to_f64(), goal.z.to_f64() + 0.5, 1.0, 1.0)
+    if !t.going { t.trips += 1 }
+    t.going = !t.going
+    t.pause = 10
+}

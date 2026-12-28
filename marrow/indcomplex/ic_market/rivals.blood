@@ -1,0 +1,178 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The five rival shops: what each is good at, the score between them and the players, and buying one out.
+
+pub const DO_RIVAL_BUY: u32 = 101
+const RIVAL_PRICE: i64 = 150000
+const RIVAL_WINS: i64 = 8
+/// Bought shops and finished projects pay once in so many ticks of play, and together at most so much an hour.
+const INCOME_TICKS: i64 = 24000
+const HOUR_MOST: i64 = 80000
+
+/// Each shop and the two kinds of work it is strong in.
+priv const RIVALS: [(str, str, str); 5] = [("hartwell_machining", "machine", "materials"), ("precision_dynamics", "electronics", "pharma"),
+    ("blackrock_fab", "vehicles", "defense"), ("kessler_sons", "materials", "ships"), ("ironside_aero", "aircraft", "aerospace")]
+priv fn section_name(id: str) -> str {
+    for s in ORDER_SECTIONS { if s.0 == id { return s.1.clone() } }
+    id.clone()
+}
+/// Who takes a bought shop's place at the bid table.
+priv const NEXT_RIVALS: [str; 10] = ["Tallow Creek Tool", "Orrin Forge Works", "Sable Ridge Precision", "Quillon Brothers", "Fenwick Jig and Die",
+    "Marlow Point Fabrication", "Bracken Hill Machine", "Castine Gearworks", "Dunmore Millworks", "Pell and Varga"]
+
+/// `beat` = how often it has beaten players, `lost` = how often a player has beaten it, `gen` = how often it was bought.
+@derive(Copy, bind.Pack)
+pub struct Rival { pub beat: i64 = 0, pub lost: i64 = 0, pub gen: i64 = 0 }
+
+/// A shop somebody bought. `clock` = ticks its owner has played since it last paid.
+@derive(bind.Pack)
+pub struct Bought { pub owner: u64, pub rival: u64, pub name: str, pub price: i64, pub clock: i64 = 0 }
+
+@derive(bind.Pack)
+pub struct RivalState { pub shops: Vec<Rival>, pub bought: Vec<Bought> }
+
+pub fn RivalState.new() -> RivalState { RivalState { shops: [Rival {}, Rival {}, Rival {}, Rival {}, Rival {}], bought: [] } }
+
+/// 1 to 5, by how often it has beaten players.
+pub fn Market.rival_size(market: Market, rival: u64) -> i64 { 1 + std.num.min(4, market.rivals.shops[rival].beat / 5) }
+
+pub fn Market.rival_price(market: Market, rival: u64) -> i64 { RIVAL_PRICE * market.rival_size(rival) }
+
+/// The name on the door: a bought shop's place is taken by a new one.
+pub fn Market.rival_name(market: Market, rival: u64) -> str {
+    let gen = market.rivals.shops[rival].gen
+    if gen > 0 { return NEXT_RIVALS[(gen.to_u64() - 1 + rival * 2) % NEXT_RIVALS.len()].clone() }
+    let at = market.co_index(RIVALS[rival].0)
+    if at < 0 { RIVALS[rival].0.clone() } else { market.p.co_name[at.to_u64()].clone() }
+}
+
+/// Which of the five a company is; the other rivals only bid.
+priv fn rival_of(market: Market, company: u64) -> Option<u64> {
+    for i in 0..RIVALS.len() { if market.p.co_id[company] == RIVALS[i].0 { return .Some(i) } }
+    .None
+}
+
+priv fn company_name(market: Market, company: u64) -> str {
+    match rival_of(market, company) { .Some(i) => market.rival_name(i), .None => market.p.co_name[company].clone() }
+}
+
+priv fn strong_in(rival: u64, section: str) -> bool { RIVALS[rival].1 == section || RIVALS[rival].2 == section }
+
+priv fn section_of(market: Market, item: str) -> str { match market.good(item) { .Some(at) => market.p.goods[at].section.clone(), .None => "" } }
+
+/// Decides which of the five sit behind the sealed bids: likelier those that are strong in the work, and the big ones.
+/// The amounts stay as they are.
+priv fn seat_rivals(market: Market, c: Contract, mut bids: Vec<(u64, i64)>) {
+    let section = section_of(market, c.item)
+    let pool: Vec<u64> = [0, 1, 2, 3, 4]
+    let rng = ic_core.Rng.new(c.id.to_i64() * 31 + 7)
+    for i in 0..bids.len() {
+        if rival_of(market, bids[i].0) is .None { continue }
+        let total = 0.0
+        for r in pool { total += seat_weight(market, r, section) }
+        let roll = rng.next_f64() * total
+        let at = pool.len() - 1
+        for k in 0..pool.len() {
+            roll -= seat_weight(market, pool[k], section)
+            if roll <= 0.0 {
+                at = k
+                break
+            }
+        }
+        let rival = pool.remove(at) ?? return
+        bids[i] = (std.num.max(0, market.co_index(RIVALS[rival].0)).to_u64(), bids[i].1)
+    }
+}
+
+priv fn seat_weight(market: Market, rival: u64, section: str) -> f64 {
+    (if strong_in(rival, section) { 3.0 } else { 1.0 }) * (1.0 + 0.2 * (market.rival_size(rival) - 1).to_f64())
+}
+
+/// Keeps the score of an order players bid on. `player` 0 = the rival `winner` got it.
+priv fn rivals_score(mut market: Market, bids: Vec<(u64, i64)>, player: u64, winner: u64) {
+    if player == 0 {
+        if rival_of(market, winner) is .Some(i) { market.rivals.shops[i].beat += 1 }
+        return
+    }
+    for b in bids { if rival_of(market, b.0) is .Some(i) { market.rivals.shops[i].lost += 1 } }
+    market.fact_add(player, "rival_wins", 1)
+}
+
+/// Why this player may not buy a shop out, or "".
+pub fn Market.rival_refusal(market: Market, player: u64) -> str {
+    if market.level(player) < 3 { return "Needs company level 3 (${LEVEL_NAMES[3]})." }
+    let wins = market.fact(player, "rival_wins")
+    if wins < RIVAL_WINS { return "Win $RIVAL_WINS bids first ($wins so far)." }
+    if market.loan(player).owed > 0 { return "Pay off your loan first." }
+    if market.rivals.bought.filter({ b => b.owner == player }).len() >= 5 { return "You own five already." }
+    ""
+}
+
+/// Buys a shop with the player's own money, never a company's: what it earns is theirs alone. `seen` is the price they agreed to.
+pub fn Market.rival_buy(mut market: Market, player: u64, rival: u64, seen: i64, day: i64) -> str {
+    if rival >= RIVALS.len() { return "No such shop." }
+    let no = market.rival_refusal(player)
+    if no != "" { return no }
+    let price = market.rival_price(rival)
+    let was = market.rival_name(rival)
+    if price > seen { return "$was costs ${ic_core.money(price)} now." }
+    if market.personal_balance(player) < price { return "$was costs ${ic_core.money(price)} of your own money." }
+    market.add_personal(player, -price, "Buyout: $was", day)
+    market.rivals.bought.push(Bought { owner: player, rival: rival, name: was.clone(), price: price })
+    market.rivals.shops[rival] = Rival { gen: market.rivals.shops[rival].gen + 1 }
+    "You bought $was for ${ic_core.money(price)}. ${market.rival_name(rival)} opens in its place."
+}
+
+priv fn rival_income(price: i64) -> i64 { jround(price.to_f64() * 0.005) }
+
+/// What may be paid of `want` now.
+priv fn income_capped(mut market: Market, player: u64, want: i64, now: i64) -> i64 {
+    let at = career(mut market, player)
+    if now - market.careers[at].cap_from >= HOUR || now < market.careers[at].cap_from {
+        market.careers[at].cap_from = now
+        market.careers[at].cap_paid = 0
+    }
+    let ok = std.num.clamp(want, 0, HOUR_MOST - market.careers[at].cap_paid)
+    market.careers[at].cap_paid += ok
+    ok
+}
+
+/// Every 40 ticks: the clock of a bought shop runs while its owner is here.
+priv fn rivals_pay(mut market: Market, now: i64) {
+    for i in 0..market.rivals.bought.len() {
+        let owner = market.rivals.bought[i].owner
+        if !market.here.contains(owner) { continue }
+        market.rivals.bought[i].clock += 40
+        if market.rivals.bought[i].clock < INCOME_TICKS { continue }
+        market.rivals.bought[i].clock = 0
+        let pay = income_capped(mut market, owner, rival_income(market.rivals.bought[i].price), now)
+        let why = "Rival income: ${market.rivals.bought[i].name}"
+        if pay > 0 { market.pay(owner, pay, why, now / 24000) }
+    }
+}
+
+/// A delivery in a bought shop's line of work: its old customers trust the player a bit more.
+priv fn rivals_delivered(mut market: Market, player: u64, c: Contract) {
+    if market.rivals.bought.len() == 0 || !is_regular(c.issuer) { return }
+    let section = section_of(market, c.item)
+    let helps = false
+    for b in market.rivals.bought { if b.owner == player && strong_in(b.rival, section) { helps = true } }
+    if helps { regular_change(mut market, player, c.issuer, 2) }
+}
+
+priv fn page_rivals(market: Market, player: u64, mut p: ic_ui.Page) {
+    let no = market.rival_refusal(player)
+    p.text(if no == "" { "You may buy a rival shop. It then pays you while you play, and a new one opens in its place." } else { "To buy a rival shop out: $no" }, if no == "" { .Good } else { .Warn })
+    for i in 0..RIVALS.len() {
+        let price = market.rival_price(i)
+        let r = market.rivals.shops[i]
+        p.heading("${market.rival_name(i)}  (size ${market.rival_size(i)} of 5)")
+        p.text("Strong in ${section_name(RIVALS[i].1)} and ${section_name(RIVALS[i].2)}. Beat players ${r.beat} times, lost ${r.lost}. Pays ${ic_core.money(rival_income(price))} per 20 minutes of play.", .Muted)
+        p.button_ask(DO_RIVAL_BUY, i.to_i64(), price, "Buy out for ${ic_core.money(price)}",
+            if no != "" { no.clone() } else if market.personal_balance(player) < price { "That is more than your own money" } else { "" })
+    }
+    for b in market.rivals.bought {
+        if b.owner == player { p.row("Yours: ${b.name}", "${ic_core.money(rival_income(b.price))} per 20 minutes of play", .Good) }
+    }
+    trophy_button(market, player, TROPHY_RIVAL, mut p)
+}

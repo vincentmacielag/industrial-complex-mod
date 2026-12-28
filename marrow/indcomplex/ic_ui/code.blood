@@ -1,0 +1,416 @@
+namespace ic_ui
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Several lines a player can write in. Marrow's own field knows one line only, so here it lies underneath, always
+// empty: it has the focus, catches what is typed or pasted, and keeps the game from hearing the keys. The text, the
+// cursor and what is marked are kept here.
+
+const GUTTER: f32 = 28.0
+/// So many remarks are visible at once.
+const MARK_ROWS: u64 = 5
+/// The server gets the text when nothing was written for this long, in seconds.
+const QUIET: f64 = 0.3
+/// An action the server never answered does not hold up the next one for longer than this.
+const PATIENCE: f64 = 2.0
+
+const C_MARKED: u32 = 0x2F5C8FFF
+const C_LINE: u32 = 0x242A33FF
+const C_REMARK: u32 = 0x7DA76BFF
+const C_NUMBER: u32 = 0x6E7681FF
+
+priv const DIGITS: [str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+pub struct Code {
+    pub text: str
+    /// Where each line starts.
+    priv starts: Vec<u64>
+    pub cursor: u64
+    /// The other end of what is marked; the same as the cursor when nothing is.
+    pub anchor: u64
+    /// The column that Up and Down try to keep, -1 when they were not used last.
+    priv column: i64
+    priv left: f32
+    /// When it was last changed, below 0 once it was sent.
+    pub edited: f64
+    /// What was copied here, with its line breaks.
+    priv copied: str
+    priv pulling: bool
+    priv was_down: bool
+    /// The view has to move to where the cursor is.
+    priv follow: bool
+    priv full: bool
+    /// The keyboard comes back to the text with the next frame.
+    priv wanted: bool
+    priv held: ic_host.Repeat
+}
+
+pub fn Code.new(text: str) -> Code {
+    Code { text: text.clone(), starts: line_starts(text), cursor: 0, anchor: 0, column: -1, left: 0.0, edited: -1.0, copied: "",
+        pulling: false, was_down: false, follow: false, full: false, wanted: false, held: ic_host.Repeat {} }
+}
+
+fn line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let raw: [u8] = text
+    for i in 0..raw.len() { if raw[i] == '\n' { out.push(i + 1) } }
+    out
+}
+
+pub fn Code.line_of(c: Code, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = c.starts.len() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if c.starts[mid] <= at { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+fn Code.line_end(c: Code, line: u64) -> u64 { if line + 1 < c.starts.len() { c.starts[line + 1] - 1 } else { c.text.len() } }
+
+/// From where to where text is marked.
+pub fn Code.marked(c: Code) -> (u64, u64) { (std.num.min(c.cursor, c.anchor), std.num.max(c.cursor, c.anchor)) }
+
+/// Moves the cursor; `keep` leaves the other end of the marked text where it was.
+pub fn Code.go(mut c: Code, to: u64, keep: bool) {
+    c.cursor = c.text.floor_char_boundary(std.num.min(to, c.text.len()))
+    if !keep { c.anchor = c.cursor }
+    c.follow = true
+}
+
+/// Moves to the start of a line, counted from 1.
+fn Code.go_line(mut c: Code, line: u32) {
+    let to = std.num.clamp(line.to_u64(), 1, c.starts.len()) - 1
+    c.go(c.starts[to], false)
+}
+
+/// Puts `with` in place of what is marked, or at the cursor. Nothing changes when that would be more than `max` bytes.
+pub fn Code.write(mut c: Code, with: str, max: u64, now: f64) {
+    let (from, to) = c.marked()
+    c.full = c.text.len() - (to - from) + with.len() > max
+    if c.full || (from == to && with.len() == 0) { return }
+    let head: view str = c.text[0..from]
+    let tail: view str = c.text[to..c.text.len()]
+    let text = "${head}${with}${tail}"
+    c.text = text
+    c.starts = line_starts(c.text)
+    c.edited = now
+    c.go(from + with.len(), false)
+}
+
+/// The next place for the cursor on one side of `at`, never inside a character.
+fn Code.beside(c: Code, at: u64, ahead: bool) -> u64 {
+    if ahead {
+        let to = at + 1
+        while to < c.text.len() && !c.text.is_char_boundary(to) { to += 1 }
+        return std.num.min(to, c.text.len())
+    }
+    if at == 0 { 0 } else { c.text.floor_char_boundary(at - 1) }
+}
+
+/// One key that moves or deletes. `page` is how many lines are visible.
+pub fn Code.press(mut c: Code, key: u32, shift: bool, ctrl: bool, page: u64, max: u64, now: f64) {
+    let line = c.line_of(c.cursor)
+    let (from, to) = c.marked()
+    let column = if c.column >= 0 { c.column.to_u64() } else { c.cursor - c.starts[line] }
+    c.column = -1
+    if key == marrow.KEY_LEFT {
+        c.go(if from != to && !shift { from } else { c.beside(c.cursor, false) }, shift)
+    } else if key == marrow.KEY_RIGHT {
+        c.go(if from != to && !shift { to } else { c.beside(c.cursor, true) }, shift)
+    } else if key == marrow.KEY_HOME {
+        c.go(if ctrl { 0 } else { c.starts[line] }, shift)
+    } else if key == marrow.KEY_END {
+        c.go(if ctrl { c.text.len() } else { c.line_end(line) }, shift)
+    } else if key == marrow.KEY_BACKSPACE || key == marrow.KEY_DELETE {
+        if from == to { c.anchor = c.beside(c.cursor, key == marrow.KEY_DELETE) }
+        c.write("", max, now)
+    } else {
+        let step = if key == marrow.KEY_PAGE_UP || key == marrow.KEY_PAGE_DOWN { page } else { 1 }
+        let last = c.starts.len() - 1
+        let next = if key == marrow.KEY_DOWN || key == marrow.KEY_PAGE_DOWN {
+            std.num.min(line + step, last)
+        } else if line > step { line - step } else { 0 }
+        c.go(std.num.min(c.starts[next] + column, c.line_end(next)), shift)
+        c.column = column.to_i64()
+    }
+}
+
+/// Whether `flat` is `whole` with spaces for its line breaks, which is how the game hands over what is pasted.
+fn same_but_breaks(whole: str, flat: str) -> bool {
+    let a: [u8] = whole
+    let b: [u8] = flat
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] && !(a[i] == '\n' && b[i] == ' ') { return false } }
+    true
+}
+
+fn is_blank(b: u8) -> bool { b <= ' ' }
+
+/// Whether `given` is what a field makes of `clip`: it changes line breaks and tabs, and cuts off what is too long for it.
+fn is_paste(clip: str, given: str) -> bool {
+    let a: [u8] = clip
+    let b: [u8] = given
+    let i: u64 = 0
+    let k: u64 = 0
+    loop {
+        while i < a.len() && is_blank(a[i]) { i += 1 }
+        while k < b.len() && is_blank(b[k]) { k += 1 }
+        if k == b.len() { return i == a.len() || b.len() >= LONG_PASTE }
+        if i == a.len() || a[i] != b[k] { return false }
+        i += 1
+        k += 1
+    }
+}
+
+/// A field takes 16 KB at once; whoever pasted about that much may have had more.
+const LONG_PASTE: u64 = 16000
+
+/// What was typed, or the clipboard itself when that was pasted, so that its lines stay lines.
+fn typed_or_pasted(given: str, max: u64) -> str needs { marrow.Ui } {
+    if given.len() < 2 { return given.clone() }
+    match ic_host.clipboard(max * 2) {
+        .Some(clip) => if is_paste(clip, given) { clip.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ") } else { given.clone() },
+        .None => given.clone(),
+    }
+}
+
+/// What was typed or pasted in this frame.
+fn Code.hear(mut c: Code, typed: str, enter: bool, max: u64, now: f64) {
+    if typed.len() > 0 {
+        let ours = same_but_breaks(c.copied, typed)
+        let text = if ours { c.copied.clone() } else { typed.clone() }
+        c.write(text, max, now)
+        c.column = -1
+    }
+    if enter {
+        c.write("\n", max, now)
+        c.column = -1
+    }
+}
+
+priv const MOVES: [u32; 10] = [marrow.KEY_LEFT, marrow.KEY_RIGHT, marrow.KEY_UP, marrow.KEY_DOWN, marrow.KEY_PAGE_UP,
+    marrow.KEY_PAGE_DOWN, marrow.KEY_HOME, marrow.KEY_END, marrow.KEY_BACKSPACE, marrow.KEY_DELETE]
+
+fn Code.keys(mut c: Code, page: u64, max: u64, now: f64) needs { marrow.Ui, marrow.Input } {
+    let (shift, ctrl) = ic_host.mods()
+    for key in MOVES { if ic_host.key_hit(key, mut c.held, now) { c.press(key, shift, ctrl, page, max, now) } }
+    if !ctrl { return }
+    if ic_host.key_hit(marrow.KEY_A, mut c.held, now) {
+        c.anchor = 0
+        c.cursor = c.text.len()
+    }
+    let cut = ic_host.key_hit(marrow.KEY_X, mut c.held, now)
+    if !cut && !ic_host.key_hit(marrow.KEY_C, mut c.held, now) { return }
+    let (from, to) = c.marked()
+    if from == to { return }
+    c.copied = c.text[from..to].clone()
+    let _ = ic_host.set_clipboard(c.copied)
+    if cut { c.write("", max, now) }
+}
+
+// ---- drawing ----
+
+fn word_color(letter: u8) -> u32 {
+    match letter & 0xDF {
+        'G' => 0xFFB74DFF,
+        'M' => 0xE57AD9FF,
+        'X' | 'Y' | 'Z' => 0x6FD2FFFF,
+        'I' | 'J' | 'K' | 'R' => 0x4DB6ACFF,
+        'F' | 'S' => 0xFFEE58FF,
+        'T' => 0xFF8A65FF,
+        'N' => C_NUMBER,
+        _ => 0xE6EAF0FF,
+    }
+}
+
+fn is_letter(b: u8) -> bool { b & 0xDF >= 'A' && b & 0xDF <= 'Z' }
+
+/// Where the word, remark or gap that starts at `at` ends, and its color.
+fn word_at(raw: [u8], at: u64) -> (u64, u32) {
+    let end = at + 1
+    if raw[at] == ';' { return (raw.len(), C_REMARK) }
+    if raw[at] == '(' {
+        while end < raw.len() && raw[end - 1] != ')' { end += 1 }
+        return (end, C_REMARK)
+    }
+    if is_letter(raw[at]) {
+        while end < raw.len() && (raw[end] >= '0' && raw[end] <= '9' || raw[end] == '.' || raw[end] == '-' || raw[end] == '+') { end += 1 }
+        return (end, word_color(raw[at]))
+    }
+    while end < raw.len() && !is_letter(raw[end]) && raw[end] != ';' && raw[end] != '(' { end += 1 }
+    (end, 0xB0B8C4FF)
+}
+
+fn draw_words(line: str, x: f32, y: f32) needs { marrow.Ui } {
+    let raw: [u8] = line
+    let at: u64 = 0
+    let to = x
+    while at < raw.len() {
+        let (end, color) = word_at(raw, at)
+        let word: view str = line[at..end]
+        ic_host.glyph("", word, to, y, color)
+        to += ic_host.measure(word)
+        at = end
+    }
+}
+
+/// Writes a number so that it ends at `right`.
+fn draw_number(number: u64, right: f32, y: f32, color: u32) needs { marrow.Ui } {
+    let rest = number
+    let x = right
+    loop {
+        let digit = DIGITS[rest % 10]
+        x -= ic_host.measure(digit)
+        ic_host.glyph("", digit, x, y, color)
+        rest /= 10
+        if rest == 0 { break }
+    }
+}
+
+/// The worst that is said about a line, counted from 1.
+fn tone_of(marks: Vec<Mark>, line: u64) -> Option<Tone> {
+    let found: Option<Tone> = .None
+    for m in marks { if m.line.to_u64() == line && (found is .None || m.tone == .Bad) { found = .Some(m.tone) } }
+    found
+}
+
+/// How far the text up to `at` reaches from the start of its line.
+fn Code.reach(c: Code, at: u64) -> f32 needs { marrow.Ui } {
+    let part: view str = c.text[c.starts[c.line_of(at)]..at]
+    ic_host.measure(part)
+}
+
+/// The place in the text nearest to a point, given from the top left of the first line.
+fn Code.spot(c: Code, x: f32, y: f32) -> u64 needs { marrow.Ui } {
+    let line = if y > 0.0 { std.num.min((y / LINE_H).to_u64(), c.starts.len() - 1) } else { 0 }
+    let from = c.starts[line]
+    let text: view str = c.text[from..c.line_end(line)]
+    let at = if x > 0.0 { fitting(text, x) } else { 0 }
+    if at == text.len() { return from + at }
+    let next = c.beside(from + at, true)
+    let letter: view str = c.text[from + at..next]
+    if x - c.reach(from + at) > ic_host.measure(letter) / 2.0 { next } else { from + at }
+}
+
+fn code_height(show: u8) -> f32 { show.to_f32() * LINE_H + 4.0 }
+
+fn marks_height(marks: Vec<Mark>) -> f32 {
+    if marks.len() == 0 { 0.0 } else { std.num.min(marks.len(), MARK_ROWS).to_f32() * LINE_H + 5.0 }
+}
+
+fn code_size(show: u8, marks: Vec<Mark>) -> f32 { code_height(show) + marks_height(marks) + 3.0 }
+
+/// The names of its scroll bar, of the bar of its remarks, and of each remark.
+fn code_names(verb: u32, marks: Vec<Mark>) -> Vec<str> {
+    let out: Vec<str> = ["c.${verb}.bar", "k.${verb}.bar"]
+    for i in 0..marks.len() { out.push("k.${verb}.${i}") }
+    out
+}
+
+fn draw_code(mut c: Code, mut h: Hand, p: Page, l: Layout, i: u64, x: f32, y: f32, now: f64) needs { marrow.Ui, marrow.Input } {
+    let .Code { max, show, marks, .. } = p.widgets[i] else { return }
+    let names = l.subs[i]
+    let area = ic_host.box(x, y, l.places[i].box.w, code_height(show))
+    if c.wanted {
+        c.wanted = false
+        ic_host.give_keyboard(l.ids[i])
+    }
+    let typed = ic_host.catch_text(l.ids[i], area)
+    ic_host.slab(area, C_WELL, C_EDGE)
+    ic_host.fill(ic_host.box(x + 1.0, y + 1.0, GUTTER - 5.0, area.h - 2.0), C_ROW)
+    let most = max.to_u64()
+    if typed.focused {
+        h.typing = true
+        if typed.value.len() > 0 || typed.submitted { c.hear(typed_or_pasted(typed.value, most), typed.submitted, most, now) }
+        c.keys(show.to_u64(), most, now)
+    }
+    let view_h = area.h - 4.0
+    let off = scroller(names[0], area, c.starts.len().to_f32() * LINE_H, view_h, LINE_H * 3.0)
+    let inside = ic_host.box(x + GUTTER - 4.0, y + 1.0, area.w - GUTTER - 4.0, area.h - 2.0)
+    let left = x + GUTTER
+
+    let (mx, my, down) = ic_host.pointer()
+    if down && !c.was_down && ic_host.over(inside) {
+        c.pulling = true
+        let (shift, _ctrl) = ic_host.mods()
+        c.go(c.spot(mx - left + c.left, my - y - 2.0 + off), shift)
+        c.column = -1
+    } else if down && c.pulling {
+        c.go(c.spot(mx - left + c.left, my - y - 2.0 + off), true)
+    }
+    if !down { c.pulling = false }
+    c.was_down = down
+    draw_marks(mut c, mut h, marks, names, ic_host.box(x, y + area.h + 1.0, area.w, marks_height(marks)), i)
+
+    let at_line = c.line_of(c.cursor)
+    if c.follow {
+        c.follow = false
+        let top = at_line.to_f32() * LINE_H
+        let to = if top < off { top } else if top + LINE_H > off + view_h { top + LINE_H - view_h } else { off }
+        if to != off {
+            ic_host.set_scroll(names[0], to)
+            off = to
+        }
+        let reach = c.reach(c.cursor)
+        let room = inside.w - 8.0
+        if reach - c.left > room { c.left = reach - room + 20.0 }
+        if reach < c.left { c.left = if reach > 20.0 { reach - 20.0 } else { 0.0 } }
+    }
+
+    let (from, to) = c.marked()
+    ic_host.clip(ic_host.box(x + 1.0, y + 1.0, area.w - 8.0, area.h - 2.0))
+    let line = (off / LINE_H).to_u64()
+    while line < c.starts.len() && line.to_f32() * LINE_H < off + view_h {
+        let ly = std.f32.floor(y + 2.0 + line.to_f32() * LINE_H - off)
+        let row = ic_host.box(inside.x, ly - 1.0, inside.w, LINE_H)
+        let (start, end) = (c.starts[line], c.line_end(line))
+        let tone = tone_of(marks, line + 1)
+        if line == at_line && typed.focused { ic_host.fill(row, C_LINE) }
+        if tone is .Some(t) { ic_host.fill(row, tone_color(t) & 0xFFFFFF00 | 0x38) }
+        draw_number(line + 1, x + GUTTER - 6.0, ly, if tone is .Some(t) { tone_color(t) } else { C_NUMBER })
+        ic_host.clip(inside)
+        let lx = left - c.left
+        if from != to && to > start && from <= end {
+            let a = lx + c.reach(std.num.max(from, start))
+            let b = lx + c.reach(std.num.min(to, end)) + (if to > end { 4.0 } else { 0.0 })
+            ic_host.fill(ic_host.box(a, ly - 1.0, b - a, LINE_H), C_MARKED)
+        }
+        let text: view str = c.text[start..end]
+        draw_words(text, lx, ly)
+        if line == at_line && typed.focused && (now * 2.0).to_u64() % 2 == 0 {
+            ic_host.fill(ic_host.box(lx + c.reach(c.cursor), ly - 1.0, 1.0, LINE_H), C_TEXT)
+        }
+        ic_host.unclip()
+        line += 1
+    }
+    ic_host.unclip()
+    if c.full {
+        let note = "No more fits"
+        let nw = ic_host.measure(note)
+        ic_host.slab(ic_host.box(x + area.w - nw - 14.0, y + area.h - 14.0, nw + 6.0, 12.0), C_EDGE, tone_color(.Bad))
+        ic_host.glyph("code.full", note, x + area.w - nw - 11.0, y + area.h - 12.0, tone_color(.Bad))
+    }
+}
+
+/// What is wrong, under the text; a click goes to the line it is about.
+fn draw_marks(mut c: Code, mut h: Hand, marks: Vec<Mark>, names: Vec<str>, area: ic_host.Box, widget: u64) needs { marrow.Ui } {
+    if marks.len() == 0 { return }
+    ic_host.slab(area, C_WELL, C_EDGE)
+    let off = scroller(names[1], area, marks.len().to_f32() * LINE_H, area.h - 4.0, LINE_H)
+    ic_host.clip(ic_host.box(area.x + 1.0, area.y + 1.0, area.w - 8.0, area.h - 2.0))
+    for n in 0..marks.len() {
+        let top = n.to_f32() * LINE_H - off
+        if top + LINE_H <= 0.0 || top >= area.h { continue }
+        let m = marks[n]
+        let r = ic_host.box(area.x + 1.0, area.y + 2.0 + top, area.w - 8.0, LINE_H)
+        let hit = touch(mut h, names[n + 2], m.text, true, false, r)
+        if hit.hovered { ic_host.fill(r, C_HOVER) }
+        ic_host.fill(ic_host.box(r.x + 3.0, r.y + 2.0, 5.0, 5.0), tone_color(m.tone))
+        if put("", m.text, r.x + 12.0, r.y + 1.0, r.w - 14.0, tone_color(m.tone)) && hit.hovered { h.tip = .Mark { widget: widget, mark: n } }
+        if hit.clicked && m.line > 0 {
+            c.go_line(m.line)
+            c.wanted = true
+        }
+    }
+    ic_host.unclip()
+}

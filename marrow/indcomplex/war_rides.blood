@@ -1,0 +1,113 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The vehicles of a war: who sits in them, where they go and whom they shoot at. Driving and guns are `move`'s
+// (move_crew.blood); here a raid's units meet the vehicles put down for them.
+
+/// How often they are told whom to shoot at.
+const RIDE_TICKS: i64 = 10
+/// What goes off this near to what raiders go for belongs to their fight.
+const FIGHT_BLOCKS: f64 = 160.0
+
+/// Puts the vehicles of a new wave on the ground, or into the air, and sends them to what they go for.
+fn war_ride_out(mut g: Game, r: u64) needs { marrow.WorldRead } {
+    let goal = g.camp.war.raids[r].goal
+    let nation = war_flag(g, g.camp.war.raids[r].source)
+    for u in 0..g.camp.war.raids[r].units.len() {
+        let unit = g.camp.war.raids[r].units[u].clone()
+        if unit.vehicle == "" || unit.ride != 0 || unit.down { continue }
+        let at = war_ground(mut g, unit.from.x, unit.from.z) ?? unit.from
+        let yaw = if unit.vehicle == "tank" { 0.0f64 } else { std.f64.atan2((at.x - goal.x).to_f64(), (goal.z - at.z).to_f64()) * 57.29577951308232 }
+        let uid = g.garage.enlist(unit.vehicle, nation, 0, at.x.to_f64() + 0.5, (at.y + unit.height).to_f64() + 0.2, at.z.to_f64() + 0.5, yaw)
+        // one that does not exist here never came
+        if uid == 0 {
+            g.camp.war.raids[r].units[u].down = true
+            continue
+        }
+        g.garage.order(uid, goal.x.to_f64() + 0.5, goal.z.to_f64() + 0.5, [])
+        g.camp.war.raids[r].units[u].ride = uid
+        g.camp.war.raids[r].units[u].at = at
+        g.camp.war.book.army.push(uid)
+    }
+}
+
+/// The flag on a vehicle: a crime group's carry that of its first home country.
+fn war_flag(g: Game, source: str) -> str {
+    let homes = ic_realm.gang_homes(g.lands.t, source)
+    if homes.len() > 0 && homes[0] != "" { homes[0].clone() } else { source.clone() }
+}
+
+/// Where the vehicles are, which are burnt out or stolen, and whom they shoot at. Those whose fight is over go.
+fn war_ride_on(mut g: Game, mut turn: ic_war.Turn) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.camp.war.book.army.is_empty() { return }
+    let busy: Vec<u32> = []
+    let lost: Vec<(u64, ic_war.Spot)> = []
+    for r in 0..g.camp.war.raids.len() {
+        let foes = ride_foes(g, g.camp.war.raids[r].owner)
+        for u in 0..g.camp.war.raids[r].units.len() {
+            let unit = g.camp.war.raids[r].units[u].clone()
+            if unit.ride == 0 || unit.down { continue }
+            let what = ride_state(g, unit.ride)
+            if what == .Wreck { lost.push((unit.id, unit.at)) }
+            g.camp.war.raids[r].units[u].taken = what == .Stolen
+            if what != .Crewed { continue }
+            busy.push(unit.ride)
+            let .Some((_dim, x, y, z)) = g.garage.army_place(unit.ride) else { continue }
+            g.camp.war.raids[r].units[u].at = ic_war.Spot { x: whole(x), y: whole(y), z: whole(z) }
+            let best: u64 = 0
+            let near: f64 = 1.0e300
+            for f in foes {
+                let d = (f.1 - x) * (f.1 - x) + (f.2 - z) * (f.2 - z)
+                if d < near {
+                    near = d
+                    best = f.0
+                }
+            }
+            g.garage.target(unit.ride, best)
+        }
+    }
+    for l in lost { g.camp.war.fell(l.0, l.1, g.lands.t, mut turn) }
+    // Also those of a raid that a restart cut off: the raid is not saved, its vehicles are.
+    for uid in g.camp.war.book.army.clone() { if !busy.contains(uid) { g.garage.dismiss(mut g.scene, uid) } }
+    g.camp.foe_rides = busy.clone()
+    g.camp.war.book.army = busy
+}
+
+@derive(Copy, Eq)
+enum RideIs { Crewed, Stolen, Wreck }
+
+fn ride_state(g: Game, uid: u32) -> RideIs {
+    if g.garage.lives(uid) { return .Crewed }
+    let .Some(i) = g.garage.m.find(uid) else { return .Wreck }
+    if g.garage.m.v[i].flags & 64 != 0 || g.garage.m.v[i].wrecked != 0 { .Wreck } else { .Stolen }
+}
+
+/// Who stands up for this owner, as entities with their places: those who share the land, their guards, and allies.
+fn ride_foes(g: Game, owner: u64) -> Vec<(u64, f64, f64)> needs { marrow.WorldRead } {
+    let out: Vec<(u64, f64, f64)> = []
+    for s in g.camp.sides {
+        if s.owner != owner { continue }
+        for p in s.players {
+            if !ic_host.is_alive(p) || !ic_host.plays_along(p) { continue }
+            if ic_host.body(ic_host.player_body(p)) is .Some(b) { out.push((b.id, b.at[0], b.at[2])) }
+        }
+        for a in g.folk.actors { if s.defend.contains(a.id) && a.entity != 0 { out.push((a.entity, a.x, a.z)) } }
+    }
+    out
+}
+
+/// Tells `fight` where the war goes on: shells of nobody's break only walls of forts there, and no ground.
+fn war_blasts(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let hit = std.mem.replace(mut g.combat.walls_hit, [])
+    for (owner, b) in hit { if wall_break(mut g, owner, ic_war.Spot { x: b[0], y: b[1], z: b[2] }) { g.camp.forts.version += 1 } }
+    let shook = std.mem.replace(mut g.combat.shook, [])
+    for (owner, b) in shook {
+        let devices: Vec<ic_war.Spot> = []
+        for o in g.combat.posts.all { if o.s.owner == owner && o.s.dim == 0 { devices.push(post_spot(o.s)) } }
+        for e in g.camp.war.book.guns { if e.owner == owner { devices.push(e.at) } }
+        g.camp.war.knock(owner, ic_war.Spot { x: b[0], y: b[1], z: b[2] }, devices)
+    }
+    g.combat.fights.clear()
+    for r in g.camp.war.raids {
+        if r.phase is .Wave { .. } { g.combat.fights.push((r.owner, ic_fight.vec3(r.goal.x.to_f64() + 0.5, r.goal.y.to_f64() + 0.5, r.goal.z.to_f64() + 0.5))) }
+    }
+}

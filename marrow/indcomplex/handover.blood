@@ -1,0 +1,114 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A company that closes: what keeps it from closing, and who has what it owned afterwards. Both ask every area in the
+// list; a new area is one more line in each match, and the compiler names a match that misses one.
+
+/// Why the company cannot close now, "" when this area has nothing against it.
+fn area_closes(g: Game, a: Area, id: str) -> str {
+    match a {
+        .Work => if g.work.oil.plots.any({ p => p.owner == "b:$id" }) { "The business still holds an oil plot. Sell it, or move it back to yourself, at the Realty desk first." } else { "" },
+        .Campus => {
+            for o in g.campus.orders { if o.is_open() && o.company == id { return "Builders are working on a company order. Cancel it first." } }
+            for o in g.campus.orders {
+                if !o.is_open() { continue }
+                if g.realty.land.deed(o.deed) is .Some(d) && g.realty.land.deeds[d].company == id { return "Builders are working on this company's land. Cancel the build order first." }
+            }
+            ""
+        },
+        .Space => {
+            for r in g.cosmos.space.rockets {
+                if r.paid is .Some(paid) && paid.company == id && r.unbuilt(g.cosmos.catalog, g.cosmos.now) > 0 { return "A rocket is being assembled with this company's money. Wait for it to finish or take it apart first." }
+            }
+            ""
+        },
+        .Market | .Move | .People | .Fight | .Site | .Realm | .Tablet | .Sea | .Build | .Rail | .Energy | .Maps | .Estate | .Lab | .Office | .Regions | .War => "",
+    }
+}
+
+/// What the area keeps for a company that is gone goes to its first owner. The market closes its own part by itself.
+fn area_passes(mut g: Game, a: Area, id: str, members: Vec<ic_site.Person>) {
+    let (from, heir) = ("b:$id", members[0].key)
+    let to = "p:$heir"
+    match a {
+        .Work => g.work.company_passes(from, to),
+        .Energy => {
+            g.grid.mines.company_passes(from, to, heir)
+            g.grid.mill.company_passes(from, to)
+        },
+        .Space => {
+            g.cosmos.space.pass_on(from, to)
+            let _ = g.cosmos.space.heirs.remove(id)
+        },
+        .Site => {
+            g.realty.land.company_closed(id, g.realty.land.firms.lookup(id) ?? "", members)
+            let _ = g.realty.members.remove(id)
+        },
+        .Sea => g.waters.company.hand_over(from, heir),
+        .People => g.folk.people.roster.company_passes(id, heir),
+        .Estate => for s in mut g.estate.book.sites { s.tenants.retain { t => t.company != id } },
+        // A guard who leaves pays back whoever paid; that is the owner now.
+        .War => for s in mut g.camp.war.book.guards { if s.payer == id { s.payer = "" } },
+        .Campus => {
+            for o in mut g.campus.orders { if o.company == id { o.company = "" } }
+            for l in mut g.campus.equip.lines {
+                if l.company != id { continue }
+                l.company = ""
+                l.owner = heir
+            }
+        },
+        // These keep nothing for a company.
+        .Market | .Move | .Fight | .Realm | .Tablet | .Build | .Rail | .Maps | .Lab | .Office | .Regions => {},
+    }
+}
+
+/// The company this player would close, asked in every area. The market itself says who may close one.
+fn company_closes(g: Game, stall: u64) -> str {
+    let key = g.trade.stalls[stall].look.player
+    let .Some(at) = g.trade.market.selected(key) else { return "" }
+    if g.trade.market.biz.list[at].role(key) < ic_market.OWNER { return "" }
+    for a in AREAS {
+        let no = area_closes(g, a, g.trade.market.biz.list[at].id)
+        if no != "" { return no }
+    }
+    ""
+}
+
+/// What keeps a company from being sold that the market does not know of, "" for nothing.
+fn company_bound(g: Game, id: str) -> str {
+    for o in g.campus.orders { if o.is_open() && o.company == id { return "Builders are working on an order this company paid for. Cancel it or let it finish first." } }
+    let held: Vec<str> = []
+    for d in g.realty.land.deeds { if d.company == id { held.push(g.realty.land.title(d)) } }
+    for p in g.work.oil.plots { if p.owner == "b:$id" { held.push("an oil plot") } }
+    if held.is_empty() { return "" }
+    "It still holds property (${held[0]}${if held.len() > 1 { " and ${held.len() - 1} more" } else { "" }}). Move that out first."
+}
+
+/// What the pages of companies tell that the market does not know of.
+fn company_facts(mut g: Game, stall: u64, buys: str) {
+    let key = g.trade.stalls[stall].look.player
+    let id = if buys != "" { buys.clone() } else if g.trade.market.selected(key) is .Some(at) { g.trade.market.biz.list[at].id.clone() } else { "" }
+    g.trade.stalls[stall].look.bound = company_bound(g, id)
+    let stopped: Vec<(str, str)> = []
+    for o in g.campus.orders {
+        if !o.is_open() || o.waiting == "" || !may_see(g, o, key) { continue }
+        if g.realty.land.deed(o.deed) is .Some(d) && g.realty.land.deeds[d].company != "" { stopped.push((g.realty.land.deeds[d].company.clone(), "Building order ${o.id}: ${o.waiting}")) }
+    }
+    g.trade.stalls[stall].look.stopped = stopped
+}
+
+/// Notes who is in each company, its owners first, and hands over what one that is gone has left.
+fn watch_companies(mut g: Game) {
+    let now: Map<str, str> = Map.new()
+    for biz in g.trade.market.biz.list { now.insert(biz.id.clone(), biz.name.clone()) }
+    for id in g.realty.land.firms.keys_view().to_vec() {
+        let members = g.realty.members.lookup(id) ?? []
+        if now.contains(id) || members.is_empty() { continue }
+        for a in AREAS { area_passes(mut g, a, id, members) }
+    }
+    for biz in g.trade.market.biz.list {
+        let members = biz.members.filter { m => m.role == ic_market.OWNER }
+        for m in biz.members { if m.role != ic_market.OWNER { members.push(m.clone()) } }
+        g.realty.members.insert(biz.id.clone(), members.map { m => ic_site.Person { key: m.u, name: m.name.clone() } })
+    }
+    g.realty.land.firms = now
+}

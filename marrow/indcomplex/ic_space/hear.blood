@@ -1,0 +1,177 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What a launch sounds like from where somebody stands. Sound takes its time: what they hear left the rocket
+// distance / 343 seconds ago, a block being a metre.
+
+const BLOCKS_A_TICK: f64 = 17.15
+const EAR_FAR: f64 = 640.0
+const EAR_FAR_BIG: f64 = 1400.0
+const MOST_BODIES: u64 = 5
+/// The roar is a recording that ends, so it starts again before that.
+const ROAR_AGAIN: i64 = 140
+const SOUND_SPEED: f64 = 343.0
+/// So long after its last event a flight can still be heard.
+const LATE: i64 = 100
+
+const ROAR: str = "indcomplex:rocket_launch"
+const BLAST: str = "indcomplex:explosion_big"
+
+/// One sound for one listener. The volume already counts the distance; `at` only says from where.
+pub struct Heard {
+    pub sound: str
+    pub volume: f64
+    pub pitch: f64
+    pub at: [f64; 3]
+    /// Not 0 for a sound that can be stopped, and `stop` stops it.
+    pub voice: u64 = 0
+    pub stop: bool = false
+}
+
+/// What one listener has heard of one flight.
+pub struct Ear {
+    pub flight: u64
+    pub player: u64
+    last: [f64; 5] = [0.0; 5]
+    known: [bool; 5] = [false; 5]
+    /// When each body's roar started, and which of its two voices it has; the next one starts in the other.
+    since: [i64; 5] = [-1; 5]
+    turn: [bool; 5] = [false; 5]
+    boomed: [bool; 5] = [false; 5]
+    boom_again: i64 = -1
+    boom: f64 = 0.0
+    boom_at: [f64; 3] = [0.0; 3]
+}
+
+@derive(Copy, Eq)
+enum Spot { Body, Mount, Tower }
+
+/// The sound of an event. Its volume is `share` of how near the rocket is and at least `floor`, or with a `reach` it
+/// falls to nothing that far from the mount.
+struct Cue { event: str, sound: str, pitch: f64, floor: f64 = 0.0, share: f64 = 0.0, reach: f64 = 0.0, spot: Spot = .Body, big: bool = true }
+
+const CUES: [Cue; 10] = [
+    Cue { event: "touchdown", sound: "minecraft:block.anvil.land", pitch: 0.6, share: 0.6, big: false },
+    Cue { event: "booster_lost", sound: BLAST, pitch: 0.8, floor: 0.2, share: 1.0, big: false },
+    Cue { event: "ascent_fail", sound: BLAST, pitch: 0.8, floor: 0.2, share: 1.0, big: false },
+    Cue { event: "ship_lost", sound: BLAST, pitch: 0.7, floor: 0.2, share: 1.0 },
+    Cue { event: "hot_staging", sound: BLAST, pitch: 1.3, share: 0.5 },
+    Cue { event: "entry", sound: "indcomplex:big_plasma", pitch: 1.0, floor: 0.5 },
+    Cue { event: "catch", sound: "indcomplex:big_catch", pitch: 1.0, floor: 0.3, share: 1.0 },
+    Cue { event: "arms_open", sound: "indcomplex:big_arms", pitch: 0.9, share: 0.7, spot: .Tower },
+    Cue { event: "arms_close", sound: "indcomplex:big_arms", pitch: 0.9, share: 0.7, spot: .Tower },
+    Cue { event: "liftoff_water", sound: "indcomplex:big_deluge", pitch: 1.0, reach: 320.0, spot: .Mount },
+]
+
+priv fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ic_core.hypot(ic_core.hypot(a[0] - b[0], a[1] - b[1]), a[2] - b[2])
+}
+
+priv fn middle(pos: Pos) -> [f64; 3] { [pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5] }
+
+priv fn burning_engines(lit: u64) -> i64 {
+    let n: i64 = 0
+    for bit in 0..34u64 { n += (lit >> bit & 1).to_i64() }
+    n
+}
+
+priv fn spot_of(pose: Pose) -> [f64; 3] { [pose.x, pose.y, pose.z] }
+
+/// Can anything of this flight still be heard at `now`? The countdown counts from ten seconds before.
+pub fn Flight.sounds(flight: Flight, now: i64) -> bool {
+    let end: i64 = 0
+    for moment in flight.timeline { end = std.num.max(end, moment.tick) }
+    now - flight.start >= -240 && now - flight.start <= end + LATE
+}
+
+/// Everything `ear` hears now, standing at `me`.
+pub fn Space.hear(space: Space, catalog: Catalog, flight: Flight, now: i64, me: [f64; 3], mut ear: Ear) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    let tick = (now - flight.start).to_f64()
+    let mount = middle(flight.mount)
+    let to_mount = apart(me, mount)
+    let far = if flight.big() { EAR_FAR_BIG } else { EAR_FAR }
+    if ear.boom_again >= 0 && now >= ear.boom_again {
+        out.push(Heard { sound: BLAST, volume: ear.boom, pitch: 1.6, at: ear.boom_at })
+        ear.boom_again = -1
+    }
+    for i in 0..std.num.min(flight.bodies(), MOST_BODIES) {
+        let here = flight.pose(catalog, i, tick)
+        let at = spot_of(here)
+        let d = if here.visible { apart(me, at) } else { to_mount }
+        let heard = tick - d / BLOCKS_A_TICK
+        let before = ear.last[i]
+        let known = ear.known[i]
+        ear.last[i] = heard
+        ear.known[i] = true
+        // Came late, or jumped.
+        if !known || heard <= before || heard - before > 40.0 { continue }
+        let then = flight.pose(catalog, i, heard)
+        let near = std.f64.max(0.0, 1.0 - d / far)
+        let hop = flight.kind == .Cricket
+        ear.roar(flight, i, now, then, near, at, mut out)
+        // A falling booster drops through the speed of sound close to the ground.
+        if !ear.boomed[i] && !hop && then.y < flight.pose(catalog, i, heard - 1.0).y && then.height < 20000.0 && then.speed < SOUND_SPEED && flight.pose(catalog, i, heard - 2.0).speed >= SOUND_SPEED {
+            ear.boomed[i] = true
+            ear.boom = std.f64.max(0.25, 1.0 - d / 2000.0)
+            ear.boom_at = at
+            out.push(Heard { sound: BLAST, volume: ear.boom, pitch: 1.6, at })
+            if flight.big() { out.push(Heard { sound: "indcomplex:big_boom", volume: ear.boom, pitch: 1.0, at }) } else { ear.boom_again = now + 6 }
+        }
+        if i != 0 { continue }
+        space.hear_pad(flight, before, heard, me, mut out)
+        for moment in flight.timeline {
+            let when = moment.tick.to_f64()
+            if before >= when || heard < when { continue }
+            let name = catalog.events[moment.event].name
+            for cue in CUES {
+                if cue.big && !flight.big() || !(cue.event == name || cue.event == "liftoff_water" && name == "ignition" && flight.plan is .Ascent) { continue }
+                let a = flight.pose(catalog, 0, when)
+                let from = match cue.spot {
+                    .Body => if a.visible { spot_of(a) } else { middle(flight.pad) },
+                    .Mount => mount,
+                    .Tower => middle(Pos { y: flight.pad.y + 70, ..flight.pad }),
+                }
+                let volume = if cue.reach > 0.0 { 1.0 - to_mount / cue.reach } else { std.f64.max(cue.floor, near * cue.share) }
+                out.push(Heard { sound: cue.sound.clone(), volume, pitch: cue.pitch, at: from })
+            }
+        }
+    }
+    out.retain { h => h.stop || h.volume > 0.01 }
+    out
+}
+
+/// Starts, repeats and stops the roar of one body.
+priv fn Ear.roar(mut ear: Ear, flight: Flight, i: u64, now: i64, then: Pose, near: f64, at: [f64; 3], mut out: Vec<Heard>) {
+    let first = flight.id * 16 + i * 2 + 1
+    let burning = then.visible && then.lit != 0 && near > 0.0
+    if burning && (ear.since[i] < 0 || now - ear.since[i] >= ROAR_AGAIN) {
+        ear.turn[i] = !ear.turn[i]
+        ear.since[i] = now
+        let pitch = if flight.kind == .Cricket { 1.3 } else if flight.big() { 0.62 } else { 0.85 }
+        out.push(Heard { sound: ROAR, volume: std.f64.min(1.0, near * (0.55 + 0.06 * burning_engines(then.lit).to_f64())), pitch, at, voice: first + (if ear.turn[i] { 1 } else { 0 }) })
+    } else if !burning && ear.since[i] >= 0 {
+        ear.since[i] = -1
+        for voice in [first, first + 1] { out.push(Heard { sound: ROAR, volume: 0.0, pitch: 1.0, at, voice, stop: true }) }
+    }
+}
+
+/// Countdown tones, venting tanks, water, the clamps and the dish, by what was heard since the last tick.
+priv fn Space.hear_pad(space: Space, flight: Flight, before: f64, heard: f64, me: [f64; 3], mut out: Vec<Heard>) {
+    let mount = middle(flight.mount)
+    let d = apart(me, mount)
+    if d < 96.0 {
+        let left = std.f64.ceil(-heard / 20.0).to_i64()
+        let was = std.f64.ceil(-before / 20.0).to_i64()
+        if was > left && left >= 0 && was <= 10 { out.push(Heard { sound: "minecraft:block.note_block.pling", volume: 0.6, pitch: if left == 0 { 2.0 } else { 1.0 }, at: mount }) }
+        if was > left && left > 0 { out.push(Heard { sound: "minecraft:block.fire.extinguish", volume: 0.12, pitch: 0.6, at: mount }) }
+        if before < 0.0 && heard >= 0.0 { out.push(Heard { sound: "minecraft:item.bucket.empty", volume: 1.0 - d / 96.0, pitch: 0.6, at: mount }) }
+    }
+    if before < 10.0 && heard >= 10.0 && d < 128.0 { out.push(Heard { sound: "minecraft:block.anvil.land", volume: 1.0 - d / 128.0, pitch: 0.5, at: mount }) }
+    if before < -190.0 && heard >= -190.0 {
+        for piece in space.site.pieces {
+            if piece.kind != .Dish || piece.owner != flight.owner { continue }
+            let dish = middle(piece.pos)
+            if apart(me, dish) < 32.0 { out.push(Heard { sound: "minecraft:block.piston.extend", volume: 0.4 * (1.0 - apart(me, dish) / 32.0), pitch: 0.5, at: dish }) }
+        }
+    }
+}

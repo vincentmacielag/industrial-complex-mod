@@ -1,0 +1,476 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The hired launch crew. A director takes jobs, two pad hands order, build, fuel and test from the chests by the mount,
+// a flight controller launches and brings the ship home. One step a round, and always the next one that is missing.
+
+pub const PAD_NEEDED: i64 = 2
+const CREW_SHARE: i64 = 20
+const MANAGER_SHARE: i64 = 10
+
+/// Who an owner has hired for this work. `automatic` is the switch of their office.
+@derive(Copy)
+pub struct Hired {
+    pub directors: i64 = 0
+    pub pad: i64 = 0
+    pub controllers: i64 = 0
+    pub manager: bool = false
+    pub automatic: bool = true
+}
+
+pub fn Hired.any(h: Hired) -> bool { h.directors + h.pad + h.controllers > 0 }
+
+fn Hired.full(h: Hired) -> bool { h.pad >= PAD_NEEDED && h.controllers > 0 }
+
+/// What the crews were told and what they last said.
+@derive(bind.Pack)
+pub struct CrewBook {
+    /// Owners who press Accept themselves.
+    pub by_hand: Vec<str> = []
+    /// Mounts the crew leaves alone.
+    pub held: Vec<Pos> = []
+    /// Owners with a crew, as of its last round.
+    pub staffed: Vec<str> = []
+    pub notes: Map<str, str> = Map.new()
+    /// What the crew found at each mount in its last round, by `place_words`.
+    pub says: Map<str, str> = Map.new()
+}
+
+@derive(Copy, Eq)
+pub enum Task { Wait, Repair, Service, Supply, Home, Build, Deliver, Order, Load, Fuel, Test, Go }
+
+/// Something missing. `price` is what all of it costs from Atlas or as propellant, 0 when neither sells it.
+pub struct Want {
+    pub item: str
+    pub count: i64
+    pub price: i64 = 0
+    pub kind: Kind
+    pub part: KitPart
+}
+
+/// What comes next at a mount. `wrong` when somebody has to help first.
+pub struct Step {
+    pub task: Task
+    pub words: str
+    pub wrong: bool = false
+    pub wants: Vec<Want> = []
+}
+
+priv fn step(task: Task, words: str) -> Step { Step { task, words: words.clone() } }
+
+priv fn stop(words: str) -> Step { Step { task: .Wait, words: words.clone(), wrong: true } }
+
+fn Task.for_controller(task: Task) -> bool { task is .Go | .Home }
+
+/// The crew's share is for a job it really worked on, not for ordering and carrying.
+priv fn Task.hands_on(task: Task) -> bool { task is .Build | .Service | .Load | .Test | .Go }
+
+priv fn supply_price(catalog: Catalog, wants: Vec<Want>) -> Option<i64> {
+    let sum: i64 = 0
+    for want in wants {
+        let price = catalog.supply_price(want.item)
+        if price <= 0 { return .None }
+        sum += price * want.count
+    }
+    .Some(sum)
+}
+
+priv fn listed(catalog: Catalog, wants: Vec<Want>) -> str {
+    std.text.join(["${want.count} ${catalog.item_name(want.item)}" for want in wants], ", ")
+}
+
+priv fn short_of(catalog: Catalog, stock: Vec<Part>, kind: Kind, part: KitPart) -> Vec<Want> {
+    let out: Vec<Want> = []
+    for need in catalog.kit(kind, part) {
+        let count = need.count - have(stock, need.item)
+        if count > 0 { out.push(Want { item: need.item.clone(), count, kind, part }) }
+    }
+    out
+}
+
+/// Buys what nobody sells by order into the chests, or says what has to be put there.
+priv fn supply(catalog: Catalog, wants: Vec<Want>, else_say: str) -> Step {
+    let words = listed(catalog, wants)
+    let .Some(price) = supply_price(catalog, wants) else {
+        let out = stop(catalog.say(else_say, [words]))
+        out.wants = wants.clone()
+        return out
+    }
+    let out = step(.Supply, catalog.say("crew_supply", [words, ic_core.money(price)]))
+    out.wants = wants.clone()
+    out
+}
+
+/// A job at the mount that uses up a kit from the chests.
+priv fn with_kit(catalog: Catalog, stock: Vec<Part>, kind: Kind, part: KitPart, task: Task, words: str) -> Step {
+    let short = short_of(catalog, stock, kind, part)
+    if short.is_empty() { step(task, words) } else { supply(catalog, short, if part is .Repair { "crew_repair_needs" } else { "crew_service_needs" }) }
+}
+
+/// The parts this job still needs on the rocket, with what Atlas asks for them.
+priv fn Space.lacking(space: Space, catalog: Catalog, mount: Pos, owner: str, stack: bool, satellite: str) -> Vec<Want> {
+    let out: Vec<Want> = []
+    let halves: Vec<(Kind, KitPart)> = if stack { [(.Anvil, .Body), (.Argosy, .Body)] } else { [(.Heron, .Body), (.Heron, .Upper)] }
+    for half in halves {
+        let found = if half.0 == .Argosy { space.ship_at(mount, owner) } else { space.rocket_at(mount, owner) }
+        let rocket = match found { .Some(i) => space.rockets[i].clone(), .None => Rocket { id: 0, owner: owner.clone(), kind: half.0, mount } }
+        let items = [need.item.clone() for need in catalog.kit(half.0, half.1)]
+        if half.1 is .Upper && satellite != "" { items.push(satellite.clone()) }
+        for item in items {
+            let count = rocket.missing(catalog, half.1, item, satellite)
+            if count > 0 { out.push(Want { item: item.clone(), count, price: catalog.atlas_price(item) * count, kind: half.0, part: half.1 }) }
+        }
+    }
+    out
+}
+
+/// Propellant not yet in the tanks, at list price.
+priv fn Rocket.thirst(rocket: Rocket, catalog: Catalog) -> Vec<Want> {
+    let need = catalog.rocket(rocket.kind)
+    let out: Vec<Want> = []
+    for row in [("liquid_oxygen", need.oxygen - rocket.oxygen), (need.fuel_item.clone(), need.fuel - rocket.fuel)] {
+        if row.1 > 0 { out.push(Want { item: row.0.clone(), count: row.1, price: catalog.list_price(row.0) * row.1, kind: rocket.kind, part: .Body }) }
+    }
+    out
+}
+
+/// The government's astronauts ride a capsule at a gantry of this mount; nobody else has to be aboard.
+fn Space.capsule_fitted(space: Space, mount: Pos, owner: str) -> bool {
+    for gantry in space.gantries { if gantry.capsule && gantry.owner == owner && space.site.mount_for(gantry.pos, owner) == .Some(mount) { return true } }
+    false
+}
+
+/// "" when the pieces round the mount are all there.
+priv fn Space.site_problem(space: Space, catalog: Catalog, mount: Pos, owner: str, kind: Kind) -> str {
+    if mount.y > MOUNT_MAX_Y { return catalog.say("launch_high", []) }
+    if kind == .Anvil {
+        let tower = space.site.tower_problem(catalog, mount, owner)
+        if tower != "" { return tower }
+    }
+    for need in space.site.needs(catalog, mount, owner, kind) {
+        if need.have < need.need { return catalog.say("launch_piece", [need.label.clone(), need.reach.clone()]) }
+    }
+    ""
+}
+
+/// The one next thing at this mount for the job in hand. `stock` is what lies in the chests near it. Changes nothing.
+pub fn Space.crew_step(space: Space, catalog: Catalog, mount: Pos, owner: str, job: Option<Offer>, stock: Vec<Part>, world: Conditions) -> Step {
+    if space.flying_from(mount) { return step(.Wait, catalog.say("crew_flying", [])) }
+    let rocket = space.rocket_at(mount, owner)
+    let orbit = match space.ship_in_orbit(mount, owner) { .Some(i) => space.rockets[i].mount == mount, .None => false }
+    let flown_by: FlownBy = match job { .Some(taken) => catalog.job(taken.kind).flown_by, .None => .Heron }
+    let heavy = job.is_some() && flown_by is .Stack
+    let stack = match rocket { .Some(i) => space.rockets[i].kind == .Anvil, .None => heavy || orbit || space.ship_stands(mount, owner) }
+    let kind: Kind = if stack { .Anvil } else { .Heron }
+    let here = space.standing_here(mount, owner)
+    if rocket is .Some(i) && space.rockets[i].kind == .Cricket && !(space.rockets[i].state is .NeedsService) { return step(.Wait, catalog.say("crew_cricket", [])) }
+    if stack && space.site.tower(mount, owner) is .Some(tower) && tower.bent {
+        return with_kit(catalog, stock, .Anvil, .Repair, .Repair, catalog.say("crew_repair", []))
+    }
+    if orbit {
+        if world.thunder { return stop(catalog.say("crew_thunder_home", [])) }
+        let no = space.return_problem(catalog, mount, owner)
+        return if no == "" { step(.Home, catalog.say("crew_home", [])) } else { stop(no) }
+    }
+    for i in here {
+        let name = catalog.rocket(space.rockets[i].kind).name
+        if space.rockets[i].state is .NeedsService && space.rockets[i].ready_at <= 0 {
+            return with_kit(catalog, stock, space.rockets[i].kind, .Service, .Service, catalog.say("crew_service", [name.clone()]))
+        }
+    }
+    for i in here { if space.rockets[i].ready_at > 0 { return step(.Wait, catalog.say("crew_waits", [catalog.rocket(space.rockets[i].kind).name.clone()])) } }
+    let due = space.build_cost(catalog, mount, owner)
+    let .Some(taken) = job else {
+        for i in here {
+            if startable(space.rockets[i], catalog) { return if due > 0 { stop(catalog.say("build_person", [ic_core.money(due)])) } else { step(.Build, catalog.say("crew_build", [])) } }
+        }
+        return step(.Wait, catalog.say("crew_no_job", []))
+    }
+    if flown_by is .Moon { return step(.Wait, catalog.say("crew_moon", [])) }
+    if flown_by is .Capsule && !space.capsule_fitted(mount, owner) { return step(.Wait, catalog.say("crew_capsule", [])) }
+    if stack != heavy { return step(.Wait, catalog.say(if heavy { "crew_other_big" } else { "crew_other_heron" }, [])) }
+    let site = space.site_problem(catalog, mount, owner, kind)
+    if site != "" { return stop(site) }
+    let missing = space.lacking(catalog, mount, owner, stack, taken.satellite)
+    for want in missing { if have(stock, want.item) > 0 { return step(.Deliver, catalog.say("crew_deliver", [])) } }
+    // Nothing is bought while a part no shop sends is missing: that job could not fly.
+    let unsold = [Want { item: want.item.clone(), count: want.count, kind: want.kind, part: want.part } for want in missing if want.price <= 0]
+    if !unsold.is_empty() { return supply(catalog, unsold, "crew_parts_needed") }
+    if !missing.is_empty() {
+        let out = step(.Order, catalog.say("crew_order", ["${missing[0].count}", catalog.item_name(missing[0].item)]))
+        out.wants = move missing
+        return out
+    }
+    let .Some(at) = rocket else { return stop(catalog.say("launch_no_rocket", [])) }
+    let aboard = space.rockets[at].satellite()
+    if !stack && aboard != "" && aboard != taken.satellite { return stop(catalog.say("crew_satellite", [catalog.item_name(aboard)])) }
+    if due > 0 { return stop(catalog.say("build_person", [ic_core.money(due)])) }
+    for i in here { if space.rockets[i].state is .Building { return step(.Build, catalog.say("crew_build", [])) } }
+    let fuel = space.rockets[at].thirst(catalog)
+    if !fuel.is_empty() {
+        for want in fuel { if have(stock, want.item) > 0 { return step(.Load, catalog.say("crew_load", [])) } }
+        let out = step(.Fuel, catalog.say("crew_fuel", [listed(catalog, fuel)]))
+        out.wants = move fuel
+        return out
+    }
+    if !space.rockets[at].fired { return step(.Test, catalog.say("crew_test", [])) }
+    let no = space.poll(catalog, mount, owner, space.wanted(catalog, owner))
+    if no != "" { return stop(no) }
+    if world.thunder { stop(catalog.say("crew_thunder", [])) } else { step(.Go, catalog.say("crew_go", [])) }
+}
+
+/// Why the crew could not fly this offer from this mount with what is there and `room` dollars left for today, or "".
+pub fn Space.crew_can(space: Space, catalog: Catalog, mount: Pos, owner: str, offer: Offer, stock: Vec<Part>, room: i64) -> str {
+    let flown_by = catalog.job(offer.kind).flown_by
+    if flown_by is .Moon { return catalog.say("crew_moon", []) }
+    if flown_by is .Capsule && !space.capsule_fitted(mount, owner) { return catalog.say("crew_capsule", []) }
+    if space.crews.held.contains(mount) { return catalog.say("crew_held", []) }
+    let heavy = flown_by is .Stack
+    let kind: Kind = if heavy { .Anvil } else { .Heron }
+    let cost: i64 = catalog.rocket(kind).propellant
+    let rocket = space.rocket_at(mount, owner)
+    if rocket is .Some(i) {
+        if space.rockets[i].kind != kind { return catalog.say("crew_other_rocket", []) }
+        cost = 0
+        for want in space.rockets[i].thirst(catalog) { cost += want.price }
+        if space.rockets[i].state is .NeedsService && space.rockets[i].ready_at <= 0 {
+            cost += supply_price(catalog, short_of(catalog, stock, kind, .Service)) ?? 0
+        }
+    }
+    if heavy {
+        let built = if rocket is .Some(i) { space.rockets[i].built } else { false }
+        let ship = if space.ship_at(mount, owner) is .Some(i) { space.rockets[i].built } else { false }
+        if !built || !ship { return catalog.say("crew_big_unbuilt", []) }
+    }
+    let site = space.site_problem(catalog, mount, owner, kind)
+    if site != "" { return site }
+    for want in space.lacking(catalog, mount, owner, heavy, offer.satellite) {
+        let count = want.count - std.num.min(want.count, have(stock, want.item))
+        let each = if want.price > 0 { want.price / want.count } else { catalog.supply_price(want.item) }
+        if count > 0 && each <= 0 { return catalog.say("crew_parts_missing", ["$count ${catalog.item_name(want.item)}"]) }
+        cost += each * count
+    }
+    if cost > room { catalog.say("crew_too_dear", [ic_core.money(cost)]) } else { "" }
+}
+
+/// The owner's mounts in a fixed order.
+pub fn Space.mounts(space: Space, owner: str) -> Vec<Pos> {
+    let out = [piece.pos for piece in space.site.pieces if piece.kind == .Mount && piece.owner == owner]
+    out.sort_by({ a, b => if a.x != b.x { a.x.cmp(b.x) } else if a.z != b.z { a.z.cmp(b.z) } else { a.y.cmp(b.y) } })
+    out
+}
+
+/// Takes the best paid offer the crew can fly. "" when it has one, else why not. No stock: nobody is near that mount.
+priv fn Space.crew_accept(mut space: Space, catalog: Catalog, owner: str, manager: bool, room: i64, who: Visitor, stock: (Pos) -> Option<Vec<Part>>, standing: (str) -> i64) -> str {
+    let at = space.jobs.board(owner)
+    let offers = [offer.clone() for offer in space.jobs.boards[at].offers if offer.fee > 0 && offer.state is .Open]
+    offers.sort_by({ a, b => b.fee.cmp(a.fee) })
+    let why = ""
+    for offer in offers {
+        for mount in space.mounts(owner) {
+            let no = match stock(mount) { .Some(parts) => space.crew_can(catalog, mount, owner, offer, parts, room), .None => catalog.say("crew_far", []) }
+            if no != "" {
+                if why == "" { why = catalog.say("crew_no_take", [no]) }
+                continue
+            }
+            let said = space.accept_job(catalog, owner, offer.id, who, standing)
+            let .Some(taken) = space.jobs.accepted(owner) else { return said }
+            space.jobs.boards[taken.0].offers[taken.1].managed = manager
+            return ""
+        }
+    }
+    why
+}
+
+/// A round of an owner's crew: takes a job when it has none, else the mount and the step it does now.
+pub fn Space.crew_round(mut space: Space, catalog: Catalog, owner: str, hired: Hired, room: i64, who: Visitor, world: Conditions, stock: (Pos) -> Option<Vec<Part>>, standing: (str) -> i64) -> Option<(Pos, Step)> {
+    space.crews.staffed.retain { name => name != owner }
+    if !hired.any() || !catalog.rules.open { return .None }
+    space.crews.staffed.push(owner.clone())
+    for flight in space.flights { if flight.active() && flight.owner == owner { return .None } }
+    if space.jobs.accepted(owner) is .None && hired.automatic && hired.directors > 0 && hired.full() && !space.crews.by_hand.contains(owner) {
+        let why = space.crew_accept(catalog, owner, hired.manager, room, who, stock, standing)
+        space.crews.notes.insert(owner.clone(), why)
+        if space.jobs.accepted(owner).is_some() { return .None }
+    }
+    let job = space.crew_job(owner)
+    for mount in space.mounts(owner) {
+        if space.crews.held.contains(mount) { continue }
+        let .Some(parts) = stock(mount) else {
+            space.crews.says.insert(place_words(mount), catalog.say("crew_far", []))
+            continue
+        }
+        let next = space.crew_step(catalog, mount, owner, job, parts, world)
+        space.crews.says.insert(place_words(mount), next.words.clone())
+        if next.task is .Wait || (if next.task.for_controller() { hired.controllers < 1 } else { hired.pad < PAD_NEEDED }) { continue }
+        return .Some((mount, move next))
+    }
+    .None
+}
+
+/// The job the crew may work on: none while a person flies it themselves.
+pub fn Space.crew_job(space: Space, owner: str) -> Option<Offer> {
+    let .Some(at) = space.jobs.accepted(owner) else { return .None }
+    let job = space.jobs.boards[at.0].offers[at.1]
+    if job.by_hand { .None } else { .Some(job.clone()) }
+}
+
+/// Everything a step can move: when this stays the same, nothing was done.
+priv fn Space.trace(space: Space, mount: Pos, owner: str, deal: Deal) -> i64 {
+    let sum = deal.cost + space.site.bent.len().to_i64()
+    for part in deal.stock { sum += part.count }
+    for i in space.standing_here(mount, owner) { sum += space.rockets[i].ready_at + space.rockets[i].oxygen * 3 + space.rockets[i].fuel * 3 }
+    sum
+}
+
+/// Does a step. What it bought for the chests is in `deal.back`, what it cost in `deal.cost`. "" when it was done.
+pub fn Space.crew_do(mut space: Space, catalog: Catalog, mount: Pos, owner: str, boss: u64, next: Step, world: Conditions, mut deal: Deal) -> str {
+    let kind: Kind = if is_stack(space, mount, owner, .Heron) || !next.wants.is_empty() && next.wants[0].kind is .Anvil | .Argosy { .Anvil } else { .Heron }
+    let satellite = space.wanted(catalog, owner) ?? ""
+    let flights = space.flights.len()
+    let before = space.trace(mount, owner, deal)
+    let said = match next.task {
+        .Wait => return "",
+        .Repair => space.repair_tower(catalog, mount, owner, mut deal),
+        .Service => space.service(catalog, mount, owner, kind, mut deal),
+        .Build => space.build(catalog, mount, owner, kind, mut deal),
+        .Deliver => space.deliver(catalog, mount, owner, kind, satellite, mut deal),
+        .Load => space.load_fuel(catalog, mount, owner, kind, mut deal),
+        .Order => {
+            let want = next.wants[0]
+            space.order(catalog, mount, owner, Order { kind: want.kind, part: want.part, item: want.item.clone(), shown: want.price }, satellite, mut deal)
+        },
+        .Supply => {
+            if !charge(mut deal, supply_price(catalog, next.wants) ?? 0, catalog.say("crew_supply_reason", [listed(catalog, next.wants)])) { return catalog.say("crew_no_money", []) }
+            for want in next.wants { deal.back.push(Part { item: want.item.clone(), count: want.count, grade: .None, bought: false }) }
+            ""
+        },
+        .Fuel => {
+            let .Some(at) = space.rocket_at(mount, owner) else { return catalog.say("launch_no_rocket", []) }
+            let price: i64 = 0
+            for want in next.wants { price += want.price }
+            if !charge(mut deal, price, "Bedrock Builders: ${listed(catalog, next.wants)}") { return catalog.say("crew_no_money", []) }
+            space.rockets[at].oxygen = catalog.rocket(space.rockets[at].kind).oxygen
+            space.rockets[at].fuel = catalog.rocket(space.rockets[at].kind).fuel
+            ""
+        },
+        .Home => {
+            let no = space.return_problem(catalog, mount, owner)
+            if no == "" { space.bring_home(catalog, mount, owner, world) }
+            no
+        },
+        .Test => {
+            let .Some(at) = space.rocket_at(mount, owner) else { return catalog.say("launch_no_rocket", []) }
+            let id = space.rockets[at].id
+            let no = space.test_problem(catalog, id, mount, world.now)
+            if no == "" { space.test_fire(catalog, id, mount, world) }
+            no
+        },
+        .Go => {
+            let no = space.poll(catalog, mount, owner, space.wanted(catalog, owner))
+            if no == "" { let _ = space.launch(catalog, mount, owner, boss, world) }
+            no
+        },
+    }
+    let flying = space.flights.len() > flights
+    if flying { space.flights[flights].crewed = true }
+    if !flying && space.trace(mount, owner, deal) == before { return said }
+    // Their share is for a job they really worked on, and never for one they cannot fly.
+    if next.task.hands_on() && space.jobs.accepted(owner) is .Some(at) && !(catalog.job(space.jobs.boards[at.0].offers[at.1].kind).flown_by is .Moon) {
+        space.jobs.boards[at.0].offers[at.1].crewed = true
+    }
+    ""
+}
+
+/// Stops countdowns the crew started once they should not go on. `ready` is whether an owner still has a member here
+/// and somebody at the controls.
+pub fn Space.crew_watch(mut space: Space, catalog: Catalog, world: Conditions, ready: (str) -> bool) {
+    for i in 0..space.flights.len() {
+        if !space.flights[i].crewed || !space.flights[i].active() || world.now >= space.flights[i].start { continue }
+        let owner = space.flights[i].owner.clone()
+        if catalog.rules.open && !world.thunder && ready(owner) && space.site.is(space.flights[i].mount, .Mount, owner) { continue }
+        space.flights[i].stand_down(mut space.rockets)
+        space.crews.notes.insert(owner, catalog.say("crew_stood_down", []))
+    }
+}
+
+/// A person stopped a countdown, or took a rocket apart or something out of it: the crew keeps off that mount until it is told again.
+fn Space.crew_off(mut space: Space, mount: Pos, owner: str) {
+    if space.crews.staffed.contains(owner) && !space.crews.held.contains(mount) { space.crews.held.push(mount) }
+}
+
+/// The console's page for the hired crew.
+fn Space.crew_tab(space: Space, catalog: Catalog, who: Viewer, mut page: ic_ui.Page) {
+    let hired = who.hired
+    let posts: Vec<(str, i64, i64)> = [("Launch Director", hired.directors, 1), ("Pad Crew", hired.pad, PAD_NEEDED), ("Flight Controller", hired.controllers, 1)]
+    for row in posts {
+        page.row(row.0, "${row.1} of ${row.2}", if row.1 >= row.2 { .Good } else { .Warn })
+    }
+    if hired.directors < 1 || !hired.full() { page.text(catalog.say("crew_hire", []), .Muted) }
+    let no = if who.decides { "" } else { catalog.say("crew_not_boss", []) }
+    if hired.directors > 0 {
+        let on = !space.crews.by_hand.contains(who.owner)
+        page.row("Automatic launches", if !on { "off" } else if hired.automatic { "on" } else { "off at the office" }, .Plain)
+        page.text(catalog.say(if on { "crew_auto_on" } else { "crew_auto_off" }, []), .Muted)
+        page.button_if(DO_AUTO, 0, 0, if on { "Turn automatic launches off" } else { "Turn automatic launches on" }, no)
+    }
+    if space.jobs.accepted(who.owner) is .Some(at) {
+        let job = space.jobs.boards[at.0].offers[at.1]
+        page.heading("The job in hand")
+        page.text(catalog.say(if job.by_hand { "crew_you_fly" } else if hired.any() && hired.full() { "crew_on_it" } else { "crew_nobody" }, []), .Plain)
+        if !job.by_hand { page.button_if(DO_MYSELF, 0, 0, "I fly it", no) }
+        else if hired.any() { page.button_if(DO_CREW, -1, 0, "Crew does it", no) }
+        if job.pay > 0 && !job.by_hand && job.staff_cut() > 0 { page.row("The staff's share", ic_core.money(job.staff_cut()), .Plain) }
+    }
+    for i in 0..space.site.pieces.len() {
+        let piece = space.site.pieces[i]
+        if piece.kind != .Mount || piece.owner != who.owner { continue }
+        page.heading("Mount at ${place_words(piece.pos)}")
+        if space.crews.held.contains(piece.pos) {
+            page.text(catalog.say("crew_left_alone", []), .Warn)
+            page.button_if(DO_CREW, i.to_i64(), 0, "Crew does it", no)
+        } else if hired.any() {
+            page.text(space.crews.says.lookup(place_words(piece.pos)) ?? catalog.say("crew_no_job", []), .Plain)
+        }
+    }
+    if hired.any() && space.crews.notes.lookup(who.owner) is .Some(note) && note != "" { page.text(note, .Warn) }
+    page.text(catalog.say("crew_shares", ["$CREW_SHARE", "$MANAGER_SHARE"]), .Muted)
+}
+
+/// Orders to the crew, from the owner or a partner.
+fn Space.act_crew(mut space: Space, catalog: Catalog, who: Viewer, act: ic_ui.Action) -> str {
+    if !who.decides { return catalog.say("crew_not_boss", []) }
+    let owner = who.owner
+    if act.verb == DO_AUTO {
+        if space.crews.by_hand.contains(owner) { space.crews.by_hand.retain { name => name != owner } } else { space.crews.by_hand.push(owner.clone()) }
+        return catalog.say(if space.crews.by_hand.contains(owner) { "crew_auto_off" } else { "crew_auto_on" }, [])
+    }
+    let job = space.jobs.accepted(owner)
+    if act.verb == DO_MYSELF {
+        let .Some(at) = job else { return catalog.say("crew_job_gone", []) }
+        space.jobs.boards[at.0].offers[at.1].by_hand = true
+        return catalog.say("crew_stays_off", [])
+    }
+    if !who.hired.any() { return catalog.say("crew_hire", []) }
+    let back = space.mounts(owner)
+    if act.a >= 0 {
+        // One mount only; the job stays with whoever has it.
+        if act.a.to_u64() >= space.site.pieces.len() { return "" }
+        let mount = space.site.pieces[act.a.to_u64()].pos
+        if !back.contains(mount) { return catalog.say("not_your_mount", []) }
+        back = [mount]
+    } else if job is .Some(at) { space.jobs.boards[at.0].offers[at.1].by_hand = false }
+    space.crews.held.retain { pos => !back.contains(pos) }
+    catalog.say("crew_takes_over", [])
+}
+
+/// What the staff take of a job's fee.
+pub fn Offer.staff_cut(offer: Offer) -> i64 {
+    offer.fee * ((if offer.crewed { CREW_SHARE } else { 0 }) + (if offer.managed { MANAGER_SHARE } else { 0 })) / 100
+}
+
+/// A finished job's pay goes to the ledger, and what the staff get of it beside it.
+fn Space.earn(mut space: Space, owner: str, job: Offer) {
+    space.ledger.add(owner, job.pay)
+    let cut = job.staff_cut()
+    if cut > 0 { space.ledger.shares.insert(owner.clone(), (space.ledger.shares.lookup(owner) ?? 0) + cut) }
+}

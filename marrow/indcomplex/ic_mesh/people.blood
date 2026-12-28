@@ -1,0 +1,635 @@
+namespace ic_mesh
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Draws people. Marrow makes a draw call of every instance, so a person is one mesh: the nearest ones bend it with
+// bones of their own, the others use copies of it that were bent beforehand. Skin and clothes are put together
+// into pages of 64 once somebody wears them.
+//
+// A person's prop: model `PERSON`, `look` from `person_look`, with what `person_gear` adds,
+// the lowest four flags a DO_* number, `phase` and `spin` the turns of their legs (see `PERSON_STRIDE`), `aim_*` where
+// head or gun point beside `yaw`, down being more.
+
+pub const PERSON: str = "person"
+/// The number of `PERSON` among the models.
+pub const PERSON_MODEL: u16 = 65000u16
+
+/// 23 people of 11 bones fill Marrow's 256; bone 0 belongs to everything that has none.
+pub const NEAR_PEOPLE: u64 = 23
+const NEAR_BLOCKS: f32 = 30.0f32
+const SHADE_BLOCKS: f32 = 28.0f32
+const PERSON_SCALE: f32 = 0.05859375f32
+const PERSON_BLOCKS: f32 = 112.0f32
+/// Copies bent beforehand for one walk or one job.
+const FRAMES: u64 = 8
+const EASE_SECONDS: f32 = 0.28f32
+
+const SKIN: u64 = 64
+const PAGE: u64 = 512
+const PAGE_SKINS: u64 = 64
+const PAGES: u64 = 4
+const SEWS_A_FRAME: u64 = 24
+const GEAR_PAGE: u64 = 4
+const SHADE_PAGE: u64 = 5
+
+const SH_BODY: u64 = 0
+const SH_ARMOR: u64 = 1
+const SH_GLOW: u64 = 6
+const SH_CRATE: u64 = 11
+const SH_GUN: u64 = 12
+const SH_SHADE: u64 = 63
+
+priv struct Corner { pos: [f32; 3], n: (i16, i16), uv: (u16, u16), bone: u8, second: u8, share: u8 }
+
+pub struct Shape { corners: Vec<Corner>, pub indices: Vec<u32>, pub left: [f32; 3], pub muzzle: [f32; 3] }
+
+/// The file, as far as it was read.
+pub struct Wardrobe {
+    raw: Vec<u8>,
+    pub skins: u64,
+    pub outfits: u64,
+    gear: (u64, u64),
+    pub shapes: Vec<Shape>,
+}
+
+/// What somebody did when last seen, to go over softly into what they do next.
+@derive(Copy)
+priv struct Memory { act: u32, walking: bool, since: f64, seen: f64, from: [[f32; 3]; 8], last: [[f32; 3]; 8] }
+
+@derive(Copy)
+priv struct Worn { key: u32, used: f64 }
+
+@derive(Copy)
+priv struct Close { at: u64, dist: f32 }
+
+pub struct Folk {
+    pub wardrobe: Wardrobe,
+    memories: Map<u64, Memory>,
+    worn: Vec<Worn>,
+    /// Where skin and outfit are put together; `sewn` until the result is in its page's texture.
+    table: Vec<u8>,
+    pub sewn: bool,
+    /// How many were sewn in this frame.
+    pub sews: u64,
+    textures: [u32; 6],
+    made: Map<u64, u32>,
+    near: [Close; 23],
+    bones: Bones,
+    left: [u64; 16],
+    /// `TOOL_*` of everything that can be held, by its number in a look, and the number of what miners carry.
+    tools: [u8; 32],
+    ore: u64,
+    pub rows: Vec<f32>,
+}
+
+fn index_of(line: u64, name: str) -> Option<u64> {
+    let n: u64 = 0
+    for l in people_names().lines() {
+        if n == line {
+            let i: u64 = 0
+            for word in l.split(" ") {
+                if word == name { return .Some(i) }
+                i += 1
+            }
+        }
+        n += 1
+    }
+    .None
+}
+
+/// The `look` of a person, from the original's file names: a skin ("dust_03", "banker"), an outfit
+/// ("worker_dust", "" for none), a gun's item name and "ballistic", "tactical", "eod", "exo" or "space" for armor.
+/// Slow, so keep it. What is not known is left out.
+pub fn person_look(skin: str, outfit: str, gun: str, armor: str) -> u32 {
+    let worn = if index_of(1, outfit) is .Some(i) { i + 1 } else { 0u64 }
+    person_gear(((index_of(0, skin) ?? 0) | (worn << 9)).to_u32(), gun, armor)
+}
+
+/// A look with a gun in hand and armor on.
+pub fn person_gear(look: u32, gun: str, armor: str) -> u32 {
+    let held = if index_of(2, gun) is .Some(i) { i + 1 } else { 0u64 }
+    let plate = if index_of(3, armor) is .Some(i) { i + 1 } else { 0u64 }
+    (look & 0x1FFFFu32) | ((held << 17) | (plate << 22)).to_u32()
+}
+
+/// What a left hand can hold; a look has room for fifteen.
+const LEFT_HAND: [str; 2] = ["police_baton", "police_taser"]
+
+/// A look with one more thing in the left hand, "" for none. The right one then holds its gun alone.
+pub fn person_left(look: u32, item: str) -> u32 {
+    let n: u32 = 0
+    for i in 0..LEFT_HAND.len() { if LEFT_HAND[i] == item { n = i.to_u32() + 1 } }
+    (look & 0x0FFF_FFFFu32) | (n << 28u32)
+}
+
+/// The numbers of their shapes, 0 for nothing.
+fn left_shapes() -> [u64; 16] {
+    let out: [u64; 16] = [0u64; 16]
+    for i in 0..LEFT_HAND.len() { if index_of(2, LEFT_HAND[i]) is .Some(n) { out[i + 1] = SH_GUN + n } }
+    out
+}
+
+fn tool_kinds() -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for (name, kind) in [("iron_pickaxe", TOOL_SWUNG), ("iron_shovel", TOOL_SWUNG), ("jackhammer", TOOL_DRILL)] {
+        if index_of(2, name) is .Some(i) { out[i + 1] = kind }
+    }
+    out
+}
+
+/// Tactical armor in another colour: 0 black, 1 woodland, 2 tan, 3 desert, 4 arctic.
+pub fn with_camo(look: u32, camo: u32) -> u32 { (look & ~(7u32 << 25u32)) | ((camo & 7u32) << 25u32) }
+
+fn is_person(model: u16) -> bool { model == PERSON_MODEL }
+
+// ---- the file
+
+pub fn Wardrobe.empty() -> Wardrobe { Wardrobe { raw: [], skins: 0, outfits: 0, gear: (0, 0), shapes: [] } }
+
+pub fn Wardrobe.open(move raw: Vec<u8>) -> Option<Wardrobe> {
+    if raw.len() < 16 || std.bytes.load_u32_le(raw, 0) != 0x32464349u32 { return .None }
+    let w = Wardrobe { raw: [], skins: count_at(raw, 4), outfits: count_at(raw, 6), gear: (count_at(raw, 10), count_at(raw, 12)), shapes: [] }
+    let shapes = count_at(raw, 8)
+    let head = 16 + (w.skins + w.outfits + 1) * 4
+    if raw.len() < head + shapes * 32 { return .None }
+    for i in 0..shapes {
+        let h = head + i * 32
+        let at = std.bytes.load_u32_le(raw, h).to_u64()
+        let corners = count_at(raw, h + 4)
+        let indices = count_at(raw, h + 6)
+        if raw.len() < at + corners * 15 + indices * 2 { return .None }
+        let s = Shape { corners: Vec.with_capacity<Corner>(corners), indices: Vec.with_capacity<u32>(indices), left: vec3_at(raw, h + 8), muzzle: vec3_at(raw, h + 20) }
+        // Told column by column, each number as what it is more than the one before.
+        let wide: [u32; 5] = [0u32; 5]
+        let small: [u32; 5] = [0u32; 5]
+        for k in 0..corners {
+            for c in 0..5u64 {
+                let low = at + corners * (if c < 3 { c * 2 } else { c * 2 + 2 }) + k
+                wide[c] = (wide[c] + raw[low].to_u32() + (raw[low + corners].to_u32() << 8u32)) & 65535u32
+                small[c] = (small[c] + raw[at + corners * (if c < 2 { 6 + c } else { 10 + c }) + k].to_u32()) & 255u32
+            }
+            s.corners.push(Corner {
+                pos: [signed(wide[0], 32768).to_f32() / 128.0f32, signed(wide[1], 32768).to_f32() / 128.0f32, signed(wide[2], 32768).to_f32() / 128.0f32],
+                n: ((signed(small[0], 128) * 258).to_i16(), (signed(small[1], 128) * 258).to_i16()),
+                uv: (wide[3].to_u16(), wide[4].to_u16()), bone: small[2].to_u8(), second: small[3].to_u8(), share: small[4].to_u8(),
+            })
+        }
+        let index: u32 = 0
+        let from = at + corners * 15
+        for k in 0..indices {
+            index = (index + raw[from + k].to_u32() + (raw[from + indices + k].to_u32() << 8u32)) & 65535u32
+            s.indices.push(index)
+        }
+        w.shapes.push(move s)
+    }
+    w.raw = move raw
+    .Some(w)
+}
+
+/// Paints picture `i` into `to`, over what is there wherever it is not see-through.
+fn Wardrobe.paint(w: Wardrobe, i: u64, width: u64, mut to: Vec<u8>, left: u64, top: u64, wide: u64) {
+    let at = std.bytes.load_u32_le(w.raw, 16 + i * 4).to_u64()
+    if at >= w.raw.len() { return }
+    let colours = at + 1
+    at = colours + (w.raw[at].to_u64() + 1) * 4
+    let pixels = if width == SKIN { SKIN * SKIN } else { w.gear.0 * w.gear.1 }
+    // All colours first, then how long each goes on.
+    let runs = std.bytes.load_u32_le(w.raw, at).to_u64()
+    at += 4
+    let p: u64 = 0
+    while p < pixels && at + runs < w.raw.len() {
+        let c = colours + w.raw[at].to_u64() * 4
+        let run = w.raw[at + runs].to_u64()
+        at += 1
+        if w.raw[c + 3] != 0u8 {
+            for q in p..std.num.min(p + run, pixels) {
+                let o = ((top + q / width) * wide + left + q % width) * 4
+                for k in 0..4u64 { to[o + k] = w.raw[c + k] }
+            }
+        }
+        p += run
+    }
+}
+
+/// A shape as Marrow takes it: with its bones moved up by `first`, or bent by `bones` for good.
+fn Shape.geometry(s: Shape, first: u64, bones: Option<[f32; 132]>) -> Geometry {
+    let verts = Vec.filled<u8>(s.corners.len() * 32, 0u8)
+    for i in 0..s.corners.len() {
+        let c = s.corners[i]
+        let v = mesh.Vertex32 {
+            pos: c.pos, oct_norm_tan: [c.n.0, c.n.1, 0i16, 32767i16], uv: [c.uv.0, c.uv.1],
+            joints: [(first + c.bone.to_u64()).to_u8(), (first + c.second.to_u64()).to_u8(), 0u8, 0u8],
+            weights: [255u8 - c.share, c.share, 0u8, 0u8],
+        }
+        if first == 0 {
+            v.joints = [0u8; 4]
+            v.weights = [255u8, 0u8, 0u8, 0u8]
+        }
+        if bones is .Some(rows) {
+            let n = oct_open(c.n)
+            let at: [f32; 3] = [0.0f32; 3]
+            let to: [f32; 3] = [0.0f32; 3]
+            for half in 0..2u64 {
+                let b = (if half == 0 { c.bone } else { c.second }).to_u64() * 12
+                let share = (if half == 0 { 255u8 - c.share } else { c.share }).to_f32() / 255.0f32
+                for r in 0..3u64 {
+                    let o = b + r * 4
+                    at[r] += share * (rows[o] * c.pos[0] + rows[o + 1] * c.pos[1] + rows[o + 2] * c.pos[2] + rows[o + 3])
+                    to[r] += share * (rows[o] * n[0] + rows[o + 1] * n[1] + rows[o + 2] * n[2])
+                }
+            }
+            let d = unit(to)
+            let packed = mesh.oct_encode_snorm16(d[0], d[1], d[2])
+            v.pos = at
+            v.oct_norm_tan = [packed.0, packed.1, 0i16, 32767i16]
+        }
+        let _ = mesh.write_vertex32_le(mut verts, i * 32, v)
+    }
+    Geometry { verts: verts, indices: s.indices.clone() }
+}
+
+fn oct_open(n: (i16, i16)) -> [f32; 3] {
+    let x = n.0.to_f32() / 32767.0f32
+    let y = n.1.to_f32() / 32767.0f32
+    let z = 1.0f32 - std.f32.abs(x) - std.f32.abs(y)
+    if z >= 0.0f32 { return unit([x, y, z]) }
+    unit([(1.0f32 - std.f32.abs(y)) * (if x >= 0.0f32 { 1.0f32 } else { -1.0f32 }), (1.0f32 - std.f32.abs(x)) * (if y >= 0.0f32 { 1.0f32 } else { -1.0f32 }), z])
+}
+
+// ---- skins
+
+pub fn Folk.new() -> Folk {
+    Folk {
+        wardrobe: Wardrobe.empty(), memories: Map.new(), worn: Vec.filled<Worn>(PAGES * PAGE_SKINS, Worn { key: u32.MAX, used: -1.0 }),
+        table: Vec.filled<u8>(SKIN * SKIN * 8, 0u8), sewn: false, sews: 0, textures: [0u32; 6], made: Map.new(), near: [Close { at: 0, dist: 0.0f32 }; 23],
+        bones: Bones.new(), left: left_shapes(), tools: tool_kinds(), ore: SH_GUN + (index_of(2, "raw_iron") ?? 0), rows: Vec.filled<f32>(NEAR_PEOPLE * 132, 0.0f32),
+    }
+}
+
+/// Puts skin and outfit together on the table. Clothes cover the whole body, a hat takes the place of the hair, and
+/// what is magenta in an outfit is bare: it gets the colour of the wearer's cheek, as light or dark as the mark.
+fn Folk.sew(mut f: Folk, skin: u64, outfit: u64) {
+    for i in 0..SKIN * SKIN * 8 { f.table[i] = 0u8 }
+    if skin < f.wardrobe.skins { f.wardrobe.paint(skin, SKIN, mut f.table, 0, 0, SKIN) }
+    if outfit == 0 || outfit > f.wardrobe.outfits { return }
+    // The outfit lies below the skin.
+    f.wardrobe.paint(f.wardrobe.skins + outfit - 1, SKIN, mut f.table, 0, SKIN, SKIN)
+    let cloth = SKIN * SKIN * 4
+    let cheek = (10 * SKIN + 11) * 4
+    let tone: [u32; 3] = [f.table[cheek].to_u32(), f.table[cheek + 1].to_u32(), f.table[cheek + 2].to_u32()]
+    let hat = false
+    for i in 0..16 * SKIN { if i % SKIN >= 32 && f.table[cloth + i * 4 + 3] != 0u8 { hat = true } }
+    for i in 0..SKIN * SKIN {
+        let o = cloth + i * 4
+        let covers = i >= 16 * SKIN || (hat && i % SKIN >= 32) || f.table[o + 3] != 0u8
+        if !covers { continue }
+        let r = f.table[o].to_u32()
+        let b = f.table[o + 2].to_u32()
+        let bare = f.table[o + 3] != 0u8 && r > 120u32 && f.table[o + 1] < 20u8 && r < b + 12u32 && b < r + 12u32
+        for k in 0..4u64 { f.table[i * 4 + k] = if bare && k < 3 { (tone[k] * r / 255u32).to_u8() } else { f.table[o + k] } }
+    }
+}
+
+/// Where somebody's skin with their clothes on belongs: page and tile. Sews it when nobody wore it lately. When a crowd has more looks than
+/// there is room or time for, those far away borrow from somebody of the same outfit; the `close` ones always wear their own.
+pub fn Folk.dress(mut f: Folk, look: u32, now: f64, close: bool) -> (u64, u64) {
+    let key = look & 0x1FFFFu32
+    let oldest: u64 = 0
+    let alike: Option<u64> = .None
+    let any: Option<u64> = .None
+    for i in 0..f.worn.len() {
+        if f.worn[i].key == key {
+            f.worn[i].used = now
+            return (i / PAGE_SKINS, i % PAGE_SKINS)
+        }
+        if f.worn[i].key != u32.MAX {
+            any = .Some(i)
+            if f.worn[i].key >> 9u32 == key >> 9u32 { alike = .Some(i) }
+        }
+        if f.worn[i].used < f.worn[oldest].used { oldest = i }
+    }
+    let full = f.worn[oldest].key != u32.MAX && now - f.worn[oldest].used < 1.0
+    if !close && (full || f.sews >= SEWS_A_FRAME) {
+        if alike is .None { alike = any }
+        if alike is .Some(i) { return (i / PAGE_SKINS, i % PAGE_SKINS) }
+    }
+    f.sews += 1
+    f.worn[oldest] = Worn { key: key, used: now }
+    f.sew((key & 511u32).to_u64(), (key >> 9u32).to_u64())
+    f.sewn = true
+    (oldest / PAGE_SKINS, oldest % PAGE_SKINS)
+}
+
+/// The part of a picture a tile covers: the 64 skins of a page, or the 4 by 3 sheets of gear.
+fn tile_rect(tile: u16) -> [u16; 4] {
+    if tile == 0u16 { return [0u16, 0u16, 65535u16, 65535u16] }
+    let n = tile.to_u64() - 1
+    if n < PAGE_SKINS { return [(n % 8 * 8192).to_u16(), (n / 8 * 8192).to_u16(), std.num.min(n % 8 * 8192 + 8192, 65535).to_u16(), std.num.min(n / 8 * 8192 + 8192, 65535).to_u16()] }
+    let g = n - PAGE_SKINS
+    [(g % 4 * 16384).to_u16(), (g / 4 * 21845).to_u16(), std.num.min(g % 4 * 16384 + 16384, 65535).to_u16(), (g / 4 * 21845 + 21845).to_u16()]
+}
+
+fn gear_tile(sheet: u64) -> u16 { (PAGE_SKINS + sheet + 1).to_u16() }
+
+// ---- what they do
+
+fn mood_of(w: Wardrobe, tools: [u8; 32], v: MachineView) -> Mood {
+    let gun = ((v.motion.dmg >> 17u32) & 31u32).to_u64()
+    let armed = gun > 0 && SH_GUN + gun - 1 < w.shapes.len()
+    let spin = std.f32.abs(v.motion.speed)
+    let walking = spin > 0.02f32
+    let tool = if armed { tools[gun] } else { 0u8 }
+    let act = v.motion.flags & 15u32
+    let digs = act == DO_WORK && !walking && tool != 0u8
+    if digs { act = if tool == TOOL_DRILL { DO_DRILL } else { DO_DIG } }
+    Mood {
+        act: act, tool: tool, walking: walking, run: math.clamp01((spin - 1.9f32) * 1.1f32),
+        phase: v.motion.wheel_deg, time_t: v.time_t, seed: v.seed,
+        look_yaw: std.num.clamp(v.motion.turret_yaw, -75.0f32, 75.0f32), look_pitch: std.num.clamp(v.motion.gun_pitch, -60.0f32, 60.0f32),
+        gun: if !armed { 0u8 } else if digs || tool == TOOL_DRILL { 1u8 } else if tool != 0u8 { 2u8 } else if w.shapes[SH_GUN + gun - 1].left[2] < 2.0f32 { 2u8 } else { 1u8 },
+        grip: if armed { w.shapes[SH_GUN + gun - 1].left } else { [0.0f32; 3] },
+        left: (v.motion.dmg >> 28u32) != 0u32,
+    }
+}
+
+/// Busy hands put the gun away.
+fn shows_gun(m: Mood) -> bool { m.gun != 0u8 && (m.act == DO_STAND || m.act == DO_AIM || m.act == DO_TALK || m.act == DO_SIT || m.act == DO_DIG || m.act == DO_DRILL) }
+
+/// Hands that work or carry have put it away.
+fn Folk.left_of(f: Folk, m: Mood, look: u32) -> Option<u64> {
+    let shape = f.left[(look >> 28u32).to_u64()]
+    if shape != 0 && shape < f.wardrobe.shapes.len() && (m.act == DO_STAND || m.act == DO_AIM || m.act == DO_TALK) { .Some(shape) } else { .None }
+}
+
+fn Bones.set_mood(mut b: Bones, m: Mood, s: [[f32; 3]; 8]) {
+    if shows_gun(m) { b.pose(s, .Some(gun_hold(m)), m.gun == 2u8 && (m.act != DO_AIM || m.left), m.grip) } else { b.pose(s, .None, false, m.grip) }
+}
+
+/// The stance of one of the nearest, going over softly when they begin something else.
+fn Folk.ease(mut f: Folk, id: u64, m: Mood, now: f64) -> [[f32; 3]; 8] {
+    let want = stance(m)
+    let mem = f.memories.lookup(id) ?? Memory { act: m.act, walking: m.walking, since: now - 100.0, seen: now, from: want, last: want }
+    if now - mem.seen > 1.0 || now < mem.seen { mem.since = now - 100.0 }
+    if mem.act != m.act || mem.walking != m.walking {
+        mem.act = m.act
+        mem.walking = m.walking
+        mem.since = now
+        mem.from = mem.last
+    }
+    let t = (now - mem.since).to_f32() / EASE_SECONDS
+    mem.last = if t < 1.0f32 { mix(mem.from, want, smooth01(t)) } else { want }
+    mem.seen = now
+    f.memories.insert(id, mem)
+    mem.last
+}
+
+/// A frame of a bent copy, so far away that nobody sees the steps between them.
+fn frame_of(m: Mood) -> u64 {
+    if m.walking { return (turn_part(m.phase) * 8.0f32).to_u64() % FRAMES }
+    if m.act == DO_HAMMER || m.act == DO_WORK || m.act == DO_DIG || m.act == DO_DRILL { return (turn_part(m.time_t * 0.5f32 + (m.seed % 8u32).to_f32() * 0.125f32) * 8.0f32).to_u64() % FRAMES }
+    (m.seed % 8u32).to_u64()
+}
+
+fn mood_of_frame(m: Mood, frame: u64) -> Mood {
+    let k = frame.to_f32() / 8.0f32
+    let out = m
+    out.phase = k
+    out.run = if m.run > 0.5f32 { 1.0f32 } else { 0.0f32 }
+    out.look_yaw = 0.0f32
+    out.look_pitch = 0.0f32
+    out.seed = (frame * 7).to_u32()
+    out.time_t = if m.act == DO_HAMMER { k / 1.05f32 } else if m.act == DO_DIG { k / DIGS } else { k * 4.4f32 }
+    out
+}
+
+/// Eight copies for every way to stand or walk, with or without a gun, or with one and the left hand full.
+fn copy_number(m: Mood, frame: u64) -> u64 {
+    let gun: u64 = if !shows_gun(m) { 0u64 } else if m.left && m.gun == 2u8 { 3u64 } else { m.gun.to_u64() }
+    256 + frame + FRAMES * (m.act.to_u64() + 16 * ((if m.walking { 1u64 } else { 0u64 }) + (if m.run > 0.5f32 { 2u64 } else { 0u64 }) + 4 * gun + 16 * m.tool.to_u64()))
+}
+
+// ---- drawing
+
+/// `Folk.dress`, and what is new goes into its tile of the page's texture.
+fn Draw.dressed(mut draw: Draw, look: u32, now: f64, close: bool) -> (u64, u64) needs { marrow.Gpu } {
+    let (page, tile) = draw.folk.dress(look, now, close)
+    if draw.folk.textures[page] == 0u32 {
+        draw.folk.textures[page] = marrow.Gpu.texture_upload_rgba8(PAGE.to_u32(), PAGE.to_u32(), Vec.filled<u8>(PAGE * PAGE * 4, 0u8), 0u32)
+    }
+    if draw.folk.sewn {
+        draw.folk.sewn = false
+        let side = SKIN.to_u32()
+        let _ = marrow.Gpu.texture_write_rgba8(draw.folk.textures[page], (tile % 8).to_u32() * side, (tile / 8).to_u32() * side, side, side, draw.folk.table[0..SKIN * SKIN * 4])
+    }
+    (page, tile)
+}
+
+/// The mesh of a shape for one of the near (`copy` below 256) or a bent copy; uploads it when it is new.
+fn Draw.person_mesh(mut draw: Draw, shape: u64, page: u64, copy: u64, bones: Option<[f32; 132]>) -> u32 needs { marrow.Gpu } {
+    let key = shape | (page << 6) | (copy << 9)
+    if draw.folk.made.lookup(key) is .Some(id) { return id }
+    let first = if copy < 256 && shape < SH_CRATE { 1 + copy * BONES } else { 0u64 }
+    let built = draw.folk.wardrobe.shapes[shape].geometry(first, bones)
+    let id = draw.upload(0x50_0000_0000u64 + key, built, draw.folk.textures[page])
+    draw.folk.made.insert(key, id)
+    id
+}
+
+/// The gear and a round shade.
+fn Draw.begin_people(mut draw: Draw) needs { marrow.Gpu } {
+    let (wide, high) = draw.folk.wardrobe.gear
+    let gear = Vec.filled<u8>(wide * high * 4, 0u8)
+    let sheet = draw.folk.wardrobe.skins + draw.folk.wardrobe.outfits
+    draw.folk.wardrobe.paint(sheet, wide, mut gear, 0, 0, wide)
+    draw.folk.textures[GEAR_PAGE] = marrow.Gpu.texture_upload_rgba8(wide.to_u32(), high.to_u32(), gear, 0u32)
+    let round = Vec.filled<u8>(32 * 32 * 4, 0u8)
+    for i in 0..1024u64 {
+        let x = ((i % 32).to_f32() - 15.5f32) / 15.5f32
+        let y = ((i / 32).to_f32() - 15.5f32) / 15.5f32
+        round[i * 4 + 3] = (math.clamp01(1.0f32 - std.f32.sqrt(x * x + y * y)) * 1.3f32 * 110.0f32).to_u8()
+    }
+    draw.folk.textures[SHADE_PAGE] = marrow.Gpu.texture_upload_rgba8(32u32, 32u32, round, marrow.TEX_FLAG_LINEAR)
+    let r = 8.5f32
+    let patch = quad([[-r, 0.25f32, -r], [-r, 0.25f32, r], [r, 0.25f32, r], [r, 0.25f32, -r]],
+        [[0.0f32, 0.0f32], [0.0f32, 1.0f32], [1.0f32, 1.0f32], [1.0f32, 0.0f32]], mesh.oct_encode_snorm16(0.0f32, 1.0f32, 0.0f32))
+    draw.folk.made.insert(SH_SHADE, draw.upload(0x50_0000_0000u64 + SH_SHADE, patch, draw.folk.textures[SHADE_PAGE]))
+}
+
+/// First the file, in the next step what is made from it.
+fn Draw.people_step(mut draw: Draw) needs { marrow.Core, marrow.Gpu, marrow.Assets } {
+    if draw.folk.wardrobe.shapes.len() > 0 {
+        draw.begin_people()
+        return
+    }
+    if Wardrobe.open(read_file("people.bin")) is .Some(w) {
+        draw.folk.wardrobe = move w
+        return
+    }
+    draw.folk.wardrobe.shapes.push(Shape { corners: [], indices: [], left: [0.0f32; 3], muzzle: [0.0f32; 3] })
+    draw.folk.made.insert(SH_SHADE, 0u32)
+    marrow.Core.log(marrow.LogLevel.Error, "the people's file is missing, so nobody is drawn")
+}
+
+/// Somebody on the screen, or nothing when they are not.
+fn sees(view: View, v: MachineView) -> Option<f32> {
+    let x = (v.x - view.cam_x).to_f32()
+    let y = (v.y + 0.95 - view.cam_y).to_f32()
+    let z = (v.z - view.cam_z).to_f32()
+    let far = std.f32.sqrt(x * x + y * y + z * z)
+    if far > PERSON_BLOCKS { return .None }
+    let yaw = view.name_yaw * 0.017453292f32
+    let pitch = view.pitch * 0.017453292f32
+    let ahead = -x * std.f32.sin(yaw) * std.f32.cos(pitch) - y * std.f32.sin(pitch) + z * std.f32.cos(yaw) * std.f32.cos(pitch)
+    let high = view.fov_y * 0.008726646f32
+    let half = std.num.max(high, std.f32.atan2(std.f32.tan(high) * view.aspect, 1.0f32)) + 0.04f32
+    if far > 1.4f32 && ahead < far * std.f32.cos(half) - 1.4f32 { return .None }
+    .Some(far)
+}
+
+/// Adds everybody in sight to the frame's meshes.
+fn Draw.people(mut draw: Draw, view: View, now: f64) needs { marrow.Core, marrow.Gpu, marrow.Assets } {
+    draw.folk.sews = 0
+    let close: u64 = 0
+    let any = false
+    for i in 0..draw.cast.views.len() {
+        if !is_person(draw.cast.views[i].model) { continue }
+        any = true
+        let .Some(dist) = sees(view, draw.cast.views[i]) else { continue }
+        if dist > NEAR_BLOCKS || (close == NEAR_PEOPLE && dist >= draw.folk.near[close - 1].dist) { continue }
+        let at = if close < NEAR_PEOPLE { close } else { close - 1 }
+        while at > 0 && draw.folk.near[at - 1].dist > dist {
+            draw.folk.near[at] = draw.folk.near[at - 1]
+            at -= 1
+        }
+        draw.folk.near[at] = Close { at: i, dist: dist }
+        if close < NEAR_PEOPLE { close += 1 }
+    }
+    if !any { return }
+    if draw.folk.wardrobe.shapes.len() <= SH_GUN { return }
+    for slot in 0..close { draw.near_person(slot, view, now) }
+    if close > 0 { let _ = marrow.Gpu.bones_upload(1u16, draw.folk.rows[0..close * 132]) }
+    for i in 0..draw.cast.views.len() {
+        let v = draw.cast.views[i]
+        if !is_person(v.model) { continue }
+        let .Some(dist) = sees(view, v) else { continue }
+        if close > 0 && dist <= draw.folk.near[close - 1].dist {
+            let is_near = false
+            for k in 0..close { if draw.folk.near[k].at == i { is_near = true } }
+            if is_near { continue }
+        }
+        draw.far_person(v, view, now)
+    }
+}
+
+fn person_item(v: MachineView, view: View) -> DrawItem {
+    // No two people are of one height.
+    let size = 0.95f32 + (v.seed % 11u32).to_f32() * 0.009f32
+    DrawItem { mesh: 0u32, x: (v.x - view.cam_x).to_f32(), y: (v.y - view.cam_y).to_f32(), z: (v.z - view.cam_z).to_f32(),
+        quat_q: rotq(1u8, v.name_yaw), scale: PERSON_SCALE * size, tint: 0xFFFFFFFFu32, light_blk: v.light_blk, light_sky: v.light_sky,
+        emissive: 0u8, flags: DI_CUTOUT, tile: 0u16 }
+}
+
+fn Draw.add(mut draw: Draw, item: DrawItem, mesh_id: u32, tile: u16) {
+    if mesh_id == 0u32 || draw.items.len() >= MAX_DRAWS { return }
+    draw.items.push(DrawItem { mesh: mesh_id, tile: tile, ..item })
+}
+
+/// The held thing, by itself: it has no bones.
+fn Draw.add_held(mut draw: Draw, item: DrawItem, hold: Hold, shape: u64, sheet: u64) needs { marrow.Gpu } {
+    let at = turned(item.quat_q, by(hold.at, item.scale))
+    let held = item
+    held.x += at[0]
+    held.y += at[1]
+    held.z += at[2]
+    held.quat_q = fqmul(item.quat_q, hold.q)
+    let id = draw.person_mesh(shape, GEAR_PAGE, 0, .None)
+    draw.add(held, id, gear_tile(sheet))
+}
+
+/// The box in both hands, or raw iron for whoever digs it.
+fn Draw.add_load(mut draw: Draw, item: DrawItem, m: Mood, s: [[f32; 3]; 8]) needs { marrow.Gpu } {
+    let ore = m.tool != 0u8
+    draw.add_held(item, crate_hold(s, draw.folk.bones), if ore { draw.folk.ore } else { SH_CRATE }, if ore { 8 } else { 9 })
+}
+
+fn crate_hold(s: [[f32; 3]; 8], b: Bones) -> Hold {
+    // The box rides on the chest bone, between the hands.
+    let c = CHEST * 12
+    let p = by(add(s[AT_HAND_R], s[AT_HAND_L]), 0.5f32)
+    let at: [f32; 3] = [0.0f32; 3]
+    for r in 0..3u64 { at[r] = b.rows[c + r * 4] * p[0] + b.rows[c + r * 4 + 1] * (p[1] + 1.5f32) + b.rows[c + r * 4 + 2] * (p[2] + 1.6f32) + b.rows[c + r * 4 + 3] }
+    Hold { q: fqmul(rotq(1u8, s[AT_TURN][1] + s[AT_CHEST][1]), rotq(0u8, s[AT_TURN][0] + s[AT_CHEST][0])), at: at }
+}
+
+fn armor_of(look: u32) -> u64 { std.num.min(((look >> 22u32) & 7u32).to_u64(), 5u64) }
+
+fn armor_sheet(look: u32) -> u64 {
+    match armor_of(look) {
+        1 => 0,
+        3 => 1,
+        4 => 2,
+        5 => 10,
+        _ => 3 + std.num.min(((look >> 25u32) & 7u32).to_u64(), 4u64),
+    }
+}
+
+fn Draw.near_person(mut draw: Draw, slot: u64, view: View, now: f64) needs { marrow.Gpu } {
+    let i = draw.folk.near[slot].at
+    let dist = draw.folk.near[slot].dist
+    let v = draw.cast.views[i]
+    let look = v.motion.dmg
+    let m = mood_of(draw.folk.wardrobe, draw.folk.tools, v)
+    let s = draw.folk.ease(draw.cast.id_of(i), m, now)
+    Bones.set_mood(mut draw.folk.bones, m, s)
+    for k in 0..132u64 { draw.folk.rows[slot * 132 + k] = draw.folk.bones.rows[k] }
+    let left = draw.folk.left_of(m, look)
+    let item = person_item(v, view)
+    let (page, tile) = draw.dressed(look, now, true)
+    let body = draw.person_mesh(SH_BODY, page, slot, .None)
+    draw.add(item, body, (tile + 1).to_u16())
+    let plate = armor_of(look)
+    if plate > 0 {
+        let id = draw.person_mesh(SH_ARMOR + plate - 1, GEAR_PAGE, slot, .None)
+        draw.add(item, id, gear_tile(armor_sheet(look)))
+        if draw.folk.wardrobe.shapes[SH_GLOW + plate - 1].indices.len() > 0 && dist < 20.0f32 && plate == 4 {
+            let lit = item
+            lit.emissive = (150.0f32 + 40.0f32 * wave(v.time_t * 0.6f32)).to_u8()
+            let glow = draw.person_mesh(SH_GLOW + plate - 1, GEAR_PAGE, slot, .None)
+            draw.add(lit, glow, gear_tile(armor_sheet(look)))
+        }
+    }
+    if shows_gun(m) { draw.add_held(item, draw.folk.bones.hand, SH_GUN + ((look >> 17u32) & 31u32).to_u64() - 1, 8) }
+    if left is .Some(shape) { draw.add_held(item, draw.folk.bones.other, shape, 8) }
+    if m.act == DO_CARRY { draw.add_load(item, m, s) }
+    if dist < SHADE_BLOCKS && m.act != DO_SIT && m.act != DO_DRIVE {
+        let shade = item
+        shade.flags = DI_TRANSLUCENT
+        draw.add(shade, draw.folk.made.lookup(SH_SHADE) ?? 0u32, 0u16)
+    }
+}
+
+fn Draw.far_person(mut draw: Draw, v: MachineView, view: View, now: f64) needs { marrow.Gpu } {
+    let look = v.motion.dmg
+    let full = mood_of(draw.folk.wardrobe, draw.folk.tools, v)
+    let frame = frame_of(full)
+    let m = mood_of_frame(full, frame)
+    let copy = copy_number(m, frame)
+    let item = person_item(v, view)
+    let (page, tile) = draw.dressed(look, now, false)
+    let plate = armor_of(look)
+    let s = stance(m)
+    let left = draw.folk.left_of(m, look)
+    let holds = shows_gun(m) || m.act == DO_CARRY || left is .Some(_)
+    let missing = draw.folk.made.lookup(SH_BODY | (page << 6) | (copy << 9)) is .None
+        || (plate > 0 && draw.folk.made.lookup((SH_ARMOR + plate - 1) | (GEAR_PAGE << 6) | (copy << 9)) is .None)
+    // Bending a copy takes a while, but each is made once.
+    if holds || missing { Bones.set_mood(mut draw.folk.bones, m, s) }
+    let rows: Option<[f32; 132]> = if missing { .Some(draw.folk.bones.rows) } else { .None }
+    let body = draw.person_mesh(SH_BODY, page, copy, rows)
+    draw.add(item, body, (tile + 1).to_u16())
+    if plate > 0 {
+        let id = draw.person_mesh(SH_ARMOR + plate - 1, GEAR_PAGE, copy, rows)
+        draw.add(item, id, gear_tile(armor_sheet(look)))
+    }
+    if shows_gun(m) { draw.add_held(item, draw.folk.bones.hand, SH_GUN + ((look >> 17u32) & 31u32).to_u64() - 1, 8) }
+    if left is .Some(shape) { draw.add_held(item, draw.folk.bones.other, shape, 8) }
+    if m.act == DO_CARRY { draw.add_load(item, m, s) }
+}

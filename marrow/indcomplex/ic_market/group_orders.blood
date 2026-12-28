@@ -1,0 +1,222 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What one company of a group orders from another at the price of its materials. Nothing is paid before the goods are there.
+
+const DEAL_MOST: i64 = 640
+const DEALS_OPEN: u64 = 20
+const DEALS_FOUND: u64 = 5
+
+/// What the buttons of an order do, the game's part included: see `deal_step` there.
+pub const STEP_HAND: i64 = 0
+pub const STEP_COLLECT: i64 = 1
+pub const STEP_CANCEL: i64 = 2
+pub const STEP_ROBOTS: i64 = 3
+
+@derive(bind.Pack)
+pub struct GroupDeal {
+    pub id: u64
+    pub buyer: str
+    pub maker: str
+    pub item: str
+    pub qty: i64
+    pub by: u64
+    pub price: i64
+    /// The robot order that makes it, 0 for none.
+    pub robots: u32 = 0
+    /// What was handed over and paid, and waits to be collected.
+    pub goods: Vec<Gift> = []
+}
+
+/// What the order form shows; the companies by the number in their id.
+pub struct DealForm { buyer: i64 = 0, maker: i64 = 0, find: str = "", qty: i64 = 1 }
+
+/// The materials of so many at list price, 0 for what no machine makes or what has a part without a price.
+pub fn Market.at_cost(market: Market, item: str, qty: i64) -> i64 {
+    let .Some(good) = market.good(item) else { return 0 }
+    let each = market.works.cost[good]
+    if each <= 0.0 { 0 } else { std.num.max(1, ceil_i(each * qty.to_f64() - 0.000000001)) }
+}
+
+priv fn group_of(biz: Biz) -> str { if biz.holding { biz.id.clone() } else { biz.parent.clone() } }
+
+/// Why these two cannot trade at cost for this player, or "".
+priv fn deal_refusal(market: Market, player: u64, buyer: str, maker: str) -> str {
+    let pick = "Pick two different companies of your group."
+    let .Some(b) = market.biz_find(buyer) else { return pick }
+    let .Some(m) = market.biz_find(maker) else { return pick }
+    if b == m { return pick }
+    let group = group_of(market.biz.list[b])
+    let apart = "Those two companies are not in the same group. Outside a group, trade at market price."
+    if group != group_of(market.biz.list[m]) { return apart }
+    let .Some(over) = market.biz_find(group) else { return apart }
+    for at in [b, m, over] {
+        if market.biz.list[at].role(player) < OWNER { return "Only someone who owns the parent company and both companies can order at cost." }
+    }
+    for at in [b, m] {
+        let others = part_owners(market.biz.list[at], player).map { o => o.name.clone() }
+        if others.len() > 0 { return "${market.biz.list[at].name} is shared with ${std.text.join(others, " and ")}. Selling at cost would take from their share, so it trades at market price." }
+    }
+    ""
+}
+
+pub fn Market.deal_at(market: Market, id: u64) -> Option<u64> {
+    for i in 0..market.deals.len() { if market.deals[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Market.deal_place(mut market: Market, player: u64, buyer: str, maker: str, item: str, qty: i64) -> str {
+    let refused = deal_refusal(market, player, buyer, maker)
+    if refused != "" { return refused }
+    if market.biz.list[market.biz_find(maker) ?? 0].holding { return "A parent company makes nothing itself. Order from one of the companies under it." }
+    if qty < 1 || qty > DEAL_MOST { return "Order 1 to $DEAL_MOST pieces." }
+    let price = market.at_cost(item, qty)
+    if price <= 0 { return "Only machine-made items with priced materials can be ordered at cost." }
+    if market.deals.count({ d => d.by == player }) >= DEALS_OPEN { return "You have $DEALS_OPEN orders open. Finish or cancel one first." }
+    let id = market.deal_next
+    market.deal_next += 1
+    market.deals.push(GroupDeal { id: id, buyer: buyer.clone(), maker: maker.clone(), item: item.clone(), qty: qty, by: player, price: price })
+    ""
+}
+
+/// The one step that pays: everything is looked at first, then goods and money change together. "" when it is done.
+pub fn Market.deal_hand(mut market: Market, player: u64, id: u64, held: Vec<Held>, day: i64, mut gifts: Vec<Gift>, take: (u64, i64) -> bool) -> str {
+    let .Some(i) = market.deal_at(id) else { return "That order is gone." }
+    let d = market.deals[i].clone()
+    if d.goods.len() > 0 { return "That order was already handed over." }
+    if d.by != player { return "Only the one who placed the order can hand it over." }
+    let refused = deal_refusal(market, player, d.buyer, d.maker)
+    if refused != "" { return refused }
+    let (b, m) = (market.biz_find(d.buyer) ?? 0, market.biz_find(d.maker) ?? 0)
+    let (buyer, maker) = (market.biz.list[b].name.clone(), market.biz.list[m].name.clone())
+    let (has, price, name) = (market.biz.list[b].balance, ic_core.money(d.price), market.item_name(d.item))
+    if has < d.price { return "$buyer needs $price and has ${ic_core.money(has)}. Nothing was taken." }
+    let have = held_for(held, d.item, -1)
+    if have < d.qty { return "There are $have of ${d.qty} $name in your inventory and shipping crate. Nothing was taken." }
+    let goods: Vec<Gift> = []
+    let left = d.qty
+    for h in held {
+        if left == 0 || !fits_order(h, d.item, -1) { continue }
+        let n = std.num.min(left, h.count)
+        goods.push(Gift { item: h.item.clone(), count: n, piece: h.piece.clone() })
+        left -= n
+    }
+    if !take_goods(held, d.item, -1, d.qty, mut gifts, take) { return MOVED }
+    market.deals[i].goods = goods
+    shift_money(mut market, b, m, d.price, d.price, day, "Paid $price to $maker for ${d.qty}x $name (at cost)", "${d.qty}x $name handed to $buyer for $price (at cost)")
+    ""
+}
+
+/// Hands out the paid goods, a stack for every free slot; the rest stays in the order.
+pub fn Market.deal_collect(mut market: Market, look: Look, id: u64, mut gifts: Vec<Gift>) -> str {
+    let .Some(i) = market.deal_at(id) else { return "That order is gone." }
+    let d = market.deals[i].clone()
+    if d.by != look.player || d.goods.len() == 0 { return "That order is not open for you." }
+    let n = std.num.min(look.spot.free.to_u64(), d.goods.len())
+    if n == 0 { return "Nothing was collected. Make room in your inventory." }
+    let got: i64 = 0
+    for k in 0..n {
+        got += d.goods[k].count
+        gifts.push(d.goods[k].clone())
+    }
+    market.deals[i].goods = d.goods.slice(n, d.goods.len())
+    if n < d.goods.len() { return "$got pieces collected. The rest waits: make room and press Collect again." }
+    market.deals.retain({ x => x.id != id })
+    "$got pieces collected."
+}
+
+pub fn Market.deal_cancel(mut market: Market, player: u64, id: u64) -> str {
+    let .Some(i) = market.deal_at(id) else { return "That order is gone." }
+    if market.deals[i].goods.len() > 0 { return "It is already paid. Collect the goods instead." }
+    if !deal_seen(market, market.deals[i], player) { return "That order is not yours." }
+    market.deals.retain({ x => x.id != id })
+    "Order cancelled. Nothing was paid. A robot order for it, if any, stays in your order list."
+}
+
+/// Whoever placed an order and the owners of the company that pays see it.
+priv fn deal_seen(market: Market, d: GroupDeal, player: u64) -> bool {
+    d.by == player || (if market.biz_find(d.buyer) is .Some(at) { market.biz.list[at].role(player) >= OWNER } else { false })
+}
+
+// ---- on the page of the parent company ----
+
+priv fn page_deals(market: Market, look: Look, mut p: ic_ui.Page) {
+    if market.holding_of(look.player) is .Some(over) {
+        let parent = market.biz.list[over]
+        let under = market.daughters(parent.id).filter { at => market.biz.list[at].role(look.player) >= OWNER }
+        if under.len() > 0 {
+            let form = look.deal
+            p.heading("Order goods")
+            p.text("One company orders what a machine makes from another, at the price of its materials.", .Muted)
+            choice(mut p, DO_DEAL_FORM, number_of(parent.id), 1, "For ${parent.name}", form.buyer == number_of(parent.id))
+            for at in under { choice(mut p, DO_DEAL_FORM, number_of(market.biz.list[at].id), 1, "For ${market.biz.list[at].name}", form.buyer == number_of(market.biz.list[at].id)) }
+            for at in under { choice(mut p, DO_DEAL_FORM, number_of(market.biz.list[at].id), 2, "From ${market.biz.list[at].name}", form.maker == number_of(market.biz.list[at].id)) }
+            p.field(DO_DEAL_FORM, 0, "Goods to order", form.find, 32)
+            p.field(DO_DEAL_FORM, 1, "How many", "${form.qty}", 3)
+            p.button(DO_DEAL_FORM, 0, 0, "Look up the price")
+            let found: u64 = 0
+            if form.find.len() >= 2 {
+                for g in 0..market.p.goods.len() {
+                    let good = market.p.goods[g]
+                    if found >= DEALS_FOUND || market.works.cost[g] <= 0.0 || !holds_ci(good.name, form.find) { continue }
+                    found += 1
+                    let price = market.at_cost(good.id, form.qty)
+                    p.button(DO_DEAL_ORDER, g.to_i64(), price, "Order ${form.qty} x ${good.name} for ${ic_core.money(price)}")
+                }
+                if found == 0 { p.text("No machine makes anything called \"${form.find}\" from materials with a price.", .Muted) }
+            }
+        }
+    }
+    for d in market.deals {
+        if !deal_seen(market, d, look.player) { continue }
+        let (buyer, maker) = (market.biz_find(d.buyer), market.biz_find(d.maker))
+        let from = "${if buyer is .Some(b) { market.biz.list[b].name.clone() } else { "A closed company" }} from ${if maker is .Some(m) { market.biz.list[m].name.clone() } else { "a closed company" }}, ${ic_core.money(d.price)} at cost."
+        let id = d.id.to_i64()
+        let mine = d.by == look.player
+        p.heading("Order ${d.id}: ${d.qty} x ${market.item_name(d.item)}")
+        if d.goods.len() > 0 {
+            let waiting: i64 = 0
+            for g in d.goods { waiting += g.count }
+            p.text("$from Paid. $waiting pieces wait to be collected.", .Good)
+            if mine { p.button(DO_DEAL_STEP, id, STEP_COLLECT, "Collect order ${d.id}") }
+            continue
+        }
+        p.text("$from Not paid yet. Make the goods, have them in your inventory or shipping crate, then hand over.${if d.robots > 0 { " Robot order #${d.robots} makes them." } else { "" }}", .Plain)
+        let short = deal_short(market, d)
+        if short != "" { p.text(short, .Bad) }
+        if mine {
+            p.button_ask(DO_DEAL_STEP, id, STEP_HAND, "Hand over and pay order ${d.id}", "")
+            p.button(DO_DEAL_STEP, id, STEP_ROBOTS, "Robots make order ${d.id}")
+        }
+        p.button_ask(DO_DEAL_STEP, id, STEP_CANCEL, "Cancel order ${d.id}", "")
+    }
+}
+
+/// What keeps an order from being handed over, or "".
+priv fn deal_short(market: Market, d: GroupDeal) -> str {
+    let .Some(at) = market.biz_find(d.buyer) else { return "" }
+    if d.goods.len() > 0 || market.biz.list[at].balance >= d.price { "" } else { "${market.biz.list[at].name} does not have enough money for order ${d.id}." }
+}
+
+priv fn act_deal(mut market: Market, mut look: Look, act: ic_ui.Action) -> str {
+    look.deal.find = typed(act.text, 0)
+    look.deal.qty = std.num.clamp(amount_of(typed(act.text, 1)), 1, DEAL_MOST)
+    if act.verb == DO_DEAL_FORM {
+        if act.b == 1 { look.deal.buyer = act.a }
+        if act.b == 2 { look.deal.maker = act.a }
+        return ""
+    }
+    if act.a < 0 || act.a >= market.p.goods.len().to_i64() { return "" }
+    let item = market.p.goods[act.a.to_u64()].id.clone()
+    let price = market.at_cost(item, look.deal.qty)
+    if price != act.b { return "${look.deal.qty} cost ${ic_core.money(price)}. Press it again to order." }
+    or_done(market.deal_place(look.player, "b${look.deal.buyer}", "b${look.deal.maker}", item, look.deal.qty), "Ordered at ${ic_core.money(price)}. Nothing is paid until you hand it over.")
+}
+
+/// The orders this company pays for, for the list of what its owner has to do.
+priv fn deal_duties(market: Market, biz: str, mut out: Vec<ic_ui.Duty>) {
+    for d in market.deals {
+        if d.buyer != biz { continue }
+        out.push(ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "Orders in the group", title: "Order ${d.id}: ${d.qty} x ${market.item_name(d.item)}",
+            detail: if d.goods.len() > 0 { "Paid. Collect the goods on the parent company's page." } else { "${ic_core.money(d.price)} when it is handed over on the parent company's page." }, alert: deal_short(market, d) })
+    }
+}

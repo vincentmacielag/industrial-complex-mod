@@ -1,0 +1,421 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The casino as the player sees it. Chips are real items: before each call the caller sets the purse to
+// what the player holds, and afterwards moves the difference. Results are decided when the bet is placed,
+// so a page never shows one before the reels, the ball or the cards have come to rest.
+
+pub const DO_SPIN: u32 = 10
+pub const DO_CHIP: u32 = 12
+pub const DO_PUT: u32 = 13
+pub const DO_UNDO: u32 = 14
+pub const DO_CLEAR: u32 = 15
+pub const DO_DEAL: u32 = 16
+pub const DO_HIT: u32 = 17
+pub const DO_STAND: u32 = 18
+pub const DO_DOUBLE: u32 = 19
+pub const DO_HOLD: u32 = 20
+pub const DO_DRAW: u32 = 21
+pub const DO_BUY: u32 = 22
+pub const DO_CASH: u32 = 23
+pub const DO_NUMBER: u32 = 24
+
+const SLOT_BETS: [i64; 4] = [1, 5, 25, 100]
+const CHIP_VALUES: [i64; 5] = [1, 5, 25, 100, 1000]
+const MAX_PLACED: u64 = 64
+const BUY_AMOUNTS: [i64; 6] = [100, 500, 1000, 5000, 25000, 100000]
+const CASH_AMOUNTS: [i64; 3] = [100, 1000, 10000]
+
+/// Spots of the roulette table after the numbers 0 to 36.
+const OUTSIDE: [(str, str); 12] = [("low", "1-18"), ("even", "Even"), ("red", "Red"), ("black", "Black"), ("odd", "Odd"),
+    ("high", "19-36"), ("d1", "1st 12"), ("d2", "2nd 12"), ("d3", "3rd 12"), ("c1", "Column 1, 4, 7.."),
+    ("c2", "Column 2, 5, 8.."), ("c3", "Column 3, 6, 9..")]
+const CRAPS_SPOTS: [(str, str); 3] = [("pass", "Pass line (1:1)"), ("field", "Field (1:1, 2 pays 2:1, 12 pays 3:1)"),
+    ("seven", "Any seven (4:1)")]
+
+const RANKS: [str; 13] = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
+const SUITS: [str; 4] = ["spades", "hearts", "diamonds", "clubs"]
+
+/// What one player has laid out but not played yet. It is not saved.
+pub struct Seat {
+    pub player: u64
+    pub game: u64
+    pub chip: i64
+    pub bets: Vec<Bet>
+}
+
+pub fn Seat.new(player: u64, game: u64) -> Seat { Seat { player: player, game: game, chip: 5, bets: [] } }
+
+fn Seat.total(s: Seat) -> i64 {
+    let sum: i64 = 0
+    for b in s.bets { sum += b.amount }
+    sum
+}
+
+fn Seat.on(s: Seat, key: str) -> i64 {
+    let sum: i64 = 0
+    for b in s.bets { if b.key == key { sum += b.amount } }
+    sum
+}
+
+// ---- where games stand ----
+
+pub fn Realm.game_place(realm: Realm, id: u64) -> Option<u64> {
+    for i in 0..realm.casino.places.len() { if realm.casino.places[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Every cell of a game, its controller first.
+pub fn game_cells(tables: Tables, p: GamePlace) -> Vec<Spot3> {
+    let (w, d, h) = game_kind_dimensions(tables, kind_name(p.kind))
+    let out: Vec<Spot3> = []
+    for y in 0..h { for x in 0..w { for z in 0..d {
+        let (cx, cy, cz) = game_kind_cell(p.kind, p.face, x, y, z, p.x, p.y, p.z)
+        out.push(Spot3 { x: cx, y: cy, z: cz })
+    } } }
+    out
+}
+
+/// The name of a kind in the table of sizes.
+fn kind_name(kind: str) -> str {
+    match kind {
+        "slot" => "SLOT", "roulette" => "ROULETTE", "blackjack" => "BLACKJACK", "craps" => "CRAPS", "poker" => "POKER",
+        _ => "CASHIER",
+    }
+}
+
+/// The game that has a cell here.
+pub fn Realm.game_at(realm: Realm, tables: Tables, dim: i32, at: Spot3) -> Option<u64> {
+    for i in 0..realm.casino.places.len() {
+        let p = realm.casino.places[i]
+        if p.dim == dim && (p.x - at.x).abs() < 4 && (p.y - at.y).abs() < 2 && (p.z - at.z).abs() < 4
+            && game_cells(tables, p).contains(at) { return .Some(p.id) }
+    }
+    .None
+}
+
+pub fn Realm.add_game(mut realm: Realm, kind: str, dim: i32, at: Spot3, face: str) -> u64 {
+    let id = realm.casino.next_table_id
+    realm.casino.next_table_id += 1
+    realm.casino.places.push(GamePlace { id: id, kind: kind.clone(), dim: dim, x: at.x, y: at.y, z: at.z, face: face.clone() })
+    id
+}
+
+/// Takes a game away. A payout still on its way is paid all the same, and an open hand gets its bet back.
+pub fn Realm.remove_game(mut realm: Realm, id: u64) {
+    realm.casino.places = realm.casino.places.filter { p => p.id != id }
+    let slot = realm.casino_table_slot(id)
+    if slot < 0 { return }
+    let i = slot.to_u64()
+    if !realm.casino.tables[i].has_pay && realm.casino.tables[i].has_user {
+        let back = if realm.casino.tables[i].phase == 1 { realm.casino.tables[i].bet } else { realm.casino.tables[i].pass_amt }
+        if back > 0 {
+            realm.casino.tables[i].has_pay = true
+            realm.casino.tables[i].pay_user = realm.casino.tables[i].user
+            realm.casino.tables[i].pay_amt = back
+            realm.casino.tables[i].pay_at = 0
+            realm.casino.tables[i].pay_msg = "The table is gone. Bet returned."
+            realm.casino.tables[i].pay_win = false
+        }
+    }
+    realm.drop_table(id)
+}
+
+/// Forgets a table whose game is gone once nothing is owed.
+pub fn Realm.drop_table(mut realm: Realm, id: u64) {
+    if realm.game_place(id).is_none() { realm.casino.tables = realm.casino.tables.filter { t => t.id != id || t.has_pay } }
+}
+
+/// The chips the player holds, for the length of one call.
+pub fn Realm.set_purse(mut realm: Realm, player: u64, chips: i64) { realm.casino.chips = [ChipAccount { player: player, chips: chips }] }
+
+// ---- what a player does ----
+
+fn one_of(all: [i64], x: i64) -> bool {
+    for v in all { if v == x { return true } }
+    false
+}
+
+fn parse_amount(text: str) -> i64 { std.num.parse_i64(text.lines().get_cloned(0).unwrap_or("").replace(",", "").replace("$", "").trim()) ?? 0 }
+
+/// The key of a spot by its number on the page, or "" when there is none.
+fn spot_key(kind: str, n: i64) -> str {
+    if n < 0 { return "" }
+    let i = n.to_u64()
+    if kind == "roulette" { return if i < 37 { "n$i" } else if i < 49 { OUTSIDE[i - 37].0.clone() } else { "" } }
+    if kind == "craps" { return if i < 3 { CRAPS_SPOTS[i].0.clone() } else { "" } }
+    if (kind == "blackjack" || kind == "poker") && i == 0 { "bet" } else { "" }
+}
+
+/// The next bet of a slot machine, from $1 to $100 and round again.
+pub fn Realm.slot_bet_next(mut realm: Realm, id: u64) -> i64 {
+    let slot = realm.casino_table(id, "slot")
+    let at: u64 = 0
+    for i in 0..SLOT_BETS.len() { if SLOT_BETS[i] == realm.casino.tables[slot].bet { at = i } }
+    realm.casino.tables[slot].bet = SLOT_BETS[(at + 1) % SLOT_BETS.len()]
+    realm.casino.tables[slot].bet
+}
+
+/// Does one thing at a game and gives a line to tell the player, or "".
+pub fn Realm.casino_act(mut realm: Realm, tables: Tables, mut market: ic_market.Market, mut seat: Seat, act: ic_ui.Action,
+    now: i64, day: i64, mut rng: ic_core.Rng) -> str {
+    let .Some(place) = realm.game_place(seat.game) else { return "" }
+    let kind = realm.casino.places[place].kind.clone()
+    let id = seat.game
+    let me = seat.player
+    if kind == "cashier" {
+        let amount = if act.a == 0 { parse_amount(act.text) } else { act.a }
+        if act.verb == DO_BUY {
+            let bought = realm.casino_buy_chips(mut market, me, amount, day)
+            return if bought.message == "" { "Type how many dollars of chips you want." } else { bought.message.clone() }
+        }
+        if act.verb == DO_CASH { return realm.casino_cashout(mut market, me, amount, realm.stars(me) > 0, day).message.clone() }
+        return ""
+    }
+    if act.verb == DO_CHIP {
+        if one_of(CHIP_VALUES[0..5], act.a) { seat.chip = act.a }
+        return ""
+    }
+    if act.verb == DO_UNDO {
+        let _ = seat.bets.pop() catch { _ => return "" }
+        return ""
+    }
+    if act.verb == DO_CLEAR {
+        seat.bets = []
+        return ""
+    }
+    if act.verb == DO_PUT || act.verb == DO_NUMBER {
+        let n = if act.verb == DO_PUT { act.a } else {
+            let typed = std.num.parse_i64(act.text.trim()) ?? -1
+            if typed < 0 || typed > 36 || kind != "roulette" { return "Type a number from 0 to 36." }
+            typed
+        }
+        let key = spot_key(kind, n)
+        if key == "" { return "" }
+        if seat.bets.len() >= MAX_PLACED { return "That is enough chips. Use a bigger one." }
+        seat.bets.push(Bet { key: key, amount: seat.chip })
+        return ""
+    }
+    let out = match kind {
+        "slot" => if act.verb == DO_SPIN { realm.casino_slot(tables, id, me, now, day, mut rng) } else { return "" },
+        "roulette" => if act.verb == DO_SPIN { realm.casino_roulette(tables, id, me, seat.bets, now, day, mut rng) } else { return "" },
+        "craps" => if act.verb == DO_SPIN { realm.casino_craps(tables, id, me, seat.bets, now, day, mut rng) } else { return "" },
+        "blackjack" => {
+            let step = if act.verb == DO_DEAL { "deal" } else if act.verb == DO_HIT { "hit" } else if act.verb == DO_STAND { "stand" }
+                else if act.verb == DO_DOUBLE { "double" } else { return "" }
+            realm.casino_blackjack(tables, id, me, step, seat.total(), now, day, mut rng)
+        },
+        _ => {
+            let mask = if realm.casino_table_slot(id) >= 0 { realm.casino.tables[realm.casino_table_slot(id).to_u64()].hold_mask } else { 0 }
+            if act.verb == DO_DEAL { realm.casino_poker(tables, id, me, "deal", seat.total(), now, day, mut rng) }
+            else if act.verb == DO_DRAW { realm.casino_poker(tables, id, me, "draw", mask, now, day, mut rng) }
+            else if act.verb == DO_HOLD && act.a >= 0 && act.a < 5 {
+                realm.casino_poker(tables, id, me, "hold", mask ^ (1 << act.a), now, day, mut rng)
+            } else { return "" }
+        },
+    }
+    if !out.ok { return out.message.clone() }
+    if act.verb == DO_SPIN || act.verb == DO_DEAL { seat.bets = [] }
+    out.notice.clone()
+}
+
+// ---- pages ----
+
+pub fn card_name(card: i64) -> str { "${RANKS[(card % 13).to_u64()]} ${SUITS[(card / 13).to_u64()]}" }
+
+/// The cards that have landed by now, and their values.
+fn cards_out(cards: Vec<i64>, times: Vec<i64>, now: i64, hole: bool) -> (str, Vec<i64>) {
+    let text = ""
+    let seen: Vec<i64> = []
+    for i in 0..cards.len() {
+        if i < times.len() && now < times[i] { continue }
+        if text != "" { text.push("  ") }
+        if hole && i == 1 { text.push("[face down]") } else {
+            text.push(card_name(cards[i]))
+            seen.push(cards[i])
+        }
+    }
+    (text, seen)
+}
+
+fn dollars(n: i64) -> str { ic_core.money(n) }
+
+fn chip_buttons(mut p: ic_ui.Page, seat: Seat) {
+    for v in CHIP_VALUES {
+        p.widgets.push(.Button { verb: DO_CHIP, a: v, b: 0, label: dollars(v), why: "", ask: false, tone: if seat.chip == v { .Accent } else { .Plain } })
+    }
+}
+
+fn stake_buttons(mut p: ic_ui.Page, seat: Seat) {
+    let none = if seat.bets.len() == 0 { "Nothing placed yet" } else { "" }
+    p.button_if(DO_UNDO, 0, 0, "Undo", none)
+    p.button_if(DO_CLEAR, 0, 0, "Clear", none)
+}
+
+fn play_button(mut p: ic_ui.Page, verb: u32, label: str, why: str) {
+    p.widgets.push(.Button { verb: verb, a: 0, b: 0, label: label.clone(), why: why.clone(), ask: false, tone: .Good })
+}
+
+fn last_line(mut p: ic_ui.Page, t: CasinoTable, busy: bool, waiting: str) {
+    if busy { p.text(waiting, .Accent) }
+    else if t.pay_msg != "" { p.text(t.pay_msg, if t.win { .Good } else { .Muted }) }
+}
+
+/// The page of a game for the player in `seat`, who holds `chips` and has `bank` in their account.
+pub fn Realm.casino_page(realm: Realm, tables: Tables, seat: Seat, chips: i64, bank: i64, now: i64) -> Option<ic_ui.Page> {
+    let .Some(place) = realm.game_place(seat.game) else { return .None }
+    let kind = realm.casino.places[place].kind.clone()
+    let slot = realm.casino_table_slot(seat.game)
+    let t = if slot >= 0 { realm.casino.tables[slot.to_u64()].clone() } else { CasinoTable.new(seat.game, kind) }
+    let busy = realm.casino_busy(seat.game, now)
+    let p = ic_ui.Page.new(match kind {
+        "roulette" => "Golden Spindle: European roulette",
+        "blackjack" => "Golden Spindle: blackjack", "craps" => "Golden Spindle: craps", "poker" => "Golden Spindle: VIP draw poker",
+        _ => "Golden Spindle: cashier cage",
+    })
+    p.widgets.push(.Split { shares: [1, 1] })
+    p.row("Your chips", dollars(chips), .Accent)
+    p.widgets.push(.Next)
+    p.row("Your bank", dollars(bank), .Plain)
+    p.widgets.push(.End)
+    match kind {
+        "roulette" => page_roulette(mut p, tables, t, seat, busy),
+        "blackjack" => page_blackjack(mut p, t, seat, busy, now),
+        "craps" => page_craps(mut p, t, seat, busy),
+        "poker" => page_poker(mut p, tables, t, seat, busy, now),
+        _ => page_cashier(mut p, tables, realm.casino_wagered(seat.player), chips, bank, realm.stars(seat.player) > 0),
+    }
+    .Some(p)
+}
+
+fn page_cashier(mut p: ic_ui.Page, tables: Tables, wagered: i64, chips: i64, bank: i64, wanted: bool) {
+    p.heading("Buy chips from your bank account")
+    for v in BUY_AMOUNTS { p.button_if(DO_BUY, v, 0, dollars(v), if bank < v { "Your bank balance is too low" } else { "" }) }
+    p.field(DO_BUY, 0, "Another amount, then Enter", "", 7)
+    p.heading("Cash out to your bank account")
+    let why = if wanted { "Not while you are wanted" } else if chips <= 0 { "You have no chips" } else { "" }
+    for v in CASH_AMOUNTS { p.button_if(DO_CASH, v, 0, dollars(v), why) }
+    p.button_if(DO_CASH, -1, 0, "All of them", why)
+    let vip = rule_int(tables, "casino_vip_wager", 10000)
+    p.bar("Wagered so far", std.num.min(wagered, vip), vip, if wagered >= vip { .Good } else { .Accent })
+    p.text(if wagered >= vip { "The VIP lounge is open to you." } else { "The VIP lounge opens after ${dollars(vip)} wagered." }, .Muted)
+}
+
+fn page_roulette(mut p: ic_ui.Page, tables: Tables, t: CasinoTable, seat: Seat, busy: bool) {
+    // The table as it lies: 0 at the left, then 12 columns with 3, 2, 1 from the top.
+    let cells: Vec<u8> = []
+    let marks: Vec<ic_ui.Marker> = []
+    for row in 0..3i64 {
+        for col in 0..13i64 {
+            let n = if col == 0 { 0 } else { (col - 1) * 3 + 3 - row }
+            let red = n != 0 && is_red_number(tables, n)
+            cells.push(if n == 0 { 0 } else if red { 1 } else { 2 })
+            if col == 0 && row != 1 { continue }
+            let on = seat.on("n$n")
+            let color = if n == 0 { "green" } else if red { "red" } else { "black" }
+            marks.push(ic_ui.Marker {
+                x: col.to_f32() + 0.5, y: row.to_f32() + 0.5, a: n,
+                label: if on > 0 { "$n $color, ${dollars(on)} on it" } else { "$n $color" }, tone: if on > 0 { .Accent } else { .Muted },
+            })
+        }
+    }
+    p.widgets.push(.Map { verb: DO_PUT, across: 13, cells: cells, palette: [0x1E7A3EFF, 0xB01E2CFF, 0x1A1A22FF], markers: marks })
+    p.field(DO_NUMBER, 0, "Number 0 to 36, then Enter", "", 2)
+    for i in 0..12u64 {
+        let on = seat.on(OUTSIDE[i].0)
+        p.button(DO_PUT, 37 + i.to_i64(), 0, if on > 0 { "${OUTSIDE[i].1}: ${dollars(on)}" } else { OUTSIDE[i].1.clone() })
+    }
+    p.row("Placed", bets_text(seat, "roulette"), .Plain)
+    let hist = ""
+    // The newest number stays secret until the ball rests.
+    for i in 0..(if busy && t.hist.len() > 0 { t.hist.len() - 1 } else { t.hist.len() }) { hist.push("${t.hist[i]}  ") }
+    if hist != "" { p.row("Last numbers", hist, .Muted) }
+    last_line(mut p, t, busy, "No more bets, the wheel is spinning...")
+    p.heading("Chip to place")
+    chip_buttons(mut p, seat)
+    stake_buttons(mut p, seat)
+    play_button(mut p, DO_SPIN, "Spin", if busy { "The wheel is spinning" } else if seat.bets.len() == 0 { "Place a bet first" } else { "" })
+}
+
+fn bets_text(seat: Seat, kind: str) -> str {
+    if seat.bets.len() == 0 { return "nothing" }
+    let out = dollars(seat.total())
+    if kind != "roulette" { return out }
+    let parts: Vec<str> = []
+    for n in 0..49i64 {
+        let key = spot_key(kind, n)
+        let on = seat.on(key)
+        if on > 0 { parts.push("${dollars(on)} on ${if n < 37 { "$n" } else { OUTSIDE[(n - 37).to_u64()].1.clone() }}") }
+    }
+    "$out: ${std.text.join(parts, ", ")}"
+}
+
+fn page_craps(mut p: ic_ui.Page, t: CasinoTable, seat: Seat, busy: bool) {
+    // While the dice fly the page shows neither them nor the new point.
+    if !busy {
+        p.row("Dice", if t.v[0] > 0 { "${t.v[0]} and ${t.v[1]}, total ${t.v[0] + t.v[1]}" } else { "Place your bets" }, .Accent)
+        p.row("Point", if t.v[2] > 0 { "${t.v[2]}, with ${dollars(t.pass_amt)} riding on the pass line" } else { "Come-out roll: 7 or 11 wins, 2, 3 and 12 lose" }, .Plain)
+    }
+    last_line(mut p, t, busy, "The dice are in the air...")
+    for i in 0..3u64 {
+        let on = seat.on(CRAPS_SPOTS[i].0)
+        let why = if i == 0 && !busy && t.v[2] != 0 { "The pass line bet is already riding on the point" } else { "" }
+        p.button_if(DO_PUT, i.to_i64(), 0, if on > 0 { "${CRAPS_SPOTS[i].1}: ${dollars(on)}" } else { CRAPS_SPOTS[i].1.clone() }, why)
+    }
+    p.row("Placed", bets_text(seat, "craps"), .Plain)
+    p.heading("Chip to place")
+    chip_buttons(mut p, seat)
+    stake_buttons(mut p, seat)
+    play_button(mut p, DO_SPIN, "Roll", if busy { "The dice are in the air" } else if seat.bets.len() == 0 && t.v[2] == 0 { "Place a bet first" } else { "" })
+}
+
+/// Building a bet and dealing, for both card games.
+fn page_deal(mut p: ic_ui.Page, seat: Seat, busy: bool) {
+    p.row("Your bet", bets_text(seat, "cards"), .Plain)
+    chip_buttons(mut p, seat)
+    p.button(DO_PUT, 0, 0, "Add ${dollars(seat.chip)}")
+    stake_buttons(mut p, seat)
+    play_button(mut p, DO_DEAL, "Deal", if busy { "Wait for the hand to finish" } else if seat.bets.len() == 0 { "Place a bet first" } else { "" })
+}
+
+fn page_blackjack(mut p: ic_ui.Page, t: CasinoTable, seat: Seat, busy: bool, now: i64) {
+    let (dealer, dealer_seen) = cards_out(t.dc, t.dct, now, t.hole)
+    let (mine, mine_seen) = cards_out(t.pc, t.pct, now, false)
+    p.row("Dealer", if dealer == "" { "-" } else { "$dealer   (${bj_total(dealer_seen)}${if t.hole { " + ?" } else { "" }})" }, .Accent)
+    p.row("You", if mine == "" { "-" } else { "$mine   (${bj_total(mine_seen)})" }, .Accent)
+    if t.phase == 1 {
+        p.row("Bet", dollars(t.bet), .Plain)
+        play_button(mut p, DO_HIT, "Hit", "")
+        p.button(DO_STAND, 0, 0, "Stand")
+        p.button_if(DO_DOUBLE, 0, 0, "Double down", if t.pc.len() == 2 { "" } else { "Only with two cards" })
+    } else {
+        last_line(mut p, t, busy, "The cards are being dealt...")
+        page_deal(mut p, seat, busy)
+        p.text("Blackjack pays 6:5, the dealer stands on 17. At most $$10,000 a hand.", .Muted)
+    }
+}
+
+fn page_poker(mut p: ic_ui.Page, tables: Tables, t: CasinoTable, seat: Seat, busy: bool, now: i64) {
+    let done = t.phase == 0 && t.pc.len() == 5 && !busy
+    let rank = if done { t.v[0] } else { -1 }
+    if t.phase == 1 {
+        p.text("Pick the cards to hold, then draw.", .Plain)
+        for i in 0..5u64 {
+            let held = t.hold_mask & (1 << i.to_i64()) != 0
+            let name = if now < t.pct[i] { "..." } else { card_name(t.pc[i]) }
+            p.widgets.push(.Button { verb: DO_HOLD, a: i.to_i64(), b: 0, label: if held { "$name  held" } else { name }, why: "", ask: false, tone: if held { .Accent } else { .Plain } })
+        }
+        p.row("Bet", dollars(t.bet), .Plain)
+        play_button(mut p, DO_DRAW, "Draw", "")
+    } else {
+        let (hand, _seen) = cards_out(t.pc, t.pct, now, false)
+        p.row("Your hand", if hand == "" { "-" } else { hand }, .Accent)
+        last_line(mut p, t, busy, "The cards are being dealt...")
+        page_deal(mut p, seat, busy)
+    }
+    let lines: Vec<ic_ui.Line> = []
+    for back in 0..9i64 {
+        let r = 9 - back
+        lines.push(ic_ui.Line { a: r, cells: [poker_name(tables, r), "${poker_pay(tables, r)}x"], chosen: r == rank })
+    }
+    p.widgets.push(.List { verb: 0, heads: ["Hand", "Pays"], widths: [2, 1], lines: lines, show: 9 })
+}

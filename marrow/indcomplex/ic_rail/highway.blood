@@ -1,0 +1,326 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A road between two places: its way over the land, how high it runs, and what lies in each column of it. All of it is known
+// before the first block is laid, from the land as it was made, so the same world always gets the same road.
+
+/// Where a road leaves a place: the first column outside it, the block the road lies in there, and the way out of the place.
+@derive(Copy)
+pub struct RoadGate { pub x: i64, pub y: i64, pub z: i64, pub out: (i64, i64) }
+
+/// So far a road runs straight out of a place before it may turn.
+const STRAIGHT_OUT: i64 = 12
+/// A search that finds nothing is made again on wider land, until it was made on land wider than this.
+const WIDEST: f64 = 3.5
+const WIDER: f64 = 1.8
+
+fn road_way(widen: f64) -> Manner {
+    Manner { cell: 12, beyond: std.f64.ceil(7.0 * widen).to_i64(), most_places: 40000,
+        least_room: 170.0 * widen, most_room: 240.0 * widen, room_share: 0.3 * widen, room_past: 40.0,
+        steep: 14.0, cliff: 0.6, cliff_costs: 30.0, water: 1.6, water_begins: false, shore: 0.8, shore_fee: 10.0,
+        margin: 0, own: if widen >= 3.0 { 130 } else if widen >= 1.7 { 70 } else { 34 }, goal_free: false, ends_free: -1.0,
+        look_every: 6.0, step_high: 3, corner: 0.0 }
+}
+
+/// A road being planned.
+pub struct RoadPlan {
+    from: RoadGate
+    to: RoadGate
+    sea: i64
+    kept: Vec<Tract>
+    widen: f64
+    search: Search
+    road: Highway
+    ground: Vec<i64>
+}
+
+/// `kept` is the land a road stays off, the two places themselves included.
+pub fn RoadPlan.new(from: RoadGate, to: RoadGate, sea: i64, move kept: Vec<Tract>) -> RoadPlan {
+    let search = way_out(from, to, sea, kept, 1.0)
+    RoadPlan { from: from, to: to, sea: sea, kept: kept, widen: 1.0, search: search, road: Highway.along([]), ground: [] }
+}
+
+fn RoadGate.outside(g: RoadGate) -> (i64, i64) { (g.x + g.out.0 * STRAIGHT_OUT, g.z + g.out.1 * STRAIGHT_OUT) }
+
+fn way_out(from: RoadGate, to: RoadGate, sea: i64, kept: Vec<Tract>, widen: f64) -> Search {
+    Search.new(road_way(widen), from.outside(), to.outside(), sea, kept.clone(), [])
+}
+
+/// Whether the way is still being looked for; after that only its ground is looked at.
+pub fn RoadPlan.searching(p: RoadPlan) -> bool { p.road.x.is_empty() }
+
+/// Goes on with a plan, looking at the land at most `looks` times and at no place twice. Where no way can be found the road goes
+/// straight.
+pub fn RoadPlan.step(mut p: RoadPlan, looks: u64) -> Option<Highway> needs { Terrain } {
+    if p.road.x.is_empty() {
+        if !p.search.over() {
+            p.search.run(looks)
+            return .None
+        }
+        if !p.search.found() && p.widen < WIDEST {
+            p.widen *= WIDER
+            let known = std.mem.replace(mut p.search.known, Map.new())
+            p.search = way_out(p.from, p.to, p.sea, p.kept, p.widen)
+            p.search.known = known
+            return .None
+        }
+        let corners: Vec<(i64, i64)> = [(p.from.x, p.from.z), p.from.outside()]
+        if p.search.found() { for (x, z) in p.search.route { corners.push((nearest_block(x), nearest_block(z))) } }
+        corners.push(p.to.outside())
+        corners.push((p.to.x, p.to.z))
+        p.road = Highway.along(corners)
+        return .None
+    }
+    let n = p.road.x.len()
+    for _ in 0..looks {
+        let i = p.ground.len()
+        if i == n { break }
+        p.ground.push(p.search.height(p.road.x[i], p.road.z[i]))
+    }
+    if p.ground.len() < n { return .None }
+    let road = std.mem.replace(mut p.road, Highway.along([]))
+    road.profile(p.ground, p.sea, p.from.y, p.to.y)
+    .Some(road)
+}
+
+/// A road block by block: the middle of each, its upper side in half blocks, and whether it lies over water.
+pub struct Highway {
+    corners: Vec<(i64, i64)>
+    pub x: Vec<i64>
+    pub z: Vec<i64>
+    pub level: Vec<i64>
+    pub wet: Vec<bool>
+}
+
+/// The blocks on the straights between these corners, each once.
+fn Highway.along(corners: Vec<(i64, i64)>) -> Highway {
+    let h = Highway { corners: corners.clone(), x: [], z: [], level: [], wet: [] }
+    for i in 1..corners.len() {
+        let (a, b) = (corners[i - 1], corners[i])
+        let (dx, dz) = (b.0 - a.0, b.1 - a.1)
+        let steps = std.num.max(std.i64.abs(dx), std.i64.abs(dz))
+        let first: i64 = if i == 1 { 0 } else { 1 }
+        for k in first..steps + 1 {
+            let part = std.num.max(1, steps).to_f64()
+            let x = a.0 + nearest_block(dx.to_f64() * k.to_f64() / part)
+            let z = a.1 + nearest_block(dz.to_f64() * k.to_f64() / part)
+            let n = h.x.len()
+            if n > 0 && h.x[n - 1] == x && h.z[n - 1] == z { continue }
+            h.x.push(x)
+            h.z.push(z)
+        }
+    }
+    h
+}
+
+/// A peak is so much higher than the land twelve blocks to either side, and is cut through.
+const PEAK: i64 = 6
+const PEAK_LAND: u64 = 12
+const SMOOTH_OVER: u64 = 5
+
+/// Finds how high the road runs over `ground`, the first free places over the land: never into the ground, half a block a step at
+/// most, and level over water. `first` and `last` are the blocks it lies in at its ends.
+fn Highway.profile(mut h: Highway, ground: [i64], sea: i64, first: i64, last: i64) {
+    let n = ground.len()
+    for g in ground { h.wet.push(g < sea) }
+    let land: Vec<i64> = []
+    for i in 0..n { land.push(if i == 0 { first } else if i + 1 == n { last } else if h.wet[i] { sea } else { ground[i] - 1 }) }
+    if n > 0 {
+        h.wet[0] = false
+        h.wet[n - 1] = false
+    }
+    let need: Vec<i64> = []
+    for i in 0..n { need.push(2 * (if h.wet[i] || i == 0 || i + 1 == n { land[i] } else { h.without_peak(land, i) }) + 2) }
+    for i in 0..n {
+        if h.wet[i] || i == 0 || i + 1 == n {
+            h.level.push(need[i])
+            continue
+        }
+        let (from, to) = (if i > SMOOTH_OVER { i - SMOOTH_OVER } else { 0 }, std.num.min(n, i + SMOOTH_OVER + 1))
+        let sum: i64 = 0
+        for k in from..to { sum += need[k] }
+        h.level.push(nearest_block(sum.to_f64() / (to - from).to_f64()))
+    }
+    for _ in 0..3 {
+        h.raise(1)
+        h.lower(need)
+        h.even_decks()
+    }
+    for i in 0..n { if !h.wet[i] { h.level[i] = std.num.max(h.level[i], need[i]) } }
+    for _ in 0..2 { h.raise(0) }
+    h.even_decks()
+}
+
+fn Highway.without_peak(h: Highway, land: [i64], i: u64) -> i64 {
+    let near: Vec<i64> = []
+    for k in (if i > PEAK_LAND { i - PEAK_LAND } else { 0 })..std.num.min(land.len(), i + PEAK_LAND + 1) { if !h.wet[k] { near.push(land[k]) } }
+    if near.len() < 5 { return land[i] }
+    near.sort()
+    let middle = near[near.len() / 2]
+    if land[i] > middle + PEAK { middle } else { land[i] }
+}
+
+/// Lifts what lies more than a step under its neighbour, but for `ends` blocks at either end.
+fn Highway.raise(mut h: Highway, ends: u64) {
+    let n = h.level.len()
+    for i in 1..n - ends { h.level[i] = std.num.max(h.level[i], h.level[i - 1] - 1) }
+    for k in 1..n - ends {
+        let i = n - 1 - k
+        h.level[i] = std.num.max(h.level[i], h.level[i + 1] - 1)
+    }
+}
+
+/// Lowers what lies more than a step over its neighbour, but no deck into the water.
+fn Highway.lower(mut h: Highway, need: [i64]) {
+    let n = h.level.len()
+    for i in 1..n - 1 { h.level[i] = h.over_water(need, i, std.num.min(h.level[i], h.level[i - 1] + 1)) }
+    for k in 1..n - 1 {
+        let i = n - 1 - k
+        h.level[i] = h.over_water(need, i, std.num.min(h.level[i], h.level[i + 1] + 1))
+    }
+}
+
+fn Highway.over_water(h: Highway, need: [i64], i: u64, level: i64) -> i64 { if h.wet[i] { std.num.max(need[i], level) } else { level } }
+
+/// A deck is made of whole blocks.
+fn Highway.even_decks(mut h: Highway) { for i in 0..h.level.len() { if h.wet[i] && h.level[i] & 1 == 1 { h.level[i] += 1 } } }
+
+// ---- what lies where ----
+
+/// `Pier` is a rail with a post under it down to the ground. A bank slopes from a road down to lower land.
+@derive(Copy, Eq)
+pub enum RoadPart { Road, Deck, Rail, Pier, Bank, Lamp }
+
+/// One column of a road; `level` is its upper side in half blocks.
+@derive(Copy, Eq)
+pub struct RoadSquare { pub x: i64, pub z: i64, pub level: i64, pub part: RoadPart }
+
+/// Its highest whole or half block.
+pub fn RoadSquare.y(s: RoadSquare) -> i64 { (s.level - 1) >> 1 }
+
+/// How far down a bank reaches, and to the side.
+pub const ROAD_BANK: i64 = 5
+const PIER_EVERY: u64 = 6
+const LAMP_EVERY: u64 = 24
+
+/// Every chunk the road may touch, in the order it runs through them.
+pub fn Highway.chunks(h: Highway) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    let known: Set<(i32, i32)> = Set.new()
+    let reach = ROAD_BANK + 1
+    for i in 0..h.x.len() {
+        for x in [h.x[i] - reach, h.x[i] + reach] { for z in [h.z[i] - reach, h.z[i] + reach] {
+            let c = ((x >> 4).to_i32(), (z >> 4).to_i32())
+            if known.insert(c) { out.push(c) }
+        } }
+    }
+    out
+}
+
+/// What lies in the columns of a chunk, the lamps last. A column belongs to the block of the road nearest to it.
+pub fn Highway.squares(h: Highway, cx: i32, cz: i32) -> Vec<RoadSquare> {
+    let (x0, z0) = (cx.to_i64() * 16, cz.to_i64() * 16)
+    let nearest = Vec.filled<i64>(256, i64.MAX)
+    let owner = Vec.filled<u64>(256, 0)
+    let reach = ROAD_BANK + 1
+    for i in 0..h.x.len() {
+        let (tx, tz) = (h.x[i], h.z[i])
+        for x in std.num.max(x0, tx - reach)..std.num.min(x0 + 16, tx + reach + 1) {
+            for z in std.num.max(z0, tz - reach)..std.num.min(z0 + 16, tz + reach + 1) {
+                let aside = std.num.max(std.i64.abs(x - tx), std.i64.abs(z - tz))
+                if h.wet[i] && aside > 2 { continue }
+                // road before rail, rail before bank
+                let kind = if aside <= 1 { 0 } else if h.wet[i] { 1000 } else { 2000 }
+                let far = kind + (x - tx) * (x - tx) + (z - tz) * (z - tz)
+                let k = ((x - x0) * 16 + z - z0).to_u64()
+                if far < nearest[k] {
+                    nearest[k] = far
+                    owner[k] = i
+                }
+            }
+        }
+    }
+    let out: Vec<RoadSquare> = []
+    for k in 0..256u64 {
+        if nearest[k] == i64.MAX { continue }
+        let (x, z, i) = (x0 + (k >> 4).to_i64(), z0 + (k & 15).to_i64(), owner[k])
+        let aside = std.num.max(std.i64.abs(x - h.x[i]), std.i64.abs(z - h.z[i]))
+        let part = if nearest[k] >= 2000 { RoadPart.Bank } else if nearest[k] < 1000 { if h.wet[i] { RoadPart.Deck } else { RoadPart.Road } }
+            else if i % PIER_EVERY == 0 { RoadPart.Pier } else { RoadPart.Rail }
+        // a bank is of whole blocks, and one lower with each block to the side
+        let level = if part == .Bank { ((h.level[i] - 1) >> 1) * 2 + 2 - 2 * (aside - 1) } else { h.level[i] }
+        out.push(RoadSquare { x: x, z: z, level: level, part: part })
+    }
+    let i = LAMP_EVERY / 2
+    while i + 4 < h.x.len() {
+        let (x, z) = h.lamp(i)
+        if !h.wet[i] && x >> 4 == cx.to_i64() && z >> 4 == cz.to_i64() { out.push(RoadSquare { x: x, z: z, level: h.level[i], part: .Lamp }) }
+        i += LAMP_EVERY
+    }
+    out
+}
+
+/// Where the lamp of a block of the road stands, on one side and the other in turn.
+fn Highway.lamp(h: Highway, i: u64) -> (i64, i64) {
+    let side = if i / LAMP_EVERY % 2 == 0 { 3 } else { -3 }
+    if std.i64.abs(h.x[i + 2] - h.x[i - 2]) >= std.i64.abs(h.z[i + 2] - h.z[i - 2]) { (h.x[i], h.z[i] + side) } else { (h.x[i] + side, h.z[i]) }
+}
+
+@overflow(wrap)
+fn scattered(x: i32, z: i32) -> i32 { (x * 73856093) ^ (z * 19349663) }
+
+/// Whether one drives on it.
+pub fn RoadSquare.carries(s: RoadSquare) -> bool { s.part == .Road || s.part == .Deck }
+pub fn RoadSquare.is_rail(s: RoadSquare) -> bool { s.part == .Rail || s.part == .Pier }
+
+/// The block of its surface; banks and lamps have what is there. `raised`: a whole block in the place of a slab.
+pub fn RoadSquare.block(s: RoadSquare, raised: bool) -> str {
+    if s.part != .Road { return "minecraft:spruce_planks" }
+    if s.level & 1 == 1 && !raised { return if (s.x + s.z) & 3 == 0 { "minecraft:stone_brick_slab" } else { "minecraft:cobblestone_slab" } }
+    match ((scattered(s.x.to_i32(), s.z.to_i32()) % 10) + 10) % 10 {
+        0 | 1 | 2 => "minecraft:gravel",
+        5 | 6 => "minecraft:cobblestone",
+        7 => "minecraft:stone_bricks",
+        8 => "minecraft:mossy_cobblestone",
+        _ => "minecraft:coarse_dirt",
+    }
+}
+
+/// The road as cars know it.
+pub fn Highway.points(h: Highway) -> Vec<(f64, f64, f64, u8)> {
+    let out: Vec<(f64, f64, f64, u8)> = []
+    for i in 0..h.x.len() {
+        if i % 4 != 0 && i + 1 != h.x.len() && h.wet[i] == h.wet[i - 1] { continue }
+        out.push((h.x[i].to_f64() + 0.5, h.level[i].to_f64() / 2.0, h.z[i].to_f64() + 0.5, if h.wet[i] { ON_BRIDGE } else { 0 }))
+    }
+    out
+}
+
+// ---- saves ----
+
+/// Its corners, and for each block the step from the one before and whether it lies over water.
+pub fn Highway.save(h: Highway, mut w: ic_core.SaveWriter) {
+    w.u32(h.corners.len().to_u32())
+    for (x, z) in h.corners {
+        w.i64(x)
+        w.i64(z)
+    }
+    let last: i64 = 0
+    for i in 0..h.level.len() {
+        w.u16(((h.level[i] - last + 8192) * 2 + (if h.wet[i] { 1 } else { 0 })).to_u16())
+        last = h.level[i]
+    }
+}
+
+pub fn Highway.load(mut r: ic_core.SaveReader) -> Highway fails { ic_core.SaveError } {
+    let corners: Vec<(i64, i64)> = []
+    for _i in 0..r.u32()? { corners.push((r.i64()?, r.i64()?)) }
+    let h = Highway.along(corners)
+    let last: i64 = 0
+    for _i in 0..h.x.len() {
+        let step = r.u16()?.to_i64()
+        last += (step >> 1) - 8192
+        h.level.push(last)
+        h.wet.push(step & 1 == 1)
+    }
+    h
+}

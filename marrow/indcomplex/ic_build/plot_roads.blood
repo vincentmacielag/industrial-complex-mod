@@ -1,0 +1,234 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A road from bought land to the nearest road that is really there: the way round everything built, how high it runs, and
+// what lies where on it. The world and the money are the caller's.
+
+const cell_side: i64 = 4
+const half_wide: i64 = 4
+/// No road is looked for farther away than this.
+pub const PLOT_ROAD_REACH: i64 = 600
+/// So far to the side a way may go.
+const way_round: i64 = 128
+const sea_top: i64 = 63
+
+/// A point of a road; `level` is its upper side in half blocks.
+@derive(Copy, Eq, bind.Pack)
+pub struct RoadSpot { pub x: i64, pub z: i64, pub level: i64 }
+
+@derive(Copy, Eq, bind.Pack)
+pub enum RoadState { Laying, Done, Impossible }
+
+@derive(Copy, Eq, bind.Pack)
+pub struct RoadChunk { pub x: i64, pub z: i64 }
+
+/// The road of one deed, with the chunks where it already lies.
+@derive(bind.Pack)
+pub struct PlotRoad { pub deed: u64, pub state: RoadState, pub spots: Vec<RoadSpot>, pub laid: Vec<RoadChunk> }
+
+/// One square of the search: what it costs to get there and on from there.
+struct Reached { guess: f64, cost: f64, at: (i64, i64) }
+
+/// A search under way.
+pub struct RoadSearch {
+    pub deed: u64
+    plot: ic_site.Area
+    blocked: Vec<ic_site.Area>
+    goals: Map<(i64, i64), RoadSpot>
+    door: (i64, i64), target: (i64, i64)
+    low: (i64, i64), high: (i64, i64)
+    open: Vec<Reached>
+    best: Map<(i64, i64), f64>
+    came: Map<(i64, i64), (i64, i64)>
+    heights: Map<(i64, i64), Option<i64>>
+}
+
+/// How a step of a search ended. `Failed` says why there is no road.
+pub enum RoadFound { Searching, Road { spots: Vec<RoadSpot> }, Failed { why: str } }
+
+fn road_cell(x: i64, z: i64) -> (i64, i64) { (x >> 2, z >> 2) }
+fn cell_middle(c: (i64, i64)) -> (i64, i64) { (c.0 * cell_side + 2, c.1 * cell_side + 2) }
+
+fn far_from(a: ic_site.Area, x: i64, z: i64) -> f64 { ic_core.hypot((x - std.num.clamp(x, a.x0, a.x1)).to_f64(), (z - std.num.clamp(z, a.z0, a.z1)).to_f64()) }
+
+/// `roads` are points of the roads there are, `taken` the ground of others.
+pub fn RoadSearch.new(deed: u64, plot: ic_site.Area, roads: Vec<RoadSpot>, taken: Vec<ic_site.Area>) -> Option<RoadSearch> {
+    let goals: Map<(i64, i64), RoadSpot> = Map.new()
+    let near = PLOT_ROAD_REACH.to_f64() + 1.0
+    let target = (0i64, 0i64)
+    for r in roads {
+        let d = far_from(plot, r.x, r.z)
+        if d > PLOT_ROAD_REACH.to_f64() { continue }
+        goals.insert(road_cell(r.x, r.z), r)
+        if d < near {
+            near = d
+            target = (r.x, r.z)
+        }
+    }
+    if goals.is_empty() { return .None }
+    let (mx, mz) = plot.middle()
+    let (tx, tz) = target
+    // the edge facing the road, away from the corners
+    let door = (std.num.clamp(tx, plot.x0 + 6, plot.x1 - 6), std.num.clamp(tz, plot.z0 + 6, plot.z1 - 6))
+    let out_x = if tx < plot.x0 { plot.x0 - tx } else { tx - plot.x1 }
+    let out_z = if tz < plot.z0 { plot.z0 - tz } else { tz - plot.z1 }
+    let first = door
+    if out_x >= out_z {
+        door.0 = if tx < mx { plot.x0 } else { plot.x1 }
+        first = (door.0 + (if tx < mx { -cell_side } else { cell_side }), door.1)
+    } else {
+        door.1 = if tz < mz { plot.z0 } else { plot.z1 }
+        first = (door.0, door.1 + (if tz < mz { -cell_side } else { cell_side }))
+    }
+    let blocked: Vec<ic_site.Area> = [plot]
+    // one that holds the plot itself does not count
+    for t in taken { if !plot.inside(t) { blocked.push(t.grow(half_wide + 1)) } }
+    let s = RoadSearch { deed: deed, plot: plot, blocked: blocked, goals: goals, door: door, target: target,
+        low: road_cell(std.num.min(door.0, tx) - way_round, std.num.min(door.1, tz) - way_round), high: road_cell(std.num.max(door.0, tx) + way_round, std.num.max(door.1, tz) + way_round),
+        open: [], best: Map.new(), came: Map.new(), heights: Map.new() }
+    let start = road_cell(first.0, first.1)
+    s.best.insert(start, 0.0)
+    s.reach(Reached { guess: 0.0, cost: 0.0, at: start })
+    .Some(s)
+}
+
+fn RoadSearch.reach(mut s: RoadSearch, move r: Reached) {
+    s.open.push(r)
+    let i = s.open.len() - 1
+    while i > 0 && s.open[(i - 1) / 2].guess > s.open[i].guess {
+        s.open.swap(i, (i - 1) / 2)
+        i = (i - 1) / 2
+    }
+}
+
+fn RoadSearch.nearest_open(mut s: RoadSearch) -> Option<Reached> {
+    let first = s.open.swap_remove(0) ?? return .None
+    let i: u64 = 0
+    while i * 2 + 1 < s.open.len() {
+        let k = i * 2 + 1
+        if k + 1 < s.open.len() && s.open[k + 1].guess < s.open[k].guess { k += 1 }
+        if s.open[k].guess >= s.open[i].guess { break }
+        s.open.swap(i, k)
+        i = k
+    }
+    .Some(first)
+}
+
+fn RoadSearch.height(mut s: RoadSearch, x: i64, z: i64, height: (i64, i64) -> Option<i64>) -> Option<i64> {
+    if s.heights.lookup((x, z)) is .Some(known) { return known }
+    let h = height(x, z)
+    s.heights.insert((x, z), h)
+    h
+}
+
+fn RoadSearch.is_free(s: RoadSearch, x: i64, z: i64, built: (i64, i64) -> bool) -> bool {
+    for b in s.blocked { if b.has(x, z) { return false } }
+    if s.goals.contains(road_cell(x, z)) { return true }
+    for dx in [-half_wide, 0, half_wide] { for dz in [-half_wide, 0, half_wide] { if built(x + dx, z + dz) { return false } } }
+    true
+}
+
+/// Looks at `squares` more squares. `height` is the first free place over a column, .None where nothing is known; `built` says
+/// whether something nature did not put there stands on it.
+pub fn RoadSearch.step(mut s: RoadSearch, squares: u64, height: (i64, i64) -> Option<i64>, built: (i64, i64) -> bool) -> RoadFound {
+    for _n in 0..squares {
+        let .Some(here) = s.nearest_open() else { return .Failed { why: "there is no way round the land and buildings in between." } }
+        if here.cost > (s.best.lookup(here.at) ?? 0.0) { continue }
+        if s.goals.lookup(here.at) is .Some(goal) { return .Road { spots: s.trace(here.at, goal, height) } }
+        let (hx, hz) = cell_middle(here.at)
+        let .Some(h) = s.height(hx, hz, height) else { continue }
+        for di in -1i64..2 { for dj in -1i64..2 {
+            let next = (here.at.0 + di, here.at.1 + dj)
+            if di == 0 && dj == 0 || next.0 < s.low.0 || next.0 > s.high.0 || next.1 < s.low.1 || next.1 > s.high.1 { continue }
+            let (x, z) = cell_middle(next)
+            let .Some(k) = s.height(x, z, height) else { continue }
+            let rise = std.i64.abs(k - h)
+            let long = cell_side.to_f64() * (if di != 0 && dj != 0 { 1.414 } else { 1.0 })
+            // hills are dear, and bridges dearer still
+            let cost = here.cost + long + rise.to_f64() * 6.0 + (if k <= sea_top { long * 4.0 } else { 0.0 })
+            if s.best.lookup(next) is .Some(old) && old <= cost || rise > 6 || cost > (PLOT_ROAD_REACH * 4).to_f64() || !s.is_free(x, z, built) { continue }
+            s.best.insert(next, cost)
+            s.came.insert(next, here.at)
+            s.reach(Reached { guess: cost + ic_core.hypot((x - s.target.0).to_f64(), (z - s.target.1).to_f64()), cost: cost, at: next })
+        } }
+    }
+    .Searching
+}
+
+/// The way found, from three blocks inside the plot to the road it joins, with no slope steeper than half a block in two.
+fn RoadSearch.trace(mut s: RoadSearch, end: (i64, i64), goal: RoadSpot, height: (i64, i64) -> Option<i64>) -> Vec<RoadSpot> {
+    let back: Vec<(i64, i64)> = [end]
+    while s.came.lookup(back[back.len() - 1]) is .Some(c) { back.push(c) }
+    let (mx, mz) = s.plot.middle()
+    let (x, z) = s.door
+    let side = x == s.plot.x0 || x == s.plot.x1
+    let line: Vec<(i64, i64)> = [if side { (x + (if mx > x { 3 } else { -3 }), z) } else { (x, z + (if mz > z { 3 } else { -3 })) }, s.door]
+    if back.len() > 2 { for i in 1..back.len() { line.push(cell_middle(back[back.len() - i])) } }
+    line.push((goal.x, goal.z))
+    let n = line.len()
+    let out: Vec<RoadSpot> = []
+    for p in line { out.push(RoadSpot { x: p.0, z: p.1, level: 2 * (s.height(p.0, p.1, height) ?? 0) }) }
+    out[n - 1].level = goal.level
+    out[0].level = out[1].level
+    for pass in 0..2 {
+        for k in 2..n + 1 { out[n - k].level = eased(out[n - k], out[n - k + 1]) }
+        if pass == 0 { for i in 1..n - 1 { out[i].level = eased(out[i], out[i - 1]) } }
+    }
+    out
+}
+
+fn eased(me: RoadSpot, next: RoadSpot) -> i64 {
+    let room = std.num.max(1, (ic_core.hypot((me.x - next.x).to_f64(), (me.z - next.z).to_f64()) / 2.0).to_i64())
+    std.num.clamp(me.level, next.level - room, next.level + room)
+}
+
+// ---- laying it ----
+
+/// Every chunk the road touches.
+pub fn PlotRoad.chunks(r: PlotRoad) -> Vec<RoadChunk> {
+    let out: Vec<RoadChunk> = []
+    for i in 1..r.spots.len() {
+        let (a, b) = (r.spots[i - 1], r.spots[i])
+        for cx in (std.num.min(a.x, b.x) - half_wide >> 4)..(std.num.max(a.x, b.x) + half_wide >> 4) + 1 {
+            for cz in (std.num.min(a.z, b.z) - half_wide >> 4)..(std.num.max(a.z, b.z) + half_wide >> 4) + 1 { if !out.contains(RoadChunk { x: cx, z: cz }) { out.push(RoadChunk { x: cx, z: cz }) } }
+        }
+    }
+    out
+}
+
+/// One column of a road: `off` blocks from its middle, `along` it, its upper side in half blocks. `ends` where it meets the other road.
+@derive(Copy, Eq)
+pub struct RoadColumn { pub off: i64, pub along: i64, pub level: i64, pub ends: bool }
+
+pub fn PlotRoad.column(r: PlotRoad, x: i64, z: i64) -> Option<RoadColumn> {
+    let near = half_wide.to_f64() + 0.5
+    let (along, run) = (0.0f64, 0.0f64)
+    let level: i64 = 0
+    for i in 1..r.spots.len() {
+        let (a, b) = (r.spots[i - 1], r.spots[i])
+        let (vx, vz) = ((b.x - a.x).to_f64(), (b.z - a.z).to_f64())
+        let (px, pz) = ((x - a.x).to_f64(), (z - a.z).to_f64())
+        let long = ic_core.hypot(vx, vz)
+        let t = if long == 0.0 { 0.0 } else { std.f64.max(0.0, std.f64.min(1.0, (px * vx + pz * vz) / (long * long))) }
+        let d = ic_core.hypot(px - vx * t, pz - vz * t)
+        if d < near {
+            near = d
+            along = run + long * t
+            level = std.f64.floor(a.level.to_f64() + (b.level - a.level).to_f64() * t + 0.5).to_i64()
+        }
+        run += long
+    }
+    if near > half_wide.to_f64() + 0.4 { return .None }
+    .Some(RoadColumn { off: std.num.min(half_wide, std.f64.floor(near + 0.5).to_i64()), along: along.to_i64(), level: level, ends: along >= run - 10.0 })
+}
+
+/// The block of its surface: dashes in the middle, a stone edge.
+pub fn RoadColumn.block(c: RoadColumn) -> str {
+    let stone = if c.off == half_wide { "stone_brick" } else if c.off == 0 && c.along % 8 < 4 { "diorite" } else { "andesite" }
+    if c.level & 1 != 0 { "minecraft:${stone}_slab[type=bottom,waterlogged=false]" } else if c.off == half_wide { "minecraft:stone_bricks" } else { "minecraft:$stone" }
+}
+
+/// Its highest whole or half block.
+pub fn RoadColumn.y(c: RoadColumn) -> i64 { if c.level & 1 != 0 { (c.level - 1) / 2 } else { c.level / 2 - 1 } }
+pub fn RoadColumn.is_edge(c: RoadColumn) -> bool { c.off == half_wide }
+/// Where a pier of a bridge stands.
+pub fn RoadColumn.is_pier(c: RoadColumn) -> bool { c.off <= 1 && c.along % 24 < 2 }

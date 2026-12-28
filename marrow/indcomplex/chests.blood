@@ -1,0 +1,111 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Chests and barrels of the game beside machines, belts and arms: read before they are used, and only what changed goes back.
+
+fn open_chest(mut g: Game, dim: i32, p: ic_work.Pos) needs { marrow.WorldRead } {
+    let (x, y, z) = (p.x.to_i32(), p.y.to_i32(), p.z.to_i32())
+    if g.work.cell_at(dim, p) is .Some(_) { return }
+    let .Some((slots, (ax, ay, az))) = ic_host.chest_at(dim, x, y, z) else { return }
+    let at = ic_work.Pos.new(ax.to_i64(), ay.to_i64(), az.to_i64())
+    for n in 0..g.work.chests.len() {
+        if g.work.chests[n].dim != dim || g.work.chests[n].at != at { continue }
+        if !g.work.chests[n].cells.contains(p) { g.work.chests[n].cells.push(p) }
+        return
+    }
+    let items: Vec<ic_work.Stack> = []
+    for s in 0..slots {
+        let h = ic_host.storage_get(dim, x, y, z, s)
+        let st = whole_of(g, h)
+        // What we do not know stays where it is, and its slot is not free.
+        if h.count == 0 || !st.is_empty() { items.push(st) }
+    }
+    g.work.chests.push(ic_work.Chest { dim: dim, at: at, cells: [p], name: ic_people.title_case(ic_host.block_words(dim, x, y, z)), was: items.clone(), items: items })
+}
+
+/// Stands the chests of the game that somebody works with on orders among our stores until `chests_back`, and tells which
+/// could not be looked into.
+fn lend_chests(mut g: Game, all: bool) needs { marrow.WorldRead } {
+    g.work.unread.clear()
+    for (dim, p) in g.work.order_chests(all) {
+        if !ic_host.is_loaded(dim, p.x.to_i32(), p.z.to_i32()) {
+            g.work.unread.push((dim, p))
+            continue
+        }
+        open_chest(mut g, dim, p)
+        if !g.work.chests.any({ c => c.dim == dim && c.cells.contains(p) }) { g.work.chest_gone(dim, p) }
+    }
+    g.work.lend()
+}
+
+fn chests_back(mut g: Game) needs { marrow.WorldWrite } {
+    g.work.take_back()
+    close_chests(mut g)
+}
+
+/// Blocks with an inventory that are no store.
+const NO_STORE: [str; 5] = ["hopper", "dispenser", "dropper", "brewing stand", "crafter"]
+
+/// Looks at what was put down or opened in the last tick: chests and barrels are remembered.
+fn learn_chests(mut g: Game) needs { marrow.WorldRead } {
+    for (dim, p, by) in std.mem.replace(mut g.work.maybe_chests, []) {
+        if g.work.cell_at(dim, p) is .None && is_chest(dim, p) { g.work.chest_known(dim, p, by) } else { g.work.chest_gone(dim, p) }
+    }
+}
+
+fn is_no_store(name: str) -> bool { NO_STORE.any({ n => n == name }) }
+
+fn is_chest(dim: i32, p: ic_work.Pos) -> bool needs { marrow.WorldRead } {
+    let (x, y, z) = (p.x.to_i32(), p.y.to_i32(), p.z.to_i32())
+    ic_host.chest_at(dim, x, y, z) is .Some(_) && !is_no_store(ic_host.block_words(dim, x, y, z))
+}
+
+/// The chest or shelf a player looks at, both halves of a double one.
+fn chest_seen(g: Game, player: u32) -> Option<(i32, Vec<ic_work.Pos>)> needs { marrow.WorldRead } {
+    let a = ic_host.aim(player)?
+    let (yaw, pitch) = (a.yaw.to_f64() * std.f64.PI / 180.0, a.pitch.to_f64() * std.f64.PI / 180.0)
+    let (hit, face) = ic_host.block_ray(a.dim, a.eye, [-std.f64.sin(yaw) * std.f64.cos(pitch), -std.f64.sin(pitch), std.f64.cos(yaw) * std.f64.cos(pitch)], 6.0)?
+    let at: [i64; 3] = [0; 3]
+    for i in 0..3 { at[i] = std.f64.floor(hit[i] - face[i] * 0.01).to_i64() }
+    let p = ic_work.Pos.new(at[0], at[1], at[2])
+    if g.work.cell_at(a.dim, p) is .Some(c) { return if c.role == .Store { .Some((a.dim, [g.work.place_of(c).pos])) } else { .None } }
+    if !is_chest(a.dim, p) { return .None }
+    let one = ic_host.chest_at(a.dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32())?
+    let cells: Vec<ic_work.Pos> = [p]
+    for d in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+        let q = p.offset(d.0, 0, d.1)
+        if ic_host.chest_at(a.dim, q.x.to_i32(), q.y.to_i32(), q.z.to_i32()) is .Some(two) && two.1 == one.1 { cells.push(q) }
+    }
+    .Some((a.dim, cells))
+}
+
+fn close_chests(mut g: Game) needs { marrow.WorldWrite } {
+    for c in std.mem.replace(mut g.work.chests, []) {
+        let (x, y, z) = (c.cells[0].x.to_i32(), c.cells[0].y.to_i32(), c.cells[0].z.to_i32())
+        let changes = c.changes()
+        // First out, then in: what comes in may need the room.
+        for (st, n) in changes { if n < 0 { let _ = ic_host.storage_take(c.dim, x, y, z, held_of(g, st.with_count((-n).to_u32()))) } }
+        for (st, n) in changes {
+            // A slot takes one stack at a time.
+            let left = if n > 0 { n.to_u32() } else { 0 }
+            while left > 0 {
+                let some = held_of(g, st.with_count(std.num.min(left, g.work.t.items.max_stack[st.id.to_u64()])))
+                let went = ic_host.storage_put(c.dim, x, y, z, some, false)
+                left -= some.count
+                // Some blocks refuse some things: those fall out on top.
+                if went < some.count { drop_held(c.dim, x, y + 1, z, some_of(some, some.count - went)) }
+            }
+        }
+    }
+}
+
+/// An arm's screen names the chests in its reach; `arm_looked` comes after it. Nothing in them changes.
+fn arm_looks(mut g: Game, i: u64) needs { marrow.WorldRead } {
+    let dim = g.work.arms[i].at.dim
+    for p in g.work.arm_reach(i) { open_chest(mut g, dim, p) }
+    g.work.lend()
+}
+
+fn arm_looked(mut g: Game) {
+    g.work.take_back()
+    g.work.chests.clear()
+}

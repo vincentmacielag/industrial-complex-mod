@@ -1,0 +1,169 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Personal skills. Making new parts and delivering orders brings experience; what a skill gives is small and only adds.
+
+pub const DO_CAREER_TROPHY: u32 = 100
+/// Trophies by number: the first six are for the skills.
+const TROPHY_RIVAL: u64 = 6
+const TROPHY_LOAN: u64 = 7
+/// The first of three, one per big project.
+const TROPHY_PROJECT: u64 = 8
+const CAREER_TROPHIES: u64 = 11
+pub const SKILLS: [str; 6] = ["Turning", "Milling", "Welding and Fab", "Finishing", "Assembly", "Programming"]
+const PROGRAMMING: u64 = 5
+const MASTER: i64 = 10
+
+/// How often a player's machines made one kind of part, up to 20: what is made again and again teaches nothing more.
+@derive(bind.Pack)
+pub struct Made { pub job: str, pub n: i64 }
+
+@derive(bind.Pack)
+pub struct Career {
+    pub u: u64
+    pub xp: Vec<i64> = [0, 0, 0, 0, 0, 0]
+    pub made: Vec<Made> = []
+    pub prints: i64 = 0
+    /// Income from bought shops and projects in the hour that began at `cap_from`.
+    pub cap_from: i64 = 0
+    pub cap_paid: i64 = 0
+}
+
+/// The skill that work of this kind belongs to.
+pub fn skill_of(kind: str) -> u64 {
+    match kind {
+        "TURNING" => 0, "MILLING" | "ROUTER" | "GEAR" => 1,
+        "WELD" | "BEND" | "FORGE" | "TUBE" | "SAW" | "LASER" | "JET" | "PLASMA" | "CAST" | "MOLD" | "LAYUP" | "CURING" | "AEROFAB" => 2,
+        "GRIND" | "EDM" | "HEAT" | "COAT" => 3, _ => 4,
+    }
+}
+
+/// Level L needs 100 x L x L experience.
+pub fn skill_level_for(xp: i64) -> i64 {
+    let level: i64 = 0
+    while level < MASTER && xp >= 100 * (level + 1) * (level + 1) { level += 1 }
+    level
+}
+
+/// What one cycle of a job is worth.
+priv fn cycle_xp(ticks: i64, tier: i64) -> i64 {
+    let hard = if tier <= 1 { 1.0 } else if tier == 2 { 1.5 } else if tier == 3 { 2.0 } else { 3.0 }
+    std.num.clamp(jround(10.0 * std.f64.sqrt(ticks.to_f64() / 200.0) * hard), 10, 150)
+}
+
+priv fn career_at(market: Market, player: u64) -> Option<u64> {
+    for i in 0..market.careers.len() { if market.careers[i].u == player { return .Some(i) } }
+    .None
+}
+
+priv fn career(mut market: Market, player: u64) -> u64 {
+    if career_at(market, player) is .Some(i) { return i }
+    market.careers.push(Career { u: player })
+    market.careers.len() - 1
+}
+
+pub fn Market.skill_xp(market: Market, player: u64, skill: u64) -> i64 {
+    match career_at(market, player) { .Some(i) => market.careers[i].xp[skill], .None => 0 }
+}
+
+pub fn Market.skill_level(market: Market, player: u64, skill: u64) -> i64 { skill_level_for(market.skill_xp(player, skill)) }
+
+/// Experience up to what level `cap` needs.
+priv fn learn_skill(mut market: Market, player: u64, skill: u64, n: i64, cap: i64) {
+    let had = market.skill_xp(player, skill)
+    if n <= 0 || player == 0 || had >= 100 * cap * cap { return }
+    let now = std.num.min(100 * cap * cap, had + n)
+    let at = career(mut market, player)
+    market.careers[at].xp[skill] = now
+    if skill_level_for(now) > skill_level_for(had) { market.tell_bar(player, "${SKILLS[skill]} skill level ${skill_level_for(now)}. See Progress > Skills.") }
+}
+
+/// A machine of `tier` finished one cycle of a job. The first of its kind teaches the owner and half as much everybody in the
+/// company; the next 19 teach a little to `operator`, who opened the machine last, unless a hired worker tends it.
+pub fn Market.cycle_made(mut market: Market, owner: u64, operator: u64, job: str, kind: str, ticks: i64, tier: i64, tended: bool) {
+    if owner == 0 { return }
+    let at = career(mut market, owner)
+    let row = market.careers[at].made.len()
+    for i in 0..market.careers[at].made.len() { if market.careers[at].made[i].job == job { row = i } }
+    if row == market.careers[at].made.len() { market.careers[at].made.push(Made { job: job.clone(), n: 0 }) }
+    let n = market.careers[at].made[row].n
+    if n >= 20 { return }
+    market.careers[at].made[row].n = n + 1
+    let skill = skill_of(kind)
+    let worth = cycle_xp(ticks, tier)
+    if n > 0 { return if !tended { learn_skill(mut market, if operator == 0 { owner } else { operator }, skill, worth / 5, MASTER) } }
+    for u in crew(market, owner) { learn_skill(mut market, u, skill, if u == owner { 3 * worth } else { 3 * worth / 2 }, MASTER) }
+    if tier >= 2 { learn_skill(mut market, owner, PROGRAMMING, jround(0.4 * worth.to_f64()), MASTER) }
+}
+
+/// An order was delivered; easy orders teach only up to a level.
+priv fn order_taught(mut market: Market, player: u64, item: str, tier: i64) {
+    let skill = match market.t.jobs.row(item) { .Some(row) => skill_of(market.t.jobs.text(row, market.t.jobs.col("kind"))), .None => 4 }
+    let step = (tier + 1).to_f64()
+    learn_skill(mut market, player, skill, jround(30.0 * step * std.f64.sqrt(step)), std.num.min(MASTER, 4 + 2 * tier))
+}
+
+/// A desktop CNC finished a program of this player.
+pub fn Market.printed(mut market: Market, player: u64) {
+    if player == 0 { return }
+    market.fact_share(player, "prints", 1)
+    let at = career(mut market, player)
+    if market.careers[at].prints >= 60 { return }
+    market.careers[at].prints += 1
+    learn_skill(mut market, player, PROGRAMMING, 20, MASTER)
+}
+
+/// How much faster research and the operator's skill make a machine. `crew` is what a hired worker makes of it already:
+/// skill and worker together add at most half, and with research it is never more than half again as fast.
+pub fn Market.machine_perk(market: Market, owner: u64, operator: u64, kind: str, tier: i64, crew: f64) -> f64 {
+    let skill = 0.01 * market.skill_level(operator, skill_of(kind)).to_f64()
+        + if tier >= 2 { 0.005 * market.skill_level(operator, PROGRAMMING).to_f64() } else { 0.0 }
+    let research = 1.0 + market.research_speed(owner).to_f64() / 100.0
+    std.num.min(1.5, research * (1.0 + std.num.min(0.5, skill + crew - 1.0))) / crew
+}
+
+priv fn trophy_name(n: u64) -> str { if n >= TROPHY_PROJECT { BIG_NAMES[n - TROPHY_PROJECT].clone() } else if n == TROPHY_RIVAL { "Rival bought" } else if n == TROPHY_LOAN { "Loan paid off" } else { "Master of ${SKILLS[n]}" } }
+
+priv fn trophy_earned(market: Market, player: u64, n: u64) -> bool {
+    if n == TROPHY_LOAN { return market.loan(player).repaid > 0 }
+    if n >= TROPHY_PROJECT { return big_done(market, player, n - TROPHY_PROJECT) }
+    if n == TROPHY_RIVAL { return market.rivals.bought.any { b => b.owner == player } }
+    market.skill_level(player, n) >= MASTER
+}
+
+/// The button for a trophy that is earned.
+priv fn trophy_button(market: Market, player: u64, n: u64, mut p: ic_ui.Page) {
+    if trophy_earned(market, player, n) { p.button(DO_CAREER_TROPHY, n.to_i64(), 0, "Trophy: ${trophy_name(n)}") }
+}
+
+/// Hands out one of these trophies, again to whoever carries it no more. Nobody buys them.
+priv fn career_trophy(market: Market, player: u64, n: u64, held: Vec<Held>, mut gifts: Vec<Gift>) -> str {
+    if n >= CAREER_TROPHIES || !trophy_earned(market, player, n) { return "Not earned yet." }
+    let name = "${trophy_name(n)} - ${market.player_name(player)}"
+    if held.any({ h => h.piece.named == name }) { return "You already carry that trophy." }
+    gifts.push(Gift { item: TROPHIES[if n > TROPHY_PROJECT { 3u64 } else { 2 }].clone(), count: 1, piece: Piece { named: name } })
+    "Trophy added to your inventory. Place it anywhere."
+}
+
+priv fn next_perk(skill: u64, level: i64) -> str {
+    let each = if skill == PROGRAMMING { "+0.5% speed on CNC (tier 2+)" } else { "+1% speed on its machines" }
+    if level >= MASTER { return "Mastered: $each at 10" }
+    let next = if skill == PROGRAMMING || level >= 9 { "level 10: a master's trophy" } else if level < 4 { "level 4: 20% less insert wear" }
+        else if level < 6 { "level 6: 5% chance of one grade better" } else { "level 9: 10% chance of one grade better" }
+    "$each per level; next perk at $next"
+}
+
+priv fn page_skills(market: Market, player: u64, mut p: ic_ui.Page) {
+    p.text("Making a part for the first time teaches most, the next 19 of its kind a little. Orders teach too, hard ones more. Whoever opened a machine last is its operator, and their skill works on it.", .Muted)
+    for i in 0..SKILLS.len() {
+        let xp = market.skill_xp(player, i)
+        let level = skill_level_for(xp)
+        if level >= MASTER {
+            p.row("${SKILLS[i]}: level 10 (master)", "", .Good)
+            trophy_button(market, player, i, mut p)
+        } else {
+            let (from, to) = (100 * level * level, 100 * (level + 1) * (level + 1))
+            p.bar("${SKILLS[i]}: level $level", xp - from, to - from, if level > 0 { .Good } else { .Accent })
+        }
+        p.text(next_perk(i, level), .Muted)
+    }
+}

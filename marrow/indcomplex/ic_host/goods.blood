@@ -1,0 +1,100 @@
+namespace ic_host
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Logos, titled papers, and what a tool or an instrument needs of the game.
+
+/// A company's logo: an item on a plate. `colors` is the plate's color times 2^24 plus the color of its border.
+@derive(Copy)
+pub struct Logo { pub colors: u64, pub item: u64 }
+
+fn Logo.main(l: Logo) -> u32 { ((l.colors >> 24 & 0xFFFFFF) << 8 | 0xFF).to_u32() }
+fn Logo.border(l: Logo) -> u32 { ((l.colors & 0xFFFFFF) << 8 | 0xFF).to_u32() }
+
+pub fn Logo.draw(l: Logo, r: Box) needs { marrow.Ui } {
+    let edge = r.w / 11.0
+    fill(r, l.border())
+    fill(box(r.x + edge, r.y + edge, r.w - 2.0 * edge, r.h - 2.0 * edge), l.main())
+    icon(l.item, 1, box(r.x + 1.5 * edge, r.y + 1.5 * edge, r.w - 3.0 * edge, r.h - 3.0 * edge))
+}
+
+/// The same on a surface in the world: its middle is there, it is `size` blocks wide and looks `yaw` degrees round from +z.
+pub fn Logo.hang(l: Logo, mut words: FloatWords, x: f64, y: f64, z: f64, yaw: f64, size: f64) needs { marrow.Gpu } {
+    let (sin, cos) = ic_core.sin_cos(yaw * 0.017453292519943295)
+    for (n, wide, color) in [(0.0f64, size, l.border()), (1.0, size * 9.0 / 11.0, l.main())] {
+        words.lay_flat("█", x - cos * wide / 2.0 - sin * n * 0.001, y + wide / 2.0, z - sin * wide / 2.0 + cos * n * 0.001, yaw, wide / 8.0, color)
+    }
+    let (a, b) = ic_core.sin_cos(yaw * -0.008726646259971648)
+    let wide = (size * 8.0 / 11.0).to_f32()
+    let _ = marrow.Gpu.world_item_draw([marrow.WorldItemInstance { item_hash: l.item, meta_id: 0, display_ctx: marrow.ITEM_DISPLAY_GUI, space: marrow.WORLD_ITEM_SPACE_WORLD, block_light: 15, sky_light: 15,
+        pos: [x - sin * 0.003, y, z + cos * 0.003], quat: [0.0, a.to_f32(), 0.0, b.to_f32()], scale: [wide, wide, 0.02], flags: marrow.WORLD_ITEM_FLAG_AUTO_LIGHT, pad: 0 }])
+}
+
+/// The meta of an item with a name and lines below it.
+pub fn titled(title: str, lines: [str]) -> u32 needs { marrow.WorldWrite } {
+    let p = component.ComponentPatch.new()
+    p.set_key(component.KEY_CUSTOM_NAME, title)
+    if lines.len() > 0 { p.set_key(component.KEY_LORE, component.encode_lore_payload(lines).view_of()) }
+    let meta = marrow.WorldWrite.component_merge(0, component.encode_patch(p).view_of())
+    if meta == marrow.META_ID_INVALID { 0 } else { meta }
+}
+
+/// The same stack under another name, with everything else that is written on it.
+pub fn meta_titled(meta_id: u32, title: str) -> u32 needs { marrow.WorldWrite } {
+    let p = component.ComponentPatch.new()
+    p.set_key(component.KEY_CUSTOM_NAME, title)
+    let meta = marrow.WorldWrite.component_merge(meta_id, component.encode_patch(p).view_of())
+    if meta == marrow.META_ID_INVALID { meta_id } else { meta }
+}
+
+/// The name written on a stack with that meta, "" when there is none.
+pub fn title_on(meta_id: u32) -> str needs { marrow.WorldRead } {
+    if meta_id == 0 { return "" }
+    let raw: [u8; 256] = [0; 256]
+    let n = marrow.WorldRead.component_read(meta_id, component.component_key_hash(component.KEY_CUSTOM_NAME), mut raw)
+    if n < 1 || n > 256 { "" } else { std.text.from_utf8_lossy(raw[0..n.to_u64()].to_vec()) }
+}
+
+fn nbt_number(mut out: Vec<u8>, tag: u8, name: str, bits: u32) {
+    out.push(tag)
+    nbt_text(mut out, name)
+    for k in 0..4u32 { if tag != NBT_BYTE || k == 3 { out.push((bits >> (24 - 8 * k) & 255).to_u8()) } }
+}
+
+const NBT_BYTE: u8 = 1
+const NBT_INT: u8 = 3
+const NBT_FLOAT: u8 = 5
+
+/// The rules of `minecraft:tool` as the game writes them: stone and earth at this speed, what needs iron or less drops, no wear.
+fn digs_nbt(speed: f32) -> Vec<u8> {
+    // A compound carries a name in front, an empty one here; the game takes no other.
+    let out: Vec<u8> = [10, 0, 0, 9]
+    nbt_text(mut out, "rules")
+    for b in [10u8, 0, 0, 0, 3] { out.push(b) }
+    nbt_field(mut out, "blocks", "#minecraft:incorrect_for_iron_tool")
+    nbt_number(mut out, NBT_BYTE, "correct_for_drops", 0)
+    out.push(0)
+    for blocks in ["#minecraft:mineable/pickaxe", "#minecraft:mineable/shovel"] {
+        nbt_field(mut out, "blocks", blocks)
+        nbt_number(mut out, NBT_FLOAT, "speed", std.f32.to_bits(speed))
+        nbt_number(mut out, NBT_BYTE, "correct_for_drops", 1)
+        out.push(0)
+    }
+    nbt_number(mut out, NBT_INT, "damage_per_block", 0)
+    out.push(0)
+    out
+}
+
+/// Makes the tool in a slot dig stone and earth this fast, with a line of text and `word` under `key`.
+pub fn set_tool(player_id: u32, slot: u16, st: StackInfo, speed: f32, line: str, key: str, word: i32) -> bool needs { marrow.WorldWrite } {
+    let p = component.ComponentPatch.new()
+    p.set_key("minecraft:tool", digs_nbt(speed).view_of())
+    p.set_key(key, component.encode_i32_payload(word).view_of())
+    p.set_key(component.KEY_LORE, component.encode_lore_payload([line.clone()]).view_of())
+    set_patched(player_id, slot, st, p)
+}
+
+/// False while the item still cools down; else it does so from now on.
+pub fn ready_again(player_id: u32, item: u64, ticks: i32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if marrow.WorldRead.player_item_cooldown(player_id, item) > 0.0 { return false }
+    let _ = marrow.WorldWrite.player_set_item_cooldown(player_id, item, ticks)
+    true
+}

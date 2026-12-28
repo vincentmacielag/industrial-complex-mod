@@ -1,0 +1,156 @@
+namespace ic_move
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// How a vehicle's box moves through the blocks and boxes around it: the game's own Entity.move of 1.21.1, bit for bit,
+// with step-ups. The caller says which boxes are near (`reach` tells how far to look); nothing here allocates.
+
+const TINY: f64 = 1.0e-7
+/// Two moves closer than this count as the same when the game decides whether something was hit.
+const SAME: f64 = 1.0e-5f32.to_f64()
+
+@derive(Copy)
+pub struct Solid { pub lo: [f64; 3], pub hi: [f64; 3] }
+
+@derive(Copy)
+pub struct Moved { pub by: [f64; 3], pub hit: [bool; 3], pub grounded: bool }
+
+/// The box of something `width` wide and `height` tall that stands at x, y, z.
+pub fn body_at(x: f64, y: f64, z: f64, width: f64, height: f64) -> Solid {
+    let half = (width.to_f32() / 2.0f32).to_f64()
+    Solid { lo: [x - half, y, z - half], hi: [x + half, y + height, z + half] }
+}
+
+pub fn Solid.shifted(body: Solid, axis: u64, by: f64) -> Solid {
+    let out = body
+    out.lo[axis] += by
+    out.hi[axis] += by
+    out
+}
+
+/// The box and all it passes through on its way along `by`.
+pub fn Solid.along(body: Solid, by: [f64; 3]) -> Solid {
+    let out = body
+    for axis in 0..3 {
+        if by[axis] < 0.0 { out.lo[axis] += by[axis] } else { out.hi[axis] += by[axis] }
+    }
+    out
+}
+
+pub fn Solid.meets(a: Solid, b: Solid) -> bool {
+    a.lo[0] < b.hi[0] && a.hi[0] > b.lo[0] && a.lo[1] < b.hi[1] && a.hi[1] > b.lo[1] && a.lo[2] < b.hi[2] && a.hi[2] > b.lo[2]
+}
+
+pub fn Solid.holds(a: Solid, b: Solid) -> bool {
+    for i in 0..3 { if b.lo[i] < a.lo[i] || b.hi[i] > a.hi[i] { return false } }
+    true
+}
+
+/// Everything that `sweep` may ask about.
+pub fn reach(body: Solid, want: [f64; 3], step: f64) -> Solid {
+    let out = body.along(want)
+    out.lo[1] -= SAME
+    out.hi[1] += step
+    out
+}
+
+fn overlaps(body: Solid, wall: Solid, axis: u64) -> bool {
+    body.lo[axis] + TINY < wall.hi[axis] && body.hi[axis] - TINY >= wall.lo[axis]
+}
+
+/// How far of `want` the body gets along one axis.
+fn slide_axis(near: [Solid], area: Solid, body: Solid, axis: u64, want: f64) -> f64 {
+    let far = want
+    let side = (axis + 1) % 3
+    let other = (axis + 2) % 3
+    for i in 0..near.len() {
+        if !near[i].meets(area) { continue }
+        if abs_f64(far) < TINY { return 0.0 }
+        if !overlaps(body, near[i], side) || !overlaps(body, near[i], other) { continue }
+        if far > 0.0 {
+            let gap = near[i].lo[axis] - body.hi[axis]
+            if body.hi[axis] - TINY < near[i].lo[axis] && gap < far { far = gap }
+        } else {
+            let gap = near[i].hi[axis] - body.lo[axis]
+            if body.lo[axis] + TINY >= near[i].hi[axis] && gap > far { far = gap }
+        }
+    }
+    far
+}
+
+/// Up and down first, then the longer way of the other two.
+fn slide(near: [Solid], area: Solid, start: Solid, want: [f64; 3]) -> [f64; 3] {
+    let body = start
+    let out = want
+    let order: [u64; 3] = if abs_f64(want[0]) < abs_f64(want[2]) { [1, 2, 0] } else { [1, 0, 2] }
+    for axis in order {
+        if want[axis] == 0.0 { continue }
+        out[axis] = slide_axis(near, area, body, axis, want[axis])
+        body = body.shifted(axis, out[axis])
+    }
+    out
+}
+
+fn ground_covered(by: [f64; 3]) -> f64 { by[0] * by[0] + by[2] * by[2] }
+
+/// The lowest edge above `last` that a step may end on, `.None` when there is none left.
+fn next_step(near: [Solid], area: Solid, floor: f64, step: f32, skip: f32, last: f32) -> Option<f32> {
+    let best = f32.INFINITY
+    for i in 0..near.len() {
+        if !near[i].meets(area) { continue }
+        for edge in [near[i].lo[1], near[i].hi[1]] {
+            let rise = (edge - floor).to_f32()
+            if rise >= 0.0f32 && rise != skip && rise <= step && rise > last && rise < best { best = rise }
+        }
+    }
+    if best == f32.INFINITY { .None } else { .Some(best) }
+}
+
+fn step_or_slide(near: [Solid], body: Solid, want: [f64; 3], step: f64, on_ground: bool) -> [f64; 3] {
+    let out = slide(near, body.along(want), body, want)
+    let landed = out[1] != want[1] && want[1] < 0.0
+    if step <= 0.0 || !(landed || on_ground) || (out[0] == want[0] && out[2] == want[2]) { return out }
+    let base = if landed { body.shifted(1, out[1]) } else { body }
+    let area = base.along([want[0], step, want[2]])
+    if !landed { area.lo[1] -= SAME }
+    let last = -1.0f32
+    while next_step(near, area, base.lo[1], step.to_f32(), out[1].to_f32(), last) is .Some(rise) {
+        let up = slide(near, area, base, [want[0], rise.to_f64(), want[2]])
+        if ground_covered(up) > ground_covered(out) {
+            up[1] -= body.lo[1] - base.lo[1]
+            return up
+        }
+        last = rise
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sweep(near: [Solid], body: Solid, want: [f64; 3], step: f64, on_ground: bool) -> Moved {
+    let still = want[0] == 0.0 && want[1] == 0.0 && want[2] == 0.0
+    let by = if still { want } else { step_or_slide(near, body, want, step, on_ground) }
+    let hit_y = want[1] != by[1]
+    Moved { by: by, hit: [abs_f64(by[0] - want[0]) >= SAME, hit_y, abs_f64(by[2] - want[2]) >= SAME],
+        grounded: hit_y && want[1] < 0.0 }
+}
+
+/// Puts the vehicle where the sweep left it and stops it along what it hit; true when it ran into something sideways.
+pub fn Move.settle(mut moves: Move, index: u64, want: [f64; 3], moved: Moved) -> bool {
+    let by = moved.by
+    if by[0] * by[0] + by[1] * by[1] + by[2] * by[2] > TINY {
+        moves.v[index].x += by[0]
+        moves.v[index].y += by[1]
+        moves.v[index].z += by[2]
+    }
+    moves.v[index].vx = if moved.hit[0] { 0.0 } else { want[0] }
+    moves.v[index].vy = if moved.hit[1] { want[1] * 0.0 } else { want[1] }
+    moves.v[index].vz = if moved.hit[2] { 0.0 } else { want[2] }
+    moves.v[index].on_ground = if moved.grounded { 1 } else { 0 }
+    moved.hit[0] || moved.hit[2]
+}
+
+/// What a land vehicle or jet ski does after its move: of the speed that is left a wall leaves only `keep`.
+pub fn Move.settle_keep(mut moves: Move, index: u64, want: [f64; 3], moved: Moved, keep: f64) {
+    if moves.settle(index, want, moved) {
+        moves.v[index].vx *= keep
+        moves.v[index].vz *= keep
+    }
+}

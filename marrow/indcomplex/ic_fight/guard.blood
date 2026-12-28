@@ -1,0 +1,240 @@
+namespace ic_fight
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A guard with a rifle: calm until somebody provokes them, then after that player for as long as the grudge lasts. They
+// keep their distance, step from side to side, fire in bursts of three and hide in between. Banks, shops, ports, towns,
+// trucks and reinforcements all use this one. Whom to spare and how long a grudge lasts is the caller's.
+
+pub const GUARD_SPEED: f64 = 0.28
+pub const GUARD_HEALTH: f64 = 40.0
+pub const GUARD_ARMOR: f64 = 8.0
+pub const GUARD_REACH: f64 = 64.0
+/// How long a guard stays angry, and one of the spawn town, where they only turn on who hurt a guard.
+pub const GUARD_GRUDGE: i64 = 1200
+pub const SPAWN_GRUDGE: i64 = 6000
+/// They keep after somebody this much further than they notice them.
+const LOSE_REACH: f64 = 14.0
+const POST_REACH: f64 = 14.0
+const COVER_TRIES: i32 = 18
+
+/// Somebody in the guard's dimension that they could fight.
+@derive(Copy)
+pub struct Foe {
+    pub id: u64
+    pub at: Vec3
+    pub speed: Vec3
+    pub height: f64
+    /// Alive and not to be spared.
+    pub fair: bool
+    /// An enemy whatever they did: a monster or raider for a guard who protects somebody's land.
+    pub enemy: bool = false
+}
+
+pub struct Guard {
+    /// 0 when they are after nobody.
+    pub target: u64
+    grudges: Vec<Grudge>
+    pause: i32
+    burst: i32
+    seen_for: i32
+    side: f64
+    side_ticks: i32
+    cover: Option<Vec3>
+    cover_ticks: i32
+}
+
+@derive(Copy)
+pub struct GuardTurn {
+    pub aims: bool
+    /// Has the one they are after in sight.
+    pub saw: bool
+    pub errand: Errand
+    pub shoots: Option<Foe>
+}
+
+pub fn Guard.new() -> Guard { Guard { target: 0, grudges: [], pause: 0, burst: 0, seen_for: 0, side: 1.0, side_ticks: 0, cover: .None, cover_ticks: 0 } }
+
+pub fn Guard.angry_at(g: Guard, id: u64, now: i64) -> bool {
+    for x in g.grudges { if x.player == id { return x.until > now } }
+    false
+}
+
+/// Nobody left to be angry at.
+pub fn Guard.calm(g: Guard, now: i64) -> bool { g.target == 0 && !g.grudges.any({ x => x.until > now }) }
+
+fn Guard.resent(mut g: Guard, id: u64, until: i64) {
+    for i in 0..g.grudges.len() {
+        if g.grudges[i].player == id {
+            g.grudges[i].until = until
+            return
+        }
+    }
+    g.grudges.push(Grudge { player: id, until: until })
+}
+
+pub fn Guard.provoke(mut g: Guard, id: u64, now: i64, grudge: i64) {
+    let fresh = !g.angry_at(id, now)
+    g.resent(id, now + grudge)
+    if fresh && g.target == 0 { g.start(id) }
+}
+
+/// Goes for somebody at once, unless there is another one to fight.
+pub fn Guard.turn_on(mut g: Guard, id: u64) { if g.target == 0 { g.start(id) } }
+
+pub fn Guard.forgive(mut g: Guard, id: u64) {
+    g.grudges.retain({ x => x.player != id })
+    if g.target == id { g.target = 0 }
+}
+
+fn Guard.start(mut g: Guard, id: u64) {
+    g.target = id
+    g.pause = 12
+    g.burst = 0
+    g.cover = .None
+}
+
+fn Guard.wants(g: Guard, f: Foe, now: i64) -> bool { f.fair && (f.enemy || g.angry_at(f.id, now)) }
+
+/// One tick. `age` counts this guard's ticks, `idle` says that they stand where they were sent, `hurt` that less than
+/// 60 percent of their health is left. `sees` looks from their eyes to a foe. `shelter` is the free spot nearest their
+/// own height in the column that many blocks away, if it is hidden from the foe.
+pub fn Guard.step(mut g: Guard, at: Vec3, post: Vec3, foes: [Foe], hurt: bool, idle: bool, age: i64, now: i64, grudge: i64, skill: Skill, mut rng: ic_core.Rng,
+    sees: (Foe) -> bool, shelter: (i32, i32, Foe) -> Option<Vec3>) -> GuardTurn {
+    let turn = GuardTurn { aims: false, saw: false, errand: .Keep, shoots: .None }
+    g.grudges.retain({ x => x.until >= now })
+    let had = g.target != 0
+    let lose = skill.sees + LOSE_REACH
+    let foe: Option<Foe> = .None
+    for f in foes { if had && f.id == g.target && g.wants(f, now) && vec_dist_sqr(at, f.at) <= lose * lose { foe = .Some(f) } }
+    if foe is .None {
+        g.target = 0
+        if age % 10 == 0 {
+            let least = skill.sees * skill.sees
+            for f in foes {
+                let d = vec_dist_sqr(at, f.at)
+                if d >= least || !g.wants(f, now) || f.enemy && !sees(f) { continue }
+                least = d
+                foe = .Some(f)
+            }
+            if foe is .Some(f) { g.start(f.id) }
+        }
+    }
+    let .Some(f) = foe else {
+        if had { turn.errand = .Stop } else if idle && vec_dist_sqr(at, post) > POST_REACH * POST_REACH { turn.errand = .Go { to: post, pace: 0.9 } }
+        return turn
+    }
+    turn.aims = true
+    turn.saw = sees(f)
+    if turn.saw && !f.enemy { g.resent(f.id, now + grudge) }
+    g.seen_for = if turn.saw { g.seen_for + 1 } else { 0 }
+    if g.cover is .Some(c) {
+        g.cover_ticks -= 1
+        if g.cover_ticks > 0 {
+            if idle && vec_dist_sqr(at, c) > 2.0 { turn.errand = .Go { to: c, pace: 1.25 } }
+            return turn
+        }
+        g.cover = .None
+        g.burst = 0
+        g.pause = 14
+    }
+    let away = vec_sub(at, f.at)
+    let far = vec_len(away)
+    if far > 26.0 || !turn.saw {
+        if age % 10 == 0 || idle { turn.errand = .Go { to: f.at, pace: 1.15 } }
+    } else if far < 9.0 {
+        turn.errand = .Go { to: vec_add(at, vec_scale(vec_norm(away), 6.0)), pace: 1.15 }
+    } else {
+        g.side_ticks -= 1
+        if g.side_ticks <= 0 {
+            g.side = -g.side
+            g.side_ticks = 20 + rng.next_int(30).to_i32()
+        }
+        let on = vec_scale(away, -1.0 / far)
+        turn.errand = .Go { to: vec_add3(at, -on.z * 3.5 * g.side, 0.0, on.x * 3.5 * g.side), pace: 1.0 }
+    }
+    if !turn.saw || g.seen_for <= 12 || far >= skill.fires { return turn }
+    g.pause -= 1
+    if g.pause > 0 { return turn }
+    turn.shoots = .Some(f)
+    g.burst += 1
+    g.pause = guard_pause(g.burst, if g.burst % 3 == 0 { rng.next_int(14).to_i32() } else { 0 }, skill.pause)
+    if g.burst % 3 == 0 && rng.next_float() < (if hurt { 0.8f32 } else { 0.35f32 }) {
+        g.cover = hide(at, f, mut rng, shelter)
+        if g.cover is .Some(c) {
+            g.cover_ticks = 45 + rng.next_int(35).to_i32()
+            turn.errand = .Go { to: c, pace: 1.3 }
+        }
+    }
+    turn
+}
+
+/// The nearest of a few places within seven blocks where the foe cannot see them.
+fn hide(at: Vec3, f: Foe, mut rng: ic_core.Rng, shelter: (i32, i32, Foe) -> Option<Vec3>) -> Option<Vec3> {
+    let best: Option<Vec3> = .None
+    let least: f64 = 1.0e9
+    for _i in 0..COVER_TRIES {
+        let x = rng.next_int(15).to_i32() - 7
+        let z = rng.next_int(15).to_i32() - 7
+        let .Some(c) = shelter(x, z, f) else { continue }
+        let d = vec_dist_sqr(c, at)
+        if d < least {
+            least = d
+            best = .Some(c)
+        }
+    }
+    best
+}
+
+/// Does this guard hold up a drill? Whoever has somebody to fight and stands within 5 blocks of it, 3 up or down, does, if
+/// they can also see it. They do not go there for it.
+pub fn guard_at_drill(g: Guard, at: Vec3, drill: Vec3) -> bool {
+    let d = vec_sub(at, drill)
+    g.target != 0 && std.f64.abs(d.x) < 5.3 && std.f64.abs(d.z) < 5.3 && d.y < 3.0 && d.y > -4.8
+}
+
+// ---- what a breaching charge takes out ----
+
+@derive(Copy, Eq)
+pub enum Breached {
+    /// Stays as it is.
+    Stands
+    /// Gone, and back after ten minutes.
+    Taken
+    /// Goes with everything of its kind that it touches.
+    Patch
+    Vault
+    Cell
+}
+
+const PATCH_BLOCKS: u64 = 30
+
+/// By the block's state, like `minecraft:oak_door[half=lower]`.
+pub fn breached(state: str) -> Breached {
+    let name = state.split("[")[0]
+    match name {
+        "indcomplex:cracked_vault_wall" => return .Patch,
+        "indcomplex:vault_door" | "indcomplex:vault_frame" => return .Vault,
+        "indcomplex:cell_door" => return if state.contains("open=true") { .Stands } else { .Cell },
+        "indcomplex:vip_gate" => return if state.contains("open=true") { .Stands } else { .Taken },
+        "indcomplex:police_barrier" => return .Taken,
+        _ => {},
+    }
+    for end in ["_door", "_trapdoor", "_fence_gate", "_bars", "glass", "glass_pane", "copper_grate"] { if name.ends_with(end) { return .Taken } }
+    .Stands
+}
+
+/// Every cracked wall block that hangs together with the first, and no more than about thirty.
+pub fn breach_patch(first: [i32; 3], cracked: ([i32; 3]) -> bool) -> Vec<[i32; 3]> {
+    let out: Vec<[i32; 3]> = [first]
+    let i = 0u64
+    while i < out.len() && out.len() <= PATCH_BLOCKS {
+        let b = out[i]
+        i += 1
+        for d in [[1i32, 0i32, 0i32], [-1i32, 0i32, 0i32], [0i32, 1i32, 0i32], [0i32, -1i32, 0i32], [0i32, 0i32, 1i32], [0i32, 0i32, -1i32]] {
+            let n = [b[0] + d[0], b[1] + d[1], b[2] + d[2]]
+            let known = false
+            for o in out { known = known || o == n }
+            if !known && cracked(n) { out.push(n) }
+        }
+    }
+    out
+}

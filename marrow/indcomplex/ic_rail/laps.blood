@@ -1,0 +1,208 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Lap times on tracks players lay out themselves: rows of timing strips are gates, the first is start and finish, and a
+// board keeps the best drivers of every kind of vehicle.
+
+pub const MAX_GATES: u64 = 16
+/// So many strips make one gate at most, and so far from its board it may lie.
+pub const GATE_LONG: u64 = 24
+pub const GATE_REACH: i64 = 200
+const TOP_LAPS: u64 = 10
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Strip { pub x: i64, pub y: i64, pub z: i64 }
+
+@derive(bind.Pack)
+pub struct Lap { pub driver: u64, pub name: str, pub ms: i64 }
+
+/// The best laps with one kind of vehicle, the fastest first, one for each driver.
+@derive(bind.Pack)
+pub struct Best { pub vehicle: str, pub laps: Vec<Lap> }
+
+@derive(bind.Pack)
+pub struct Circuit {
+    pub id: u32
+    pub dim: i32
+    /// Its board.
+    pub at: Strip
+    pub owner: u64
+    /// The board stands. Without it the times are kept, but none are taken.
+    pub open: bool = true
+    /// Counts changes of the gates: a lap on the old layout does not count.
+    pub layout: u32 = 0
+    pub gates: Vec<Vec<Strip>> = []
+    pub best: Vec<Best> = []
+}
+
+/// The shortest a lap can be: from each gate to the nearest strip of the next.
+pub fn Circuit.length(c: Circuit) -> f64 {
+    let sum = 0.0f64
+    for i in 0..c.gates.len() {
+        let near = i64.MAX
+        for a in c.gates[i] {
+            for b in c.gates[(i + 1) % c.gates.len()] {
+                let (dx, dy, dz) = (a.x - b.x, a.y - b.y, a.z - b.z)
+                near = std.num.min(near, dx * dx + dy * dy + dz * dz)
+            }
+        }
+        sum += ic_core.sqrt(near.to_f64())
+    }
+    sum
+}
+
+/// Puts a lap on the board; true when it is the fastest there is with that vehicle.
+pub fn Circuit.record(mut c: Circuit, vehicle: str, driver: u64, name: str, ms: i64) -> bool {
+    let b: u64 = 0
+    // the board lists vehicles by their ids
+    while b < c.best.len() && c.best[b].vehicle < vehicle { b += 1 }
+    if b == c.best.len() || c.best[b].vehicle != vehicle { c.best.insert(b, Best { vehicle: vehicle.clone(), laps: [] }) ?? return false }
+    for i in 0..c.best[b].laps.len() {
+        if c.best[b].laps[i].driver != driver { continue }
+        if c.best[b].laps[i].ms <= ms { return false }
+        let _ = c.best[b].laps.remove(i) ?? return false
+        break
+    }
+    let place: u64 = 0
+    while place < c.best[b].laps.len() && c.best[b].laps[place].ms <= ms { place += 1 }
+    c.best[b].laps.insert(place, Lap { driver: driver, name: name.clone(), ms: ms }) ?? return false
+    c.best[b].laps.truncate(TOP_LAPS)
+    place == 0
+}
+
+/// The fastest lap with a vehicle, 0 for none.
+pub fn Circuit.fastest(c: Circuit, vehicle: str) -> i64 {
+    for b in c.best { if b.vehicle == vehicle && b.laps.len() > 0 { return b.laps[0].ms } }
+    0
+}
+
+/// What is written on its board, `each` drivers for every vehicle. `title` names a vehicle.
+pub fn Circuit.lines(c: Circuit, each: u64, title: (str) -> str) -> Vec<str> {
+    let out: Vec<str> = ["LAP RECORDS"]
+    if c.gates.len() < 2 {
+        out.push(if c.gates.is_empty() { "No gates yet" } else { "Add a checkpoint" })
+        return out
+    }
+    if c.best.is_empty() { out.push("No laps yet") }
+    for b in c.best {
+        out.push(title(b.vehicle))
+        for i in 0..std.num.min(each, b.laps.len()) { out.push("${i + 1}. ${b.laps[i].name}  ${lap_text(b.laps[i].ms)}") }
+    }
+    out
+}
+
+/// 1:02.35
+pub fn lap_text(ms: i64) -> str {
+    let c = std.f64.floor(ms.to_f64() / 10.0 + 0.5).to_i64()
+    "${c / 6000}:${two(c / 100 % 60)}.${two(c % 100)}"
+}
+
+/// 0.35
+pub fn seconds_text(ms: i64) -> str { "${(ms + 5) / 1000}.${two((ms + 5) / 10 % 100)}" }
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// What driving onto a gate did.
+@derive(Copy, Eq)
+pub enum Crossed { Nothing, Started, Split, Finished, Missed, TooFast }
+
+/// One driver on their way round. Times are in thousandths of a second.
+@derive(Copy)
+pub struct Round {
+    pub gates: i64
+    /// A lap faster than this was none.
+    pub least: i64
+    /// The gate expected next, 0 before the start.
+    pub next: i64 = 0
+    pub counts: bool = false
+    pub from: i64 = 0
+    pub last: i64 = 0
+    pub laps: i64 = 0
+}
+
+pub fn Round.cross(mut r: Round, gate: i64, now: i64) -> Crossed {
+    if r.gates < 2 || gate < 0 || gate >= r.gates { return .Nothing }
+    if gate == 0 {
+        let out: Crossed = .Started
+        if r.next > 0 && r.counts && r.next == r.gates {
+            r.last = now - r.from
+            if r.last >= r.least {
+                r.laps += 1
+                out = .Finished
+            } else { out = .TooFast }
+        } else if r.next > 1 { out = .Missed }
+        r.next = 1
+        r.counts = true
+        r.from = now
+        return out
+    }
+    if r.next == 0 || !r.counts { return .Nothing }
+    if gate == r.next {
+        r.next += 1
+        return .Split
+    }
+    if gate > r.next {
+        r.counts = false
+        return .Missed
+    }
+    .Nothing
+}
+
+/// The least time a vehicle needs for a lap, in thousandths; `top` is its speed in blocks a tick.
+pub fn least_lap(length: f64, top: f64) -> i64 { std.f64.floor(length / (top * 1.15) * 50.0 + 0.5).to_i64() }
+
+@derive(bind.Pack)
+pub struct Laps { pub circuits: Vec<Circuit>, pub next_id: u32 = 1 }
+
+pub fn Laps.new() -> Laps { Laps { circuits: [] } }
+
+pub fn Laps.by_id(l: Laps, id: u32) -> Option<u64> {
+    for i in 0..l.circuits.len() { if l.circuits[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The circuit whose board stands, or stood, in a block.
+pub fn Laps.board(l: Laps, dim: i32, at: Strip) -> Option<u64> {
+    for i in 0..l.circuits.len() { if l.circuits[i].dim == dim && l.circuits[i].at == at { return .Some(i) } }
+    .None
+}
+
+/// Which circuit's gate a strip belongs to.
+pub fn Laps.gate(l: Laps, dim: i32, at: Strip) -> Option<(u64, u64)> {
+    for i in 0..l.circuits.len() {
+        if !l.circuits[i].open || l.circuits[i].dim != dim { continue }
+        // no gate lies farther away than that
+        if std.num.max(l.circuits[i].at.x - at.x, at.x - l.circuits[i].at.x) > GATE_REACH + GATE_LONG.to_i64() { continue }
+        for g in 0..l.circuits[i].gates.len() { if l.circuits[i].gates[g].contains(at) { return .Some((i, g)) } }
+    }
+    .None
+}
+
+/// A board is put up. A track somebody else once had there is forgotten.
+pub fn Laps.put_up(mut l: Laps, dim: i32, at: Strip, owner: u64) -> u64 {
+    if l.board(dim, at) is .Some(i) {
+        if l.circuits[i].owner == owner || l.circuits[i].owner == 0 {
+            l.circuits[i].owner = owner
+            l.circuits[i].open = true
+            return i
+        }
+        let _ = l.circuits.remove(i) ?? return 0
+    }
+    l.circuits.push(Circuit { id: l.next_id, dim: dim, at: at, owner: owner })
+    l.next_id += 1
+    l.circuits.len() - 1
+}
+
+/// Takes a row of strips as the next gate. Old times go, for the track is another one. Says why not, or "".
+pub fn Laps.add_gate(mut l: Laps, i: u64, move row: Vec<Strip>) -> str {
+    if l.circuits[i].gates.len() >= MAX_GATES { return "A track can have $MAX_GATES gates" }
+    l.circuits[i].gates.push(row)
+    l.circuits[i].layout += 1
+    l.circuits[i].best = []
+    ""
+}
+
+pub fn Circuit.clear(mut c: Circuit) {
+    c.gates = []
+    c.best = []
+    c.layout += 1
+}

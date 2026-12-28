@@ -1,0 +1,148 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Cars and convoys find their way on the roads. How fast they drive and what they do when hit is in traffic.blood.
+
+/// So long is the way a driver thinks of at a time.
+const WANDER: f64 = 450.0
+
+pub struct Car {
+    pub id: u32
+    pub v: TrafficVehicle
+    pub way: Path
+}
+
+/// A car at the beginning of its way; `own` between 0 and 1 is how its driver differs from others.
+pub fn Car.new(roads: Roads, id: u32, kind: u8, color: i64, move way: Path, own: f64) -> Car {
+    let v = traffic_new(kind, own)
+    v.color = color
+    traffic_place(roads.mth, mut v, way, true)
+    Car { id: id, v: v, way: way }
+}
+
+/// What a car did in a tick that others have to hear of.
+@derive(Copy, Eq)
+pub enum CarNews { Nothing, Horn, Gone }
+
+/// A tick of a car that belongs to nobody. What stands in its way was looked up before.
+pub fn Car.drive(mut c: Car, mut roads: Roads, mut rng: ic_core.Rng) -> CarNews {
+    let did = traffic_free_tick(roads.mth, mut c.v, c.way)
+    if did.need_reverse && !c.turn(mut roads, mut rng) { return .Gone }
+    if did.need_extend || (did.need_reverse && c.v.s > c.way.length() - 30.0) { c.go_on(mut roads, mut rng) }
+    traffic_place(roads.mth, mut c.v, c.way, false)
+    if did.horn { .Horn } else { .Nothing }
+}
+
+/// Its clocks; true when it is to go away because nobody has been near for long.
+pub fn Car.timers(mut c: Car, near: bool, dark: bool) -> bool { traffic_server_timers(mut c.v, c.way, near, dark) }
+
+/// Near the end of its way it goes on along the road there.
+fn Car.go_on(mut c: Car, mut roads: Roads, mut rng: ic_core.Rng) {
+    let n = c.way.len()
+    let .Some(h) = roads.nearest(c.way.x[n - 1], c.way.z[n - 1], 14.0) else { return }
+    let off = tf32_wrap_degrees(c.way.yaw(roads.mth, c.way.length()) - roads.yaw(h.road, h.d))
+    let more = roads.wander(h.road, h.d, std.f64.abs(off.to_f64()) < 90.0, WANDER, mut rng)
+    let way = c.way.tail(std.f64.max(0.0, c.v.s - 12.0))
+    c.v.s = std.f64.min(c.v.s, 12.0)
+    way.add_all(more)
+    c.way = way
+}
+
+/// Turns round where it stands; false when there is no road to go back on.
+pub fn Car.turn(mut c: Car, mut roads: Roads, mut rng: ic_core.Rng) -> bool {
+    let .Some(h) = roads.nearest(c.v.x, c.v.z, 12.0) else { return false }
+    let off = tf32_wrap_degrees(c.v.yaw - roads.yaw(h.road, h.d))
+    c.way = roads.wander(h.road, h.d, std.f64.abs(off.to_f64()) >= 90.0, WANDER, mut rng)
+    c.v.s = 0.0
+    c.v.speed = 0.0
+    c.way.len() >= 2
+}
+
+/// How far ahead of its middle a driver minds what is in the way.
+pub fn TrafficVehicle.sight(v: TrafficVehicle) -> f64 { traffic_kind_len(v.kind).to_f64() / 2.0 + 9.0 + v.speed * 1.8 }
+
+/// The gap to something `wide` blocks wide with its middle there, `.None` when it is not in the way. `yaw` is where
+/// another car of the traffic looks.
+pub fn TrafficVehicle.gap_to(v: TrafficVehicle, x: f64, z: f64, wide: f64, yaw: Option<f32>) -> Option<f64> {
+    let (sin, cos) = direction(v.yaw)
+    let (dx, dz) = (x - v.x, z - v.z)
+    let ahead = dz * cos - dx * sin
+    let aside = -dx * cos - dz * sin
+    if ahead <= 0.0 { return .None }
+    let half = std.f64.max(wide, 1.2) / 2.0
+    let own = traffic_kind_width(v.kind).to_f64()
+    let limit = own / 2.0 + 0.5 + half
+    if yaw is .Some(other) {
+        let (os, oc) = direction(other)
+        // cars that come the other way need little room
+        if os * sin + oc * cos < -0.3 { limit = std.f64.min(limit, 0.9 + (own - 1.8) * 0.25) }
+    }
+    if std.f64.abs(aside) > limit { .None } else { .Some(ahead - traffic_kind_len(v.kind).to_f64() / 2.0 - half) }
+}
+
+// ---- convoys ----
+
+/// A convoy and the way it takes.
+@derive(bind.Pack)
+pub struct Column { pub c: Convoy, pub way: Path }
+
+/// Where one of its vehicles is on the way, below 0 before it has set out.
+pub fn Column.place(k: Column, unit: u64) -> f64 { k.c.s - k.c.offset(unit) }
+
+/// Moves it on by `ticks`: 1 where players see it, 20 at a time elsewhere.
+pub fn Column.drive(mut k: Column, mth: ic_core.MthTable, now: i64, ticks: i64) -> ConvoyStepOut { convoy_tick_step(mth, mut k.c, k.way, now, ticks) }
+
+pub fn Column.new(id: i64, nation: str, enemy: str, origin: str, dest: str, move way: Path, trial: bool, mut rng: ic_core.Rng) -> Column {
+    let c = Convoy.new(id, nation, enemy, origin, dest, trial)
+    let (kinds, health, s, ambush) = convoy_plan_draw(way.length(), trial, mut rng)
+    c.kind = kinds
+    c.hp = health
+    c.s = s
+    c.ambush_s = ambush
+    Column { c: c, way: way }
+}
+
+/// What nations have in supply, and the convoys on the road.
+@derive(bind.Pack)
+pub struct Fronts {
+    pub supply: TrafficSupply
+    pub columns: Vec<Column>
+    pub next_id: i64 = 1
+    /// When the next convoy leaves, and the war that is for.
+    pub next_convoy: i64 = 0
+    pub war: str
+    pub drained: i64 = 0
+}
+
+pub fn Fronts.new() -> Fronts { Fronts { supply: TrafficSupply.new(), columns: [], war: "" } }
+
+/// Every ten seconds: war uses supplies up, peace brings them back. True when one of the two at war sends a convoy now.
+/// `war` names this war and is "" in peace.
+pub fn Fronts.tick(mut f: Fronts, now: i64, war: str, a: str, b: str, mut rng: ic_core.Rng) -> bool {
+    if f.drained == 0 { f.drained = now }
+    let days = (now - f.drained).to_f64() / 24000.0
+    f.drained = now
+    if war == "" {
+        f.war = ""
+        for i in 0..f.supply.values.len() { f.supply.values[i] = std.f64.min(1.0, f.supply.values[i] + 0.25 * days) }
+        return false
+    }
+    if f.war != war {
+        f.war = war.clone()
+        f.next_convoy = now + 1800 + rng.next_int(1800).to_i64()
+    }
+    f.supply.add_supply(a, -0.10 * days)
+    f.supply.add_supply(b, -0.10 * days)
+    if now < f.next_convoy { return false }
+    f.next_convoy = now + 12000 + rng.next_int(6000).to_i64()
+    true
+}
+
+pub fn Fronts.by_id(f: Fronts, id: i64) -> Option<u64> {
+    for i in 0..f.columns.len() { if f.columns[i].c.id == id { return .Some(i) } }
+    .None
+}
+
+/// Refuses a save in which a vehicle has no health or a front no supplies.
+pub fn Fronts.wakes(f: Fronts) fails { std.Malformed } {
+    if f.supply.names.len() != f.supply.values.len() || f.columns.any({ k => k.c.kind.len() != k.c.hp.len() }) { fail std.Malformed { at: 0 } }
+}

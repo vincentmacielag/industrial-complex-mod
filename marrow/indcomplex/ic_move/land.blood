@@ -1,0 +1,415 @@
+namespace ic_move
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(Copy, Eq)
+pub struct Ground {
+    pub grounded: bool,
+    pub in_water: bool,
+    /// Dirt, sand, gravel or snow underneath: bikes and the race car care.
+    pub soft: bool = false,
+}
+
+@derive(Copy)
+pub struct Wanted {
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub yaw: f64,
+    pub warn: u8,
+}
+
+pub fn round_f32(value: f64) -> f64 {
+    value.to_f32().to_f64()
+}
+
+pub fn clamp_f64(value: f64, low: f64, high: f64) -> f64 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+pub fn abs_f64(value: f64) -> f64 {
+    if value < 0.0 { -value } else { value }
+}
+
+/// No fuel for its driver, a dead engine or battery, or on fire.
+pub fn engine_out(moves: Move, index: u64) -> bool {
+    let hot = moves.t.hot[moves.v[index].profile.to_u64()]
+    (moves.v[index].in_driver != 0 && hot.controls && hot.needs_fuel && moves.v[index].fuel <= moves.t.rules.fuel_out_level)
+        || moves.v[index].dmg & 34 != 0 || moves.v[index].flags & 64 != 0
+}
+
+// What every tick of a wheeled, tracked or water vehicle starts with: its smoothed speed, engine, fire and fuel.
+// `top` is the most it could drive right now. Returns the share of the engine's power that is left.
+pub fn keep_running(mut moves: Move, index: u64, top: f64) -> f64 {
+    let hot = moves.t.hot[moves.v[index].profile.to_u64()]
+    let tick_before = moves.v[index].tick.to_u64()
+    let tick = tick_before + 1
+    moves.v[index].tick = tick.to_u32()
+    let kart = hot.kart
+    if kart {
+        let (x, z) = (moves.v[index].x, moves.v[index].z)
+        if tick_before > 0 {
+            let moved = ic_core.hypot(x - moves.v[index].spot_x, z - moves.v[index].spot_z)
+            let cap = moves.t.rules.kart_speed_cap * hot.max_speed
+            let used = if moved < cap { moved } else { cap }
+            moves.v[index].server_speed = moves.v[index].server_speed * moves.t.rules.kart_speed_keep
+                + used * moves.t.rules.kart_speed_add
+        }
+        moves.v[index].spot_x = x
+        moves.v[index].spot_z = z
+    }
+    let raw_driver = moves.v[index].in_driver != 0
+    let driver = raw_driver && hot.controls
+    let fwd_in = moves.v[index].in_fwd
+    let ai_request = !raw_driver && fwd_in != 0.0
+    let needs_fuel = driver && hot.needs_fuel
+    let flags_in = moves.v[index].flags
+    let flags = flags_in
+    let dmg = moves.v[index].dmg
+    let fuel_in = moves.v[index].fuel
+    let fuel = fuel_in
+    let burn_in = moves.v[index].burn_acc
+    let burn_acc = burn_in
+    let health_in = moves.v[index].health
+    let health = health_in
+    let warn: u8 = 0
+    let out_level = moves.t.rules.fuel_out_level
+    let burning_before = (flags & 64) != 0
+    let engine_out_before = (needs_fuel && fuel <= out_level) || (dmg & 2) != 0
+        || (dmg & 32) != 0 || burning_before
+    if (driver || ai_request) && !engine_out_before {
+        if (flags & 1) == 0 { flags = flags + 1 }
+    } else if (flags & 1) != 0 {
+        flags = flags - 1
+    }
+    if burning_before {
+        let burn_ticks = moves.v[index].burn_ticks
+        if burn_ticks <= 1 {
+            moves.v[index].burn_ticks = 0
+            moves.v[index].removed = 1
+            if (flags & 1) != 0 { flags = flags - 1 }
+        } else {
+            moves.v[index].burn_ticks = burn_ticks - 1
+        }
+    } else if health <= 0.0 && tick > moves.t.rules.wreck_after_ticks.to_u64() {
+        if hot.kind == 1 {
+            if moves.v[index].wrecked == 0 {
+                moves.v[index].wrecked = 1
+                health = 0.0
+                moves.v[index].wreck_timer = moves.t.rules.tank_wreck_timer
+                if (flags & 1) != 0 { flags = flags - 1 }
+                if (flags & 32) != 0 { flags = flags - 32 }
+            }
+        } else {
+            health = 0.0
+            if (flags & 64) == 0 { flags = flags + 64 }
+            if (flags & 1) != 0 { flags = flags - 1 }
+            if (flags & 32) != 0 { flags = flags - 32 }
+            let offset = (tick % moves.t.rules.wreck_burn_span.to_u64()).to_u32()
+            moves.v[index].burn_ticks = moves.t.rules.wreck_burn_base + offset
+        }
+    }
+    let burning = (flags & 64) != 0
+    if needs_fuel && !burning && (flags & 1) != 0 {
+        let step = if kart {
+            let max_sp = top
+            let min_sp = moves.t.rules.fuel_load_min_speed
+            let denom = if max_sp > min_sp { max_sp } else { min_sp }
+            let raw_ratio = moves.v[index].server_speed / denom
+            let ratio = if raw_ratio < 0.0 { 0.0 } else if raw_ratio > 1.0 { 1.0 } else { raw_ratio }
+            let load = (moves.t.rules.fuel_load_base
+                + moves.t.rules.fuel_load_span * ratio).to_f32().to_f64()
+            (hot.fuel_per * load).to_f32().to_f64()
+        } else {
+            hot.fuel_step
+        }
+        let before = fuel
+        let burn = (burn_acc + step).to_f32().to_f64()
+        burn_acc = burn
+        if burn >= moves.t.rules.fuel_burn_batch || burn >= before {
+            let cap_f = hot.fuel_cap
+            let raw_clamped = (before - burn).to_f32().to_f64()
+            let clamped = if raw_clamped < 0.0 { 0.0 } else if raw_clamped > cap_f { cap_f } else { raw_clamped }
+            let diff = (clamped - before).to_f32().to_f64()
+            let abs_diff = if diff < 0.0 { -diff } else { diff }
+            if abs_diff > moves.t.rules.fuel_set_epsilon {
+                fuel = clamped
+            }
+            burn_acc = 0.0
+            let frac = (fuel / cap_f).to_f32().to_f64()
+            let before_frac = (before / cap_f).to_f32().to_f64()
+            let low_frac = moves.t.rules.fuel_low_frac
+            if frac <= low_frac && before_frac > low_frac {
+                warn = warn | 1
+            }
+            if fuel <= out_level && before > out_level {
+                warn = warn | 2
+            }
+        }
+    }
+    if hot.kind == 1 && moves.v[index].wrecked != 0 {
+        if (flags & 1) != 0 { flags = flags - 1 }
+        if (flags & 32) != 0 { flags = flags - 32 }
+        let timer = moves.v[index].wreck_timer
+        if timer <= 1 {
+            moves.v[index].wreck_timer = 0
+            moves.v[index].removed = 1
+        } else {
+            moves.v[index].wreck_timer = timer - 1
+        }
+    }
+    // CivilianCar.serverTick: brake lights and headlights, looked at every fourth tick
+    if hot.car && tick % 4 == 0 {
+        flags = flags & 0xD7u8
+        if driver && moves.v[index].braking != 0 { flags = flags | 8 }
+        if driver && moves.v[index].dark != 0 { flags = flags | 32 }
+    }
+    if fuel != fuel_in { moves.v[index].fuel = fuel }
+    if burn_acc != burn_in { moves.v[index].burn_acc = burn_acc }
+    if health != health_in { moves.v[index].health = health }
+    if flags != flags_in { moves.v[index].flags = flags }
+    moves.v[index].want_warn = warn
+    if engine_out(moves, index) {
+        0.0
+    } else if (dmg & 1) != 0 {
+        let period = moves.t.rules.engine_flash_period.to_u64()
+        if tick % period < moves.t.rules.engine_flash_off.to_u64() {
+            0.0
+        } else {
+            moves.t.rules.engine_flash_power
+        }
+    } else {
+        1.0
+    }
+}
+
+// One pure land/tank tick: reads state and stored inputs, samples the caller's ground, updates
+// the rule state and returns the velocity the host should give the entity for this tick.
+pub fn step_land(mut moves: Move, index: u64, ground_at: (f64, f64, f64) -> Ground) -> Wanted {
+    let hot = moves.t.hot[moves.v[index].profile.to_u64()]
+    let old_yaw = moves.v[index].yaw
+    let ground = ground_at(moves.v[index].x, moves.v[index].y, moves.v[index].z)
+    let moved = if hot.ride == RACE_CAR { race_moved(moves, index) } else { 0.0 }
+    let power = keep_running(mut moves, index, top_now(moves, index, ground))
+    if hot.ride == RACE_CAR { race_tyres(mut moves, index, moved) }
+    let trim = trim_now(mut moves, index, ground)
+    let fwd_in = moves.v[index].in_fwd
+    let dmg = moves.v[index].dmg
+    let fwd0 = fwd_in.to_f32().to_f64()
+    let steer0 = moves.v[index].in_steer.to_f32().to_f64()
+    let in_flags = moves.v[index].in_flags
+    let fwd = if power < 1.0 { (fwd0 * power).to_f32().to_f64() } else { fwd0 }
+    let left_track = (dmg & 4) != 0
+    let right_track = (dmg & 8) != 0
+    let steer = if hot.kind == 1 && left_track && right_track {
+        0.0
+    } else if hot.kind == 1 && (left_track || right_track) {
+        let abs_fwd = if fwd < 0.0 { -fwd } else { fwd }
+        if abs_fwd < hot.track_steer_speed_min {
+            (steer0 * hot.track_steer_factor).to_f32().to_f64()
+        } else {
+            let add = if left_track { hot.track_steer_add } else { -hot.track_steer_add }
+            let signed_add = if fwd > 0.0 { add } else if fwd < 0.0 { -add } else { 0.0 }
+            let raw_steer = steer0 + signed_add
+            let capped_steer = if raw_steer < -1.0 { -1.0 } else if raw_steer > 1.0 { 1.0 } else { raw_steer }
+            capped_steer.to_f32().to_f64()
+        }
+    } else {
+        steer0
+    }
+    let drive_fwd_ok = if hot.kind == 1 && left_track && right_track {
+        0.0
+    } else if hot.kind == 1 && (left_track || right_track) {
+        (fwd * hot.track_single_halve).to_f32().to_f64()
+    } else {
+        fwd
+    }
+    moves.v[index].braking = if (in_flags & 128) != 0 || drive_fwd_ok < 0.0 { 1 } else { 0 }
+    let grounded = ground.grounded
+    let in_water = ground.in_water
+    let max_speed = trim.max * moves.v[index].speed_cap
+    let accel = trim.accel
+    let turn_rate = trim.turn
+    let grip = if grounded { trim.grip } else { hot.grip_air }
+    let vel_x = moves.v[index].vx
+    let old_vel_y = moves.v[index].vy
+    let vel_z = moves.v[index].vz
+    let deg_to_rad = moves.t.rules.deg_to_rad
+    let (sin0, cos0): (f64, f64) = if moves.v[index].cache_yaw == old_yaw {
+        (moves.v[index].cache_sin, moves.v[index].cache_cos)
+    } else {
+        let rad0 = (old_yaw * deg_to_rad).to_f32().to_f64()
+        let (cached_sin, cached_cos) = ic_core.sin_cos(rad0)
+        moves.v[index].cache_yaw = old_yaw
+        moves.v[index].cache_sin = cached_sin
+        moves.v[index].cache_cos = cached_cos
+        (cached_sin, cached_cos)
+    }
+    let head_x0 = -sin0
+    let head_z0 = cos0
+    let forward0 = vel_x * head_x0 + vel_z * head_z0
+    let lateral_x0 = vel_x - head_x0 * forward0
+    let lateral_z0 = vel_z - head_z0 * forward0
+    let s = forward0
+    let lateral_x = lateral_x0
+    let lateral_z = lateral_z0
+    let brake = (in_flags & 128) != 0
+    let wreck_drive = hot.kind == 1 && moves.v[index].wrecked != 0
+    let drive_fwd = if wreck_drive { 0.0 } else { drive_fwd_ok }
+    let drive_steer = if wreck_drive { 0.0 } else { steer }
+    let brake_eff = brake || wreck_drive
+    let gravity = if grounded { hot.g_ground } else { hot.g_air }
+    if brake_eff {
+        s *= if grounded { hot.brake_ground } else { hot.brake_air }
+    } else if drive_fwd > 0.0 {
+        let factor = if s < 0.0 {
+            hot.fwd_neg_gain
+        } else {
+            let speed_ratio = s / max_speed
+            let positive_ratio = if speed_ratio > 0.0 { speed_ratio } else { 0.0 }
+            1.0 - positive_ratio * hot.fwd_drag
+        }
+        s += accel * gravity * factor
+    } else if drive_fwd < 0.0 {
+        let factor = if s > 0.0 { hot.rev_pos_gain } else { hot.rev_neg_gain }
+        s -= accel * gravity * factor
+    } else {
+        s *= if grounded { hot.coast_ground } else { hot.coast_air }
+    }
+    let abs_s = if s < 0.0 { -s } else { s }
+    if abs_s < hot.stop_epsilon && drive_fwd == 0.0 {
+        s = 0.0
+    }
+    s *= hot.damping
+    let low_s = -max_speed * hot.reverse_limit
+    s = if s < low_s { low_s } else if s > max_speed { max_speed } else { s }
+    lateral_x *= grip
+    lateral_z *= grip
+    let turn_raw = if hot.turn_kind == 0 {
+        let abs_s2 = if s < 0.0 { -s } else { s }
+        let spd = abs_s2 / max_speed
+        let raw_low = hot.turn_low_base + spd * hot.turn_low_slope
+        let low = if raw_low < hot.turn_cap { raw_low } else { hot.turn_cap }
+        let raw_mid = hot.turn_mid_offset - spd
+        let capped_mid = if raw_mid < hot.turn_cap { raw_mid } else { hot.turn_cap }
+        let mid = hot.turn_mid_base + hot.turn_mid_span * capped_mid
+        let dir = if s < hot.turn_flip_threshold { -1.0 } else { 1.0 }
+        -drive_steer * turn_rate * low * mid * dir
+    } else {
+        let abs_s2 = if s < 0.0 { -s } else { s }
+        let spd = abs_s2 / hot.turn_tank_speed_div
+        let capped_spd = if spd < 1.0 { spd } else { 1.0 }
+        -drive_steer * turn_rate * (1.0 - hot.turn_tank_drag * capped_spd)
+    }
+    let turn = turn_raw.to_f32().to_f64()
+    let yaw_new = if grounded { (old_yaw + turn).to_f32().to_f64() } else { old_yaw }
+    let steer_limit = moves.t.rules.steer_target_limit
+    let raw_target = -steer
+    let capped_target = if raw_target < -steer_limit {
+        -steer_limit
+    } else if raw_target > steer_limit {
+        steer_limit
+    } else {
+        raw_target
+    }
+    let steer_target = capped_target.to_f32().to_f64()
+    let turned = grounded && turn != 0.0
+    let (head_x, head_z): (f64, f64) = if !turned {
+        (head_x0, head_z0)
+    } else {
+        let rad1 = (yaw_new * deg_to_rad).to_f32().to_f64()
+        let (sin1, cos1) = ic_core.sin_cos(rad1)
+        moves.v[index].cache_yaw = yaw_new
+        moves.v[index].cache_sin = sin1
+        moves.v[index].cache_cos = cos1
+        (-sin1, cos1)
+    }
+    let vel_y = if in_water {
+        let floor_vy = if old_vel_y > hot.water_vy_floor { old_vel_y } else { hot.water_vy_floor }
+        floor_vy * hot.water_vy_mul + hot.water_vy_add
+    } else if grounded {
+        let down_vy = if old_vel_y < 0.0 { old_vel_y } else { 0.0 }
+        down_vy - hot.vy_ground_offset
+    } else {
+        (old_vel_y - hot.vy_air_sub) * hot.vy_air_mul
+    }
+    moves.v[index].yaw = yaw_new
+    moves.v[index].steer_target = steer_target
+    Wanted { vx: head_x * s + lateral_x, vy: vel_y, vz: head_z * s + lateral_z, yaw: yaw_new, warn: moves.v[index].want_warn }
+}
+
+fn mth_clamp_f32(value: f32, low: f32, high: f32) -> f32 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+// Mth.wrapDegrees(float): float remainder by 360, then fold into [-180, 180).
+fn mth_wrap_degrees_f32(value: f32) -> f32 {
+    let out = value % 360.0f32
+    if out >= 180.0f32 { out - 360.0f32 } else if out < -180.0f32 { out + 360.0f32 } else { out }
+}
+
+// Client-side wheel and steering visuals after the host has moved the vehicle by moved_x/y/z.
+pub fn visual_land(mut moves: Move, index: u64, prev_yaw: f64, moved_x: f64, moved_y: f64,
+    moved_z: f64, local_control: bool) {
+    let tables = moves.t
+    let profile = moves.v[index].profile
+    let rules = tables.rules
+    let yaw = moves.v[index].yaw.to_f32()
+    let rad = (yaw * rules.deg_to_rad.to_f32()).to_f64()
+    let (sin_rad, cos_rad) = ic_core.sin_cos(rad)
+    let head_x = -sin_rad
+    let head_z = cos_rad
+    let signed = moved_x * head_x + moved_z * head_z
+    let wheel_r = tables.wheel_radius_px[profile.to_u64()].to_f32() / rules.pixels_per_block.to_f32()
+    let step_angle = (signed / wheel_r.to_f64()).to_f32() * (rules.wheel_deg_factor.to_f32()
+        / rules.pi.to_f32())
+    moves.v[index].wheel_angle = (moves.v[index].wheel_angle.to_f32() + step_angle).to_f64()
+    let yaw_rate = mth_wrap_degrees_f32(yaw - prev_yaw.to_f32())
+    let side = if signed >= -rules.wheel_signed_epsilon { 1.0f32 } else { -1.0f32 }
+    let clampv = rules.steer_want_clamp.to_f32()
+    let want0 = mth_clamp_f32(-yaw_rate * rules.wheel_yaw_rate_factor.to_f32() * side,
+        -clampv, clampv)
+    let want = if local_control {
+        mth_clamp_f32(moves.v[index].steer_target.to_f32() * rules.steer_target_factor.to_f32(),
+            -clampv, clampv)
+    } else {
+        want0
+    }
+    let steer_vis = moves.v[index].steer_vis.to_f32()
+    moves.v[index].steer_vis = (steer_vis + (want - steer_vis) * rules.steer_vis_lerp.to_f32()).to_f64()
+}
+
+// Crash damage matches VehicleBase.crashDamage and the tank's wreck special case.
+pub fn crash_damage(mut moves: Move, index: u64, amount: f64, roll: u32) {
+    if moves.v[index].removed != 0 {
+        return
+    }
+    let tables = moves.t
+    let profile = moves.v[index].profile
+    let model = tables.model_of(profile)
+    let burning = (moves.v[index].flags & 64) != 0
+    if burning {
+        if amount > tables.rules.crash_burn_explode {
+            moves.v[index].removed = 1
+        }
+        return
+    }
+    let max_health = round_f32(tables.max_health[profile.to_u64()])
+    let damage = round_f32(amount)
+    let health = clamp_f64(round_f32(moves.v[index].health - damage), 0.0, max_health)
+    moves.v[index].health = health
+    if health > 0.0 {
+        return
+    }
+    let flags = moves.v[index].flags
+    if (flags & 1) != 0 { flags = flags - 1 }
+    if (flags & 32) != 0 { flags = flags - 32 }
+    if model.kind == 1 {
+        if moves.v[index].wrecked == 0 {
+            moves.v[index].wrecked = 1
+            moves.v[index].wreck_timer = moves.t.rules.tank_wreck_timer
+        }
+    } else {
+        if (flags & 64) == 0 { flags = flags + 64 }
+        moves.v[index].burn_ticks = tables.rules.wreck_burn_base + roll % tables.rules.wreck_burn_span
+    }
+    moves.v[index].flags = flags
+}

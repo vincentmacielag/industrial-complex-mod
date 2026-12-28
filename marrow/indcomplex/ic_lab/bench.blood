@@ -1,0 +1,168 @@
+namespace ic_lab
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What a player sees on a desktop CNC and on a display stand. The server tells a machine's program once; from then on the
+// player's side cuts the same program at the same speed, so the tool moves without a word more on the wire.
+
+/// So much of a tool path is made up for in a frame, in mm, when a player comes to a machine that is well into its program.
+const CATCH_UP: f64 = 1500.0
+/// The piece in a running machine gets a new shape this often, in seconds.
+const RESHAPE: f64 = 0.2
+
+pub const IS_LATHE: u8 = 0
+pub const IS_MILL: u8 = 1
+pub const IS_STAND: u8 = 2
+
+/// One machine or stand, as the server tells it.
+@derive(Eq, bind.Pack)
+pub struct Seen {
+    pub what: u8
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub face: u8
+    pub material: str
+    pub name: str
+    /// The program while it runs, else "".
+    pub program: str
+    /// How far along the path it was when this was told, and how much is done in a tick.
+    pub served: f64
+    pub rate: f64
+    /// The finished piece and which machine made it.
+    pub result: Vec<u8>
+    pub made_by: u8
+}
+
+@derive(bind.Pack)
+pub enum News { Shown { id: u64, seen: Seen }, Gone { id: u64 }, Start }
+
+/// Changes whenever a player has to be told again what a machine shows.
+pub fn cnc_version(c: ic_work.DesktopCnc) -> u64 {
+    1 + c.state.to_u64() + c.at.face.to_u64() * 4 + (c.start_tick.to_u64() + 1) * 16
+}
+
+pub fn see_cnc(c: ic_work.DesktopCnc) -> Seen {
+    let runs = c.state == ic_work.CNC_RUNNING
+    Seen { what: c.kind, x: c.at.pos.x.to_i32(), y: c.at.pos.y.to_i32(), z: c.at.pos.z.to_i32(), face: c.at.face, material: c.material.clone(), name: c.prog_name.clone(),
+        program: if runs { c.program.clone() } else { "" }, served: c.served, rate: c.rate, result: if runs { [] } else { c.result.clone() }, made_by: c.kind }
+}
+
+/// The shape of a piece.
+pub enum Piece { None, Turned { shape: ic_work.LatheProfile }, Milled { shape: ic_work.MillField } }
+
+pub fn piece_of(kind: u8, raw: Vec<u8>) -> Piece {
+    if raw.len() == 0 { return .None }
+    if kind == IS_LATHE { return match ic_work.decode_lathe(raw) { .Ok(p) => .Turned { shape: p }, .Err(_) => .None } }
+    match ic_work.decode_mill(raw) { .Ok(m) => .Milled { shape: m }, .Err(_) => .None }
+}
+
+pub struct Bench {
+    pub id: u64
+    pub seen: Seen
+    pub sim: Option<ic_work.Sim>
+    pub piece: Piece
+    /// The mesh of the piece; `stale` when the piece changed since.
+    pub mesh: u32
+    pub stale: bool
+    since: f64
+    done: f64
+    shaped: f64
+}
+
+pub struct Benches { pub list: Vec<Bench>, tools: ic_core.Table }
+
+/// `tools` is the table of cutting tools.
+pub fn Benches.new(tools: str) -> Benches { Benches { list: [], tools: ic_core.Table.parse(tools) } }
+
+fn Benches.find(b: Benches, id: u64) -> Option<u64> {
+    for i in 0..b.list.len() { if b.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Takes one message of the server; false when it makes no sense.
+pub fn Benches.take(mut b: Benches, raw: [u8], now: f64) -> bool {
+    let news: Option<News> = ic_ui.unpack(raw)
+    match news {
+        .None => return false,
+        .Some(.Start) => b.list = [],
+        .Some(.Gone { id }) => if b.find(id) is .Some(i) { let _ = b.list.swap_remove(i) ?? return false },
+        .Some(.Shown { id, seen }) => {
+            let sim: Option<ic_work.Sim> = if seen.program.len() > 0 { .Some(ic_work.Sim.cut(b.tools, seen.what, seen.program)) } else { .None }
+            let one = Bench { id: id, sim: sim, piece: piece_of(seen.made_by, seen.result), mesh: 0, stale: true, since: now, done: 0.0, shaped: 0.0, seen: seen.clone() }
+            match b.find(id) {
+                .Some(i) => {
+                    one.mesh = b.list[i].mesh
+                    b.list[i] = one
+                },
+                .None => b.list.push(one),
+            }
+        },
+    }
+    true
+}
+
+/// Cuts on to where the server is by now.
+pub fn Bench.run(mut b: Bench, now: f64) {
+    let .Some(sim) = b.sim.take() else { return }
+    let due = b.seen.served + b.seen.rate * 20.0 * (now - b.since) - b.done
+    if due > 0.0 && !sim.done() {
+        let part = std.num.min(due, CATCH_UP)
+        let _ = sim.step(part)
+        b.done += part
+        if now - b.shaped > RESHAPE || sim.done() {
+            b.shaped = now
+            b.stale = true
+        }
+    }
+    b.sim = .Some(sim)
+}
+
+/// The two lines on the little screen of a machine.
+pub fn Bench.screen(b: Bench) -> (str, str) {
+    match b.sim {
+        .Some(sim) => ("LINE ${sim.current_line()}", "${std.f64.round(std.num.min(1.0, sim.progress()) * 100.0).to_i64()}%"),
+        .None => (if b.seen.result.len() > 0 { "DONE" } else { "READY" }, "SIM"),
+    }
+}
+
+// ---- what the lab keeps ----
+
+/// A display stand; `part` is the number of the machined part on it, 0 for none.
+@derive(Copy, Eq, bind.Pack)
+pub struct Stand { pub dim: i32, pub x: i32, pub y: i32, pub z: i32, pub face: u8, pub part: u16 }
+
+pub const SAVE_VERSION: u16 = 1
+
+@derive(bind.Pack)
+pub struct Lab { pub stands: Vec<Stand>, pub lots: Lots, pub crashes: Vec<Crash> }
+
+pub fn Lab.new() -> Lab { Lab { stands: [], lots: Lots.new(), crashes: [] } }
+
+pub fn Lab.stand_at(l: Lab, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    for i in 0..l.stands.len() {
+        let s = l.stands[i]
+        if s.dim == dim && s.x == x && s.y == y && s.z == z { return .Some(i) }
+    }
+    .None
+}
+
+pub fn stand_version(s: Stand) -> u64 { 1 + s.part.to_u64() * 4 + s.face.to_u64() }
+
+pub fn see_stand(s: Stand, parts: Vec<ic_work.PartData>) -> Seen {
+    let out = Seen { what: IS_STAND, x: s.x, y: s.y, z: s.z, face: s.face, material: "", name: "", program: "", served: 0.0, rate: 0.0, result: [], made_by: 0 }
+    if s.part > 0 && s.part.to_u64() <= parts.len() {
+        let p = parts[s.part.to_u64() - 1]
+        out.material = p.material.clone()
+        out.name = p.name.clone()
+        out.result = p.result.clone()
+        out.made_by = p.kind
+    }
+    out
+}
+
+pub fn Lab.save(l: Lab) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(SAVE_VERSION).finish()
+    bind.Pack.pack(l, mut out.items)
+    out
+}
+
+pub fn Lab.load(move data: Vec<u8>) -> Lab fails { ic_core.SaveError } { ic_core.unpacked(ic_core.SaveReader.new(move data, SAVE_VERSION)?)? }

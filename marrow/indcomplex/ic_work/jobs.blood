@@ -1,0 +1,1009 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Machine, job and smelter rules. Everything takes state and returns values; no marrow calls.
+pub fn sizing_fits(t: Tables, type_idx: u32, job_idx: u32) -> bool {
+    let machine_def = t.machines[type_idx.to_u64()]
+    let job = t.jobs[job_idx.to_u64()]
+    job.size <= machine_def.max_size
+}
+
+pub fn job_allowed(t: Tables, type_idx: u32, job_idx: u32) -> bool {
+    let job = t.jobs[job_idx.to_u64()]
+    if job.only.len() == 0 {
+        return true
+    }
+    let machine_def = t.machines[type_idx.to_u64()]
+    let i: u64 = 0
+    while i < job.only.len() {
+        if job.only[i] == machine_def.id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn can_run(t: Tables, type_idx: u32, job_idx: u32) -> bool {
+    let machine_def = t.machines[type_idx.to_u64()]
+    let job = t.jobs[job_idx.to_u64()]
+    job.kind == machine_def.kind && job.min_tier <= machine_def.tier && job_allowed(t, type_idx, job_idx)
+}
+
+// One brand has a speed for small parts and one for large; the others have one for hard metals.
+pub fn brand_speed_for(b: BrandDef, job: JobDef) -> f64 {
+    if b.small_speed != b.large_speed {
+        return if job.size <= 1 {
+            b.small_speed
+        } else {
+            b.large_speed
+        }
+    }
+    if job.metal == "titanium" || job.metal == "inconel" {
+        b.hard_speed
+    } else {
+        b.speed
+    }
+}
+
+pub fn brand_wear_for(b: BrandDef, metal: str) -> f64 {
+    let factor = if metal == "titanium" || metal == "inconel" {
+        b.hard_wear
+    } else {
+        1.0
+    }
+    f32r(f32r(b.wear) * f32r(factor))
+}
+
+// Brand batch multiplier applies at count >= 2 and rounds to nearest.
+pub fn brand_batch_for(b: BrandDef, base: u32) -> u32 {
+    if base < 2 {
+        return base
+    }
+    let scaled = std.f64.round(base.to_f64() * b.batch_mult).to_u32()
+    if scaled > base {
+        scaled
+    } else {
+        base
+    }
+}
+
+// Size-aware machines lose 12% per size step under max, floored at 65%.
+pub fn size_speed(machine_def: MachineDef, job: JobDef) -> f64 {
+    if !machine_def.size_aware {
+        return 1.0
+    }
+    let gap = machine_def.max_size.to_i64() - job.size.to_i64()
+    if gap <= 0 {
+        1.0
+    } else {
+        let factor = 1.0 - 0.12 * gap.to_f64()
+        if factor < 0.65 {
+            0.65
+        } else {
+            factor
+        }
+    }
+}
+
+// Vise and end mills speed up mills, a chuck lathes; one of each counts.
+fn tool_speed(t: Tables, m: Machine, kind: str) -> f32 {
+    let speed: f32 = 1.0
+    if kind == "MILLING" {
+        if m.has_upgrade(t, UP_VISE) {
+            speed *= 1.15
+        }
+        if m.has_upgrade(t, UP_END_MILL) {
+            speed *= 1.2
+        }
+    } else if kind == "TURNING" && m.has_upgrade(t, UP_CHUCK) {
+        speed *= 1.2
+    }
+    speed
+}
+
+// Spindle, machine, brand, build, service visit, part size, power, crew, tools, then research and skill; 32 bit steps in the original's order.
+pub fn speed_mult(t: Tables, m: Machine, job_idx: u32, now: i64) -> f64 {
+    let machine_def = t.machines[m.kind.to_u64()]
+    let b = t.brands[m.brand.to_u64()]
+    let brand_speed = b.speed
+    let size_factor = 1.0
+    if job_idx != u32.MAX {
+        brand_speed = brand_speed_for(b, t.jobs[job_idx.to_u64()])
+        size_factor = size_speed(machine_def, t.jobs[job_idx.to_u64()])
+    }
+    let service: f32 = if m.serviced_until > now {
+        1.08
+    } else {
+        1.0
+    }
+    let made: f32 = brand_speed.to_f32() * (m.build_speed.to_f32() * service)
+    let base: f32 = m.spindle(t).to_f32() * machine_def.speed.to_f32() * made * size_factor.to_f32()
+    let powered_boost: f32 = if m.powered {
+        1.1
+    } else {
+        1.0
+    }
+    (base * powered_boost * m.crew.to_f32() * tool_speed(t, m, machine_def.kind) * m.perk.to_f32()).to_f64()
+}
+
+fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+// Cycle ticks use rounded base/speed but never below 10 ticks.
+pub fn cycle_ticks(base: u32, speed: f64) -> u32 {
+    let raw: f32 = base.to_f64().to_f32() / speed.to_f32()
+    max_u32(std.f64.round(raw.to_f64()).to_u32(), 10)
+}
+
+pub fn matches_input(t: Tables, inp: JobInput, stack: Stack) -> bool {
+    if stack.is_empty() || inp.inspected && !stack.inspected {
+        return false
+    }
+    let i: u64 = 0
+    while i < inp.alts.len() {
+        if inp.alts[i] == stack.id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn count_input(t: Tables, m: Machine, inp: JobInput) -> u32 {
+    let n: u32 = 0
+    let k: u64 = 0
+    while k < 12 {
+        let stack = m.slots[stock_slot(k)]
+        if matches_input(t, inp, stack) {
+            n += stack.count
+        }
+        k += 1
+    }
+    n
+}
+
+// Output slots 10..15 stack matching stacks up to item max stack.
+pub fn fits_output(t: Tables, m: Machine, stack: Stack) -> bool {
+    if stack.is_empty() {
+        return true
+    }
+    let lim = t.items.max_stack[stack.id.to_u64()]
+    let rem = stack.count
+    for s in 10..16 {
+        if rem == 0 {
+            break
+        }
+        let cur = m.slots[s]
+        if cur.is_empty() {
+            let n = if lim < rem {
+                lim
+            } else {
+                rem
+            }
+            rem -= n
+        } else if cur.same(stack) && cur.count < lim {
+            let space = lim - cur.count
+            let n = if space < rem {
+                space
+            } else {
+                rem
+            }
+            rem -= n
+        }
+    }
+    rem == 0
+}
+
+pub fn put_output(mut m: Machine, t: Tables, stack: Stack) -> Stack {
+    let rem = stack
+    let lim = t.items.max_stack[stack.id.to_u64()]
+    for s in 10..16 {
+        if rem.is_empty() {
+            break
+        }
+        let cur = m.slots[s]
+        if cur.is_empty() {
+            let n = if lim < rem.count {
+                lim
+            } else {
+                rem.count
+            }
+            m.slots[s] = rem.with_count(n)
+            rem = rem.with_count(rem.count - n)
+        } else if cur.same(rem) && cur.count < lim {
+            let space = lim - cur.count
+            let n = if space < rem.count {
+                space
+            } else {
+                rem.count
+            }
+            m.slots[s] = cur.with_count(cur.count + n)
+            rem = rem.with_count(rem.count - n)
+        }
+    }
+    rem
+}
+
+// Overflow goes to waiting stacks (max 8) and retries next tick.
+pub fn keep_over(t: Tables, mut m: Machine, rem: Stack) {
+    let lim = t.items.max_stack[rem.id.to_u64()]
+    let r = rem
+    while !r.is_empty() && m.waiting.len() < WAITING_MOST {
+        let n = if lim < r.count {
+            lim
+        } else {
+            r.count
+        }
+        m.waiting.push(r.with_count(n))
+        r = r.with_count(r.count - n)
+    }
+}
+
+// Clean-room medicine, chips and released lots come out with the marks the original gives them.
+fn job_output(job: JobDef, n: u32) -> Stack {
+    Stack { grade: job.mark_grade, inspected: job.mark_inspected, ..Stack.of(job.output, job.out_count * n) }
+}
+
+// Graded outputs check all 3 grades; ungraded checks stack space only.
+pub fn fits_cycle(t: Tables, m: Machine, job_idx: u32, n: u32) -> bool {
+    let job = t.jobs[job_idx.to_u64()]
+    if n <= 1 && m.outputs_empty() {
+        return true
+    }
+    let base = job_output(job, n)
+    if !job.graded {
+        return fits_output(t, m, base)
+    }
+    for grade in 0..3 {
+        let output = base
+        output.grade = grade.to_i8()
+        if !fits_output(t, m, output) {
+            return false
+        }
+    }
+    true
+}
+
+// Batch = brand batch capped by inputs and output space for n copies; big brands get periodic +1.
+pub fn batch_size(t: Tables, m: Machine, job_idx: u32) -> u32 {
+    let machine_def = t.machines[m.kind.to_u64()]
+    let b = t.brands[m.brand.to_u64()]
+    let n = brand_batch_for(b, machine_def.batch.to_u32())
+    if machine_def.batch < 2 && b.batch_mult > 1.0 && m.cycle_no % 3 == 2 {
+        n = 2
+    }
+    let job = t.jobs[job_idx.to_u64()]
+    for inp in job.inputs {
+        let c = count_input(t, m, inp)
+        let lim = c / inp.count
+        if lim < n {
+            n = lim
+        }
+    }
+    while n > 1 && !fits_cycle(t, m, job_idx, n) {
+        n -= 1
+    }
+    if n < 1 {
+        1
+    } else {
+        n
+    }
+}
+
+pub fn consume_inputs(mut m: Machine, t: Tables, job_idx: u32, times: u32) {
+    let job = t.jobs[job_idx.to_u64()]
+    for inp in job.inputs {
+        let left = inp.count * times
+        let k: u64 = 0
+        while k < 12 && left > 0 {
+            let s = stock_slot(k)
+            let cur = m.slots[s]
+            if matches_input(t, inp, cur) {
+                let take = if cur.count < left {
+                    cur.count
+                } else {
+                    left
+                }
+                if take > 0 {
+                    m.slots[s] = cur.with_count(cur.count - take)
+                    if m.used.len() < USED_MOST { m.used.push(cur.with_count(take)) }
+                    left -= take
+                }
+            }
+            k += 1
+        }
+    }
+}
+
+// Base grade 2 for tier 0/1, 1 for tier >=2; precision kit shifts by -1.
+pub fn grade_base_tier(tier: u8) -> i64 {
+    if tier >= 2 {
+        1
+    } else {
+        2
+    }
+}
+
+pub fn grade_precision_shift() -> i64 {
+    -1
+}
+
+// Brand/tier grade chances: 15% up at tier1, 25% down at tier3, 50% down at tier>=4.
+pub fn grade_tier1_up(tier: u8) -> f64 {
+    if tier == 1 {
+        0.15
+    } else {
+        0.0
+    }
+}
+
+pub fn grade_tier3_down(tier: u8) -> f64 {
+    if tier == 3 {
+        0.25
+    } else {
+        0.0
+    }
+}
+
+pub fn grade_tier4_down(tier: u8) -> f64 {
+    if tier >= 4 {
+        0.5
+    } else {
+        0.0
+    }
+}
+
+// Roll 0..2 grade from base tier, precision kit and brand worse/better chances.
+pub fn roll_grade(mut m: Machine, t: Tables) -> i8 {
+    let machine_def = t.machines[m.kind.to_u64()]
+    let b = t.brands[m.brand.to_u64()]
+    let grade: i64 = grade_base_tier(machine_def.tier)
+    if m.has_upgrade(t, UP_PRECISION) {
+        grade += grade_precision_shift()
+    }
+    if machine_def.tier == 1 && m.rand() < grade_tier1_up(machine_def.tier) {
+        grade = min_i64(2, grade + 1)
+    }
+    if machine_def.tier == 3 && m.rand() < grade_tier3_down(machine_def.tier) {
+        grade = max_i64(0, grade - 1)
+    }
+    if machine_def.tier >= 4 && m.rand() < grade_tier4_down(machine_def.tier) {
+        grade = max_i64(0, grade - 1)
+    }
+    if b.worse > 0.0 && m.rand() < b.worse {
+        grade += 1
+    } else if b.better > 0.0 && m.rand() < b.better {
+        grade -= 1
+    }
+    let cutting = machine_def.kind == "TURNING" || machine_def.kind == "MILLING"
+    if cutting && m.has_upgrade(t, UP_COLLET) && m.rand() < 0.35 {
+        grade -= 1
+    }
+    if m.build_worse > 0.0 && m.rand() < m.build_worse {
+        grade += 1
+    } else if m.build_better > 0.0 && m.rand() < m.build_better {
+        grade -= 1
+    }
+    grade = std.num.clamp(grade, 0, 2)
+    if m.cycle_true == 2 && machine_def.tier == 1 {
+        grade = max_i64(0, grade - 1)
+    }
+    // A skilled operator: 5% from level 6, 10% from level 9.
+    if grade > 0 && m.skill >= 6 && m.rand() < (if m.skill >= 9 { 0.1 } else { 0.05 }) {
+        grade -= 1
+    }
+    grade.to_i8()
+}
+
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+// Start checks in fixed order: size, licence, lot, inputs, insert, clean zone, fab power, output space.
+pub fn can_start(t: Tables, m: Machine, job_idx: u32) -> u8 {
+    let machine_def = t.machines[m.kind.to_u64()]
+    let job = t.jobs[job_idx.to_u64()]
+    if !sizing_fits(t, m.kind, job_idx) {
+        return ST_TOO_BIG
+    }
+    if !m.licensed {
+        return ST_NEED_LICENSE
+    }
+    if m.lot_rank < machine_def.lot_rank {
+        return ST_LOT_SMALL
+    }
+    for inp in job.inputs {
+        if count_input(t, m, inp) < inp.count {
+            return ST_NO_INPUT
+        }
+    }
+    let need = job.insert_level
+    if need > 0 {
+        let ins = m.slots[6]
+        if ins.is_empty() || !t.items.is_insert[ins.id.to_u64()] {
+            return ST_NO_INSERT
+        }
+        if t.items.ins_lvl[ins.id.to_u64()] < need {
+            return ST_INSERT_WEAK
+        }
+    }
+    if machine_def.clean && !m.clean {
+        return ST_NOT_CLEAN
+    }
+    if machine_def.needs_power && !m.powered {
+        return ST_NO_POWER
+    }
+    if !fits_cycle(t, m, job_idx, 1) {
+        return ST_OUTPUT_FULL
+    }
+    ST_WORKING
+}
+
+// One point of wear on a tool; it is gone when worn out.
+fn wear_slot(t: Tables, mut m: Machine, slot: u64) {
+    let tool = m.slots[slot]
+    tool.wear += 1
+    m.slots[slot] = if tool.wear >= t.items.ins_dur[tool.id.to_u64()] {
+        Stack.empty()
+    } else {
+        tool
+    }
+}
+
+/// Is what lies in the machine at work at least one part with chips of the owner's own, and none that needs a chip but has no mark?
+fn from_own_chips(t: Tables, m: Machine) -> bool {
+    let any = false
+    for s in m.used {
+        let kind = t.chip_kind(s.id)
+        if s.wear & ic_ui.OWN_CHIPS != 0 || kind == 2 && s.grade >= 0 { any = true } else if kind > 0 { return false }
+    }
+    any
+}
+
+// End mills wear every cycle on a mill, inserts by chance; coolant halves that chance.
+pub fn finish_cycle(mut m: Machine, t: Tables, job_idx: u32) {
+    let job = t.jobs[job_idx.to_u64()]
+    let own = t.items.max_stack[job.output.to_u64()] > 1 && t.chip_kind(job.output) != 2 && from_own_chips(t, m)
+    m.used.clear()
+    let out = job_output(job, m.batch)
+    if own { out.wear = ic_ui.OWN_CHIPS }
+    m.last_grade = -1
+    if job.graded {
+        out.grade = roll_grade(mut m, t)
+        m.last_grade = out.grade
+    }
+    let over = put_output(mut m, t, out)
+    keep_over(t, mut m, over)
+    m.parts_made += out.count.to_i64()
+    if m.cycles_left > 0 {
+        m.cycles_left -= 1
+        if m.cycles_left == 0 {
+            m.cycles_left = -1
+            m.running = false
+            m.status = ST_IDLE
+        }
+    }
+    if t.machines[m.kind.to_u64()].kind == "MILLING" {
+        for s in 7..10 {
+            if m.upgrade_in(t, s) == UP_END_MILL {
+                wear_slot(t, mut m, s)
+                break
+            }
+        }
+    }
+    if job.insert_level > 0 && m.insert_level(t) > 0 {
+        let chance = brand_wear_for(t.brands[m.brand.to_u64()], job.metal)
+        if m.cycle_true >= 1 {
+            chance *= 0.7
+        }
+        if m.skill >= 4 {
+            chance *= 0.8
+        }
+        if m.rand() < chance && (!m.has_upgrade(t, UP_COOLANT) || m.rand() < 0.5) {
+            wear_slot(t, mut m, 6)
+        }
+    }
+    if !m.repeat {
+        m.running = false
+        m.status = ST_IDLE
+    }
+    if m.moved(t) {
+        m.running = false
+        m.cycles_left = -1
+        m.status = ST_MOVED
+    }
+    if !m.running {
+        m.hand = 0
+    }
+    m.in_process = false
+    m.progress = 0
+    m.batch = 1
+    m.cycle_no += 1
+    m.dirty = true
+}
+
+// Lab inspection takes 30 + 8*count ticks; it marks the part inspected.
+pub fn tick_inspect(mut m: Machine, t: Tables, now: i64) {
+    if m.in_process {
+        m.progress += 1
+        if m.progress >= m.total {
+            let out = m.inspecting
+            out.inspected = true
+            let over = put_output(mut m, t, out)
+            keep_over(t, mut m, over)
+            m.inspecting = Stack.empty()
+            m.in_process = false
+            m.progress = 0
+            m.parts_made += out.count.to_i64()
+            if m.hand == 0 && m.cycles_left > 0 {
+                m.cycles_left -= 1
+                if m.cycles_left == 0 {
+                    m.cycles_left = -1
+                    m.running = false
+                    m.status = ST_IDLE
+                }
+            }
+            if !m.repeat {
+                m.running = false
+                m.status = ST_IDLE
+            }
+            m.dirty = true
+        } else if now % 10 == 0 {
+            m.dirty = true
+        }
+        return
+    }
+    let asked = if m.hand == 0 && m.inspect_id != 0 {
+        m.inspect_id
+    } else {
+        0
+    }
+    let k: u64 = 0
+    while k < 12 {
+        let s = stock_slot(k)
+        let stack = m.slots[s]
+        if !stack.is_empty() && (asked == 0 || stack.id == asked) && !t.items.unmeasured[stack.id.to_u64()]
+        && stack.grade >= 0 && !stack.inspected {
+            let outx = Stack { id: stack.id, count: stack.count, wear: stack.wear, grade: stack.grade, inspected: true }
+            if !fits_output(t, m, outx) {
+                if m.status != ST_OUTPUT_FULL {
+                    m.status = ST_OUTPUT_FULL
+                    m.dirty = true
+                }
+                return
+            }
+            m.inspecting = stack
+            m.slots[s] = Stack.empty()
+            m.in_process = true
+            m.progress = 0
+            let job_idx = u32.MAX
+            let speed = speed_mult(t, m, job_idx, now)
+            m.total = cycle_ticks(30 + 8 * stack.count, speed)
+            m.status = ST_WORKING
+            m.dirty = true
+            return
+        }
+        k += 1
+    }
+    if m.status != ST_NO_INPUT {
+        m.status = ST_NO_INPUT
+        m.dirty = true
+    }
+}
+
+// The first check is dated back by place, so a hall loaded at once does not ask the grid all in one tick.
+fn check_power(mut m: Machine, now: i64, grid_on: bool) {
+    if now - m.power_at > 100 {
+        m.power_at = if m.power_at < 0 {
+            now - ((m.pos.x * 31 + m.pos.z * 17) & 63)
+        } else {
+            now
+        }
+        m.set_powered(grid_on)
+    }
+}
+
+// Idle machines only move their power timestamp; fast-forward power catches up via saved_at.
+pub fn tick_machine(t: Tables, mut m: Machine, now: i64, grid_on: bool) {
+    if counting(m, now) && m.progress + 1 < m.total && now - m.power_at <= 100 {
+        m.progress += 1
+        if now % 5 == 0 {
+            m.dirty = now % 10 == 0
+        }
+        return
+    }
+    if at_rest(m) && now - m.power_at <= 100 {
+        m.dirty = m.dirty && now % 5 != 0
+        return
+    }
+    m.resting = 0
+    if m.dirty && now % 5 == 0 {
+        m.dirty = false
+    }
+    if m.damaged {
+        m.saved_at = 0
+        if m.status != ST_DAMAGED {
+            m.status = ST_DAMAGED
+            m.dirty = true
+        }
+        return
+    }
+    if m.status == ST_DAMAGED {
+        m.status = if m.running {
+            ST_WORKING
+        } else {
+            ST_IDLE
+        }
+        m.dirty = true
+    }
+    if m.saved_at > 0 {
+        if m.running && m.in_process && t.machines[m.kind.to_u64()].tier >= 3 {
+            let gap = now - m.saved_at
+            let capped = if gap > 24000 {
+                24000
+            } else if gap < 0 {
+                0
+            } else {
+                gap
+            }
+            m.progress += capped.to_u32()
+            if m.progress > m.total {
+                m.progress = m.total
+            }
+        }
+        m.saved_at = 0
+    }
+    check_power(mut m, now, grid_on)
+    if m.waiting.len() > 0 {
+        let old = m.waiting.len()
+        let j: u64 = 0
+        for wait_index in 0..old {
+            let rem = put_output(mut m, t, m.waiting[wait_index])
+            if !rem.is_empty() {
+                m.waiting[j] = rem
+                j += 1
+            }
+        }
+        let changed = j != old
+        m.waiting.truncate(j)
+        if j > 0 {
+            if m.status != ST_OUTPUT_FULL {
+                m.status = ST_OUTPUT_FULL
+                m.dirty = true
+            }
+            return
+        }
+        m.status = if m.running {
+            ST_WORKING
+        } else {
+            ST_IDLE
+        }
+        if changed {
+            m.dirty = true
+        }
+    }
+    if !m.in_process && m.moved(t) {
+        if m.running || m.status != ST_MOVED {
+            m.running = false
+            m.cycles_left = -1
+            m.status = ST_MOVED
+            m.dirty = true
+        }
+        m.rests()
+        return
+    }
+    if !m.running {
+        if !m.in_process {
+            m.rests()
+        }
+        return
+    }
+    if now < m.setup_until {
+        return
+    }
+    if is_lab_type(t, m.kind) {
+        tick_inspect(mut m, t, now)
+        return
+    }
+    let job_index = m.job_of(t)
+    if job_index == u32.MAX {
+        m.running = false
+        m.status = ST_NO_JOB
+        m.dirty = true
+        return
+    }
+    let job = t.jobs[job_index.to_u64()]
+    if !m.in_process {
+        let why = can_start(t, m, job_index)
+        if why != ST_WORKING {
+            if m.status != why {
+                m.status = why
+                m.dirty = true
+            }
+            m.rests()
+        }
+        if why == ST_WORKING {
+            let batch_count = batch_size(t, m, job_index)
+            m.batch = batch_count
+            consume_inputs(mut m, t, job_index, batch_count)
+            m.cycle_true = m.indicated()
+            m.in_process = true
+            m.progress = 0
+            let speed = speed_mult(t, m, job_index, now)
+            m.total = cycle_ticks(job.ticks, speed)
+            m.status = ST_WORKING
+            m.dirty = true
+        }
+    } else {
+        m.progress += 1
+        if m.progress >= m.total {
+            m.progress = m.total
+            if !m.outputs_empty() && !fits_cycle(t, m, job_index, m.batch) {
+                if m.status != ST_OUTPUT_FULL {
+                    m.status = ST_OUTPUT_FULL
+                    m.dirty = true
+                }
+                return
+            }
+            m.status = ST_WORKING
+            finish_cycle(mut m, t, job_index)
+        } else if now % 10 == 0 {
+            m.dirty = true
+        }
+    }
+}
+
+// In the middle of a cycle that nothing holds up; a lab has no job, it inspects.
+fn counting(m: Machine, now: i64) -> bool {
+    m.running && m.in_process && m.job > 0 && m.waiting.is_empty() && m.saved_at == 0 && m.power_at >= 0 && !m.damaged
+        && m.status != ST_DAMAGED && now >= m.setup_until
+}
+
+fn Machine.rests(mut m: Machine) {
+    m.resting = m.seen()
+    m.resting_state = m.state()
+}
+
+const REST_CHECK: i64 = 20
+
+/// One tick of a machine that only counts on or waits; false when it needs a whole one. The slots of a waiting one are
+/// looked at every `REST_CHECK` ticks, in case somebody changed them and did not say so.
+fn idle_tick(mut m: Machine, now: i64) -> bool {
+    if now - m.power_at > 100 { return false }
+    if counting(m, now) {
+        if m.progress + 1 >= m.total { return false }
+        m.progress += 1
+        if now % 5 == 0 { m.dirty = now % 10 == 0 }
+        return true
+    }
+    if m.resting == 0 || m.in_process || m.waiting.len() > 0 || m.saved_at != 0 || m.power_at < 0 || m.damaged || m.resting_state != m.state() || (now + m.pos.x) % REST_CHECK == 0 { return false }
+    m.dirty = m.dirty && now % 5 != 0
+    true
+}
+
+// Nothing changed since a tick that found nothing to do.
+fn at_rest(m: Machine) -> bool {
+    m.resting != 0 && !m.in_process && m.waiting.is_empty() && m.saved_at == 0 && m.power_at >= 0 && !m.damaged
+        && m.resting == m.seen()
+}
+
+pub fn vanilla_burn(t: Tables, id: u32) -> i64 {
+    t.items.burn[id.to_u64()].to_i64()
+}
+
+/// Does any melt of this kind of furnace use it?
+fn smelter_takes(t: Tables, kind: u8, st: Stack) -> bool {
+    for rec in t.smelts {
+        if rec.kind == kind {
+            for inp in rec.inputs {
+                if matches_input(t, inp, st) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn smelter_take(t: Tables, mut s: Smelter, inp: JobInput, need: u32) {
+    let left = need
+    for slot_index in 0..3 {
+        if left == 0 {
+            break
+        }
+        let cur = s.slots[slot_index]
+        if matches_input(t, inp, cur) {
+            let take = if cur.count < left {
+                cur.count
+            } else {
+                left
+            }
+            if take > 0 {
+                s.slots[slot_index] = cur.with_count(cur.count - take)
+                if s.nused < 8 {
+                    s.used[s.nused.to_u64()] = cur.with_count(take)
+                    s.nused += 1
+                }
+                left -= take
+            }
+        }
+    }
+}
+
+// Smelt time scales 25%..100% by accepted units, floored at 20 ticks.
+pub fn smelt_cycle(ticks: i64, batch: i64, k: i64) -> i64 {
+    let rounded_ticks = std.f64.round(ticks.to_f64() * (0.25 + 0.75 * k.to_f64() / batch.to_f64())).to_i64()
+    if rounded_ticks < 20 {
+        20
+    } else {
+        rounded_ticks
+    }
+}
+
+// Plain metals always melt; an alloy needs its research done by the furnace's owner.
+pub fn may_melt(s: Smelter, rec: SmeltDef) -> bool {
+    rec.research.len() == 0 || s.researched.contains(rec.research)
+}
+
+pub const CLEAN_RANGE: i64 = 12
+
+// What a clean room machine is missing, or empty: a roof above it, or a GMP Air Unit within CLEAN_RANGE of any of its blocks along every axis.
+pub fn clean_problem(roof: bool, air: bool) -> str {
+    let no_air = "no GMP Air Unit within ${CLEAN_RANGE} blocks"
+    if roof { if air { "" } else { no_air } } else if air { "no roof above it" } else { "no roof above it and $no_air" }
+}
+// Smelt scan runs every 10 ticks; grid smelters need no heat.
+pub fn tick_smelter(t: Tables, mut s: Smelter, now: i64) {
+    if s.units > 0 && s.active >= 0 {
+        s.running = true
+        s.progress += 1
+        if s.progress >= s.cycle {
+            s.nused = 0
+            let rec = t.smelts[s.active.to_u64()]
+            let out = Stack.of(rec.output, (rec.count.to_i64() * s.units).to_u32())
+            let cur = s.slots[4]
+            if cur.is_empty() {
+                s.slots[4] = out
+            } else if cur.id == out.id && cur.grade == out.grade && cur.inspected == out.inspected {
+                s.slots[4] = cur.with_count(cur.count + out.count)
+            }
+            s.units = 0
+            s.progress = 0
+            s.cycle = 0
+        }
+        return
+    }
+    s.check += 1
+    if s.check < 10 {
+        return
+    }
+    s.check = 0
+    s.running = false
+    let idx: u64 = 0
+    let batch = t.smelt_batch[s.kind.to_u64()].to_i64()
+    let hpu = t.smelt_heat[s.kind.to_u64()]
+    while idx < t.smelts.len() {
+        let rec = t.smelts[idx]
+        if rec.kind == s.kind && may_melt(s, rec) {
+            let k = batch
+            for inp in rec.inputs {
+                let have = count_smelter(t, s, inp)
+                let lim = (have / inp.count).to_i64()
+                if lim < k {
+                    k = lim
+                }
+            }
+            if k > 0 {
+                let cur = s.slots[4]
+                let lim = t.items.max_stack[rec.output.to_u64()].to_i64()
+                let room = 0
+                if cur.is_empty() {
+                    room = lim / rec.count.to_i64()
+                } else if cur.same(Stack.of(rec.output, 1)) {
+                    room = (lim - cur.count.to_i64()) / rec.count.to_i64()
+                }
+                if room < 0 {
+                    room = 0
+                }
+                if room < k {
+                    k = room
+                }
+            }
+            if k > 0 {
+                let cost: i64 = if s.grid {
+                    0
+                } else {
+                    k * hpu
+                }
+                // Light more fuel until the bath has enough heat; a bucket stays behind.
+                while s.heat < cost && !s.slots[3].is_empty() && vanilla_burn(t, s.slots[3].id) > 0 {
+                    let fuel = s.slots[3]
+                    s.slots[3] = if fuel.count > 1 {
+                        fuel.with_count(fuel.count - 1)
+                    } else {
+                        Stack.of(t.items.remainder[fuel.id.to_u64()], 1)
+                    }
+                    s.heat += vanilla_burn(t, fuel.id)
+                    s.heat_max = std.num.max(s.heat_max, s.heat)
+                }
+                // Not enough fuel for the full batch: melt what the heat covers.
+                let accept = k
+                if s.heat < cost {
+                    accept = s.heat / hpu
+                    cost = accept * hpu
+                }
+                if accept > 0 {
+                    s.nused = 0
+                    for inp in rec.inputs {
+                        smelter_take(t, mut s, inp, (inp.count.to_i64() * accept).to_u32())
+                    }
+                    s.heat -= cost
+                    s.units = accept
+                    s.active = idx.to_i32()
+                    let cyc = smelt_cycle(rec.ticks, batch, accept)
+                    s.cycle = cyc
+                    s.progress = 0
+                    s.running = true
+                    return
+                }
+            }
+        }
+        idx += 1
+    }
+    if !s.running && s.units == 0 {
+        s.active = -1
+        s.progress = 0
+    }
+}
+
+fn count_smelter(t: Tables, s: Smelter, inp: JobInput) -> u32 {
+    let n: u32 = 0
+    for slot_index in 0..3 {
+        let stack = s.slots[slot_index]
+        if matches_input(t, inp, stack) {
+            n += stack.count
+        }
+    }
+    n
+}
+
+// Taking contents clears used inputs, outputs and any in-flight smelt.
+pub fn take_smelter(mut s: Smelter, t: Tables) -> Vec<Stack> {
+    let out: Vec<Stack> = []
+    let taken = s.nused > 0
+    for i in 0..s.nused.to_u64() {
+        out.push(s.used[i])
+    }
+    for i in 0..5 {
+        if !s.slots[i].is_empty() {
+            out.push(s.slots[i])
+            s.slots[i] = Stack.empty()
+        }
+    }
+    s.nused = 0
+    if taken {
+        s.units = 0
+        s.progress = 0
+        s.cycle = 0
+        s.active = -1
+        s.running = false
+    }
+    out
+}

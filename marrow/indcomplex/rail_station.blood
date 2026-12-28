@@ -1,0 +1,372 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Stations: the desks that sell tickets, the board with the next trains, and the Trains app of the tablet.
+
+pub const CH_BOARDS: str = "indcomplex:boards"
+const DESK_BLOCKS: f64 = 60.0
+const BOARD_BLOCKS: f64 = 150.0
+const BOARD_ROWS: i64 = 6
+
+pub const RAIL_TRAINS: u32 = 1
+const DO_STATION: u32 = 10
+const DO_BUY: u32 = 11
+const DO_REMIND: u32 = 12
+
+fn rail_blocks() -> Vec<u64> {
+    [content.id_hash("indcomplex", "ticket_desk"), content.id_hash("indcomplex", "freight_desk"), content.id_hash("indcomplex", "departure_board"),
+        content.id_hash("indcomplex", "coaster_track"), content.id_hash("indcomplex", "coaster_lift"), content.id_hash("indcomplex", "coaster_station"),
+        content.id_hash("indcomplex", "coaster_brake"), content.id_hash("indcomplex", "coaster_support"), content.id_hash("indcomplex", "coaster_loop"),
+        content.id_hash("indcomplex", "timing_board"), content.id_hash("indcomplex", "timing_gate")]
+}
+
+fn rail_place(mut g: Game, ev: ic_host.Event) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    coaster_place(mut g, ev)
+    laps_place(mut g, ev)
+}
+
+fn rail_break(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    laps_break(mut g, ev)
+    coaster_break(mut g, ev)
+}
+
+/// Desks and boards take every click; on track and strips others can be laid.
+fn rail_click(mut g: Game, ev: ic_host.Event) -> (bool, Option<View>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if is_coaster_piece(ev.block_hash) { return (coaster_use(mut g, ev), .None) }
+    if is_board(ev.block_hash) || is_strip(ev.block_hash) { return (laps_use(mut g, ev), .None) }
+    (true, rail_use(mut g, ev))
+}
+
+fn rail_app(station: i64) -> View { View { area: .Rail, kind: RAIL_TRAINS, id: station, anchored: false } }
+
+fn rail_apps(g: Game, mut out: Vec<App>) {
+    if !g.rails.net.lines.is_empty() { out.push(App { order: 62, label: "Trains", item: "indcomplex:rail_ticket", color: 0xB45309FF, badge: 0, view: rail_app(0) }) }
+}
+
+fn rail_use(mut g: Game, ev: ic_host.Event) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(s) = g.rails.net.nearest(ev.x.to_f64(), ev.z.to_f64(), DESK_BLOCKS) else {
+        ic_host.say_bar(ev.player_id, "This desk is not at a station.")
+        return .None
+    }
+    let here = g.rails.net.stations[s].id
+    if ev.block_hash == content.id_hash("indcomplex", "departure_board") { return .Some(rail_app(here.to_i64())) }
+    let (now, day) = ic_host.world_time(0) ?? (0, 0)
+    let .Some(line) = g.rails.net.line_of(here) else { return .None }
+    if ev.block_hash == content.id_hash("indcomplex", "ticket_desk") {
+        let said = sell_ticket(mut g, ev.player_id, here, line, day)
+        let _ = ic_host.tell(ev.player_id, said)
+        return .None
+    }
+    freight_desk(mut g, ev.player_id, here, line, now, day)
+    .None
+}
+
+fn next_freight(g: Game, station: u32, line: u64, day: i64) -> str {
+    let id = g.rails.net.lines[line].id
+    for d in g.rails.net.departures(station, day, g.rails.net.lines[line].table.trips + 1) {
+        if d.row.freight && g.rails.net.lines[d.line].id == id { return "${ic_rail.clock_text(d.row.minute.to_f64())} (in ${std.num.max(0, nearest(d.row.off))} min)" }
+    }
+    "not scheduled"
+}
+
+/// Sells a ticket from a station along a line and says how that went.
+fn sell_ticket(mut g: Game, player: u32, station: u32, line: u64, day: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if key == 0 || !g.rails.net.lines[line].runs() { return "No service yet." }
+    let to = g.rails.net.name_of(g.rails.net.lines[line].other_end(station))
+    let fare = g.rails.net.lines[line].fare()
+    if !g.trade.market.charge(key, fare, "Rail ticket", market_day(g)) { return "Ticket to $to: ${ic_core.money(fare)} - you cannot afford it." }
+    let marks = ic_host.Marks { wear: g.rails.net.lines[line].id.to_u16() }
+    hand_back(player, ic_host.StackInfo { bits: item_bits("rail_ticket")[0], count: 1, meta: ic_host.marks_write(marks, "Ticket: ${g.rails.net.name_of(station)} > $to") ?? 0 })
+    let next = ""
+    for d in g.rails.net.departures(station, day, BOARD_ROWS) {
+        if d.line == line {
+            next = " Next train ${ic_rail.clock_text(d.row.minute.to_f64())}, ${d.row.status.text().lower()}."
+            break
+        }
+    }
+    "Ticket to $to bought for ${ic_core.money(fare)}.$next Walk up to the passenger coach or right-click it."
+}
+
+// ---- the app ----
+
+fn rail_page(g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead } {
+    let .Some((_now, day)) = ic_host.world_time(0) else { return .None }
+    let .Some((_dim, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { return .None }
+    let p = ic_ui.Page.new("Trains")
+    let near = g.rails.net.nearest(x, z, 1.0e9)
+    let picked: Option<u64> = if g.rails.net.station(v.id.to_u32()) is .Some(s) { .Some(s) } else { near }
+    let .Some(at) = picked else {
+        p.text("No trains run here yet.", .Muted)
+        return .Some(p)
+    }
+    let here = g.rails.net.stations[at].id
+    let key = g.trade.accounts.lookup(player) ?? 0
+    p.widgets.push(.Split { shares: [2, 5] })
+    p.heading("Stations")
+    let places: Vec<ic_ui.Line> = []
+    for s in g.rails.net.stations {
+        if g.rails.net.line_of(s.id) is .None { continue }
+        let far = nearest(ic_core.hypot(s.x.to_f64() - x, s.z.to_f64() - z))
+        places.push(ic_ui.Line { a: s.id.to_i64(), cells: [s.name.clone(), "$far m"], chosen: s.id == here })
+    }
+    p.widgets.push(.List { verb: DO_STATION, heads: [], widths: [4, 2], lines: places, show: 10 })
+    p.widgets.push(.Next)
+    p.heading(g.rails.net.stations[at].name)
+    p.row("Time", ic_rail.clock_text(ic_rail.clock(day)), .Plain)
+    let rows: Vec<ic_ui.Line> = []
+    let lines: Vec<u64> = []
+    for d in g.rails.net.departures(here, day, BOARD_ROWS) {
+        let id = g.rails.net.lines[d.line].id
+        let waits = g.rails.net.reminders.any({ r => r.key == key && r.line == id && r.trip == d.row.trip && r.station == here })
+        rows.push(ic_ui.Line { a: id.to_i64() << 8 | d.row.trip, chosen: waits, tone: status_tone(d.row.status),
+            cells: [ic_rail.clock_text(d.row.minute.to_f64()), "${if d.row.freight { "[F] " } else { "" }}${stop_name(g.rails.net.name_of(d.to))}", d.row.status.text(),
+                "${std.num.max(0, nearest(d.row.off))} min", if waits { "Yes" } else { "-" }] })
+        if !lines.contains(d.line) { lines.push(d.line) }
+    }
+    p.widgets.push(.List { verb: DO_REMIND, heads: ["Time", "To", "Status", "In", "Remind me"], widths: [2, 5, 3, 2, 3], lines: rows, show: 6 })
+    for l in lines { p.button(DO_BUY, g.rails.net.lines[l].id.to_i64(), here.to_i64(), "Ticket to ${stop_name(g.rails.net.name_of(g.rails.net.lines[l].other_end(here)))} for ${ic_core.money(g.rails.net.lines[l].fare())}") }
+    p.text("Click a train to get a message one game hour before it leaves. [F] also carries freight.", .Muted)
+    p.widgets.push(.End)
+    .Some(p)
+}
+
+fn status_tone(s: ic_rail.Status) -> ic_ui.Tone { match s { .OnTime => .Plain, .Delayed(_) => .Warn, _ => .Good } }
+
+fn stop_name(name: str) -> str { name.replace(" Terminal", "") }
+
+fn rail_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (_now, day) = ic_host.world_time(0) ?? (0, 0)
+    if act.verb == DO_STATION {
+        if g.rails.net.station(act.a.to_u32()) is .Some(_) { g.turn(player, View { id: act.a, ..v }) }
+        return ""
+    }
+    if act.verb == DO_BUY {
+        let .Some(line) = g.rails.net.line(act.a.to_u32()) else { return "" }
+        let from = act.b.to_u32()
+        if g.rails.net.lines[line].a != from && g.rails.net.lines[line].b != from { return "" }
+        return sell_ticket(mut g, player, from, line, day)
+    }
+    if act.verb != DO_REMIND { return "" }
+    let .Some((_dim, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { return "" }
+    let picked: Option<u64> = if g.rails.net.station(v.id.to_u32()) is .Some(s) { .Some(s) } else { g.rails.net.nearest(x, z, 1.0e9) }
+    let .Some(at) = picked else { return "" }
+    let here = g.rails.net.stations[at].id
+    let key = g.trade.account(player)
+    for d in g.rails.net.departures(here, day, BOARD_ROWS + 2) {
+        if g.rails.net.lines[d.line].id.to_i64() == act.a >> 8 && d.row.trip == act.a & 255 { return g.rails.net.remind(key, here, d, day) }
+    }
+    ""
+}
+
+fn send_reminders(mut g: Game, day: i64) needs { marrow.WorldWrite } {
+    if g.rails.net.reminders.is_empty() { return }
+    let here: Vec<u64> = []
+    for r in g.garage.riders { here.push(r.key) }
+    for told in g.rails.net.reminders_due(day, here) { if g.garage.rider_of(told.0) is .Some(r) { let _ = ic_host.tell(r.id, told.1) } }
+}
+
+// ---- the departure board ----
+
+// The panel along the platform, from the first of these steps to the last, this far to its side and this high.
+const BOARD_FROM: i64 = 22
+const BOARD_TO: i64 = 34
+const BOARD_ASIDE: i64 = 9
+const BOARD_HIGH: i64 = 5
+
+fn put_board(x: i64, y: i64, z: i64, name: str) needs { marrow.WorldRead, marrow.WorldWrite } { let _ = ic_host.set_named_block(0, x.to_i32(), y.to_i32(), z.to_i32(), name) }
+
+/// Which way the panel looks, towards the track: 0 south, 1 west, 2 north, 3 east.
+fn board_turn(s: ic_rail.Station) -> u8 {
+    let (lx, lz) = s.across()
+    if lz < 0 { 0 } else if lx > 0 { 1 } else if lz > 0 { 2 } else { 3 }
+}
+
+/// Puts up the board of a station; false while its chunks are not there.
+fn build_board(s: ic_rail.Station) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    for a in [BOARD_FROM - 1, BOARD_TO + 1] {
+        for l in [BOARD_ASIDE - 1, BOARD_ASIDE + 2] {
+            let (x, z) = s.spot(a, l)
+            if !ic_host.is_loaded(0, x.to_i32(), z.to_i32()) { return false }
+        }
+    }
+    let ground = s.y - 1
+    let (mx, mz) = s.spot((BOARD_FROM + BOARD_TO) / 2, BOARD_ASIDE)
+    if ic_host.block_name(0, mx.to_i32(), (ground + 3).to_i32(), mz.to_i32()).starts_with("indcomplex:departure_board") { return true }
+    for a in BOARD_FROM..BOARD_TO + 1 {
+        let end = a == BOARD_FROM || a == BOARD_TO
+        let (x, z) = s.spot(a, BOARD_ASIDE)
+        let (bx, bz) = s.spot(a, BOARD_ASIDE + 1)
+        for y in 1..BOARD_HIGH + 1 {
+            put_board(x, ground + y, z, if end || y == 1 || y == BOARD_HIGH { "minecraft:polished_blackstone_bricks" } else { "minecraft:black_concrete" })
+            put_board(bx, ground + y, bz, if end || y == BOARD_HIGH { "minecraft:polished_blackstone_bricks" } else { "minecraft:deepslate_tiles" })
+        }
+        put_board(x, ground + BOARD_HIGH + 1, z, "minecraft:polished_blackstone_brick_slab[type=bottom,waterlogged=false]")
+    }
+    for a in [BOARD_FROM + 2, BOARD_TO - 2] {
+        let (x, z) = s.spot(a, BOARD_ASIDE - 1)
+        put_board(x, ground + 1, z, "minecraft:iron_block")
+    }
+    let facing = match board_turn(s) { 0 => "south", 1 => "west", 2 => "north", _ => "east" }
+    put_board(mx, ground + 3, mz, "indcomplex:departure_board[facing=$facing]")
+    true
+}
+
+/// A departure board as a client draws it.
+pub struct BoardView { pub x: i32, pub y: i32, pub z: i32, pub turn: u8, pub name: str, pub rows: Vec<BoardRow> }
+pub struct BoardRow { pub time: str, pub to: str, pub status: str, pub tone: u8 }
+
+/// Puts up departure boards where players are, and tells those players what is on them.
+fn tend_boards(mut g: Game, crowd: Crowd, day: i64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let views: Vec<BoardView> = []
+    for i in 0..g.rails.net.stations.len() {
+        let id = g.rails.net.stations[i].id
+        let (sx, sz) = (g.rails.net.stations[i].x.to_f64(), g.rails.net.stations[i].z.to_f64())
+        if nearest_player(crowd, sx, sz) >= BOARD_BLOCKS || g.rails.net.line_of(id) is .None { continue }
+        if !g.rails.boards.contains(id) {
+            if !build_board(g.rails.net.stations[i]) { continue }
+            g.rails.boards.push(id)
+        }
+        let (x, z) = g.rails.net.stations[i].spot((BOARD_FROM + BOARD_TO) / 2, BOARD_ASIDE)
+        let v = BoardView { x: x.to_i32(), y: (g.rails.net.stations[i].y + 2).to_i32(), z: z.to_i32(), turn: board_turn(g.rails.net.stations[i]), name: g.rails.net.stations[i].name.upper(), rows: [] }
+        for d in g.rails.net.departures(id, day, BOARD_ROWS) {
+            v.rows.push(BoardRow { time: ic_rail.clock_text(d.row.minute.to_f64()), to: "${if d.row.freight { "[F] " } else { "" }}${stop_name(g.rails.net.name_of(d.to))}",
+                status: d.row.status.text(), tone: match d.row.status { .OnTime => 0, .Delayed(_) => 2, _ => 1 } })
+        }
+        views.push(move v)
+    }
+    for p in 0..crowd.count {
+        let mine: Vec<u8> = [0]
+        let laps: Vec<BoardView> = []
+        lap_boards(g, crowd.dims[p], crowd.xs[p], crowd.zs[p], mut laps)
+        wall_boards(g, crowd.dims[p], crowd.xs[p], crowd.zs[p], mut laps)
+        oil_boards(g, crowd.dims[p], crowd.xs[p], crowd.zs[p], mut laps)
+        office_boards(g, crowd.dims[p], crowd.xs[p], crowd.zs[p], mut laps)
+        for v in laps {
+            mine[0] += 1
+            board_pack(mut mine, v)
+        }
+        for v in views {
+            let (dx, dz) = (crowd.xs[p] - v.x.to_i64(), crowd.zs[p] - v.z.to_i64())
+            if crowd.dims[p] != 0 || (dx * dx + dz * dz).to_f64() > BOARD_BLOCKS * BOARD_BLOCKS { continue }
+            mine[0] += 1
+            board_pack(mut mine, v)
+        }
+        let at = g.rails.told_of(crowd.ids[p])
+        if g.rails.told[at].1 == mine { continue }
+        if ic_host.send_player(crowd.ids[p], ic_host.channel_hash(CH_BOARDS), mine) { g.rails.told[at].1 = mine }
+    }
+}
+
+fn Rails.told_of(mut r: Rails, player: u32) -> u64 {
+    for i in 0..r.told.len() { if r.told[i].0 == player { return i } }
+    // a client that was told nothing knows of no board
+    r.told.push((player, [0]))
+    r.told.len() - 1
+}
+
+fn board_pack(mut out: Vec<u8>, v: BoardView) {
+    for n in [v.x, v.y, v.z] { for k in 0..4i32 { out.push(((n >> (k * 8)) & 255).to_u8()) } }
+    out.push(v.turn)
+    pack_text(mut out, v.name)
+    out.push(v.rows.len().to_u8())
+    for r in v.rows {
+        out.push(r.tone)
+        pack_text(mut out, r.time)
+        pack_text(mut out, r.to)
+        pack_text(mut out, r.status)
+    }
+}
+
+/// `.None` when the packet makes no sense.
+pub fn boards_unpack(raw: [u8]) -> Option<Vec<BoardView>> {
+    if raw.len() == 0 { return .None }
+    let out: Vec<BoardView> = []
+    let at: u64 = 1
+    for _i in 0..raw[0].to_u64() {
+        if raw.len() < at + 13 { return .None }
+        let spot: [i32; 3] = [0; 3]
+        for n in 0..3u64 { spot[n] = std.bytes.load_u32_le(raw, at + n * 4).to_i32() }
+        let v = BoardView { x: spot[0], y: spot[1], z: spot[2], turn: raw[at + 12], name: "", rows: [] }
+        at += 13
+        v.name = unpack_text(raw, at)?
+        at += 1 + raw[at].to_u64()
+        if at >= raw.len() { return .None }
+        let rows = raw[at]
+        at += 1
+        for _r in 0..rows.to_u64() {
+            if at >= raw.len() { return .None }
+            let row = BoardRow { time: "", to: "", status: "", tone: raw[at] }
+            at += 1
+            row.time = unpack_text(raw, at)?
+            at += 1 + raw[at].to_u64()
+            row.to = unpack_text(raw, at)?
+            at += 1 + raw[at].to_u64()
+            row.status = unpack_text(raw, at)?
+            at += 1 + raw[at].to_u64()
+            v.rows.push(move row)
+        }
+        out.push(move v)
+    }
+    if at == raw.len() { .Some(out) } else { .None }
+}
+
+const BOARD_PIXEL: f64 = 0.045
+const AMBER: u32 = 0xFFB000FF
+const PALE: u32 = 0xE8F0FFFF
+const DIM: u32 = 0x9A7A20FF
+
+/// The middle of a panel, and a pixel to the right for who reads it.
+@derive(Copy)
+struct BoardFace { x: f64, y: f64, z: f64, right_x: f64, right_z: f64, yaw: f64 }
+
+fn BoardFace.write(f: BoardFace, mut words: ic_host.FloatWords, text: str, px: f64, py: f64, color: u32) {
+    words.lay_flat(text, f.x + f.right_x * px, f.y - py * BOARD_PIXEL, f.z + f.right_z * px, f.yaw, BOARD_PIXEL, color)
+}
+
+/// Draws the letters of the boards around the camera, in front of their panels of 13 by 5 blocks.
+pub fn boards_draw(boards: Vec<BoardView>, mut grounds: Vec<WallGround>, mut words: ic_host.FloatWords, now: f64) needs { marrow.Gpu, marrow.WorldRead } {
+    if boards.is_empty() { return }
+    let (dim, cx, cy, cz) = ic_host.camera_at()
+    words.clear()
+    for b in boards {
+        if b.turn >= LAP_BOARD {
+            let (ax, ay, az) = (b.x.to_f64() - cx, b.y.to_f64() - cy, b.z.to_f64() - cz)
+            let far = ax * ax + ay * ay + az * az
+            if b.turn >= WALL_BOARD {
+                if dim == 0 && far < 64.0 * 64.0 { wall_draw(b, mut grounds, mut words, now) }
+                continue
+            }
+            if b.turn >= OIL_BOARD {
+                if dim == 0 && far < (if b.turn >= SPOT_SIGN { 24.0 * 24.0 } else { 96.0 * 96.0 }) { oil_board_draw(b, mut words) }
+                continue
+            }
+            if far >= 64.0 * 64.0 { continue }
+            if b.turn >= FRAME_BOARD { office_board_draw(b, mut words) } else { lap_board_draw(b, mut words) }
+            continue
+        }
+        if dim != 0 { continue }
+        let (x, y, z) = (b.x.to_f64() + 0.5, b.y.to_f64() + 0.5, b.z.to_f64() + 0.5)
+        if (x - cx) * (x - cx) + (y - cy) * (y - cy) + (z - cz) * (z - cz) > 96.0 * 96.0 { continue }
+        let yaw = b.turn.to_f64() * 90.0
+        // out of the panel
+        let ox = match b.turn { 1 => -1.0f64, 3 => 1.0f64, _ => 0.0f64 }
+        let oz = match b.turn { 0 => 1.0f64, 2 => -1.0f64, _ => 0.0f64 }
+        let f = BoardFace { x: x + ox * 0.52, y: y, z: z + oz * 0.52, right_x: oz * BOARD_PIXEL, right_z: -ox * BOARD_PIXEL, yaw: yaw }
+        let top = -2.5 / BOARD_PIXEL + 1.0
+        f.write(mut words, b.name, -140.0, top, AMBER)
+        if ic_host.time_of_day(0) is .Some(t) { f.write(mut words, ic_rail.clock_text(ic_rail.clock(t)), 112.0, top, PALE) }
+        f.write(mut words, "TIME", -140.0, top + 12.0, DIM)
+        f.write(mut words, "DESTINATION", -100.0, top + 12.0, DIM)
+        f.write(mut words, "PLAT", 10.0, top + 12.0, DIM)
+        f.write(mut words, "STATUS", 42.0, top + 12.0, DIM)
+        for i in 0..b.rows.len() {
+            let r = b.rows[i]
+            let py = top + 25.0 + i.to_f64() * 12.0
+            f.write(mut words, r.time, -140.0, py, AMBER)
+            f.write(mut words, ic_rail.first_18(r.to), -100.0, py, PALE)
+            f.write(mut words, "1", 16.0, py, AMBER)
+            f.write(mut words, r.status, 42.0, py, match r.tone { 1 => 0x4DFF88FF, 2 => 0xFF5A4AFF, _ => AMBER })
+        }
+    }
+    words.draw()
+}

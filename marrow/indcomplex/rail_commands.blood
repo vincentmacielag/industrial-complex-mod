@@ -1,0 +1,133 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// `/indc rail`: for operators, and for whoever tests the railway.
+
+const RAIL_USAGE: str = "/indc rail status, line X1 Z1 X2 Z2 [NAME NAME], tp LINE PART [SIDE], train LINE PART SPEED, depart, speed METRES, horn, ambush, scene train|drone, clear, test"
+
+/// The line with a number; 0 is the first there is.
+fn Rails.line_named(r: Rails, word: str) -> Option<u64> {
+    let n = std.num.parse_u64(word) ?? 0
+    if n == 0 { return if r.net.lines.is_empty() { .None } else { .Some(0) } }
+    r.net.line(n.to_u32())
+}
+
+/// The number a word says, between two others.
+fn number_in(words: Vec<str>, at: u64, low: f64, high: f64) -> Option<f64> {
+    if at >= words.len() { return .None }
+    let v = std.num.parse_f64(words[at]) ?? low - 1.0
+    if v >= low && v <= high { .Some(v) } else { .None }
+}
+
+fn rail_command(mut g: Game, player: u32, words: Vec<str>) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if words.len() < 3 { return RAIL_USAGE }
+    if words[2] == "status" { return rail_status(g) }
+    if words[2] == "clear" {
+        for l in g.rails.net.lines { siege_ends(mut g, l.id) }
+        for v in g.rails.shown {
+            for k in 0..64u64 { g.scene.remove(car_prop(v.line, k)) }
+            for s in 0..v.laid.len() { if v.laid[s] { for p in s * STRETCH / PIECE..(s + 1) * STRETCH / PIECE { g.scene.remove(track_prop(v.line, p)) } } }
+        }
+        g.rails.net = ic_rail.Net.new()
+        g.rails.shown = []
+        g.rails.passengers = []
+        g.rails.boards = []
+        g.rails.plan = .None
+        g.rails.hands = .None
+        g.rails.laying = ic_rail.Laying.new()
+        g.rails.pad = (0, 0)
+        g.rails.said = ""
+        g.rails.link = .None
+        g.rails.linked = true
+        return "The railway is gone."
+    }
+    if words[2] == "line" {
+        let at: Vec<i64> = []
+        for i in 3..7u64 { if number_in(words, i, -29000000.0, 29000000.0) is .Some(v) { at.push(cell(v)) } }
+        if at.len() < 4 { return RAIL_USAGE }
+        let named = words.len() > 8
+        return plan_line(mut g, ic_rail.Stop { name: "${if named { words[7] } else { "West" }} Terminal", nation: "", x: at[0], z: at[1] },
+            ic_rail.Stop { name: "${if named { words[8] } else { "East" }} Terminal", nation: "", x: at[2], z: at[3] })
+    }
+    if words[2] == "test" {
+        return if ic_host.rider(player) is .Some(r) { test_line(mut g, cell(r.x), cell(r.y), cell(r.z)) } else { "Only a player has ground to lay it on." }
+    }
+    if words[2] == "scene" && words.len() > 3 {
+        // what is seen when goods leave, without any goods
+        let .Some(r) = ic_host.rider(player) else { return "Only a player can watch." }
+        if words[3] == "drone" { return if drone_fetches(mut g, r.key, cell(r.x), cell(r.z)) { "A cargo drone comes for a crate." } else { "None of your pads near here has a drone to spare." } }
+        let before = g.waters.scenes.list.len()
+        freight_train(mut g, r, r.x, r.z, true)
+        return if g.waters.scenes.list.len() > before { "A freight train comes." } else { "There is no station near enough to see one." }
+    }
+    if g.rails.net.lines.is_empty() { return "There is no railway in this world." }
+    if words[2] == "depart" {
+        for l in mut g.rails.net.lines { l.send_off() }
+        return "Every waiting train leaves now."
+    }
+    if words[2] == "ambush" {
+        for i in 0..g.rails.net.lines.len() {
+            let state = g.rails.net.lines[i].train.engine.state
+            if g.rails.net.lines[i].runs() && (state == ic_rail.RUN || state == ic_rail.DWELL) && siege_begin(mut g, i) { return "Bandits wait ahead of the train of ${g.rails.net.lines[i].name}." }
+        }
+        return "No train to hold up."
+    }
+    if words[2] == "horn" {
+        for l in g.rails.net.lines { if l.runs() { train_sound(l, "indcomplex:rail_horn", 4.0, 1.0) } }
+        return "Honk."
+    }
+    if words[2] == "speed" {
+        let .Some(v) = number_in(words, 3, 5.0, 40.0) else { return "Between 5 and 40 metres a second, please." }
+        for l in mut g.rails.net.lines { l.set_speed(v) }
+        return "Lines now allow ${nearest(v)} metres a second."
+    }
+    if words.len() < 5 || (words[2] != "tp" && words[2] != "train") { return RAIL_USAGE }
+    let .Some(i) = g.rails.line_named(words[3]) else { return "There is no line ${words[3]}." }
+    let .Some(part) = number_in(words, 4, 0.0, 1.0) else { return RAIL_USAGE }
+    let s = part * (g.rails.net.lines[i].track.len() - 1).to_f64()
+    if words[2] == "train" {
+        let .Some(v) = number_in(words, 5, 0.0, 40.0) else { return RAIL_USAGE }
+        g.rails.net.lines[i].train.engine.s = s
+        g.rails.net.lines[i].train.engine.v = v
+        g.rails.net.lines[i].train.engine.state = if v > 0.0 { ic_rail.RUN } else { ic_rail.DWELL }
+        g.rails.net.lines[i].train.engine.timer = ic_rail.HOLD
+        g.rails.net.lines[i].train.engine.brake = false
+        return "The train of ${g.rails.net.lines[i].name} is there."
+    }
+    // from the console it moves the first player here
+    let who = player_called("@p", player)
+    if who == 0 { return "Only a player can go there." }
+    let (x, y, z) = g.rails.net.lines[i].track.at(s)
+    let (yaw, _pitch) = g.rails.net.lines[i].track.heading(s)
+    let (sin, cos) = ic_core.sin_cos(yaw * 0.017453292519943295)
+    let side = number_in(words, 5, -60.0, 60.0) ?? 0.0
+    let _ = ic_host.teleport(who, 0, x + cos * side, y + 1.0, z + sin * side)
+    ""
+}
+
+fn rail_status(g: Game) -> str {
+    let out = "${g.rails.net.stations.len()} stations, ${g.rails.net.lines.len()} lines. ${g.rails.said}"
+    for l in g.rails.net.lines {
+        let e = l.train.engine
+        out.push("\nline ${l.id} '${l.name}' ${nearest(l.track.length())} m, laid ${l.laid}/${l.track.len()}, crossings ${l.crossings.len()}, table ${l.table.run}/${l.table.cycle}, train at ${nearest(e.s)} m, ${std.text.fmt_f64_fixed(e.v, 1)} m/s, state ${e.state}, trip ${l.train.trip}, late ${nearest(l.train.late)} min")
+    }
+    out
+}
+
+/// A line to try things on, ten blocks south of somebody and 600 to the east, over whatever lies there.
+fn test_line(mut g: Game, px: i64, py: i64, pz: i64) -> str {
+    let (x, y, z): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+    for i in 0..601i64 {
+        x.push((px + i).to_f64() + 0.5)
+        // the sleepers lie on the ground
+        y.push(py.to_f64() + 0.27)
+        z.push((pz + 10).to_f64() + 0.5)
+    }
+    let (id, a, b) = (g.rails.net.fresh_id(), g.rails.net.fresh_id(), g.rails.net.fresh_id())
+    let l = ic_rail.Line.new(id, "Test Line $id", ic_rail.Path.metres(move x, move y, move z), a, b)
+    let (from, to) = (px + cell(l.from), px + cell(l.to))
+    g.rails.net.stations.push(ic_rail.Station { id: a, name: "Test West", nation: "", x: from, y: py, z: pz + 10, ux: 1, uz: 0, side: 1 })
+    g.rails.net.stations.push(ic_rail.Station { id: b, name: "Test East", nation: "", x: to, y: py, z: pz + 10, ux: -1, uz: 0, side: -1 })
+    l.open()
+    g.rails.net.lines.push(move l)
+    "Line $id runs from Test West at x $from to Test East at x $to, z ${pz + 10}."
+}

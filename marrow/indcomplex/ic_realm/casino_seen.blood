@@ -1,0 +1,256 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What everybody near a casino sees: the server tells each player what a game shows, once and again when that changes, and their
+// side works out from the clock where reels, wheel, ball, dice and cards are. Numbers are the original's (GameRenderer.java),
+// in pixels from the corner of the controller's block, x to the right and z towards the player.
+
+pub const LOOK_SLOT: u8 = 0
+pub const LOOK_ROULETTE: u8 = 1
+pub const LOOK_BLACKJACK: u8 = 2
+pub const LOOK_CRAPS: u8 = 3
+pub const LOOK_POKER: u8 = 4
+pub const LOOK_CASHIER: u8 = 5
+pub const LOOK_SIGN: u8 = 6
+pub const LOOK_JACKPOT: u8 = 7
+/// A card that nobody may know yet.
+pub const FACE_DOWN: i64 = -1
+
+const SLOT_TICKS: f64 = 84.0
+const WHEEL_TICKS: f64 = 180.0
+const DICE_TICKS: f64 = 56.0
+/// The numbers around a European wheel.
+const WHEEL_ORDER: [i64; 37] = [0, 32, 15, 19, 4, 21, 2, 25, 17, 34, 6, 27, 13, 36, 11, 30, 8, 23, 10, 5, 24, 16, 33, 1, 20, 14, 31, 9, 22, 18, 29, 7, 28, 12, 35, 3, 26]
+const TAU: f64 = 6.283185307179586
+
+/// The `face` of a wanted board, which is remembered with the signs but is no part of a casino.
+pub const WANTED_FACE: u8 = 4
+
+/// A sign on the roof or a hanging display of the jackpot.
+@derive(Copy, Eq, bind.Pack)
+pub struct CasinoSign { pub jackpot: bool, pub dim: i32, pub x: i64, pub y: i64, pub z: i64, pub face: u8 }
+
+/// One game as it is told. `face` counts south, west, north, east; `now` is the realm's clock when it was told.
+@derive(Eq, bind.Pack)
+pub struct GameSeen {
+    pub what: u8
+    pub dim: i32
+    pub x: i64
+    pub y: i64
+    pub z: i64
+    pub face: u8
+    pub now: i64
+    pub t0: i64
+    pub v: Vec<i64>
+    pub hist: Vec<i64>
+    pub pc: Vec<i64>
+    pub pct: Vec<i64>
+    pub dc: Vec<i64>
+    pub dct: Vec<i64>
+    pub bet: i64
+    pub phase: i64
+    pub hold: i64
+}
+
+@derive(bind.Pack)
+pub enum CasinoNews { Start, Shown { id: u64, seen: GameSeen }, Gone { id: u64 }, Jackpot { amount: i64 } }
+
+pub fn look_of(kind: str) -> u8 {
+    match kind { "slot" => LOOK_SLOT, "roulette" => LOOK_ROULETTE, "blackjack" => LOOK_BLACKJACK, "craps" => LOOK_CRAPS, "poker" => LOOK_POKER, _ => LOOK_CASHIER }
+}
+
+pub fn face_number(face: str) -> u8 { match face { "south" => 0, "west" => 1, "north" => 2, _ => 3 } }
+
+fn see_nothing(what: u8, dim: i32, x: i64, y: i64, z: i64, face: u8, now: i64) -> GameSeen {
+    GameSeen { what: what, dim: dim, x: x, y: y, z: z, face: face, now: now, t0: -1000000, v: [], hist: [], pc: [], pct: [], dc: [], dct: [], bet: 5, phase: 0, hold: 0 }
+}
+
+pub fn see_sign(s: CasinoSign) -> GameSeen { see_nothing(if s.jackpot { LOOK_JACKPOT } else { LOOK_SIGN }, s.dim, s.x, s.y, s.z, s.face, 0) }
+
+pub fn Realm.see_game(realm: Realm, place: u64) -> GameSeen {
+    let p = realm.casino.places[place]
+    let s = see_nothing(look_of(p.kind), p.dim, p.x, p.y, p.z, face_number(p.face), realm.now)
+    let slot = realm.casino_table_slot(p.id)
+    if slot < 0 || s.what == LOOK_CASHIER { return s }
+    let t = realm.casino.tables[slot.to_u64()]
+    s.t0 = t.t0
+    s.v = t.v.clone()
+    s.hist = t.hist.clone()
+    s.pc = t.pc.clone()
+    s.pct = t.pct.clone()
+    s.dc = t.dc.clone()
+    s.dct = t.dct.clone()
+    // Whoever reads what is sent to them does not learn the dealer's card from it.
+    if t.hole && s.dc.len() > 1 { s.dc[1] = FACE_DOWN }
+    s.bet = t.bet
+    s.phase = t.phase
+    s.hold = t.hold_mask
+    s
+}
+
+/// Changes whenever a game has to be told again.
+pub fn Realm.game_version(realm: Realm, place: u64) -> u64 {
+    let slot = realm.casino_table_slot(realm.casino.places[place].id)
+    if slot < 0 { return 1 }
+    let t = realm.casino.tables[slot.to_u64()]
+    // Before the first round `t0` is a million below 0.
+    let n: u64 = 7
+    for x in [t.t0, t.bet, t.phase, t.hold_mask, t.pc.len().to_i64(), t.dc.len().to_i64(), if t.hole { 1i64 } else { 0i64 }] { n = std.hash.mix64(n ^ (x + 1000000).to_u64()) }
+    for x in t.pct { n = std.hash.mix64(n ^ (x + 1000000).to_u64()) }
+    for x in t.dct { n = std.hash.mix64(n ^ (x + 1000000).to_u64()) }
+    n
+}
+
+/// The jackpot as the displays may show it: what was just won stays up until the reels rest.
+pub fn Realm.jackpot_shown(realm: Realm, before: i64) -> i64 {
+    if realm.casino.jackpot >= before { return realm.casino.jackpot }
+    for t in realm.casino.tables { if t.kind == "slot" && realm.now < t.t0 + SLOT_TICKS.to_i64() { return before } }
+    realm.casino.jackpot
+}
+
+fn part_of(x: f64) -> f64 { std.f64.clamp(x, 0.0, 1.0) }
+
+/// Ticks since the last round began, far below 0 before the first.
+pub fn GameSeen.age(s: GameSeen, now: f64) -> f64 { if s.t0 < 0 { -1.0 } else { now - s.t0.to_f64() } }
+
+/// How far reel `i` has turned, in turns around x: symbol n looks at the player at -n / 6.
+pub fn GameSeen.reel(s: GameSeen, i: u64, now: f64) -> f64 {
+    let t = s.age(now)
+    let symbol = if t < 0.0 || s.v.len() < 3 { ((s.x * 31 + s.z * 17).abs() + i.to_i64() * 2) % 6 } else { s.v[i] }
+    let rest = symbol.to_f64() / -6.0
+    let stop = 28.0 + i.to_f64() * 14.0
+    if t < 0.0 || t >= stop { return rest }
+    let left = 1.0 - t / stop
+    rest - (3.0 + i.to_f64()) * left * left
+}
+
+pub fn GameSeen.spins(s: GameSeen, now: f64) -> bool { let t = s.age(now); t >= 0.0 && t < SLOT_TICKS }
+
+/// 1 after a win and 2 after the jackpot, for four seconds.
+pub fn GameSeen.won(s: GameSeen, now: f64) -> i64 {
+    let t = s.age(now)
+    if s.what != LOOK_SLOT || t < SLOT_TICKS || t >= SLOT_TICKS + 80.0 || s.v.len() < 4 { 0 } else { s.v[3] }
+}
+
+/// The lever, in turns towards the player.
+pub fn GameSeen.lever(s: GameSeen, now: f64) -> f64 {
+    let t = s.age(now)
+    let pull = if t >= 0.0 && t < 14.0 { std.f64.sin(t / 14.0 * TAU / 2.0) * 70.0 } else { 0.0 }
+    (pull - 20.0) / 360.0
+}
+
+/// The roulette wheel, in degrees around.
+pub fn GameSeen.wheel(s: GameSeen, now: f64) -> f64 {
+    let t = s.age(now)
+    if t < 0.0 { return now * 0.5 }
+    let base = s.t0.to_f64() * 0.5
+    if t >= WHEEL_TICKS { return base + 1080.0 + (t - WHEEL_TICKS) * 0.5 }
+    let left = 1.0 - t / WHEEL_TICKS
+    base + 1080.0 * (1.0 - left * left)
+}
+
+/// The ball: degrees around the wheel, pixels from its middle and above its rest.
+pub fn GameSeen.ball(s: GameSeen, now: f64) -> (f64, f64, f64) {
+    let number = if s.v.len() > 0 { s.v[0] } else { 0 }
+    let pocket: u64 = 0
+    for i in 0..37u64 { if WHEEL_ORDER[i] == number { pocket = i } }
+    let seat = s.wheel(now) + pocket.to_f64() * 360.0 / 37.0
+    let t = s.age(now)
+    if t < 0.0 || s.v.len() < 2 { return (seat, 8.5, 0.0) }
+    let p = part_of(t / WHEEL_TICKS)
+    let free = s.v[1].to_f64() * 0.36 - 1500.0 * (1.0 - (1.0 - p) * (1.0 - p))
+    let q = part_of((p - 0.48) / 0.3)
+    let fallen = q * q * (3.0 - 2.0 * q)
+    let way = (seat - free) / 360.0
+    let short = (way - std.f64.floor(way + 0.5)) * 360.0
+    let hop = if fallen < 1.0 && p > 0.5 { std.f64.abs(std.f64.sin(t * 0.9)) * 1.4 * (1.0 - fallen) } else { 0.0 }
+    (free + short * fallen, 11.2 - 2.7 * fallen, hop)
+}
+
+/// The number that lies in the wheel, once it can be read.
+pub fn GameSeen.landed(s: GameSeen, now: f64) -> Option<i64> { if s.age(now) > WHEEL_TICKS * 0.85 && s.v.len() > 0 { .Some(s.v[0]) } else { .None } }
+
+/// A die: where its middle is in pixels, and its yaw, pitch and roll in turns. The model has one on top, two ahead and three to the right.
+pub fn GameSeen.die(s: GameSeen, d: u64, now: f64) -> ([f64; 3], [f64; 3]) {
+    let second = d.to_f64()
+    let t = s.age(now)
+    let told = if s.v.len() > 3 { s.v[d] } else { 0 }
+    let value = if told < 1 || told > 6 { d.to_i64() + 3 } else { told }
+    let (pitch, roll): (f64, f64) = match value { 1 => (0.0, 0.0), 2 => (-0.25, 0.0), 3 => (0.0, 0.25), 4 => (0.0, -0.25), 5 => (0.25, 0.0), _ => (0.5, 0.0) }
+    let yaw = (if s.v.len() > 3 { s.v[3].to_f64() * 0.36 } else { 0.0 } + second * 70.0) / 360.0
+    let (x, z) = (21.5 + second * 5.0, 18.2 + second * 2.4)
+    let p = part_of(t / (DICE_TICKS * 0.75))
+    if t < 0.0 || p >= 1.0 { return ([x, 12.75, z], [yaw, pitch, roll]) }
+    let left = (1.0 - p) * (1.0 - p)
+    let from = 21.0 + second * 3.0
+    ([from + (x - from) * p, 12.75 + std.f64.abs(std.f64.sin(p * TAU * 1.6)) * 9.0 * (1.0 - p), 28.0 + (z - 28.0) * (1.0 - left)],
+        [yaw, pitch + (2.0 + second) * left, roll + (3.0 - second) * left])
+}
+
+/// The point of a craps table and the sum of the dice, once they lie still.
+pub fn GameSeen.rolled(s: GameSeen, now: f64) -> Option<i64> { if s.age(now) >= DICE_TICKS * 0.8 && s.v.len() > 1 { .Some(s.v[0] + s.v[1]) } else { .None } }
+
+/// A card on the felt: which one, where in pixels, and how far it is turned on its way there, in degrees.
+@derive(Copy, Eq)
+pub struct CardSeen { pub card: i64, pub x: f64, pub y: f64, pub z: f64, pub turned: f64, pub still: bool }
+
+fn dealt(card: i64, at: i64, now: f64, x: f64, y: f64, z: f64, from: (f64, f64)) -> Option<CardSeen> {
+    let p = (now - at.to_f64()) / 10.0
+    if p < 0.0 { return .None }
+    let q = part_of(p)
+    let e = 1.0 - (1.0 - q) * (1.0 - q)
+    .Some(CardSeen { card: card, x: from.0 + (x - from.0) * e, y: y + std.f64.sin(q * TAU / 2.0) * 4.0, z: from.1 + (z - from.1) * e, turned: (1.0 - e) * 220.0, still: q >= 1.0 })
+}
+
+/// The cards that lie on a table or are on their way.
+pub fn GameSeen.cards(s: GameSeen, now: f64) -> Vec<CardSeen> {
+    let out: Vec<CardSeen> = []
+    let half = (s.pc.len().to_f64() - 1.0) / 2.0
+    if s.what == LOOK_BLACKJACK {
+        let shoe: (f64, f64) = (41.0, 6.0)
+        let mid = (s.dc.len().to_f64() - 1.0) / 2.0
+        for i in 0..std.num.min(s.dc.len(), s.dct.len()) {
+            if dealt(s.dc[i], s.dct[i], now, 21.0 + (i.to_f64() - mid) * 6.2, 12.0, 8.5, shoe) is .Some(c) { out.push(c) }
+        }
+        for i in 0..std.num.min(s.pc.len(), s.pct.len()) {
+            if dealt(s.pc[i], s.pct[i], now, 24.0 + (i.to_f64() - half) * 6.2, 12.1 + i.to_f64() * 0.12, 18.5 + (i % 2).to_f64() * 0.5, shoe) is .Some(c) { out.push(c) }
+        }
+    } else if s.what == LOOK_POKER {
+        for i in 0..std.num.min(s.pc.len(), s.pct.len()) {
+            let lift = if s.held(i) { 2.2 } else { 0.0 }
+            if dealt(s.pc[i], s.pct[i], now, 16.0 + (i.to_f64() - 2.0) * 5.9, 12.6, 21.5 - lift, (16.0, 6.0)) is .Some(c) { out.push(c) }
+        }
+    }
+    out
+}
+
+pub fn GameSeen.held(s: GameSeen, i: u64) -> bool { s.phase == 1 && s.hold & (1 << i.to_i64()) != 0 }
+
+/// What a hand of blackjack counts by the cards that have landed; `.None` while one is on its way or before the first.
+pub fn GameSeen.count(s: GameSeen, dealer: bool, now: f64) -> Option<i64> {
+    let (cards, times) = if dealer { (s.dc.clone(), s.dct.clone()) } else { (s.pc.clone(), s.pct.clone()) }
+    if cards.len() == 0 || times.len() == 0 || now < times[times.len() - 1].to_f64() + 8.0 { return .None }
+    .Some(bj_total(cards.filter { c => c != FACE_DOWN }))
+}
+
+/// The hand that lies on a poker table after the draw.
+pub fn GameSeen.hand(s: GameSeen, now: f64) -> i64 {
+    if s.what != LOOK_POKER || s.phase != 0 || s.pc.len() != 5 || !s.pct.all({ t => now >= t.to_f64() + 10.0 }) { 0 } else { poker_rank(s.pc) }
+}
+
+pub fn rank_text(card: i64) -> str { RANKS[(card % 13).to_u64()].clone() }
+
+/// Which of the chips $1, $5, $25, $100 and $1,000 stand for a bet, and how many.
+pub fn bet_chips(bet: i64) -> (u64, i64) {
+    let kind: u64 = if bet >= 1000 { 4 } else if bet >= 100 { 3 } else if bet >= 25 { 2 } else if bet >= 5 { 1 } else { 0 }
+    (kind, if bet >= 1000 { 5 } else if bet >= 100 { 4 } else if bet >= 25 { 3 } else { 2 })
+}
+
+/// Which of the four groups of bulbs burn, as the switches of a model: they run around, two on and two off.
+pub fn bulbs_lit(now: f64, slow: i64) -> u32 {
+    let step = std.f64.floor(now).to_i64() / slow
+    let out: u32 = 0
+    for g in 0..4i64 { if ((g - step) & 3) < 2 { out |= 1u32 << (18 + g).to_u32() } }
+    out
+}
+
+pub fn wheel_color(tables: Tables, n: i64) -> u32 { if n == 0 { 0x40E060FF } else if is_red_number(tables, n) { 0xFF4040FF } else { 0xFFFFFFFF } }

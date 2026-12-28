@@ -1,0 +1,202 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What a car is besides something to drive: a truck for the loads of `market`, somebody's own with /mycar, and money at a
+// dealer or a fence.
+
+// ---- trucks for hauling ----
+
+const TRUCK_NEWS: u64 = 5
+/// A truck behind its own speed by this much, in blocks a tick, hit something.
+const JOLT: f64 = 0.36
+
+/// Where a loaded truck was in the last sixteen ticks.
+struct Shake { uid: u32, xs: [f64; 16], zs: [f64; 16], n: u64, rests: u32 }
+
+/// What a vehicle carries in tonnes, 0 for one that takes no loads.
+fn tonnes_of(id: str) -> i64 { match id { "pickup_truck" => 1, "car_pickup" => 1, "car_van" => 2, "car_box_truck" => 6, _ => 0 } }
+
+/// `market` learns which trucks are driven or loaded, which are gone, and which were shaken.
+fn hauling_tick(mut g: Game) needs { marrow.WorldRead } {
+    let loaded: Vec<u32> = []
+    for l in g.trade.market.haul.active { if l.state == ic_market.LOADED { loaded.push(l.truck.to_u32()) } }
+    g.garage.shakes.retain { s => loaded.contains(s.uid) }
+    for uid in loaded {
+        match g.garage.m.find(uid) {
+            .Some(i) => if g.garage.stands[i].entity != 0 && g.garage.shaken(i) && g.garage.m.v[i].slung == 0 { g.trade.market.truck_jolt(uid.to_u64()) },
+            .None => g.trade.market.truck_gone(uid.to_u64()),
+        }
+    }
+    if g.clock % TRUCK_NEWS != 0 { return }
+    g.trade.market.trucks.clear()
+    for i in 0..g.garage.stands.len() {
+        let driver: u64 = if g.garage.m.v[i].extra.passengers.len() > 0 { g.garage.m.v[i].extra.passengers[0] } else { 0 }
+        let uid = g.garage.m.v[i].uid
+        if driver == 0 && !loaded.contains(uid) { continue }
+        let tonnes = tonnes_of(g.garage.m.t.ids[g.garage.m.v[i].profile.to_u64()])
+        g.trade.market.trucks.push(ic_market.Truck { id: uid.to_u64(), driver: driver, tonnes: tonnes, dim: g.garage.m.v[i].dim, x: cell(g.garage.m.v[i].x), z: cell(g.garage.m.v[i].z),
+            health: g.garage.whole(i), airlifted: g.garage.m.v[i].slung != 0, why: g.garage.no_load(i, driver, tonnes) })
+    }
+}
+
+/// How much of it is left, 1 for all.
+fn Garage.whole(g: Garage, i: u64) -> f64 { g.m.v[i].health / g.m.t.max_health[g.m.v[i].profile.to_u64()] }
+
+fn Garage.no_load(g: Garage, i: u64, driver: u64, tonnes: i64) -> str {
+    if tonnes == 0 { return "Loads go on a pickup, van or box truck only." }
+    if g.m.v[i].extra.stolen || g.m.v[i].extra.hot { return "The yard will not load a stolen vehicle." }
+    if g.m.v[i].extra.display { return "That is a display car." }
+    let creative = g.rider_of(driver) is .Some(r) && r.creative
+    if g.m.v[i].extra.locked && !ic_move.car_has_key(g.m, i, driver, creative, false) { return "That vehicle is locked to its owner." }
+    if ic_move.vehicle_is_locked(g.m, i) { return "The yard will not load an army vehicle." }
+    ""
+}
+
+/// Remembers where the truck is; true when it stopped at once: slower by `JOLT` than five ticks before, and it stays
+/// behind for five more, so that a hiccup of the network is no crash.
+fn Garage.shaken(mut g: Garage, i: u64) -> bool {
+    let (uid, x, z) = (g.m.v[i].uid, g.m.v[i].x, g.m.v[i].z)
+    let at: Option<u64> = .None
+    for k in 0..g.shakes.len() { if g.shakes[k].uid == uid { at = .Some(k) } }
+    let .Some(k) = at else {
+        g.shakes.push(Shake { uid: uid, xs: [x; 16], zs: [z; 16], n: 1, rests: 0 })
+        return false
+    }
+    for j in 0..15 {
+        g.shakes[k].xs[j] = g.shakes[k].xs[j + 1]
+        g.shakes[k].zs[j] = g.shakes[k].zs[j + 1]
+    }
+    g.shakes[k].xs[15] = x
+    g.shakes[k].zs[15] = z
+    if g.shakes[k].n < 16 { g.shakes[k].n += 1 }
+    if g.shakes[k].rests > 0 { g.shakes[k].rests -= 1 }
+    if g.shakes[k].n < 16 || g.shakes[k].rests > 0 || !sudden_stop(g.shakes[k].xs, g.shakes[k].zs) { return false }
+    g.shakes[k].rests = 20
+    true
+}
+
+fn sudden_stop(x: [f64; 16], z: [f64; 16]) -> bool {
+    let before = ic_core.hypot(x[5] - x[0], z[5] - z[0]) / 5.0
+    let after = ic_core.hypot(x[10] - x[5], z[10] - z[5]) / 5.0
+    let since = ic_core.hypot(x[15] - x[5], z[15] - z[5]) / 10.0
+    before < 3.0 && before - after > JOLT && after < 0.2 && since < 0.2
+}
+
+// ---- one's own car ----
+
+const MYCAR_USAGE: str = "/mycar info, /mycar lock, /mycar unlock, /mycar trust PLAYER, /mycar sell"
+const RESALE: f64 = 0.5
+const FENCE_RATE: f64 = 0.4
+
+fn Garage.is_car(g: Garage, i: u64) -> bool { g.m.t.ids[g.m.v[i].profile.to_u64()].starts_with("car_") }
+
+/// The car the player sits in, or else the nearest one within `far` blocks that is no display car. With `own` only theirs.
+fn Garage.car_near(g: Garage, r: ic_host.Rider, far: f64, own: bool) -> Option<u64> {
+    let area = ic_move.Solid { lo: [r.x - 0.3 - far, r.y - far, r.z - 0.3 - far], hi: [r.x + 0.3 + far, r.y + 1.8 + far, r.z + 0.3 + far] }
+    let best = 1.0e300
+    let out: Option<u64> = .None
+    for i in 0..g.m.len() {
+        if !g.is_car(i) || g.m.v[i].dim != r.dim || g.m.v[i].extra.display || (own && g.m.v[i].extra.owner != r.key) { continue }
+        if g.m.v[i].extra.passengers.contains(r.key) { return .Some(i) }
+        let d = ic_fight.vec_dist_to(ic_fight.vec3(r.x, r.y, r.z), g.m.v[i].x, g.m.v[i].y, g.m.v[i].z)
+        if d >= best || !g.m.body(i).meets(area) { continue }
+        best = d
+        out = .Some(i)
+    }
+    out
+}
+
+fn Garage.car_price(g: Garage, i: u64) -> i64 {
+    let cars = g.m.t.cars
+    let kind = ic_move.car_kind_id(g.m, i)
+    for row in 0..cars.len() { if cars.text(row, cars.col("id")) == kind { return cars.int(row, cars.col("price")) } }
+    0
+}
+
+/// /mycar: for everybody.
+fn Game.my_car(mut g: Game, player: u32, words: Vec<str>) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(r) = ic_host.rider(player) else { return "" }
+    let what = if words.len() > 1 { words[1].clone() } else { "" }
+    if what == "info" {
+        let .Some(i) = g.garage.car_near(r, 8.0, false) else { return "No car within 8 blocks." }
+        let x = g.garage.m.v[i].extra
+        let most = g.garage.m.t.max_health[g.garage.m.v[i].profile.to_u64()]
+        return "${ic_move.car_kind_label(g.garage.m, i)}, hull ${g.garage.m.v[i].health.to_i64()}/${most.to_i64()}, fuel ${g.garage.m.v[i].fuel.to_i64()} L, ${if x.locked { "locked" } else { "unlocked" }}${if x.owner == 0 { ", no owner" } else { ", owned" }}${if x.hot { ", STOLEN" } else { "" }}"
+    }
+    if what == "sell" { return g.sell_car(r) }
+    if what != "lock" && what != "unlock" && (what != "trust" || words.len() < 3) { return MYCAR_USAGE }
+    let .Some(i) = g.garage.car_near(r, 8.0, true) else { return "No car of yours within 8 blocks." }
+    let label = ic_move.car_kind_label(g.garage.m, i)
+    if what != "trust" {
+        g.garage.m.v[i].extra.locked = what == "lock"
+        return "Your $label is ${what}ed."
+    }
+    let friend = player_called(words[2], player)
+    let key = if friend == 0 { 0 } else { g.trade.account(friend) }
+    if key == 0 { return "There is no player called ${words[2]} here." }
+    if key == r.key { return "You have the key already." }
+    if !g.garage.m.v[i].extra.trusted.contains(key) { g.garage.m.v[i].extra.trusted.push(key) }
+    "${ic_host.player_name(friend)} has a key to your $label."
+}
+
+fn Game.sell_car(mut g: Game, r: ic_host.Rider) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let sat: Option<u64> = .None
+    for i in 0..g.garage.m.len() { if g.garage.is_car(i) && g.garage.m.v[i].extra.passengers.contains(r.key) { sat = .Some(i) } }
+    let found = if sat is .Some(_) { sat } else { g.garage.car_near(r, 14.0, true) }
+    let .Some(i) = found else { return "Park your car within 14 blocks of the dealer first, then type /mycar sell." }
+    let owner = g.garage.m.v[i].extra.owner
+    if owner != 0 && owner != r.key { return "That car isn't yours. Sell your own car with /mycar sell." }
+    for key in g.garage.m.v[i].extra.passengers { if key != r.key { return "Someone else is in that car. Ask them to get out, then type /mycar sell." } }
+    let price = g.garage.car_price(i)
+    if price <= 0 { return "The dealer doesn't take that car." }
+    if g.garage.m.v[i].extra.hot { return "A stolen car? Not here. Try a fence desk." }
+    if !g.garage.dealer_near(i) { return "No car dealer within 48 blocks." }
+    let pay = std.f64.floor(price.to_f64() * RESALE * std.num.max(0.3, g.garage.whole(i)) + 0.5).to_i64()
+    let label = ic_move.car_kind_label(g.garage.m, i)
+    g.car_away(i)
+    g.trade.market.deposit(r.key, pay, "Car resale", g.trade.market.now / DAY, "")
+    "Sold your $label for ${ic_core.money(pay)} (50% of ${ic_core.money(price)}, less damage)."
+}
+
+/// A dealer is where cars are on display.
+fn Garage.dealer_near(g: Garage, i: u64) -> bool {
+    let b = g.m.body(i)
+    let area = ic_move.Solid { lo: [b.lo[0] - 48.0, b.lo[1] - 48.0, b.lo[2] - 48.0], hi: [b.hi[0] + 48.0, b.hi[1] + 48.0, b.hi[2] + 48.0] }
+    for j in 0..g.m.len() { if g.m.v[j].extra.display && g.is_car(j) && g.m.v[j].dim == g.m.v[i].dim && g.m.body(j).meets(area) { return true } }
+    false
+}
+
+/// Takes a sold car out of the world and leaves what lay in its trunk.
+fn Game.car_away(mut g: Game, i: u64) needs { marrow.WorldWrite } {
+    let (dim, x, y, z) = (g.garage.m.v[i].dim, cell(g.garage.m.v[i].x).to_i32(), cell(g.garage.m.v[i].y).to_i32(), cell(g.garage.m.v[i].z).to_i32())
+    for c in g.garage.m.v[i].extra.cargo { if c.count > 0 { ic_host.drop_item_meta(dim, x, y, z, c.item, c.count, meta_of(g, c.item, c.grade, c.inspected, c.wear)) } }
+    for key in g.garage.m.v[i].extra.passengers { if g.garage.rider_of(key) is .Some(r) { ic_host.seat_leave(r.id) } }
+    g.garage.remove(mut g.scene, i)
+}
+
+/// A click on the desk of a fence with a stolen car within 14 blocks sells the car, and the desk stays shut.
+pub fn fence_car(mut g: Game, ev: ic_host.Event, key: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(r) = ic_host.rider(ev.player_id) else { return false }
+    let (x, y, z) = (ev.x.to_f64(), ev.y.to_f64(), ev.z.to_f64())
+    let area = ic_move.Solid { lo: [x - 14.0, y - 14.0, z - 14.0], hi: [x + 15.0, y + 15.0, z + 15.0] }
+    let best = 1.0e300
+    let at: Option<u64> = .None
+    for i in 0..g.garage.m.len() {
+        if !g.garage.is_car(i) || !g.garage.m.v[i].extra.hot || g.garage.m.v[i].extra.display || g.garage.m.v[i].dim != ev.dim || !g.garage.m.body(i).meets(area) { continue }
+        let d = ic_fight.vec_dist_to(ic_fight.vec3(r.x, r.y, r.z), g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z)
+        if d >= best { continue }
+        best = d
+        at = .Some(i)
+    }
+    let .Some(i) = at else { return false }
+    let riders = g.garage.m.v[i].extra.passengers
+    if riders.len() > 0 && !riders.contains(key) { return false }
+    let price = g.garage.car_price(i)
+    let worth = (if price > 0 { price } else { 22000 }).to_f64() * FENCE_RATE * std.num.max(0.25, g.garage.whole(i))
+    let pay = std.num.max(std.f64.floor(worth + 0.5).to_i64(), 800)
+    let label = ic_move.car_kind_label(g.garage.m, i)
+    g.car_away(i)
+    g.trade.market.deposit(key, pay, "Fence: stolen car", g.trade.market.now / DAY, "")
+    ic_host.noise("indcomplex:cash_register", ev.dim, x + 0.5, y + 0.5, z + 0.5, 1.0, 1.0)
+    let _ = ic_host.tell(ev.player_id, "\"No papers, no problem.\" The fence pays ${ic_core.money(pay)} for the $label.")
+    true
+}

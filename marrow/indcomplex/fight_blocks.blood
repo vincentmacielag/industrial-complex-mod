@@ -1,0 +1,441 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The small blocks of the armory and the alarm: gun rack, gunsmith bench, charging station, siren, camera.
+
+const VIEW_BENCH: u32 = 1
+const BENCH_FIT: u32 = 16
+const CHARGE_RATE: i32 = 30
+const CAMERA_FAR: f64 = 10.0
+const CAMERA_CALM: u64 = 600
+const CAMERA_ALERT: u64 = 100
+const KIND_RACK: u64 = 0
+const KIND_BENCH: u64 = 1
+const KIND_CHARGER: u64 = 2
+const KIND_SIREN: u64 = 3
+const KIND_CAMERA: u64 = 4
+const FIXTURE_BLOCKS: [str; 5] = ["gun_rack", "gunsmith_bench", "charging_station", "alarm_siren", "security_camera"]
+
+/// One item put away in a block with all that is written on it, in a form that outlives the game's run. `word` is what
+/// a gun carries, or the charge of what is charged.
+@derive(Eq, bind.Pack)
+pub struct Kept { pub item: u64 = 0, pub word: i32 = 0, pub about: str = "" }
+
+/// Two places for guns.
+@derive(bind.Pack)
+struct Rack { at: ic_fight.Spot, items: Vec<Kept> }
+@derive(bind.Pack)
+struct Charger { at: ic_fight.Spot, item: Kept, shown: i32 }
+/// `put` is the side of the block a player just put it on, until it hangs that way.
+struct Watcher { at: ic_fight.Spot, face: [i32; 2], ceiling: bool, seen: Vec<(u64, u64)>, alert: u64, put: Option<i64> = .None }
+
+/// Land where nothing breaks and cameras raise the alarm. The area that owns the towns fills the list.
+@derive(Copy)
+pub struct Zone { pub dim: i32, pub min_x: i32, pub min_z: i32, pub max_x: i32, pub max_z: i32 }
+
+/// An alarm a player set off, raised at the end of the tick.
+struct Tripped { at: ic_fight.Spot, player: u32, radius: i32, stars: i64, why: str }
+
+pub struct Fixtures {
+    blocks: Vec<u64>
+    racks: Vec<Rack>
+    chargers: Vec<Charger>
+    cameras: Vec<Watcher>
+    watched: Vec<u64>
+    pub zones: Vec<Zone>
+    pub security: ic_fight.Security
+    /// Cameras that saw somebody this tick; the alarm follows.
+    tripped: Vec<Tripped>
+}
+
+pub fn Fixtures.new() -> Fixtures {
+    let blocks: Vec<u64> = []
+    for id in FIXTURE_BLOCKS { blocks.push(item_hash(id)) }
+    let watched: Vec<u64> = []
+    for id in ic_fight.WATCHED { watched.push(item_hash(id)) }
+    Fixtures { blocks: blocks, racks: [], chargers: [], cameras: [], watched: watched, zones: [], security: ic_fight.Security.new(), tripped: [] }
+}
+
+fn Fixtures.kind(f: Fixtures, block: u64) -> Option<u64> {
+    for i in 0..f.blocks.len() { if f.blocks[i] == block { return .Some(i) } }
+    .None
+}
+
+pub fn Fixtures.protects(f: Fixtures, dim: i32, x: f64, z: f64) -> bool {
+    let bx = ic_fight.floor_i64(x)
+    let bz = ic_fight.floor_i64(z)
+    for a in f.zones { if a.dim == dim && bx >= a.min_x.to_i64() && bx <= a.max_x.to_i64() && bz >= a.min_z.to_i64() && bz <= a.max_z.to_i64() { return true } }
+    false
+}
+
+fn spot_of(ev: ic_host.Event) -> ic_fight.Spot { ic_fight.Spot { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z } }
+fn middle(s: ic_fight.Spot) -> [f64; 3] { [s.x.to_f64() + 0.5, s.y.to_f64() + 0.5, s.z.to_f64() + 0.5] }
+fn spot_loaded(s: ic_fight.Spot) -> bool needs { marrow.WorldRead } { ic_host.loaded(s.dim, s.x.to_f64(), s.z.to_f64()) }
+/// Heights fill less than half of what an id has room for, so the upper item goes there.
+fn fixture_prop(s: ic_fight.Spot, half: i64) -> u64 { ic_scene.block_prop_id(Area.Fight.number(), s.dim, s.x.to_i64(), s.y.to_i64() + half * 512, s.z.to_i64()) }
+
+/// The step a block looks to.
+fn facing_step(name: str) -> [i32; 2] { match name { "north" => [0, -1], "south" => [0, 1], "west" => [-1, 0], _ => [1, 0] } }
+/// Its angle as the game counts it, south first.
+fn step_angle(s: [i32; 2]) -> f64 { if s[1] > 0 { 0.0 } else if s[0] < 0 { 90.0 } else if s[1] < 0 { 180.0 } else { 270.0 } }
+
+// ---- items put away ----
+
+/// `.None` for an item with something on it that a block of ours could not give back.
+fn keep(st: ic_host.StackInfo) -> Option<Kept> needs { marrow.WorldRead } {
+    let about = ic_host.meta_text(st.meta)?
+    .Some(Kept { item: st.bits, word: ic_host.gun_word(st.meta).to_i32(), about: about })
+}
+
+fn unkeep(k: Kept) -> ic_host.StackInfo needs { marrow.WorldWrite } {
+    if k.item == 0 { return ic_host.StackInfo {} }
+    ic_host.StackInfo { bits: k.item, count: 1, meta: ic_host.meta_from(k.about) ?? 0 }
+}
+
+/// What comes out of a charging station.
+fn charged_up(k: Kept) -> ic_host.StackInfo needs { marrow.WorldWrite } { if k.item == 0 { unkeep(k) } else { ic_host.with_words(unkeep(k), [(KEY_ENERGY, k.word)]) } }
+
+/// One item with all that is on it into a free slot, or before the player's feet.
+fn hand_back(player: u32, st: ic_host.StackInfo) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.count == 0 { return }
+    for s in 0u16..36u16 {
+        if ic_host.player_stack_get(player, s).count == 0 && ic_host.set_player_stack_meta(player, s, st.bits, st.count, st.meta) { return }
+    }
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    drop_held(dim, std.f64.floor(x).to_i32(), std.f64.floor(y).to_i32(), std.f64.floor(z).to_i32(), st)
+}
+
+/// Takes one off the stack in a slot.
+fn take_one(player: u32, slot: u16, st: ic_host.StackInfo) -> bool needs { marrow.WorldWrite } {
+    if st.count <= 1 { ic_host.set_player_stack_meta(player, slot, 0, 0, 0) } else { ic_host.set_player_stack_meta(player, slot, st.bits, st.count - 1, st.meta) }
+}
+
+// ---- placing, breaking, using ----
+
+fn Fixtures.rack(mut f: Fixtures, at: ic_fight.Spot) -> u64 {
+    for i in 0..f.racks.len() { if f.racks[i].at == at { return i } }
+    f.racks.push(Rack { at: at, items: [Kept {}, Kept {}] })
+    f.racks.len() - 1
+}
+
+fn Fixtures.charger(mut f: Fixtures, at: ic_fight.Spot) -> u64 {
+    for i in 0..f.chargers.len() { if f.chargers[i].at == at { return i } }
+    f.chargers.push(Charger { at: at, item: Kept {}, shown: 0 })
+    f.chargers.len() - 1
+}
+
+fn Fixtures.place(mut f: Fixtures, kind: u64, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = spot_of(ev)
+    match kind {
+        KIND_RACK => { let _ = f.rack(at) },
+        KIND_CHARGER => { let _ = f.charger(at) },
+        KIND_SIREN => {
+            for s in f.security.sirens { if s.at == at { return } }
+            f.security.sirens.push(ic_fight.Siren { at: at, until: 0, active: false })
+        },
+        KIND_CAMERA => {
+            for c in f.cameras { if c.at == at { return } }
+            f.cameras.push(Watcher { at: at, face: [0, 0], ceiling: false, seen: [], alert: 0, put: .Some(ev.face.to_i64()) })
+        },
+        _ => {},
+    }
+}
+
+/// A camera that a crew has put up looks the way its block does.
+fn Fixtures.camera_up(mut f: Fixtures, at: ic_fight.Spot) {
+    if !f.cameras.any({ c => c.at == at }) { f.cameras.push(Watcher { at: at, face: [0, 0], ceiling: false, seen: [], alert: 0 }) }
+}
+
+fn Fixtures.camera_off(mut f: Fixtures, mut scene: ic_scene.Scene, at: ic_fight.Spot) {
+    if !f.cameras.any({ c => c.at == at }) { return }
+    f.cameras.retain({ c => c.at != at })
+    scene.remove(fixture_prop(at, 0))
+}
+
+/// What was in the block falls out; the block itself, too, unless a creative hand broke it.
+fn Fixtures.gone(mut f: Fixtures, mut scene: ic_scene.Scene, kind: u64, ev: ic_host.Event, kept: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = spot_of(ev)
+    if !kept { ic_host.drop_item(ev.dim, ev.x, ev.y, ev.z, f.blocks[kind], 1) }
+    match kind {
+        KIND_RACK => {
+            let r = f.racks.swap_remove(f.rack(at)) ?? return
+            for k in r.items { drop_held(ev.dim, ev.x, ev.y, ev.z, unkeep(k)) }
+            for i in 0..2i64 { scene.remove(fixture_prop(at, i)) }
+        },
+        KIND_CHARGER => {
+            let c = f.chargers.swap_remove(f.charger(at)) ?? return
+            drop_held(ev.dim, ev.x, ev.y, ev.z, charged_up(c.item))
+        },
+        KIND_SIREN => {
+            f.security.sirens.retain({ s => s.at != at })
+            scene.remove(fixture_prop(at, 0))
+        },
+        KIND_CAMERA => f.camera_off(mut scene, at),
+        _ => {},
+    }
+}
+
+fn chargeable(bits: u64) -> bool { is_item(bits, item_hash("power_cell")) || is_item(bits, item_hash("exo_chestplate")) }
+
+fn Fixtures.use_rack(mut f: Fixtures, player: u32, a: ic_host.Aim, st: ic_host.StackInfo, at: ic_fight.Spot) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = f.rack(at)
+    let filled: [bool; 2] = [f.racks[i].items[0].item != 0, f.racks[i].items[1].item != 0]
+    if st.count == 0 {
+        let .Some(k) = ic_fight.rack_last(filled) else { return }
+        hand_back(player, unkeep(f.racks[i].items[k]))
+        f.racks[i].items[k] = Kept {}
+        return
+    }
+    let .Some(k) = ic_fight.rack_free(filled) else { return }
+    let kept = keep(st) ?? return
+    if a.creative || take_one(player, a.slot, st) { f.racks[i].items[k] = kept }
+}
+
+fn Fixtures.use_charger(mut f: Fixtures, player: u32, a: ic_host.Aim, st: ic_host.StackInfo, at: ic_fight.Spot) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = f.charger(at)
+    if f.chargers[i].item.item != 0 {
+        hand_back(player, charged_up(f.chargers[i].item))
+        f.chargers[i].item = Kept {}
+        ic_host.sound(ic_host.hash_of("minecraft:block.iron_trapdoor.open"), at.dim, middle(at), 0.8, 1.4, .Blocks)
+        return
+    }
+    if st.count == 0 || !chargeable(st.bits) { return }
+    let full = if is_item(st.bits, item_hash("power_cell")) { FULL_CHARGE } else { FULL_CHARGE / 2 }
+    let kept = keep(st) ?? return
+    kept.word = ic_host.item_word(st.meta, KEY_ENERGY) ?? full
+    if !take_one(player, a.slot, st) { return }
+    f.chargers[i].item = kept
+    ic_host.sound(ic_host.hash_of("minecraft:block.iron_trapdoor.close"), at.dim, middle(at), 0.8, 1.4, .Blocks)
+}
+
+fn fixture_use(mut g: Game, kind: u64, ev: ic_host.Event) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(a) = ic_host.aim(ev.player_id) else { return .None }
+    let st = ic_host.player_stack_get(ev.player_id, a.slot)
+    match kind {
+        KIND_RACK => g.combat.fixtures.use_rack(ev.player_id, a, st, spot_of(ev)),
+        KIND_CHARGER => g.combat.fixtures.use_charger(ev.player_id, a, st, spot_of(ev)),
+        KIND_BENCH => return .Some(View { area: .Fight, kind: VIEW_BENCH, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }),
+        // Set down by a command, nobody placed it.
+        _ => g.combat.fixtures.place(kind, ic_host.Event { face: 1, ..ev }),
+    }
+    .None
+}
+
+// ---- the bench ----
+
+const MOUNTS: [(ic_fight.Mount, str); 5] = [(.Optic, "Optic"), (.Muzzle, "Muzzle"), (.Under, "Underbarrel"), (.Magazine, "Magazine"), (.Camo, "Camo")]
+const MOUNT_NAMES: [[str; 7]; 5] = [
+    ["None", "Red dot", "Holo", "4x scope", "8x scope", "", ""], ["None", "Suppressor", "Compensator", "", "", "", ""], ["None", "Grip", "Laser", "", "", "", ""],
+    ["Standard", "Extended", "", "", "", "", ""], ["Factory", "Black", "Tan", "Woodland", "Desert", "Arctic", "Carbon"],
+]
+
+fn bench_page(c: Combat, player: u32) -> ic_ui.Page needs { marrow.WorldRead } {
+    let p = ic_ui.Page.new("Gunsmith Bench")
+    let .Some(a) = ic_host.aim(player) else { return p }
+    let st = ic_host.player_stack_get(player, a.slot)
+    let held = held_gun(c.guns, st, a.slot, a.creative)
+    if held.gun < 0 {
+        p.text("Hold a gun in your main hand to fit attachments.", .Warn)
+        return p
+    }
+    let gun = c.rules.t.guns[held.gun.to_u64()]
+    // The gun on the left and what fits on it on the right.
+    p.widgets.push(.Split { shares: [1, 1] })
+    p.widgets.push(.HeldGun)
+    p.widgets.push(.Item { stack: ic_ui.Stack { item: st.bits, count: 1 }, text: "${held.mag} rounds loaded", note: if a.creative { "Creative: attachments are free." } else { "Attachments come from your items." } })
+    p.widgets.push(.Next)
+    for m in 0..MOUNTS.len() {
+        let (mount, title) = MOUNTS[m]
+        p.heading(title)
+        let why = if mount == .Optic && !gun.optic_ok { "This gun cannot take an optic." } else if mount == .Under && !gun.under_ok { "No underbarrel rail on this gun." } else { "" }
+        for k in 0..MOUNT_NAMES[m].len() {
+            if MOUNT_NAMES[m][k].len() == 0 { break }
+            p.widgets.push(.Button { verb: BENCH_FIT, a: m.to_i64(), b: k.to_i64(), label: MOUNT_NAMES[m][k].clone(), why: why.clone(), ask: false, tone: if held.fitted(mount).to_u64() == k { .Accent } else { .Plain } })
+        }
+    }
+    p.widgets.push(.End)
+    p
+}
+
+fn find_item(player: u32, item: u64) -> Option<(u16, ic_host.StackInfo)> needs { marrow.WorldRead } {
+    for s in 0u16..36u16 {
+        let st = ic_host.player_stack_get(player, s)
+        if st.count > 0 && is_item(st.bits, item) { return .Some((s, st)) }
+    }
+    .None
+}
+
+fn bench_act(mut c: Combat, player: u32, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if act.verb != BENCH_FIT || act.a < 0 || act.a >= MOUNTS.len().to_i64() || act.b < 0 || act.b >= 7 { return "" }
+    let .Some(a) = ic_host.aim(player) else { return "" }
+    let st = ic_host.player_stack_get(player, a.slot)
+    let held = held_gun(c.guns, st, a.slot, a.creative)
+    let (mount, _title) = MOUNTS[act.a.to_u64()]
+    let r = ic_fight.bench_fit(c.rules.t, mut held, mount, act.b.to_u8(), { item => find_item(player, item_hash(item)) is .Some(_) })
+    if !r.changed { return r.message }
+    // The gun first: if the game refuses it, nothing was paid.
+    if !c.keep_gun(player, a.slot, st, held) { return "" }
+    if r.take.len() > 0 && find_item(player, item_hash(r.take)) is .Some((slot, part)) { let _ = take_one(player, slot, part) }
+    if r.give.len() > 0 { hand_items(player, item_hash(r.give), 1, 64) }
+    r.message
+}
+
+// ---- time ----
+
+fn Fixtures.tick(mut f: Fixtures, now: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..f.chargers.len() {
+        let at = f.chargers[i].at
+        if !spot_loaded(at) { continue }
+        let (item, word) = (f.chargers[i].item.item, f.chargers[i].item.word)
+        let charging = item != 0 && word < FULL_CHARGE
+        if charging {
+            f.chargers[i].item.word = std.num.min(word + CHARGE_RATE, FULL_CHARGE)
+            if now % 40 == 0 { ic_host.sound(ic_host.hash_of("minecraft:block.beacon.ambient"), at.dim, middle(at), 0.35, 1.9, .Blocks) }
+            if f.chargers[i].item.word == FULL_CHARGE { ic_host.sound(ic_host.hash_of("minecraft:entity.experience_orb.pickup"), at.dim, middle(at), 0.8, 1.2, .Blocks) }
+        }
+        let show = if item == 0 { 0 } else if charging { 2 } else { 1 }
+        if show != f.chargers[i].shown {
+            f.chargers[i].shown = show
+            let _ = ic_host.set_state(at.dim, at.x, at.y, at.z, "cell", "$show")
+        }
+    }
+    for i in 0..f.security.sirens.len() {
+        let s = f.security.sirens[i]
+        if !s.active || !spot_loaded(s.at) { continue }
+        let pitch = f.security.sirens[i].tick(now.to_i64())
+        if now % 20 == 0 || !f.security.sirens[i].active { let _ = ic_host.set_state(s.at.dim, s.at.x, s.at.y, s.at.z, "active", if f.security.sirens[i].active { "true" } else { "false" }) }
+        let .Some(high) = pitch else { continue }
+        for part in [1.0f32, 0.5] { ic_host.sound(ic_host.hash_of("minecraft:block.note_block.bit"), s.at.dim, middle(s.at), 3.0, high * part, .Blocks) }
+    }
+}
+
+/// Is a gun or a tool for breaking in in one of the player's hands?
+fn Fixtures.armed(f: Fixtures, player: u32, slot: u16) -> bool needs { marrow.WorldRead } {
+    for s in [slot, ic_host.OFF_HAND] {
+        let st = ic_host.player_stack_get(player, s)
+        if st.count == 0 { continue }
+        for w in f.watched { if is_item(st.bits, w) { return true } }
+    }
+    false
+}
+
+/// Is this guarded land, or is a guard within 48 blocks whom nobody hired, for a post or a garrison?
+fn Combat.guarded(c: Combat, f: Folk, w: ic_war.War, at: ic_fight.Spot) -> bool {
+    if c.fixtures.protects(at.dim, at.x.to_f64(), at.z.to_f64()) { return true }
+    for m in f.cast.members {
+        if !m.guard || c.guards.owner_of(w, m.area, m.key) != 0 { continue }
+        let .Some(b) = f.crowd.find(m.id) else { continue }
+        let p = spot_in(body_at(f.crowd.bodies[b]), f.crowd.bodies[b].dim)
+        if spots_near(p, at, 48) { return true }
+    }
+    false
+}
+
+fn Combat.cameras(mut c: Combat, f: Folk, war: ic_war.War, now: u64, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..c.fixtures.cameras.len() {
+        let at = c.fixtures.cameras[i].at
+        if !spot_loaded(at) { continue }
+        if c.fixtures.cameras[i].put is .Some(side) {
+            // It hangs from the ceiling, or looks away from the wall it was put on. While it is being placed the world
+            // still has the old block there.
+            c.fixtures.cameras[i].put = .None
+            if side == 0 { let _ = ic_host.set_state(at.dim, at.x, at.y, at.z, "ceiling", "true") }
+            else if side >= 2 && side <= 5 { let _ = ic_host.set_state(at.dim, at.x, at.y, at.z, "facing", match side { 2 => "north", 3 => "south", 4 => "west", _ => "east" }) }
+        }
+        if c.fixtures.cameras[i].face == [0, 0] || now % 100 == 0 {
+            let .Some(face) = ic_host.get_state(at.dim, at.x, at.y, at.z, "facing") else { continue }
+            c.fixtures.cameras[i].face = facing_step(face)
+            c.fixtures.cameras[i].ceiling = ic_host.get_state(at.dim, at.x, at.y, at.z, "ceiling") == .Some("true")
+        }
+        let w = c.fixtures.cameras[i]
+        let eye = ic_fight.Camera { at: at, face_x: w.face[0], face_z: w.face[1], ceiling: w.ceiling }
+        if !eye.looks_now(now.to_i64()) { continue }
+        for player in players {
+            let .Some(a) = ic_host.aim(player) else { continue }
+            let p = v3(a.eye)
+            if a.dim != at.dim || !a.alive || ic_fight.vec_dist_sqr(p, v3(middle(at))) > CAMERA_FAR * CAMERA_FAR * 3.0 || !c.fixtures.armed(player, a.slot) { continue }
+            let me = ic_host.account_key(player)
+            let calm = false
+            for (who, until) in c.fixtures.cameras[i].seen { calm = calm || (who == me && until > now) }
+            // Where nobody guards anything it only looks.
+            if calm || !eye.sees(p, { from, to => clip_blocks(at.dim, from, to) }) || !c.guarded(f, war, at) { continue }
+            c.fixtures.cameras[i].seen.retain({ s => s.1 > now })
+            c.fixtures.cameras[i].seen.push((me, now + CAMERA_CALM))
+            c.fixtures.cameras[i].alert = now + CAMERA_ALERT
+            ic_host.say_bar(player, "§cA camera spotted your gear. ALARM!")
+            c.fixtures.tripped.push(Tripped { at: at, player: player, radius: 40, stars: 1, why: "a camera saw your weapon or tools" })
+        }
+    }
+}
+
+// ---- what is seen of them ----
+
+/// Prop models that are no meshes: the client draws an item there. `look` is the gun and what is fitted to it, or 0,
+/// and then `flags` names the item.
+pub const RACK_ITEM: str = "rack_item"
+const GUN_BITS: u32 = 20
+
+pub fn Combat.show_fixtures(mut c: Combat, now: u64, mut scene: ic_scene.Scene) needs { marrow.WorldRead } {
+    for r in c.fixtures.racks {
+        if !spot_loaded(r.at) { continue }
+        let step: Option<[i32; 2]> = .None
+        for k in 0..2u64 {
+            let item = r.items[k]
+            let id = fixture_prop(r.at, k.to_i64())
+            if item.item == 0 {
+                scene.remove(id)
+                continue
+            }
+            if step is .None { step = match ic_host.get_state(r.at.dim, r.at.x, r.at.y, r.at.z, "facing") { .Some(f) => .Some(facing_step(f)), .None => .None } }
+            let .Some(s) = step else { continue }
+            // The cradles stand 3 and 10 pixels high against the wall behind.
+            let back = 3.4 / 16.0
+            let gun = c.guns.lookup(item.item)
+            let look = match gun { .Some(g) => (g + 1) << GUN_BITS | item.word.to_u32() & 0xF_FFFF, .None => 0 }
+            scene.put(id, ic_scene.Prop { model: ic_scene.model_key(RACK_ITEM), look: look, flags: short_name(item.item), dim: r.at.dim,
+                x: r.at.x.to_f64() + 0.5 - s[0].to_f64() * back, y: r.at.y.to_f64() + (3.0 + 7.0 * k.to_f64() + 3.6) / 16.0, z: r.at.z.to_f64() + 0.5 - s[1].to_f64() * back,
+                yaw: step_angle(s) / 360.0, far: 48.0 })
+        }
+    }
+    // A light turns in a siren while it sounds.
+    for s in c.fixtures.security.sirens {
+        if s.active && spot_loaded(s.at) {
+            scene.put(fixture_prop(s.at, 0), ic_scene.Prop { model: ic_scene.model_key("siren_light"), dim: s.at.dim, x: s.at.x.to_f64() + 0.5, y: s.at.y.to_f64(), z: s.at.z.to_f64() + 0.5, far: 48.0 })
+        } else { scene.remove(fixture_prop(s.at, 0)) }
+    }
+    for w in c.fixtures.cameras {
+        if w.face == [0, 0] || !spot_loaded(w.at) { continue }
+        let sweep = std.f64.sin((now % 1_000_000 + ((w.at.x * 31 + w.at.z * 17 + w.at.y) & 255).to_u64() * 7).to_f64() * 0.035) * 50.0
+        scene.put(fixture_prop(w.at, 0), ic_scene.Prop { model: ic_scene.model_key(if w.ceiling { "camera_ceiling" } else { "camera_wall" }), flags: if w.alert > now { ic_mesh.MF_BRAKE } else { ic_mesh.MF_ENGINE },
+            dim: w.at.dim, x: w.at.x.to_f64() + 0.5, y: w.at.y.to_f64(), z: w.at.z.to_f64() + 0.5, yaw: step_angle(w.face) / 360.0, aim_yaw: sweep / 360.0, far: 48.0 })
+    }
+}
+
+/// The 28 bits an item is known by, whichever of its two forms this is.
+fn short_name(item: u64) -> u32 { if item & 0xFFFF_FFFF == 0 { (item >> 32).to_u32() } else { content.canonical_fold_id28(item) } }
+
+// ---- keeping them ----
+
+fn save_spot(at: ic_fight.Spot, mut w: ic_core.SaveWriter) {
+    w.i64(at.dim.to_i64())
+    w.i64(at.x.to_i64())
+    w.i64(at.y.to_i64())
+    w.i64(at.z.to_i64())
+}
+fn load_spot(mut r: ic_core.SaveReader) -> ic_fight.Spot fails { ic_core.SaveError } { ic_fight.Spot { dim: r.i64()?.to_i32(), x: r.i64()?.to_i32(), y: r.i64()?.to_i32(), z: r.i64()?.to_i32() } }
+
+pub fn Fixtures.save(f: Fixtures, mut out: Vec<u8>) {
+    let cameras: Vec<ic_fight.Spot> = [c.at for c in f.cameras]
+    bind.Pack.pack(f.racks, mut out.items)
+    bind.Pack.pack(f.chargers, mut out.items)
+    bind.Pack.pack(cameras, mut out.items)
+    bind.Pack.pack(f.security.sirens, mut out.items)
+}
+
+pub fn Fixtures.load(mut f: Fixtures, bytes: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    f.racks = bind.Pack.unpack(bytes, mut r)?
+    if f.racks.any({ rack => rack.items.len() != 2 }) { fail std.Malformed { at: r.at } }
+    f.chargers = bind.Pack.unpack(bytes, mut r)?
+    let cameras: Vec<ic_fight.Spot> = bind.Pack.unpack(bytes, mut r)?
+    f.cameras = [Watcher { at: at, face: [0, 0], ceiling: false, seen: [], alert: 0 } for at in cameras]
+    f.security.sirens = bind.Pack.unpack(bytes, mut r)?
+}

@@ -1,0 +1,593 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Buildings: garage doors with their buttons, keypads and remotes, and the gates that shut by themselves. The rules
+// are ic_build's; here they meet the blocks, the hands and the land.
+
+const DOOR_BUTTON: str = "garage_door_button"
+const DOOR_KEYPAD: str = "garage_door_keypad"
+const DOOR_REMOTE: str = "garage_remote"
+const BUILD_SAVE: u16 = 1
+/// Power is only looked for where somebody could see the door move.
+const FEEL_REACH: i64 = 48
+const REMOTE_REACH: i32 = 24
+const REMOTE_TICKS: u64 = 10
+const VEHICLE_MORE: f64 = 0.9
+
+/// The numbers the game gave to the panels' states.
+struct Looks {
+    asked: bool
+    /// By style, facing and what is shown.
+    ids: Vec<u32>
+    of: Map<u32, ic_build.Panel>
+    /// All of them lie from `low` to `high`, which rules out most blocks at once.
+    low: u32
+    high: u32
+    buttons: Vec<u32>
+}
+
+pub struct Builds {
+    pub doors: ic_build.Doors
+    looks: Looks
+    /// Who used a remote, and when it works again.
+    pressed: Vec<(u32, u64)>
+    /// Fixtures put down since the last tick, by their place in ic_build.FIXTURES.
+    fresh: Vec<(ic_host.Event, u64)>
+    pub firms: Builders
+    /// Doors and gates that robots opened and have not shut yet.
+    ajar: Vec<ic_build.Spot>
+}
+
+pub fn Builds.new() -> Builds {
+    Builds { doors: ic_build.Doors.new(), looks: Looks { asked: false, ids: [], of: Map.new(), low: u32.MAX, high: 0, buttons: [] }, pressed: [], fresh: [], firms: Builders.new(), ajar: [] }
+}
+
+fn panel_name(p: ic_build.Panel) -> str {
+    "indcomplex:garage_door_${ic_build.STYLES[p.style.to_u64()]}[facing=${ic_build.SIDES[p.facing.to_u64()]},lift=${p.shows}]"
+}
+
+fn Looks.learn(mut l: Looks) needs { marrow.WorldRead } {
+    if l.asked { return }
+    l.asked = true
+    for style in 0..ic_build.STYLES.len().to_u8() {
+        for facing in 0u8..4u8 {
+            for shows in 0u8..ic_build.SHOWS {
+                let p = ic_build.Panel { style: style, facing: facing, shows: shows }
+                let id = ic_host.state_id(panel_name(p)) ?? 0
+                l.ids.push(id)
+                if id == 0 { continue }
+                l.of.insert(id, p)
+                l.low = std.num.min(l.low, id)
+                l.high = std.num.max(l.high, id)
+            }
+        }
+    }
+    for side in ic_build.SIDES { if ic_host.state_id("indcomplex:$DOOR_BUTTON[facing=$side]") is .Some(id) { l.buttons.push(id) } }
+}
+
+fn Looks.panel(l: Looks, state: u32) -> Option<ic_build.Panel> { if state < l.low || state > l.high { .None } else { l.of.lookup(state) } }
+
+fn Looks.at(l: Looks, s: ic_build.Spot) -> Option<ic_build.Panel> needs { marrow.WorldRead } { l.panel(ic_host.get_block(s.dim, s.x, s.y, s.z)) }
+
+fn Looks.set(l: Looks, s: ic_build.Spot, p: ic_build.Panel) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = (p.style.to_u64() * 4 + p.facing.to_u64()) * ic_build.SHOWS.to_u64() + p.shows.to_u64()
+    if i < l.ids.len() && l.ids[i] != 0 && ic_host.get_block(s.dim, s.x, s.y, s.z) != l.ids[i] { ic_host.set_block(s.dim, s.x, s.y, s.z, l.ids[i]) }
+}
+
+fn Looks.find(l: Looks, s: ic_build.Spot) -> Option<ic_build.Door> needs { marrow.WorldRead } { ic_build.Door.find(s, { c => l.at(c) }) }
+
+fn door_spot(ev: ic_host.Event) -> ic_build.Spot { ic_build.Spot { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z } }
+
+fn named(block: u64, id: str) -> bool { block == content.id_hash("indcomplex", id) }
+
+fn is_panel(block: u64) -> bool { ic_build.STYLES.any({ s => named(block, "garage_door_$s") }) }
+
+fn is_door(block: u64) -> bool { is_panel(block) || named(block, DOOR_BUTTON) || named(block, DOOR_KEYPAD) }
+
+fn build_blocks() -> Vec<u64> {
+    let out: Vec<u64> = [content.id_hash("indcomplex", DOOR_BUTTON), content.id_hash("indcomplex", DOOR_KEYPAD), content.id_hash("indcomplex", ic_build.VIP_GATE)]
+    for s in ic_build.STYLES { out.push(content.id_hash("indcomplex", "garage_door_$s")) }
+    for f in ic_build.FIXTURES { out.push(content.id_hash("indcomplex", f.block)) }
+    out
+}
+
+// ---- rights ----
+
+/// Whether the account may work a door. Whoever is here is asked with their number, so that an admin always may.
+fn may_use(g: Game, d: ic_build.Door, key: u64, player: u32) -> bool needs { marrow.WorldRead } {
+    let who = if player == 0 { who_of(g, key) } else { who_is(g, player, key) }
+    if who.admin { return true }
+    if garage_held(g, d) { return false }
+    let (x, z) = (d.origin.x.to_i64(), d.origin.z.to_i64())
+    let land: Option<bool> = if !g.realty.asked || d.origin.dim != 0 { .None } else {
+        match g.realty.land.at(x, z) {
+            .Free => .None,
+            // A lot nobody bought yet is open to everybody, like the park.
+            .Owned { .. } => .Some(land_why(g, who, x, z) == ""),
+            _ => .Some(true),
+        }
+    }
+    g.build.doors.may_use(d, key, land, { by => who.mates.contains(by) })
+}
+
+// ---- moving ----
+
+fn robot_in(bots: Vec<ic_work.Bot>, dim: i32, r: ic_build.Room) -> bool {
+    for b in bots {
+        if !b.packed && b.dim == dim && b.x > r.x0 - 0.3 && b.x < r.x1 + 0.3 && b.z > r.z0 - 0.3 && b.z < r.z1 + 0.3 && b.y < r.y1 && b.y + 1.9 > r.y0 { return true }
+    }
+    false
+}
+
+/// Somebody or something under the curtain.
+fn in_the_way(bots: Vec<ic_work.Bot>, d: ic_build.Door) -> bool needs { marrow.WorldRead } {
+    let r = d.swept(0.15, 0.4)
+    ic_host.is_taken(d.origin.dim, (r.x0, r.y0, r.z0), (r.x1, r.y1, r.z1), VEHICLE_MORE, false) || robot_in(bots, d.origin.dim, r)
+}
+
+// The doors change while the panels are only looked at, so these take the two apart.
+fn send_door(mut doors: ic_build.Doors, looks: Looks, bots: Vec<ic_work.Bot>, d: ic_build.Door, open: bool) -> str needs { marrow.WorldRead } {
+    doors.go(d, open, { c => looks.at(c) }, { door => in_the_way(bots, door) })
+}
+
+fn let_through(mut doors: ic_build.Doors, looks: Looks, d: ic_build.Door, now: u64) needs { marrow.WorldRead } { doors.passage(d, now, { c => looks.at(c) }) }
+
+fn wake_doors(mut doors: ic_build.Doors, looks: Looks) needs { marrow.WorldRead } {
+    doors.wake({ s => ic_host.is_loaded(s.dim, s.x, s.z) }, { c => looks.at(c) })
+}
+
+fn Builds.move_door(mut b: Builds, bots: Vec<ic_work.Bot>, d: ic_build.Door, open: bool) -> str needs { marrow.WorldRead } {
+    send_door(mut b.doors, b.looks, bots, d, open)
+}
+
+fn Builds.is_open(b: Builds, d: ic_build.Door) -> bool needs { marrow.WorldRead } { b.doors.is_open(d, { c => b.looks.at(c) }) }
+
+fn Builds.toggle(mut b: Builds, bots: Vec<ic_work.Bot>, d: ic_build.Door) -> str needs { marrow.WorldRead } {
+    let open = !b.is_open(d)
+    b.move_door(bots, d, open)
+}
+
+fn draw_door(l: Looks, r: ic_build.Run) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let d = r.door
+    for c in d.cells { l.set(c, ic_build.Panel { style: d.style, facing: d.facing, shows: d.shows(c, r.at) }) }
+}
+
+fn door_noise(d: ic_build.Door, news: ic_build.DoorNews) needs { marrow.WorldWrite } {
+    let r = d.swept(0.0, 0.0)
+    let (name, volume, pitch): (str, f64, f64) = match news {
+        .Starts => ("minecraft:block.iron_trapdoor.open", 0.7, 0.6),
+        .Chain => ("minecraft:block.chain.step", 0.8, 0.55),
+        .Opened => ("minecraft:block.iron_trapdoor.close", 0.6, 0.6),
+        .Shut => ("minecraft:block.iron_door.close", 0.6, 0.6),
+        .None => return,
+    }
+    ic_host.noise(name, d.origin.dim, (r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0, (r.z0 + r.z1) / 2.0, volume, pitch)
+}
+
+fn Builds.tick_doors(mut b: Builds, bots: Vec<ic_work.Bot>, now: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if b.doors.runs.is_empty() { return }
+    wake_doors(mut b.doors, b.looks)
+    run_doors(mut b.doors, b.looks, bots, now)
+}
+
+fn run_doors(mut doors: ic_build.Doors, looks: Looks, bots: Vec<ic_work.Bot>, now: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    doors.tick(now, { s => ic_host.is_loaded(s.dim, s.x, s.z) }, { d => in_the_way(bots, d) }) { run, news =>
+        draw_door(looks, run)
+        door_noise(run.door, news)
+    }
+}
+
+/// The panel nearest to a button or a keypad, and the door it is part of.
+fn Looks.near(l: Looks, s: ic_build.Spot) -> Option<ic_build.Door> needs { marrow.WorldRead } {
+    let ids: [u32; 567] = [0; 567]
+    if !ic_host.blocks(s.dim, s.x.to_i64() - 4, s.y.to_i64() - 3, s.z.to_i64() - 4, 9, 7, 9, mut ids) { return .None }
+    let best: Option<ic_build.Spot> = .None
+    let least = i32.MAX
+    for i in 0i32..567i32 {
+        if l.panel(ids[i.to_u64()]) is .None { continue }
+        let (dx, dy, dz) = (i % 9 - 4, i / 81 - 3, i / 9 % 9 - 4)
+        let far = dx * dx + dy * dy + dz * dz
+        if far < least {
+            least = far
+            best = .Some(s.by(dx, dy, dz))
+        }
+    }
+    l.find(best?)
+}
+
+// ---- hands ----
+
+fn build_use(mut g: Game, ev: ic_host.Event) -> (bool, Option<View>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let player = ev.player_id
+    if named(ev.block_hash, ic_build.VIP_GATE) { return (vip_gate_use(mut g, ev), .None) }
+    let held = ic_host.player_stack_get(player, ic_host.selected_slot(player)).bits
+    if named(ev.block_hash, "market_directory") { return (true, .Some(View { area: .Maps, kind: DIRECTORY, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z })) }
+    if fixture_of(ev.block_hash) is .Some(i) { return (shelf_use(ev, i, held), .None) }
+    if ev.flags & ic_host.FLAG_OFFHAND != 0 { return (true, .None) }
+    if holds(held, DOOR_REMOTE) {
+        use_remote(mut g, player)
+        return (true, .None)
+    }
+    let sneaks = ev.flags & ic_host.FLAG_SNEAK != 0
+    let panel = is_panel(ev.block_hash)
+    // Building against it, or adding panels of the same kind.
+    if held != 0 && (sneaks || panel && held_block(held) == ev.block_hash) { return (false, .None) }
+    let at = door_spot(ev)
+    let keypad = named(ev.block_hash, DOOR_KEYPAD)
+    let found = if panel { g.build.looks.find(at) } else { g.build.looks.near(at) }
+    let .Some(d) = found else {
+        ic_host.say_bar(player, "No garage door within reach of this ${if keypad { "keypad" } else { "button" }}.")
+        return (true, .None)
+    }
+    let key = g.trade.account(player)
+    let may = may_use(g, d, key, player)
+    if keypad {
+        let code = code_at(g, d, at)
+        if may && code != "" && !sneaks {
+            say_why(player, g.build.toggle(g.work.bots, d))
+            return (true, .None)
+        }
+        if !may && code == "" {
+            ic_host.say_bar(player, "The owner hasn't set a code on this keypad.")
+            return (true, .None)
+        }
+        return (true, .Some(View { area: .Build, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }))
+    }
+    let opens = !g.build.is_open(d)
+    let gets_out = opens && (if panel { stands_inside(d, player) } else { d.side(ev.x.to_f64() + 0.5, ev.z.to_f64() + 0.5) < -0.05 })
+    say_why(player, if may || gets_out { g.build.move_door(g.work.bots, d, opens) } else { "This door is locked: it isn't yours." })
+    (true, .None)
+}
+
+fn say_why(player: u32, why: str) needs { marrow.WorldWrite } { if why != "" { ic_host.say_bar(player, why) } }
+
+fn holds(bits: u64, item: str) -> bool {
+    let of = item_bits(item)
+    bits != 0 && (bits == of[0] || bits == of[1])
+}
+
+/// The panel block a stack in the hand is, 0 when it is something else.
+fn held_block(bits: u64) -> u64 {
+    for s in ic_build.STYLES { if holds(bits, "garage_door_$s") { return content.id_hash("indcomplex", "garage_door_$s") } }
+    0
+}
+
+fn stands_inside(d: ic_build.Door, player: u32) -> bool needs { marrow.WorldRead } {
+    match ic_host.server_player_pose(player) { .Some((dim, x, y, z, _yaw)) => dim == d.origin.dim && d.is_inside(x, y, z), .None => false }
+}
+
+fn has_remote(player: u32) -> bool needs { marrow.WorldRead } {
+    holds(ic_host.player_stack_get(player, ic_host.selected_slot(player)).bits, DOOR_REMOTE) || holds(ic_host.player_stack_get(player, OFF_HAND).bits, DOOR_REMOTE)
+}
+
+/// Whether a click was the remote's before anybody else hears of it: in a seat, where the crosshair is on the vehicle, whatever is
+/// clicked and whichever hand it is in; on foot at a vehicle or a person.
+fn remote_click(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let sits = if ic_host.rider(ev.player_id) is .Some(r) { r.vehicle != 0 } else { false }
+    if !(sits && has_remote(ev.player_id)) && !(ev.entity != 0 && (holds(ev.item_hash, DOOR_REMOTE) || named(ev.item_hash, DOOR_REMOTE))) { return false }
+    use_remote(mut g, ev.player_id)
+    true
+}
+
+/// The door the player points at, and otherwise the nearest one.
+fn use_remote(mut g: Game, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let clock = g.clock
+    if g.build.pressed.any({ p => p.0 == player && clock < p.1 }) { return }
+    g.build.pressed = g.build.pressed.filter { p => p.0 != player && clock < p.1 }
+    g.build.pressed.push((player, clock + REMOTE_TICKS))
+    let .Some((dim, eye, dir)) = ic_host.sight(player) else { return }
+    let .Some(d) = g.build.looks.aimed(dim, eye, dir, ic_host.eye_height(player)) else {
+        ic_host.say_bar(player, "No garage door in range.")
+        return
+    }
+    if !may_use(g, d, g.trade.account(player), player) {
+        ic_host.say_bar(player, "This remote doesn't work on that door: it isn't yours.")
+        return
+    }
+    let opens = !g.build.is_open(d)
+    let why = g.build.move_door(g.work.bots, d, opens)
+    ic_host.say_bar(player, if why != "" { why } else if opens { "Garage door opening" } else { "Garage door closing" })
+    ic_host.noise("minecraft:ui.button.click", dim, eye.0, eye.1, eye.2, 0.3, 1.6, .Players)
+}
+
+/// What one points at wins over what is close.
+fn Looks.aimed(l: Looks, dim: i32, eye: (f64, f64, f64), dir: (f64, f64, f64), up: f64) -> Option<ic_build.Door> needs { marrow.WorldRead } {
+    let r = REMOTE_REACH
+    let wide = r * 2 + 1
+    let foot = ic_build.Spot { dim: dim, x: std.f64.floor(eye.0).to_i32(), y: std.f64.floor(eye.1 - up).to_i32(), z: std.f64.floor(eye.2).to_i32() }
+    let ids = Vec.filled<u32>((wide * wide * 17).to_u64(), 0)
+    if !ic_host.blocks(dim, (foot.x - r).to_i64(), (foot.y - 8).to_i64(), (foot.z - r).to_i64(), wide.to_u64(), 17, wide.to_u64(), mut ids) { return .None }
+    let best: Option<ic_build.Spot> = .None
+    let least = 1.0e9
+    for i in 0..ids.len().to_i32() {
+        if l.panel(ids[i.to_u64()]) is .None { continue }
+        let s = foot.by(i % wide - r, i / (wide * wide) - 8, i / wide % wide - r)
+        let (dx, dy, dz) = (s.x.to_f64() + 0.5 - eye.0, s.y.to_f64() + 0.5 - eye.1, s.z.to_f64() + 0.5 - eye.2)
+        let far = ic_core.sqrt(dx * dx + dy * dy + dz * dz)
+        if far > r.to_f64() || far == 0.0 { continue }
+        let score = far + 40.0 * (1.0 - (dx * dir.0 + dy * dir.1 + dz * dir.2) / far)
+        if score < least {
+            least = score
+            best = .Some(s)
+        }
+    }
+    l.find(best?)
+}
+
+fn build_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    // the two planners open the price list at buildings and at walls
+    for (tab, item) in [(0u32, "site_planner"), (1u32, "wall_planner")] {
+        if ev.item_hash != 0 && (holds(ev.item_hash, item) || named(ev.item_hash, item)) {
+            // who has land plans a whole fort; its page leads to the walls drawn by hand
+            if tab == 1 && fort_ground(g, ev.player_id) { return g.open(ev.player_id, war_view(ic_war.PAGE_FORT)) }
+            return g.open(ev.player_id, View { area: .Build, kind: BUILDERS, tab: tab, anchored: false })
+        }
+    }
+    if ev.item_hash == 0 || !holds(ev.item_hash, DOOR_REMOTE) && !named(ev.item_hash, DOOR_REMOTE) { return false }
+    use_remote(mut g, ev.player_id)
+    true
+}
+
+// ---- putting up and taking down ----
+
+/// A whole door in the hand, used on a block.
+fn door_click(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let player = ev.player_id
+    let slot = ic_host.selected_slot(player)
+    let held = ic_host.player_stack_get(player, slot).bits
+    if held == 0 || ev.flags & ic_host.FLAG_OFFHAND != 0 { return false }
+    let .Some((style, width, height)) = whole_door(held) else { return false }
+    let base = door_spot(ev)
+    if !ic_host.is_free(ev.dim, ev.x, ev.y, ev.z) {
+        let (dx, dy, dz) = SIDE_STEPS[std.num.min(ev.face, 5).to_u64()]
+        base = base.by(dx.to_i32(), dy.to_i32(), dz.to_i32())
+    }
+    let key = g.trade.account(player)
+    let panel = ic_build.Panel { style: style, facing: face_of(player), shows: ic_build.SHUT }
+    let cells = ic_build.door_cells(base, panel.facing, width, height)
+    let who = who_is(g, player, key)
+    let guarded = g.realty.asked && ev.dim == 0
+    let why = ic_build.door_problem(cells, panel, width, height, { c => g.build.looks.at(c) }, { c => ic_host.is_free(c.dim, c.x, c.y, c.z) },
+        { c => !guarded || g.realty.land.refuses(who, c.x.to_i64(), c.z.to_i64()) == "" })
+    if why != "" {
+        ic_host.say_bar(player, why)
+        return true
+    }
+    if ic_host.plays_along(player) && !take_stack(player, slot.to_u64(), 1) { return true }
+    for c in cells {
+        g.build.looks.set(c, panel)
+        g.build.doors.own(c, key)
+    }
+    ic_host.noise("minecraft:block.metal.place", ev.dim, base.x.to_f64() + 0.5, base.y.to_f64() + 0.5, base.z.to_f64() + 0.5, 1.0, 0.7)
+    true
+}
+
+fn whole_door(bits: u64) -> Option<(u8, i32, i32)> {
+    for s in ic_build.STYLES {
+        for size in ["3x3", "5x4", "7x5"] {
+            let id = "garage_door_${s}_$size"
+            if holds(bits, id) { return ic_build.door_item(id) }
+        }
+    }
+    .None
+}
+
+/// Painted ground, and the girder that never stands up.
+const LYING: [str; 8] = ["line_yellow", "line_white", "crosswalk", "epoxy_line", "asphalt_line_white", "asphalt_line_yellow", "asphalt_crosswalk", "lattice_girder"]
+
+/// Road lines, crosswalks and safety lines lie the way their builder looks, whichever side of a block was clicked.
+fn lies_as_looked(ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.player_id == 0 || !LYING.to_vec().any({ id => ev.block_hash == content.id_hash("indcomplex", id) }) { return }
+    let _ = ic_host.set_state(ev.dim, ev.x, ev.y, ev.z, "axis", if face_of(ev.player_id) % 2 == 0 { "z" } else { "x" })
+}
+
+fn build_place(mut g: Game, ev: ic_host.Event) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if fixture_of(ev.block_hash) is .Some(i) {
+        // Commands and builders name every half themselves, and so do we for the upper one.
+        if ev.player_id == 0 { return }
+        if fixture_fits(ev, i) { g.build.fresh.push((ev, i)) } else { refuse(mut g) }
+        return
+    }
+    let at = door_spot(ev)
+    let key = g.trade.account(ev.player_id)
+    let looks = face_of(ev.player_id)
+    for id in [DOOR_BUTTON, DOOR_KEYPAD] {
+        if !named(ev.block_hash, id) { continue }
+        let side = SIDE_FACES[std.num.min(ev.face, 5).to_u64()]
+        let _ = ic_host.set_named_block(ev.dim, ev.x, ev.y, ev.z, "indcomplex:$id[facing=${ic_build.SIDES[(if side < 4 { side } else { looks }).to_u64()]}]")
+        if id == DOOR_BUTTON { g.build.doors.own(at, key) }
+        return
+    }
+    let style = ic_build.style_of({ s => named(ev.block_hash, "garage_door_$s") }) ?? return
+    g.build.looks.learn()
+    let mine = ic_build.Panel { style: style.to_u8(), facing: looks, shows: ic_build.SHUT }
+    let open = false
+    // It joins the door beside it.
+    for (dx, dy, dz) in SIDE_STEPS {
+        let .Some(p) = g.build.looks.at(at.by(dx.to_i32(), dy.to_i32(), dz.to_i32())) else { continue }
+        if p.style != mine.style || (if p.facing % 2 == 0 { dz != 0 } else { dx != 0 }) { continue }
+        mine.facing = p.facing
+        let .Some(d) = g.build.looks.find(at.by(dx.to_i32(), dy.to_i32(), dz.to_i32())) else { continue }
+        open = g.build.is_open(d)
+        break
+    }
+    g.build.looks.set(at, mine)
+    g.build.doors.own(at, key)
+    if !open { return }
+    let .Some(d) = ic_build.Door.find(at, { c => if c == at { .Some(mine) } else { g.build.looks.at(c) } }) else { return }
+    for c in d.cells { g.build.looks.set(c, ic_build.Panel { shows: d.shows(c, ic_build.RUN_TICKS), ..mine }) }
+}
+
+/// A door comes down in one piece.
+fn build_break(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if fixture_of(ev.block_hash) is .Some(i) {
+        shelf_break(ev, i)
+        return false
+    }
+    let at = door_spot(ev)
+    g.build.doors.drop_code(at)
+    // The game may have taken the broken panel away already: then it is taken to be like the one beside it.
+    let was = g.build.looks.at(at)
+    if was is .None {
+        for (dx, dy, dz) in SIDE_STEPS {
+            let .Some(p) = g.build.looks.at(at.by(dx.to_i32(), dy.to_i32(), dz.to_i32())) else { continue }
+            if named(ev.block_hash, "garage_door_${ic_build.STYLES[p.style.to_u64()]}") && (if p.facing % 2 == 0 { dz == 0 } else { dx == 0 }) { was = .Some(p) }
+        }
+    }
+    let .Some(d) = ic_build.Door.find(at, { c => if c == at { was } else { g.build.looks.at(c) } }) else {
+        g.build.doors.disown(at)
+        return false
+    }
+    door_down(mut g, d, at, ic_host.plays_along(ev.player_id))
+    true
+}
+
+fn door_down(mut g: Game, d: ic_build.Door, at: ic_build.Spot, drops: bool) needs { marrow.WorldWrite } {
+    g.build.doors.forget(d)
+    for c in d.cells { ic_host.set_block(c.dim, c.x, c.y, c.z, 0) }
+    if !drops { return }
+    let (item, count) = ic_build.door_drop(d)
+    ic_host.drop_item(at.dim, at.x, at.y, at.z, content.id_hash("indcomplex", item), count.to_u32())
+}
+
+/// A door that a blast hits comes down whole and always drops itself. False when that block is none.
+fn door_blown(mut g: Game, dim: i32, at: [i64; 3], state: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.build.looks.panel(state) is .None { return false }
+    let s = ic_build.Spot { dim: dim, x: at[0].to_i32(), y: at[1].to_i32(), z: at[2].to_i32() }
+    let .Some(d) = g.build.looks.find(s) else { return false }
+    door_down(mut g, d, s, true)
+    true
+}
+
+// ---- keypads ----
+
+/// The code on a keypad, "" when there is none that still counts.
+fn code_at(g: Game, d: ic_build.Door, at: ic_build.Spot) -> str needs { marrow.WorldRead } { g.build.doors.code(at, { by => may_use(g, d, by, 0) }) }
+
+fn build_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead } {
+    if v.kind != 0 { return builders_page(mut g, player, v) }
+    let at = ic_build.Spot { dim: v.dim, x: v.x, y: v.y, z: v.z }
+    let d = g.build.looks.near(at)?
+    let may = may_use(g, d, g.trade.accounts.lookup(player) ?? 0, player)
+    .Some(ic_build.keypad_page(may, if may { code_at(g, d, at) } else { "" }))
+}
+
+fn build_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind != 0 { return builders_act(mut g, player, v, act) }
+    let at = ic_build.Spot { dim: v.dim, x: v.x, y: v.y, z: v.z }
+    let .Some(d) = g.build.looks.near(at) else { return "" }
+    let typed = act.text.split("\n")[0].trim().clone()
+    if !ic_build.is_code(typed) { return "A code has 3 to 8 digits." }
+    let key = g.trade.account(player)
+    if act.verb == ic_build.KEY_SET {
+        if !may_use(g, d, key, player) { return "" }
+        g.build.doors.set_code(at, key, typed)
+        return "Door code set. Sneak + right-click the keypad to change it."
+    }
+    if act.verb != ic_build.KEY_ENTER { return "" }
+    let why = g.build.doors.try_code(key, code_at(g, d, at), typed, g.clock)
+    if why != "" { return why }
+    let stuck = g.build.toggle(g.work.bots, d)
+    if stuck != "" { stuck } else { "Code accepted." }
+}
+
+// ---- the VIP gate ----
+
+/// Swings the blocks of a gate, which stand on top of each other; false when none stands there.
+fn swing_vip_gate(at: ic_build.Spot, open: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let stands = false
+    for dy in [-1i32, 0i32, 1i32] {
+        let was = ic_host.block_name(at.dim, at.x, at.y + dy, at.z)
+        if !was.starts_with("indcomplex:${ic_build.VIP_GATE}") { continue }
+        stands = true
+        let to = if open { was.replace("open=false", "open=true") } else { was.replace("open=true", "open=false") }
+        if to != was { let _ = ic_host.set_named_block(at.dim, at.x, at.y + dy, at.z, to) }
+    }
+    stands
+}
+
+fn vip_gate_use(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let player = ev.player_id
+    if ev.flags & ic_host.FLAG_OFFHAND != 0 || ic_host.block_name(ev.dim, ev.x, ev.y, ev.z).contains("open=true") { return false }
+    let need = ic_realm.rule_int(g.lands.t, "casino_vip_wager", 10000)
+    let has = g.lands.realm.casino_wagered(g.trade.account(player))
+    if has < need {
+        ic_host.say_bar(player, "VIP members only. Wager ${ic_core.money(need)} in chips to enter (you: ${ic_core.money(has)}).")
+        return true
+    }
+    ic_host.say_bar(player, "Welcome to the VIP room, ${ic_host.player_name(player)}.")
+    g.build.doors.unlatch(door_spot(ev), g.clock)
+    let _ = swing_vip_gate(door_spot(ev), true)
+    true
+}
+
+fn vip_gate_taken(at: ic_build.Spot) -> bool needs { marrow.WorldRead } {
+    let (x, y, z) = (at.x.to_f64(), at.y.to_f64(), at.z.to_f64())
+    ic_host.is_taken(at.dim, (x, y - 1.0, z), (x + 1.0, y + 1.5, z + 1.0), 0.0, true)
+}
+
+// ---- time and saves ----
+
+/// Somebody placed something. Power reaches a door or a button only through what is put beside it, so those near it are watched from
+/// now on, also in a building that came with the world.
+fn watch_doors(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead } {
+    g.build.looks.learn()
+    let ids: [u32; 125] = [0; 125]
+    if !ic_host.blocks(ev.dim, ev.x.to_i64() - 2, ev.y.to_i64() - 2, ev.z.to_i64() - 2, 5, 5, 5, mut ids) { return }
+    for i in 0i32..125i32 {
+        let id = ids[i.to_u64()]
+        let s = door_spot(ev).by(i % 5 - 2, i / 25 - 2, i / 5 % 5 - 2)
+        if g.build.looks.buttons.contains(id) { g.build.doors.watch(s) }
+        if g.build.looks.panel(id) is .None || g.build.doors.watches(s) { continue }
+        if g.build.looks.find(s) is .Some(d) { for c in d.cells { g.build.doors.watch(c) } }
+    }
+}
+
+/// Doors that have or lost power.
+fn feel_power(mut g: Game, crowd: Crowd) needs { marrow.WorldRead } {
+    let news: Vec<(ic_build.Spot, bool)> = []
+    g.build.doors.feel({ s => someone_near(crowd, s) && ic_host.is_loaded(s.dim, s.x, s.z) }, { s => ic_host.has_power(s.dim, s.x, s.y, s.z) }) { s, lit => news.push((s, lit)) }
+    for (at, lit) in news {
+        if g.build.looks.at(at) is .None {
+            if g.build.looks.buttons.contains(ic_host.get_block(at.dim, at.x, at.y, at.z)) && g.build.looks.near(at) is .Some(d) { let _ = g.build.move_door(g.work.bots, d, lit) }
+            continue
+        }
+        let .Some(d) = g.build.looks.find(at) else { continue }
+        // The first panel with power opens it, the last one without shuts it.
+        if g.build.doors.lit(d.cells) == (if lit { 1 } else { 0 }) { let _ = g.build.move_door(g.work.bots, d, lit) }
+    }
+}
+
+fn someone_near(crowd: Crowd, s: ic_build.Spot) -> bool {
+    for i in 0..crowd.count {
+        if crowd.dims[i] == s.dim && std.i64.abs(crowd.xs[i] - s.x.to_i64()) <= FEEL_REACH && std.i64.abs(crowd.zs[i] - s.z.to_i64()) <= FEEL_REACH { return true }
+    }
+    false
+}
+
+fn build_tick(mut g: Game, crowd: Crowd) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    g.build.finish_fixtures()
+    if crowd.count == 0 { return }
+    g.build.looks.learn()
+    builders_tick(mut g, crowd)
+    feel_power(mut g, crowd)
+    open_for_robots(mut g)
+    g.build.tick_doors(g.work.bots, g.clock)
+    g.build.doors.tick_latches(g.clock, { s => ic_host.is_loaded(s.dim, s.x, s.z) }, { s => vip_gate_taken(s) }) { s => swing_vip_gate(s, false) }
+}
+
+fn build_save(g: Game) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(BUILD_SAVE).finish()
+    out.reserve(20_000)
+    bind.Pack.pack(g.build.doors.save(g.clock), mut out.items)
+    bind.Pack.pack(g.build.firms.next, mut out.items)
+    bind.Pack.pack(ic_build.saved_jobs(g.build.firms.jobs), mut out.items)
+    out
+}
+
+fn build_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let (doors, next, jobs): (ic_build.SavedDoors, u64, Vec<ic_build.Job>) = ic_core.unpacked(ic_core.SaveReader.new(move data, BUILD_SAVE)?)?
+    if !ic_build.wake_jobs(mut jobs) { fail .Utf8 }
+    g.build.doors.load(doors, g.clock)
+    g.build.firms.next = next
+    g.build.firms.jobs = jobs
+}

@@ -1,0 +1,392 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// An order at a builder firm: what it costs, which blocks have to change and in what order, and the crew's pace.
+
+const upgrade_share: f64 = 1.15
+const back_share: f64 = 0.9
+const gate_base: [i64; 3] = [800, 1800, 4500]
+const least_ticks: i64 = 1200
+const most_ticks: i64 = 4800
+const most_per_tick: i64 = 400
+const footing_deep: i64 = 5
+const clear_above: i64 = 8
+pub const MIN_WALL: i64 = 4
+pub const MAX_WALL: i64 = 256
+
+// ---- money ----
+
+fn to_tens(v: f64) -> i64 { std.num.max(10, std.f64.floor(v / 10.0 + 0.5).to_i64() * 10) }
+
+pub fn Firm.price(f: Firm, p: Piece, tier: u64) -> i64 { to_tens(p.base[tier].to_f64() * f.mult) }
+
+pub fn Firm.upgrade_price(f: Firm, p: Piece, tier: u64) -> i64 { raised(f.price(p, tier), f.price(p, tier + 1)) }
+
+pub fn Firm.per_block(f: Firm, w: Wall, tier: u64) -> i64 { to_tens(w.per_cell[tier].to_f64() * f.mult) }
+
+pub fn Firm.gate_price(f: Firm, tier: u64) -> i64 { to_tens(gate_base[tier].to_f64() * f.mult) }
+
+fn raised(from: i64, to: i64) -> i64 { to_tens(std.num.max(0, to - from).to_f64() * upgrade_share) }
+
+pub fn Firm.wall_price(f: Firm, w: Wall, tier: u64, length: i64) -> i64 { f.per_block(w, tier) * length + f.gate_price(tier) }
+
+pub fn Firm.wall_upgrade(f: Firm, w: Wall, tier: u64, length: i64) -> i64 {
+    let gate = (f.gate_price(tier + 1) - f.gate_price(tier)).to_f64() * upgrade_share
+    raised(f.per_block(w, tier), f.per_block(w, tier + 1)) * length + std.f64.floor(gate + 0.5).to_i64()
+}
+
+/// What a cancelled order pays back: the share of what is not built yet, less the worth of sold pieces already up.
+pub fn refund(paid: i64, done: i64, steps: i64, kept: i64) -> i64 {
+    let share = paid.to_f64() * back_share
+    if steps > 0 { share = share * std.num.max(0, steps - done).to_f64() / steps.to_f64() }
+    std.num.max(0, std.f64.floor(share + 0.5).to_i64() - kept)
+}
+
+/// Pieces a player can also buy one by one. They stay when a job is cancelled, so nobody gets their price back as well.
+const sold: [str; 9] = ["launch_mount", "landing_pad", "flight_console", "tracking_dish", "propellant_tank", "flame_deflector", "tower_section", "catch_arm", "mission_screen"]
+
+/// The list price of all sold pieces a job has put up so far. `price` is asked for "indcomplex:launch_mount".
+pub fn Job.kept(j: Job, price: (str) -> i64) -> i64 {
+    let worth: Vec<i64> = []
+    for s in j.palette {
+        let block = ic_site.state_block(s)
+        worth.push(if sold.any({ b => b == block }) { price("indcomplex:$block") } else { 0 })
+    }
+    let sum: i64 = 0
+    for i in 0..std.num.min(j.next, j.kinds.len()) { sum += worth[j.kinds[i].to_u64()] }
+    sum
+}
+
+// ---- what is in the way ----
+
+/// What the crew has to know of a block of the world, as bits.
+pub const LOOSE: u32 = 1
+pub const HOLDS: u32 = 2
+pub const FIXED: u32 = 4
+pub const WILD_LEAVES: u32 = 8
+pub const PUT_LEAVES: u32 = 16
+pub const LOG: u32 = 32
+pub const ROCK: u32 = 64
+pub const SOIL: u32 = 128
+/// Flowers, gravel and clay.
+pub const LOOSE_GROUND: u32 = 256
+pub const AIR: u32 = 512
+const leaves: u32 = 24
+const tree_tall: u64 = 32
+
+fn has(bits: u32, any: u32) -> bool { bits & any != 0 }
+
+/// The world as the crew sees it. `number` turns a state's name into the game's number for it.
+pub service Ground {
+    fn state(at: Place) -> u32
+    /// All states of a box, x fastest, then z, then y.
+    fn states(low: Place, wide: i64, tall: i64, deep: i64) -> Vec<u32>
+    fn bits(state: u32) -> u32
+    fn number(name: str) -> u32
+    /// The highest block that stops a body and is not leaves.
+    fn top(x: i64, z: i64) -> i64
+    /// The block's name for a player, and as "minecraft:stone".
+    fn label(state: u32) -> str
+    fn block(state: u32) -> str
+}
+
+/// A log belongs to a wild tree when leaves nobody placed touch the trunk above it.
+fn wild_trunk(at: Place) -> bool needs { Ground } {
+    let y = at.y
+    for _ in 0..tree_tall {
+        for (dx, dy, dz) in around {
+            let beside = Place { x: at.x + dx, y: y + dy, z: at.z + dz }
+            if has(Ground.bits(Ground.state(beside)), WILD_LEAVES) { return true }
+        }
+        y += 1
+        if !has(Ground.bits(Ground.state(Place { y: y, ..at })), LOG) { return false }
+    }
+    false
+}
+
+fn is_open(at: Place, bits: u32) -> bool needs { Ground } {
+    if has(bits, AIR) { return true }
+    if has(bits, HOLDS) { return false }
+    if has(bits, leaves) { return has(bits, WILD_LEAVES) }
+    if has(bits, LOG) { return wild_trunk(at) }
+    has(bits, LOOSE | ROCK | SOIL | LOOSE_GROUND)
+}
+
+/// Whether the top of this column, trees and water aside, ends in dirt, grass or sand.
+fn covered(at: Place, bottom: i64) -> bool needs { Ground } {
+    let y = Ground.top(at.x, at.z)
+    while y > bottom {
+        let bits = Ground.bits(Ground.state(Place { y: y, ..at }))
+        if !has(bits, LOOSE | LOG | leaves) { return has(bits, SOIL) }
+        y -= 1
+    }
+    false
+}
+
+/// Large halls only go over open space and natural ground. Rock counts as that only below soil, for people build with it too.
+fn is_natural(at: Place, bits: u32, bottom: i64) -> bool needs { Ground } {
+    is_open(at, bits) && (has(bits, LOOSE) || !has(bits, ROCK) || covered(at, bottom))
+}
+
+const halls: [str; 7] = ["command_center_hall", "chip_fab_shell", "data_hall", "computer_factory", "hospital", "launch_", "estate_"]
+
+pub fn is_hall(what: str) -> bool {
+    for h in halls { if what.starts_with(h) { return true } }
+    false
+}
+
+const around: [(i64, i64, i64); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
+
+/// Places of a box are counted in 32 bits.
+const most_place: i64 = 1 << 32
+
+// ---- the order ----
+
+fn is_delicate(state: str) -> bool {
+    let block = ic_site.state_block(state)
+    for end in ["ladder", "lantern", "torch", "_wall_sign", "_carpet", "_door", "_button", "lever"] {
+        if block.ends_with(end) && !block.ends_with("redstone_torch") { return true }
+    }
+    false
+}
+
+/// A block of a gate, what it is while shut, and whether it was already missing when the gate last opened.
+@derive(bind.Pack)
+pub struct GateBlock { pub at: Place, pub state: str, pub missing: bool = false }
+
+@derive(bind.Pack)
+pub struct Job {
+    pub id: u64
+    pub owner: u64
+    pub firm: str
+    /// A piece of the price list, or a wall laid along `run`.
+    pub what: str
+    pub run: Option<WallRun>
+    pub grounds: Vec<Place>
+    pub tier: i64
+    pub look: i64
+    pub rot: i64
+    pub x: i64
+    pub z: i64
+    pub floor: i64
+    pub area: ic_site.Area
+    pub paid: i64
+    /// What the lower tier had cost while it is rebuilt to this one.
+    pub before: Option<i64>
+    pub done: bool
+    pub gates: Vec<GateBlock>
+    pub open: bool
+    /// Blocks still to change: places counted in a box, and which state of the palette goes there.
+    pub low: Place
+    pub wide: i64
+    pub deep: i64
+    pub palette: Vec<str>
+    pub cells: Vec<u32>
+    pub kinds: Vec<u16>
+    pub next: u64
+    /// All the changes there were when it was ordered, how long they take, and how long it has been.
+    pub steps: i64
+    pub ticks: i64
+    pub elapsed: i64
+    pub scaffold: Vec<Place>
+    /// Somebody stands in the way: the crew stops for a while.
+    pub paused: bool = false
+    /// `cells` and `kinds` as they are saved, from `roll`. They stay as they are until the job is over, so that a save has nothing to work out.
+    pub rolled: Vec<u8> = []
+    /// The company that paid, empty when the owner did: a refund goes back there.
+    pub company: str = ""
+}
+
+pub fn Job.is_wall(j: Job) -> bool { j.run is .Some(_) }
+
+pub fn Job.built(j: Job) -> i64 { j.steps - (j.cells.len() - j.next).to_i64() }
+
+pub fn Job.percent(j: Job) -> i64 {
+    if j.done { 100 } else if j.steps == 0 { 0 } else { std.num.min(99, j.built() * 100 / j.steps) }
+}
+
+pub fn Job.length(j: Job) -> i64 { if j.run is .Some(r) { r.length() } else { 0 } }
+
+pub fn crew_ticks(steps: i64, speed: f64) -> i64 {
+    std.num.clamp(((least_ticks + steps / 10).to_f64() / std.f64.max(0.1, speed)).to_i64(), least_ticks, most_ticks)
+}
+
+pub fn crew_size(steps: i64) -> i64 { 2 + std.num.min(2, steps / 3000) }
+
+/// Which columns round the footprint get scaffolding.
+pub fn scaffold_spots(a: ic_site.Area) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for x in a.x0 - 1..a.x1 + 2 {
+        for z in a.z0 - 1..a.z1 + 2 {
+            if a.has(x, z) || (x - a.x0 + z - a.z0 + 6) % 6 != 0 { continue }
+            out.push((x, z))
+        }
+    }
+    out
+}
+
+/// A spot two blocks outside the footprint; `k` counts round it.
+pub fn beside(a: ic_site.Area, k: i64) -> (i64, i64) {
+    let r = a.grow(2)
+    let (w, d) = (r.width(), r.depth())
+    let i = k % (2 * (w + d))
+    if i < w { return (r.x0 + i, r.z0) }
+    if i < w + d { return (r.x1, r.z0 + i - w) }
+    if i < 2 * w + d { return (r.x0 + i - w - d, r.z1) }
+    (r.x0, r.z0 + i - 2 * w - d)
+}
+
+fn place_text(p: Place) -> str { "${p.x}, ${p.y}, ${p.z}" }
+
+pub fn Job.place(j: Job, i: u64) -> Place {
+    let n = j.cells[i].to_i64()
+    Place { x: j.low.x + n % j.wide, y: j.low.y + n / (j.wide * j.deep), z: j.low.z + n / j.wide % j.deep }
+}
+
+/// How many blocks the crew changes this tick.
+pub fn Job.due(j: Job) -> u64 {
+    let left = (j.cells.len() - j.next).to_i64()
+    let time = std.num.max(1, j.ticks - j.elapsed)
+    std.num.min(most_per_tick, (left + time - 1) / time).to_u64()
+}
+
+/// Whether the crew still may change this block, of which it knows `bits`: somebody may have put something there since.
+pub fn Job.still_clear(j: Job, at: Place, bits: u32) -> bool needs { Ground } {
+    !has(bits, HOLDS) && (!is_hall(j.what) || is_open(at, bits))
+}
+
+pub fn Job.is_over(j: Job) -> bool { j.elapsed >= j.ticks && j.next >= j.cells.len() }
+
+/// Counted in looks at the world: so many places of the job are passed over for one, and joining a block takes six.
+const passed_a_look: u64 = 50
+pub const JOIN_COST: u64 = 6
+
+/// The next block of the job from `at` on that is joined to what stands beside it, as far as the `room` of this tick goes.
+/// `ties` tells it by the kinds of the palette.
+pub fn Job.next_tie(j: Job, ties: Vec<bool>, mut at: u64, mut room: u64) -> Option<Place> {
+    while at < j.kinds.len() && room > 0 {
+        let n = at
+        at += 1
+        if n % passed_a_look == 0 { room -= 1 }
+        if !ties[j.kinds[n].to_u64()] { continue }
+        room -= std.num.min(room, JOIN_COST)
+        return .Some(j.place(n))
+    }
+    .None
+}
+
+pub fn Job.finish(mut j: Job) {
+    j.done = true
+    j.before = .None
+    j.cells = []
+    j.kinds = []
+    j.rolled = []
+    j.palette = []
+    j.next = 0
+}
+
+// ---- saves ----
+
+/// More blocks than any job has.
+const most_cells: u64 = 1 << 24
+
+/// Packs what there is to change: blocks of one kind side by side as one, with their number, how far they are from the last ones when there is a gap, and their kind.
+pub fn Job.roll(mut j: Job) { j.rolled = rolled(j.cells, j.kinds) }
+
+fn rolled(cells: [u32], kinds: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if cells.is_empty() || cells.len() != kinds.len() { return out }
+    out.reserve(cells.len() / 2)
+    let (from, next, end): (u64, u64, u64) = (cells[0].to_u64(), cells[0].to_u64(), 0)
+    let kind = kinds[0]
+    for i in 0..cells.len() {
+        let (at, is) = (cells[i].to_u64(), kinds[i])
+        if at != next || is != kind {
+            roll_up(mut out, from, next, end, kind)
+            end = next
+            from = at
+            kind = is
+        }
+        next = at + 1
+    }
+    roll_up(mut out, from, next, end, kind)
+    out
+}
+
+/// The blocks from `from` up to `next`; the ones before went up to `end`.
+fn roll_up(mut out: Vec<u8>, from: u64, next: u64, end: u64, kind: u16) {
+    bind.Pack.pack((next - from) * 2 + (if from == end { 0u64 } else { 1u64 }), mut out.items)
+    if from != end { bind.Pack.pack(from.to_i64() - end.to_i64(), mut out.items) }
+    bind.Pack.pack(kind, mut out.items)
+}
+
+fn Job.unrolled(j: Job) -> (Vec<u32>, Vec<u16>) fails { std.Malformed } {
+    let all = std.num.min(std.num.max(j.steps, 0).to_u64(), most_cells)
+    let (cells, kinds): (Vec<u32>, Vec<u16>) = ([], [])
+    let (bytes, end): ([u8], i64) = (j.rolled, 0)
+    let r = bind.reader_with_budget(0, 0, 0)
+    while r.at < bytes.len {
+        let head: u64 = bind.Pack.unpack(bytes, mut r)?
+        if head % 2 == 1 {
+            let gap: i64 = bind.Pack.unpack(bytes, mut r)?
+            if std.i64.abs(std.num.clamp(gap, -most_place, most_place)) == most_place { fail std.Malformed { at: r.at } }
+            end += gap
+        }
+        let kind: u16 = bind.Pack.unpack(bytes, mut r)?
+        let n = head / 2
+        if n == 0 || n > all - cells.len() || end < 0 || end + n.to_i64() > most_place || kind.to_u64() >= j.palette.len() { fail std.Malformed { at: r.at } }
+        for k in 0..n {
+            cells.push((end + k.to_i64()).to_u32())
+            kinds.push(kind)
+        }
+        end += n.to_i64()
+    }
+    if !bytes.is_empty() && cells.len().to_i64() != j.steps { fail std.Malformed { at: r.at } }
+    (cells, kinds)
+}
+
+/// The jobs for the save: their blocks only as they were rolled up.
+pub fn saved_jobs(jobs: Vec<Job>) -> Vec<Job> {
+    jobs.map { j =>
+        Job { id: j.id, owner: j.owner, firm: j.firm.clone(), what: j.what.clone(), run: j.run, grounds: j.grounds.clone(), tier: j.tier, look: j.look, rot: j.rot, x: j.x, z: j.z, floor: j.floor, area: j.area,
+            paid: j.paid, before: j.before, done: j.done, gates: j.gates.clone(), open: j.open, low: j.low, wide: j.wide, deep: j.deep, palette: j.palette.clone(), cells: [], kinds: [], next: j.next,
+            steps: j.steps, ticks: j.ticks, elapsed: j.elapsed, scaffold: j.scaffold.clone(), paused: j.paused, rolled: if j.rolled.is_empty() { rolled(j.cells, j.kinds) } else { j.rolled.clone() }, company: j.company.clone() }
+    }
+}
+
+/// Gives the jobs of a save their blocks back. False when one of them makes no sense.
+pub fn wake_jobs(mut jobs: Vec<Job>) -> bool {
+    for j in mut jobs {
+        let .Ok((cells, kinds)) = try j.unrolled() else { return false }
+        if j.next > cells.len() || j.wide < 1 || j.deep < 1 { return false }
+        j.cells = cells
+        j.kinds = kinds
+    }
+    true
+}
+
+/// Whoever took back an upgrade has the lower tier again. False when there is nothing left to keep.
+pub fn Job.take_back(mut j: Job) -> bool {
+    let .Some(was) = j.before else { return false }
+    j.finish()
+    j.tier -= 1
+    j.paid = was
+    true
+}
+
+// ---- joining ----
+
+/// Whether a block reaches out to those beside it: bars, panes, fences and walls.
+pub fn joins(state: str) -> bool {
+    state.contains("east") && (state.contains("bars[") || state.contains("pane[") || state.contains("fence[") || state.contains("_wall["))
+}
+
+/// The state with arms to every side in `links`, north first. A wall's arm is tall under another block.
+pub fn joined(state: str, links: [bool; 4], covered: bool) -> str {
+    let out = state.clone()
+    for i in 0..4 {
+        if !links[i] { continue }
+        let side = SIDES[i]
+        out = out.replace("$side=false", "$side=true").replace("$side=none", if covered { "$side=tall" } else { "$side=low" })
+    }
+    out
+}

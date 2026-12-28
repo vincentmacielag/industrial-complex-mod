@@ -1,0 +1,1053 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The trips of the shipping company: what one takes and costs, the orders that start one, and how each goes on by game
+// time alone, whether anybody is near or not. Trucks, ships and planes all follow the same steps.
+
+const LOAD_TICKS: i64 = 1200
+const BREAKDOWN: i64 = 3600
+/// Loader at a Loading Bay, each time something is loaded or unloaded there.
+pub const LOADER_WAGE: i64 = 150
+/// What a shipping line or air firm takes at a time.
+const FIRM_STACKS: u64 = 432
+/// A trip that takes this much longer than planned, in percent, is late and pays that much less.
+const DUE: i64 = 135
+const LATE_PAYS: i64 = 85
+const STORMS: u64 = 8
+const BREAKDOWNS: u64 = 15
+const WEAR: i64 = 2
+
+const CARGO: [str; 14] = ["machine parts", "grain", "timber", "textiles", "coffee", "tool crates", "pipe fittings", "bearings", "electric motors", "sheet metal", "bottled chemicals", "medical supplies", "furniture", "canned food"]
+const ISSUERS: [str; 6] = ["port_authority", "bluewater_shipping", "meridian_motors", "atlas_aerospace", "helix_propulsion", "orbital_launch_services"]
+
+/// Firms that carry goods for a fee: no own vehicle, no crew.
+@derive(Copy, Eq, bind.Pack)
+pub enum Carrier { Line, Airfirm, Haulier }
+
+pub fn Carrier.label(c: Carrier) -> str { match c { .Line => "shipping line", .Airfirm => "air cargo firm", .Haulier => "haulage firm" } }
+fn Carrier.speed(c: Carrier) -> i64 { match c { .Line => 12, .Airfirm => 45, .Haulier => RIDES[0].speed } }
+/// Where it fetches goods.
+fn Carrier.kind(c: Carrier) -> PlaceKind { match c { .Line => .Port, .Airfirm => .Airport, .Haulier => .Mine } }
+/// How it goes.
+pub fn Carrier.mode(c: Carrier) -> Mode { match c { .Line => .Sea, .Airfirm => .Air, .Haulier => .Truck } }
+
+@derive(Copy, Eq, bind.Pack)
+pub enum TripKind { Haul, Bring, Sea, Air, Transfer, Carried }
+
+/// `Position` is the empty way to the start; `Return` the empty way home, or the way back of a trip that was turned back.
+@derive(Copy, Eq, bind.Pack)
+pub enum TripStep { Position, Load, Travel, Unload, Settle, Return, Wait }
+
+fn TripStep.at(s: TripStep) -> u64 { match s { .Position => 0, .Load => 1, .Travel => 2, .Unload => 3, .Settle => 4, .Return => 5, .Wait => 6 } }
+
+/// A load on the board: the `n`th of a day between two places.
+@derive(Copy, Eq, bind.Pack)
+pub struct Load { pub mode: Mode, pub from: u32, pub to: u32, pub n: u32, pub day: i64 }
+
+@derive(bind.Pack)
+pub struct Trip {
+    pub id: u32
+    pub kind: TripKind
+    pub account: str
+    /// 0 when a firm carries the goods.
+    pub vehicle: u32 = 0
+    pub crew: u32 = 0
+    pub loader: u32 = 0
+    pub from: u32
+    pub to: u32
+    pub cargo: str
+    pub sender: u64
+    /// Whose hourly limit the profit counts against.
+    pub boss: u64
+    /// The firm that has the goods, or takes them on to `then` when the truck has brought them.
+    pub carrier: Option<Carrier> = .None
+    pub then: Option<u32> = .None
+    pub carry_fee: i64 = 0
+    /// Where a firm's last truck starts, and what that truck costs.
+    pub via: Option<u32> = .None
+    pub door_fee: i64 = 0
+    pub loads: i64 = 0
+    pub load: Option<Load> = .None
+    pub home: Option<u32> = .None
+    pub step: TripStep = .Load
+    pub start: i64 = 0
+    pub end: i64 = 0
+    pub due: i64 = 0
+    pub arrives: i64 = 0
+    pub pay: i64 = 0
+    pub cost: i64 = 0
+    /// Paid for steps that are still to come.
+    pub escrow: i64 = 0
+    /// Planned, by step: seven each.
+    pub ticks: Vec<i64> = [0, 0, 0, 0, 0, 0, 0]
+    pub costs: Vec<i64> = [0, 0, 0, 0, 0, 0, 0]
+    pub storm: bool = false
+    pub breakdown: bool = false
+    pub turned: bool = false
+    pub late: bool = false
+    pub paid: bool = false
+    /// What the Manager who booked it gets once it has paid.
+    pub share: i64 = 0
+    /// The owner of a private port has had their share of the fee.
+    pub called: bool = false
+    /// Its owner's side is away or was, and the owner has not been told yet.
+    pub waited: bool = false
+    /// It has had its ten minutes after a login.
+    pub eased: bool = false
+    pub aboard: Vec<Goods> = []
+}
+
+/// No time runs on the due hour of a trip while no owner or partner of its account is here: `ticks` have passed.
+pub fn Cargo.hold_due(mut c: Cargo, m: ic_market.Market, ticks: i64) {
+    for i in 0..c.trips.len() {
+        let who = m.account_owner(c.trips[i].account)
+        if who == 0 || boss_here(m, c.trips[i].account) { continue }
+        c.trips[i].due += ticks
+        if c.trips[i].waited { continue }
+        c.trips[i].waited = true
+        if c.waited.find_index({ w => w.0 == who }) is .Some(k) { c.waited[k].1 += 1 } else { c.waited.push((who, 1)) }
+    }
+}
+
+/// How many trips waited for this person, also those that are over. One that still runs is not due before `least`, once.
+pub fn Cargo.back_home(mut c: Cargo, m: ic_market.Market, who: u64, least: i64) -> u64 {
+    for i in 0..c.trips.len() {
+        if !c.trips[i].waited || m.account_owner(c.trips[i].account) != who { continue }
+        c.trips[i].waited = false
+        if c.trips[i].eased || c.trips[i].due >= least { continue }
+        c.trips[i].due = least
+        c.trips[i].eased = true
+    }
+    let .Some(k) = c.waited.find_index({ w => w.0 == who }) else { return 0 }
+    let jobs = c.waited[k].1
+    c.waited[k].1 = 0
+    jobs
+}
+
+/// Where its goods are bound now.
+fn Trip.ends(t: Trip) -> u32 { if t.turned { t.from } else { t.to } }
+/// An empty way and nothing else.
+fn Trip.idle(t: Trip) -> bool { t.loads == 0 && t.from == t.to }
+
+/// What a trip would take: ticks and money by step.
+@derive(Copy)
+pub struct Plan { pub ticks: [i64; 7] = [0; 7], pub costs: [i64; 7] = [0; 7], pub pay: i64 = 0, pub km: f64 = 0.0, pub empty_km: f64 = 0.0 }
+
+pub fn Plan.cost(p: Plan) -> i64 { sum_of(p.costs) }
+pub fn Plan.minutes(p: Plan) -> f64 { sum_of(p.ticks).to_f64() / 1200.0 }
+
+fn sum_of(all: [i64]) -> i64 {
+    let sum: i64 = 0
+    for x in all { sum += x }
+    sum
+}
+
+fn whole(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+fn way_ticks(speed: i64, blocks: f64) -> i64 { if blocks <= 0.0 { 0 } else { std.num.max(20, whole(blocks / speed.to_f64() * 20.0)) } }
+fn wages(ride: u64, ticks: i64) -> i64 { whole((RIDES[ride].wage_min * ticks).to_f64() / 1200.0) }
+
+/// What the crew of a vehicle gets for a trip: the flat part and the minutes.
+pub fn trip_wage(ride: u64, ticks: [i64]) -> i64 { RIDES[ride].wage + wages(ride, sum_of(ticks)) }
+
+// ---- the board ----
+
+fn loads_a_day(mode: Mode, to: PlaceKind) -> u32 { match mode { .Truck => if to == .Port { 3 } else { 2 }, .Sea => 2, .Air => 8 } }
+
+fn Atlas.pairs(a: Atlas, mode: Mode) -> Vec<(u32, u32)> { match mode { .Truck => a.roads.clone(), .Sea => a.passages.clone(), .Air => a.flights.clone() } }
+
+/// The first of today's loads between two places that nobody has taken.
+fn Cargo.first_load(c: Cargo, mode: Mode, from: u32, to: u32, day: i64) -> Option<Load> {
+    for n in 0..loads_a_day(mode, c.atlas.places[to.to_u64()].kind) {
+        let l = Load { mode: mode, from: from, to: to, n: n, day: day }
+        if !c.taken.contains(l) { return .Some(l) }
+    }
+    .None
+}
+
+/// Whether a load is on today's board of this account.
+fn Cargo.on_board(c: Cargo, account: str, l: Load, day: i64) -> bool {
+    c.atlas.serves(account, l.from) && c.atlas.serves(account, l.to) && l.day == day && l.n < loads_a_day(l.mode, c.atlas.places[l.to.to_u64()].kind) && c.atlas.pairs(l.mode).contains((l.from, l.to)) && !c.taken.contains(l)
+}
+
+@overflow(wrap)
+fn text_hash(text: str) -> i64 {
+    let h: i32 = 0
+    for b in std.bytes.of_str(text) { h = h * 31 + b.to_i32() }
+    (h & 0x7FFFFFFF).to_i64()
+}
+
+fn Cargo.load_hash(c: Cargo, l: Load) -> u64 {
+    let letter = match l.mode { .Truck => "T", .Sea => "S", .Air => "A" }
+    text_hash("$letter/${l.day}/${c.atlas.places[l.from.to_u64()].id}/${c.atlas.places[l.to.to_u64()].id}/${l.n}").to_u64()
+}
+
+/// What a load is of.
+pub fn Cargo.load_cargo(c: Cargo, l: Load) -> str {
+    let what = CARGO[c.load_hash(l) % CARGO.len()]
+    if l.mode != .Truck { return what.clone() }
+    if c.atlas.is(l.to, .Port) { "$what for the line's ship" } else { "$what for the air firm's plane" }
+}
+
+/// Whose load it is.
+pub fn Cargo.load_issuer(c: Cargo, m: ic_market.Market, l: Load) -> str {
+    let here = c.atlas.places[l.from.to_u64()].issuer.clone()
+    if here != "" { return here }
+    let id = ISSUERS[c.load_hash(l) / 31 % ISSUERS.len()]
+    let at = m.co_index(id)
+    if at >= 0 { m.p.co_name[at.to_u64()].clone() } else { id.clone() }
+}
+
+/// The loads a vehicle could take, the best for its time first.
+pub fn Cargo.offers(c: Cargo, m: ic_market.Market, vehicle: u64, most: u64) -> Vec<CargoOffer> {
+    let v = c.vehicles[vehicle]
+    let (mode, day) = (RIDES[v.ride].mode, m.now / DAY)
+    let out: Vec<CargoOffer> = []
+    for (from, to) in c.atlas.pairs(mode) {
+        if mode == .Truck && c.land(from) != c.land(v.place) || !c.atlas.serves(v.account, from) || !c.atlas.serves(v.account, to) { continue }
+        let plan = c.plan(v, from, to, true, false)
+        let rate = (plan.pay - plan.cost()).to_f64() / std.num.max(0.1, plan.minutes())
+        for n in 0..loads_a_day(mode, c.atlas.places[to.to_u64()].kind) {
+            let l = Load { mode: mode, from: from, to: to, n: n, day: day }
+            if !c.taken.contains(l) { out.push(CargoOffer { load: l, plan: plan, rate: rate }) }
+        }
+    }
+    out.sort_by { a, b => b.rate.cmp(a.rate) }
+    out.truncate(most)
+    out
+}
+
+/// The load that leaves the most money with this vehicle, of those that cost no more than `most`, if one leaves any.
+pub fn Cargo.best_load(c: Cargo, m: ic_market.Market, vehicle: u64, most: i64) -> Option<CargoOffer> {
+    let best: Option<CargoOffer> = .None
+    let gain: i64 = 0
+    for o in c.offers(m, vehicle, 1000) {
+        let keeps = o.plan.pay - o.plan.cost()
+        if keeps <= gain || o.plan.cost() > most { continue }
+        gain = keeps
+        best = .Some(o)
+    }
+    best
+}
+
+@derive(Copy)
+pub struct CargoOffer { pub load: Load, pub plan: Plan, pub rate: f64 }
+
+// ---- planning ----
+
+fn Cargo.call_fee(c: Cargo, v: Vehicle, p: u32) -> i64 { if c.is_bay(p) || c.owns(v.account, p) { 0 } else { RIDES[v.ride].berth } }
+
+fn Cargo.loader_wage(c: Cargo, p: u32) -> i64 { if c.is_bay(p) { LOADER_WAGE } else { 0 } }
+
+/// `paid` is company cargo. `once` lets the vehicle come back empty.
+pub fn Cargo.plan(c: Cargo, v: Vehicle, from: u32, to: u32, paid: bool, once: bool) -> Plan {
+    let r = v.ride
+    let (run, speed) = (RIDES[r].run.to_f64(), RIDES[r].speed)
+    let (empty, way) = (c.atlas.long(v.place, from), c.atlas.long(from, to))
+    let p = Plan { km: way / 1000.0, empty_km: empty / 1000.0 }
+    p.ticks = [way_ticks(speed, empty), LOAD_TICKS, way_ticks(speed, way), LOAD_TICKS, 0, if once { way_ticks(speed, way) } else { 0 }, 0]
+    p.costs = [wages(r, p.ticks[0]) + whole(run * empty / 2000.0), RIDES[r].wage + wages(r, LOAD_TICKS) + c.call_fee(v, from) + c.loader_wage(from),
+        wages(r, p.ticks[2]) + whole(run * way / 1000.0), wages(r, LOAD_TICKS) + c.call_fee(v, to) + c.loader_wage(to), 0, wages(r, p.ticks[5]), 0]
+    if paid { p.pay = whole(RIDES[r].loads.to_f64() * (RIDES[r].pay.to_f64() + RIDES[r].pay_km.to_f64() * way / 1000.0)) }
+    p
+}
+
+/// What a firm asks for so many stacks between two of its places, and how long it is under way.
+pub fn Cargo.firm_plan(c: Cargo, by: Carrier, from: u32, to: u32, stacks: u64) -> (i64, i64) {
+    let way = c.atlas.long(from, to)
+    let (base, each, each_km): (i64, f64, f64) = match by { .Line | .Haulier => (800, 60.0, 8.0), .Airfirm => (2000, 150.0, 20.0) }
+    (base + whole(stacks.to_f64() * (each + each_km * way / 1000.0)), way_ticks(by.speed(), way))
+}
+
+/// Of the public ports or airports on a place's island, the nearest one; `not` is left out.
+fn Cargo.hub(c: Cargo, near: u32, by: Carrier, not: Option<u32>) -> Option<u32> {
+    let at = c.atlas.places[near.to_u64()]
+    let land = at.land
+    c.nearest_place(at.x, at.z, { p => c.atlas.is(p, by.kind()) && !c.atlas.private(p) && !c.atlas.places[p.to_u64()].closed && c.land(p) == land && not != .Some(p) })
+}
+
+fn Cargo.own_hub(c: Cargo, p: u32, by: Carrier) -> Option<u32> { if c.atlas.is(p, by.kind()) { .Some(p) } else { c.hub(p, by, .None) } }
+
+/// A way with a firm from door to door, or `why` there is none.
+pub struct Route { pub why: str = "", pub way: str = "", pub fee: i64 = 0, pub door_fee: i64 = 0, pub travel: i64 = 0, pub via: Option<u32> = .None }
+
+pub fn Route.minutes(r: Route) -> f64 { if r.why == "" { (2 * LOAD_TICKS + r.travel).to_f64() / 1200.0 } else { 0.0 } }
+
+/// What driving costs and takes, for as many trips as the stacks need.
+fn Cargo.drive(c: Cargo, ride: u64, from: u32, to: u32, stacks: u64) -> (i64, i64) {
+    if from == to { return (0, 0) }
+    let d = c.atlas.apart(from, to)
+    let ticks = std.num.max(20, whole(d / RIDES[ride].speed.to_f64() * 20.0))
+    let trips = std.num.max(1, (stacks + RIDES[ride].stacks - 1) / RIDES[ride].stacks).to_i64()
+    let cost = trips * (RIDES[ride].wage + wages(ride, ticks) + whole(RIDES[ride].run.to_f64() * d / 1000.0))
+    (cost + c.loader_wage(from) + c.loader_wage(to), ticks)
+}
+
+/// From a store to a port, an airport or a Loading Bay, with a firm that brings its own trucks.
+pub fn Cargo.door_route(c: Cargo, account: str, from: u32, to: u32, by: Carrier, stacks: u64) -> Route {
+    if !c.known(from) { return Route { why: "Place a Loading Bay first." } }
+    if !c.atlas.serves(account, to) || !c.atlas.serves(account, from) || c.atlas.is(to, .Yard) || c.atlas.is(to, .Mine) || c.atlas.is(from, .Mine) { return Route { why: "Goods can go to a port, an airport or your Loading Bay." } }
+    if from == to { return Route { why: "They are there already." } }
+    if c.atlas.unopened(to) { return Route { why: "${c.name(to)} is not open yet." } }
+    if !c.atlas.takes(account, to) { return Route { why: "${c.name(to)} is closed: nothing can be sent there." } }
+    let door = c.is_bay(from) || c.is_bay(to)
+    let near = c.land(from) == c.land(to)
+    let (h, k) = (from, to)
+    if !door || !near {
+        let kind = if by == .Line { "port" } else { "open airport" }
+        let .Some(first) = c.own_hub(from, by) else { return Route { why: "No route: there is no $kind on the island of ${c.name(from)}." } }
+        let .Some(last) = c.own_hub(to, by) else { return Route { why: "No route: there is no $kind on the island of ${c.name(to)}." } }
+        h = first
+        k = last
+    }
+    if door && (near || h == k) {
+        let (cost, ticks) = c.drive(0, from, to, stacks)
+        return Route { way: "By truck, door to door.", fee: cost, door_fee: cost, travel: ticks, via: if c.is_bay(from) { .None } else { .Some(from) } }
+    }
+    let (first, first_ticks) = c.drive(0, from, h, stacks)
+    let (main, main_ticks) = c.firm_plan(by, h, k, stacks)
+    let (last, last_ticks) = c.drive(0, k, to, stacks)
+    let start = if first > 0 { "Truck to ${c.name(h)}, " } else { "" }
+    let end = if last > 0 { ", truck to the door." } else { "." }
+    Route { way: "$start${if by == .Line { "ship" } else { "plane" }} to ${c.name(k)}$end", fee: first + main + last, door_fee: last, travel: first_ticks + main_ticks + last_ticks, via: .Some(k) }
+}
+
+/// An empty truck to any place: driven on one island, else on the line's ship.
+pub fn Cargo.move_route(c: Cargo, v: Vehicle, to: u32) -> Route {
+    if !c.atlas.takes(v.account, to) || c.atlas.is(to, .Mine) { return Route { why: "Nothing can go there now." } }
+    if to == v.place { return Route { why: "It stands there already." } }
+    if c.land(v.place) == c.land(to) {
+        let (cost, ticks) = c.drive(v.ride, v.place, to, 1)
+        return Route { way: "Driven there.", fee: cost, travel: ticks }
+    }
+    let .Some(h) = c.own_hub(v.place, .Line) else { return Route { why: "No route: there is no port on the island of ${c.name(v.place)}." } }
+    let .Some(k) = c.own_hub(to, .Line) else { return Route { why: "No route: there is no port on the island of ${c.name(to)}." } }
+    let (first, first_ticks) = c.drive(v.ride, v.place, h, 1)
+    let (sea, sea_ticks) = c.firm_plan(.Line, h, k, RIDES[v.ride].stacks)
+    let (last, last_ticks) = c.drive(v.ride, k, to, 1)
+    Route { way: "Ship from ${c.name(h)} to ${c.name(k)}.", fee: first + sea + last, travel: first_ticks + sea_ticks + last_ticks + 2 * LOAD_TICKS, via: .Some(k) }
+}
+
+// ---- setting out ----
+
+/// Why a vehicle cannot set out now, "" when it can. `bay` is for trips that start or end at a Loading Bay.
+pub fn Cargo.cannot(c: Cargo, at: u64, bay: bool) -> str {
+    let v = c.vehicles[at]
+    if c.trip_of(v.id) is .Some(_) { return "That vehicle is already on a trip." }
+    for g in c.grounded { if g.0 == v.id { return g.1.clone() } }
+    if c.lent.contains(v.id) { return "Your hired driver has this truck out on a load." }
+    if v.condition <= 0 { return "Waiting: it is worn out. Repair it first." }
+    let role = RIDES[v.ride].mode.crew()
+    if c.free_hand(v.account, role) is .None { return "Needs a $role. Hire one at the desk." }
+    if bay && c.free_hand(v.account, "loader") is .None { return "Needs a loader at the Loading Bay. Hire one at the desk." }
+    ""
+}
+
+/// The record of a trip, with the weather it will meet. No money and no goods move here.
+fn Cargo.new_trip(mut c: Cargo, m: ic_market.Market, at: u64, who: u64, kind: TripKind, from: u32, to: u32, plan: Plan, cargo: str) -> Trip {
+    let id = c.new_id()
+    let (account, ride, condition) = (c.vehicles[at].account.clone(), c.vehicles[at].ride, c.vehicles[at].condition)
+    let crew = c.free_hand(account, RIDES[ride].mode.crew()) ?? 0
+    let t = Trip { id: id, kind: kind, account: account, vehicle: c.vehicles[at].id, crew: crew, from: from, to: to, cargo: cargo.clone(), sender: who, boss: person_of(m, account, who), ticks: plan.ticks.to_vec(), costs: plan.costs.to_vec(), pay: plan.pay }
+    let normal = plan.ticks[0] + plan.ticks[1] + plan.ticks[2] + plan.ticks[3]
+    t.due = m.now + normal * DUE / 100
+    if RIDES[ride].mode != .Truck && c.rng.next_int(100) < STORMS {
+        t.storm = true
+        let more = t.ticks[2] / 4
+        t.ticks[2] += more
+        t.costs[2] += wages(ride, more)
+    }
+    if condition < 50 && c.rng.next_int(100) < BREAKDOWNS {
+        t.breakdown = true
+        t.ticks[2] += BREAKDOWN
+        t.costs[2] += wages(ride, BREAKDOWN)
+    }
+    t.cost = sum_of(t.costs)
+    if t.pay > 0 { t.loads = RIDES[ride].loads }
+    t.step = if t.ticks[0] > 0 { .Position } else { .Load }
+    t.start = m.now
+    t.end = m.now + t.ticks[t.step.at()]
+    t.arrives = m.now + plan.ticks[0] + plan.ticks[1] + t.ticks[2]
+    t
+}
+
+/// Goods that a firm has: no vehicle and no crew.
+fn Cargo.firm_trip(mut c: Cargo, m: ic_market.Market, account: str, who: u64, by: Carrier, from: u32, to: u32, fee: i64, travel: i64, now: i64) -> Trip {
+    let id = c.new_id()
+    let t = Trip { id: id, kind: .Carried, account: account.clone(), from: from, to: to, carrier: .Some(by), cargo: "your goods", sender: who, boss: person_of(m, account, who), cost: fee, start: now, end: now + LOAD_TICKS,
+        arrives: now + LOAD_TICKS + travel, due: now + (2 * LOAD_TICKS + travel) * DUE / 100 }
+    t.ticks = [0, LOAD_TICKS, travel, LOAD_TICKS, 0, 0, 0]
+    t.costs = [0, fee / 4, fee - fee / 4, 0, 0, 0, 0]
+    t
+}
+
+/// For a trip booked while nobody of the account is here: slower, and the crew gets its wage once more. `away` when a site says so
+/// that runs without its owner by itself. Gives that wage.
+fn Cargo.slow_down(c: Cargo, m: ic_market.Market, mut t: Trip, away: bool) -> i64 {
+    let .Some(at) = c.vehicle(t.vehicle) else { return 0 }
+    if !away && !c.works_away(m, t.account) { return 0 }
+    let slow = 1.0 / std.num.max(0.01, m.away_rate(t.account, m.now / HOUR))
+    let more = trip_wage(c.vehicles[at].ride, t.ticks)
+    let (takes, spare) = (t.arrives - t.start, t.due - t.start)
+    for i in 0..7 { t.ticks[i] = whole(t.ticks[i].to_f64() * slow) }
+    t.costs[1] += more
+    t.cost += more
+    t.end = t.start + t.ticks[t.step.at()]
+    t.arrives = t.start + whole(slow * takes.to_f64())
+    t.due = t.start + whole(slow * spare.to_f64())
+    more
+}
+
+/// Takes the costs of a trip, and the fee of the firm after it, out of the account. "" when they are paid.
+fn Cargo.pay_trip(mut c: Cargo, mut m: ic_market.Market, mut t: Trip) -> str { c.pay_trip_of(mut m, mut t, false) }
+
+fn Cargo.pay_trip_of(mut c: Cargo, mut m: ic_market.Market, mut t: Trip, away: bool) -> str {
+    let more = c.slow_down(m, mut t, away)
+    let sum = t.cost + t.carry_fee
+    let what = "Trip costs to ${c.name(t.then ?? t.to)}"
+    let poor = c.expense(mut m, t.account, t.sender, sum, what)
+    if poor == "" {
+        t.cost = sum
+        t.escrow = sum
+        // A site that runs by itself tells of its trips itself.
+        if more > 0 && !away { c.note_away(AwayBook { account: t.account.clone(), wages: 2 * more }) }
+    }
+    poor
+}
+
+fn Cargo.start(mut c: Cargo, move t: Trip) {
+    let what = "vehicle"
+    if c.vehicle(t.vehicle) is .Some(at) {
+        c.vehicles[at].waits = ""
+        what = lower(c.vehicles[at].ride)
+    }
+    if t.storm { c.tell(t.account, "A storm on the way to ${c.name(t.to)} adds some time.") }
+    if t.breakdown { c.tell(t.account, "A worn $what will need 3 minutes of repairs on the way. Repair it above 50% to avoid this.") }
+    c.trips.push(t)
+}
+
+/// Stacks leave a store and are aboard, up to `most` of them.
+fn Cargo.load_up(mut c: Cargo, mut t: Trip, p: u32, most: u64) {
+    let .Some(at) = c.store(t.account, p) else { return }
+    for i in 0..c.stores[at].slots.len() {
+        if t.aboard.len() >= most { return }
+        if c.stores[at].slots[i].count == 0 { continue }
+        t.aboard.push(c.stores[at].slots[i])
+        c.stores[at].slots[i] = Goods {}
+    }
+}
+
+/// Takes a load off the board. `once` lets the vehicle come back empty afterwards.
+pub fn Cargo.book(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, vehicle: u32, load: Load, once: bool) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    let .Some(at) = c.mine(account, vehicle) else { return no("No such vehicle.") }
+    let stuck = c.cannot(at, false)
+    if stuck != "" { return no(stuck) }
+    let mode = RIDES[c.vehicles[at].ride].mode
+    if load.mode != mode || !c.on_board(account, load, m.now / DAY) { return no("That load is gone. Pick another one.") }
+    if mode == .Truck && c.land(c.vehicles[at].place) != c.land(load.from) { return no("The truck is on another land mass and cannot drive there.") }
+    let plan = c.plan(c.vehicles[at], load.from, load.to, true, once)
+    let cargo = c.load_cargo(load)
+    let t = c.new_trip(m, at, who, match mode { .Truck => .Haul, .Sea => .Sea, .Air => .Air }, load.from, load.to, plan, cargo)
+    let poor = c.pay_trip(mut m, mut t)
+    if poor != "" { return no(poor) }
+    t.load = .Some(load)
+    if once { t.home = .Some(load.from) }
+    c.taken.push(load)
+    let (cost, pay, boss) = (ic_core.money(t.cost), ic_core.money(t.pay), t.boss)
+    c.start(move t)
+    let cap = c.cap_for(m, boss)
+    let later = if c.waiting(boss) > 0 || c.earned_now(m, boss) >= cap { " You have reached this hour's ${ic_core.money(cap)} limit, so the profit is paid in a later hour." } else { "" }
+    yes("Sent. Costs $cost, pays $pay on arrival.$later")
+}
+
+/// Own goods on an own vehicle; `on` is the firm that takes them further, and where to.
+fn Cargo.send_own(mut c: Cargo, mut m: ic_market.Market, at: u64, who: u64, kind: TripKind, from: u32, to: u32, on: Option<(Carrier, u32)>) -> Answer {
+    let bay = c.is_bay(from) || c.is_bay(to)
+    let stuck = c.cannot(at, bay)
+    if stuck != "" { return no(stuck) }
+    if c.atlas.unopened(to) || c.atlas.unopened(from) { return no("That airport is not open yet.") }
+    if c.atlas.places[to.to_u64()].closed { return no("That port is closed: nothing can be sent there.") }
+    let (account, stacks) = (c.vehicles[at].account.clone(), RIDES[c.vehicles[at].ride].stacks)
+    let there = c.used(account, from)
+    if there == 0 { return no("Nothing is stored at ${c.name(from)}.") }
+    let plan = c.plan(c.vehicles[at], from, to, false, false)
+    let t = c.new_trip(m, at, who, kind, from, to, plan, "your goods")
+    if bay { t.loader = c.free_hand(account, "loader") ?? 0 }
+    let fee = "."
+    if on is .Some((by, then)) {
+        t.carrier = .Some(by)
+        t.then = .Some(then)
+        t.carry_fee = c.firm_plan(by, to, then, std.num.min(there, stacks)).0
+        fee = ", the ${by.label()}'s fee included."
+    }
+    let poor = c.pay_trip(mut m, mut t)
+    if poor != "" { return no(poor) }
+    c.load_up(mut t, from, stacks)
+    let says = "Sent with ${t.aboard.len()} stacks. Costs ${ic_core.money(t.cost)}$fee"
+    c.start(move t)
+    yes(says)
+}
+
+/// By truck between the Loading Bay and a port or airport. `back` is from there to the bay.
+pub fn Cargo.bring(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, vehicle: u32, p: u32, back: bool) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    let .Some(at) = c.my_truck(account, vehicle) else { return no("Pick one of your trucks.") }
+    let bay = c.bay_for(account, p)
+    let .Some(b) = bay else { return no("Place a Loading Bay first.") }
+    if !c.atlas.serves(account, p) || !c.atlas.is(p, .Port) && !c.atlas.is(p, .Airport) { return no("Pick a port, an airport or one of your mine warehouses.") }
+    let stands = c.vehicles[at].place
+    if c.land(b) != c.land(p) || c.land(stands) != c.land(p) { return no("A truck cannot drive there: it is on another land mass.") }
+    if back { c.send_own(mut m, at, who, .Bring, p, b, .None) } else { c.send_own(mut m, at, who, .Bring, b, p, .None) }
+}
+
+/// Sends a vehicle with stacks that lie in no store of the company, `most` of them at most. Why it did not go, "" when it
+/// did, and how many of the stacks, from the first on, went aboard.
+fn Cargo.send_with(mut c: Cargo, mut m: ic_market.Market, at: u64, who: u64, from: u32, to: u32, cargo: str, goods: Vec<Goods>, most: u64, away: bool) -> (str, u64) {
+    let plan = c.plan(c.vehicles[at], from, to, false, false)
+    let t = c.new_trip(m, at, who, .Bring, from, to, plan, cargo)
+    if c.is_bay(to) { t.loader = c.free_hand(t.account, "loader") ?? 0 }
+    let poor = c.pay_trip_of(mut m, mut t, away)
+    if poor != "" { return (poor, 0) }
+    let n = std.num.min(goods.len(), std.num.min(RIDES[c.vehicles[at].ride].stacks, most))
+    for i in 0..n { t.aboard.push(goods[i]) }
+    c.start(move t)
+    ("", n)
+}
+
+/// Why goods cannot be driven from this mine to there, "" when they can.
+fn Cargo.mine_road(c: Cargo, account: str, mine: u32, to: u32) -> str {
+    if !c.atlas.is(mine, .Mine) { return "Pick one of your own mine or quarry warehouses." }
+    if c.is_bay(to) {
+        if !c.bays_of(account).contains(to) { return "That is not your Loading Bay." }
+    } else if !c.atlas.serves(account, to) || !c.atlas.is(to, .Port) && !c.atlas.is(to, .Airport) { return "Pick your Loading Bay, a port or an airport." }
+    if c.atlas.unopened(to) { return "That airport is not open yet." }
+    if c.atlas.places[to.to_u64()].closed { return "That port is closed: nothing can be sent there." }
+    if c.land(mine) == c.land(to) { "" } else { "A truck cannot drive there: it is on another land mass." }
+}
+
+/// What the haulage firm asks for goods of a mine, for one truck's load at most, and how long it drives.
+fn Cargo.haul_plan(c: Cargo, mine: u32, to: u32, stacks: u64) -> (i64, i64) { c.firm_plan(.Haulier, mine, to, std.num.min(stacks, RIDES[1].stacks)) }
+
+/// With the haulage firm from the warehouse of a mine: no own truck and no crew, for a fee. How many of the stacks it took.
+pub fn Cargo.haul_by_firm(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, mine: u32, to: u32, goods: Vec<Goods>) -> (Answer, u64) {
+    let why = may_order(m, account, who)
+    if why == "" { why = c.mine_road(account, mine, to) }
+    if why == "" && goods.is_empty() { why = "Nothing is stored at ${c.name(mine)}." }
+    if why != "" { return (no(why), 0) }
+    let (fee, travel) = c.haul_plan(mine, to, goods.len())
+    let t = c.firm_trip(m, account, who, .Haulier, mine, to, fee, travel, m.now)
+    let poor = debit(mut m, account, who, fee, "The haulage firm to ${c.name(to)}")
+    if poor != "" { return (no(poor), 0) }
+    t.escrow = fee
+    let n = std.num.min(goods.len(), RIDES[1].stacks)
+    for i in 0..n { t.aboard.push(goods[i]) }
+    c.start(move t)
+    (yes("The haulage firm has $n stacks. Fee ${ic_core.money(fee)}."), n)
+}
+
+/// By own truck from the warehouse of a mine to the Loading Bay, a port or an airport. How many of the stacks went aboard.
+pub fn Cargo.from_mine(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, vehicle: u32, mine: u32, to: u32, goods: Vec<Goods>) -> (Answer, u64) {
+    let why = may_order(m, account, who)
+    if why != "" { return (no(why), 0) }
+    let .Some(at) = c.my_truck(account, vehicle) else { return (no("Pick one of your trucks."), 0) }
+    let road = c.mine_road(account, mine, to)
+    if road != "" { return (no(road), 0) }
+    if c.land(c.vehicles[at].place) != c.land(mine) { return (no("That truck is on another land mass."), 0) }
+    let stuck = c.cannot(at, c.is_bay(to))
+    if stuck != "" { return (no(stuck), 0) }
+    if goods.is_empty() { return (no("Nothing is stored at ${c.name(mine)}."), 0) }
+    let (poor, n) = c.send_with(mut m, at, who, mine, to, "your goods", goods, u64.MAX, false)
+    if poor != "" { return (no(poor), 0) }
+    (yes("Sent with $n stacks. Costs ${ic_core.money(c.trips[c.trips.len() - 1].cost)}."), n)
+}
+
+fn Cargo.my_truck(c: Cargo, account: str, id: u32) -> Option<u64> {
+    let at = c.mine(account, id)?
+    if RIDES[c.vehicles[at].ride].mode == .Truck { .Some(at) } else { .None }
+}
+
+/// Which places ships or planes go to.
+fn Cargo.fits(c: Cargo, mode: Mode, p: u32) -> bool { if mode == .Sea { c.atlas.is(p, .Port) } else { c.atlas.is(p, .Airport) } }
+
+/// Own goods between two ports or two airports, on an own ship or plane.
+pub fn Cargo.transfer(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, vehicle: u32, from: u32, to: u32) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    let own = c.mine(account, vehicle)
+    let .Some(at) = own else { return no("Pick one of your ships or planes.") }
+    let mode = RIDES[c.vehicles[at].ride].mode
+    if mode == .Truck { return no("Pick one of your ships or planes.") }
+    if from == to || !c.fits(mode, from) || !c.fits(mode, to) || !c.atlas.serves(account, from) || !c.atlas.serves(account, to) { return no(if mode == .Sea { "Pick two different ports." } else { "Pick two different open airports." }) }
+    c.send_own(mut m, at, who, .Transfer, from, to, .None)
+}
+
+/// Own goods with a firm. From a Loading Bay an own truck may bring them to its port or airport, else the firm fetches them.
+pub fn Cargo.ship(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, from: u32, to: u32, by: Carrier, truck: u32) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    let own = c.my_truck(account, truck)
+    let start = if from == ANY_BAY { c.bay_with(account, if c.mine(account, truck) is .Some(v) { c.vehicles[v].place } else { to }) ?? ANY_BAY } else { from }
+    if c.is_bay(to) || c.is_bay(start) && own is .None { return c.ship_to_door(mut m, account, who, start, to, by) }
+    if !c.atlas.is(to, by.kind()) || !c.atlas.takes(account, to) { return no(if by == .Line { "The shipping line only goes to ports." } else { "The air firm only goes to open airports." }) }
+    if own is .Some(at) && c.is_bay(start) {
+        let bays = c.bays_of(account)
+        if bays.is_empty() { return no("Place a Loading Bay first.") }
+        let stands = c.vehicles[at].place
+        let bay = if bays.contains(start) { start } else { c.bay_for(account, stands) ?? start }
+        let .Some(hub) = c.hub(bay, by, .Some(to)) else { return no(if by == .Line { "No port to drive to from your Loading Bay." } else { "No open airport on your Loading Bay's land mass." }) }
+        if c.land(stands) != c.land(bay) { return no("That truck is on another land mass.") }
+        return c.send_own(mut m, at, who, .Bring, bay, hub, .Some((by, to)))
+    }
+    if !c.atlas.is(start, by.kind()) || start == to || !c.atlas.serves(account, start) { return no("Pick two different places the ${by.label()} serves.") }
+    let there = c.used(account, start)
+    if there == 0 { return no("Nothing is stored at ${c.name(start)}.") }
+    let (fee, travel) = c.firm_plan(by, start, to, std.num.min(there, FIRM_STACKS))
+    let t = c.firm_trip(m, account, who, by, start, to, fee, travel, m.now)
+    let poor = debit(mut m, account, who, fee, "The ${by.label()} to ${c.name(to)}")
+    if poor != "" { return no(poor) }
+    t.escrow = fee
+    c.load_up(mut t, start, FIRM_STACKS)
+    let says = "The ${by.label()} has ${t.aboard.len()} stacks. Fee ${ic_core.money(fee)}."
+    c.start(move t)
+    yes(says)
+}
+
+/// One price from a store to the door.
+fn Cargo.ship_to_door(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, from: u32, to: u32, by: Carrier) -> Answer {
+    if from == ANY_BAY { return no("Place a Loading Bay first.") }
+    let bays = c.bays_of(account)
+    for p in [from, to] { if c.is_bay(p) && !bays.contains(p) { return no("That is not a Loading Bay of yours.") } }
+    if c.is_bay(from) && c.is_bay(to) && c.shares(from, to) { return no("Those Loading Bays are on one island and share one store.") }
+    let there = c.used(account, from)
+    if there == 0 { return no("Nothing is stored there.") }
+    let route = c.door_route(account, from, to, by, std.num.min(there, FIRM_STACKS))
+    if route.why != "" { return no(route.why) }
+    let t = c.firm_trip(m, account, who, by, from, to, route.fee, route.travel, m.now)
+    t.via = route.via
+    t.door_fee = route.door_fee
+    let poor = debit(mut m, account, who, route.fee, "Shipping to ${c.name(to)}")
+    if poor != "" { return no(poor) }
+    t.escrow = route.fee
+    c.load_up(mut t, from, FIRM_STACKS)
+    let says = "Sent ${t.aboard.len()} stacks for ${ic_core.money(route.fee)}. ${route.way}"
+    c.start(move t)
+    yes(says)
+}
+
+/// Sends an empty truck to another place, by ship when it has to.
+pub fn Cargo.move_truck(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, vehicle: u32, to: u32) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    if c.is_bay(to) && !c.bays_of(account).contains(to) { return no("That is not a Loading Bay of yours.") }
+    let .Some(at) = c.my_truck(account, vehicle) else { return no("Pick one of your trucks.") }
+    if c.is_out(vehicle) { return no("That vehicle is already on a trip.") }
+    if c.vehicles[at].condition <= 0 { return no("It is worn out. Repair it first.") }
+    let route = c.move_route(c.vehicles[at], to)
+    if route.why != "" { return no(route.why) }
+    let (id, ticks) = (c.new_id(), std.num.max(20, route.travel))
+    let ends = m.now + ticks
+    let t = Trip { id: id, kind: .Transfer, account: account.clone(), vehicle: vehicle, from: to, to: to, cargo: "empty", sender: who, boss: person_of(m, account, who), step: .Position, cost: route.fee, start: m.now, end: ends, arrives: ends, due: ends }
+    t.ticks[0] = ticks
+    t.costs[0] = route.fee
+    let poor = debit(mut m, account, who, route.fee, "Truck to ${c.name(to)}")
+    if poor != "" { return no(poor) }
+    t.escrow = route.fee
+    c.start(move t)
+    yes("The truck sets out for ${c.name(to)}: ${ic_core.money(route.fee)}. ${route.way}")
+}
+
+// ---- turning back and sending on ----
+
+pub fn Trip.may_turn(t: Trip) -> bool { !t.turned && (t.step == .Position || t.step == .Load || t.step == .Travel) && !t.idle() }
+
+/// The way back takes as long as the way so far. The goods go back where they came from, and unused money comes back.
+pub fn Cargo.turn_back(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, trip: u32) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    let .Some(i) = c.trips.find_index({ t => t.id == trip && t.account == account }) else { return no("No such job.") }
+    if !c.trips[i].may_turn() { return no("It can only turn back before it has arrived.") }
+    let t = c.trips[i].clone()
+    let at = t.step.at()
+    let gone = std.num.max(0, std.num.min(m.now, t.end) - t.start)
+    let part = if t.ticks[at] <= 0 { t.costs[at] } else { t.costs[at] * gone / t.ticks[at] }
+    let loading = t.step == .Load
+    // What this step used so far stays paid, and as much again for the way back.
+    let refund = std.num.max(0, t.escrow - part * (if loading { 1 } else { 2 }))
+    c.income(mut m, account, refund, "Unused trip costs")
+    if t.load is .Some(l) { c.taken.retain({ x => x != l }) }
+    c.trips[i].escrow = 0
+    c.trips[i].cost -= refund
+    c.trips[i].turned = true
+    c.trips[i].door_fee = 0
+    c.trips[i].pay = 0
+    c.trips[i].then = .None
+    c.trips[i].carry_fee = 0
+    let back = if loading { 0 } else { gone }
+    c.trips[i].ticks[5] = back
+    c.trips[i].go(.Return, m.now, back)
+    yes("Turning back. ${ic_core.money(refund)} of the costs is refunded.")
+}
+
+/// Sends a trip that waits at a full store on to another one.
+pub fn Cargo.redirect(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, trip: u32, place: u32) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    let found = c.trips.find_index({ t => t.id == trip && t.account == account && t.step == .Wait })
+    let .Some(i) = found else { return no("Only a waiting trip can be sent on.") }
+    let here = c.trips[i].ends()
+    let to = if place == ANY_BAY { c.bay_for(account, here) ?? ANY_BAY } else { place }
+    let (own, firm) = (c.vehicle(c.trips[i].vehicle), c.trips[i].carrier)
+    let mode: Mode = if own is .Some(v) { RIDES[c.vehicles[v].ride].mode } else { (firm ?? .Line).mode() }
+    let can = c.atlas.takes(account, to) && to != here && !c.atlas.is(to, .Mine) && (if mode == .Truck { !c.atlas.is(to, .Yard) && c.land(to) == c.land(here) } else { c.fits(mode, to) })
+    if !can { return no("That cannot take the goods there.") }
+    let loader = c.trips[i].loader
+    if own is .Some(_) && c.is_bay(to) && loader == 0 {
+        loader = c.free_hand(account, "loader") ?? 0
+        if loader == 0 { return no("Needs a loader at the Loading Bay. Hire one at the desk.") }
+    }
+    c.trips[i].loader = loader
+    let (cost, ticks): (i64, i64) = (0, 0)
+    if own is .Some(v) {
+        let (ride, d) = (c.vehicles[v].ride, c.atlas.long(here, to))
+        ticks = way_ticks(RIDES[ride].speed, d)
+        cost = wages(ride, ticks) + whole(RIDES[ride].run.to_f64() * d / 2000.0)
+    } else {
+        let asks = c.firm_plan(firm ?? .Line, here, to, c.trips[i].aboard.len())
+        cost = asks.0
+        ticks = asks.1
+    }
+    let poor = debit(mut m, account, who, cost, "Trip costs to ${c.name(to)}")
+    if poor != "" { return no(poor) }
+    c.trips[i].cost += cost
+    c.trips[i].escrow += cost
+    c.trips[i].costs[2] = cost
+    c.trips[i].turned = false
+    c.trips[i].from = here
+    c.trips[i].to = to
+    c.trips[i].via = .None
+    c.trips[i].door_fee = 0
+    c.trips[i].ticks[2] = ticks
+    c.trips[i].arrives = m.now + ticks
+    c.trips[i].go(.Travel, m.now, ticks)
+    yes("Sent on to ${c.name(to)}. Costs ${ic_core.money(cost)}.")
+}
+
+// ---- hauling and routes ----
+
+/// A truck takes the next yard load by itself.
+pub fn Cargo.set_hauls(mut c: Cargo, m: ic_market.Market, account: str, who: u64, vehicle: u32, on: bool) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    let .Some(at) = c.my_truck(account, vehicle) else { return no("Keep hauling is for trucks. Ships and planes get a route.") }
+    c.vehicles[at].hauls = on
+    c.vehicles[at].set_by = who
+    c.vehicles[at].waits = ""
+    yes(if on { "Keep hauling is on: it takes the next yard load by itself." } else { "Keep hauling is off." })
+}
+
+/// A ship or plane goes round these stops by itself. `empty` lets it go on without cargo.
+pub fn Cargo.set_route(mut c: Cargo, m: ic_market.Market, account: str, who: u64, vehicle: u32, stops: Vec<u32>, empty: bool) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    let own = c.mine(account, vehicle)
+    let .Some(at) = own else { return no("Routes are for ships and planes.") }
+    let mode = RIDES[c.vehicles[at].ride].mode
+    if mode == .Truck { return no("Routes are for ships and planes.") }
+    if stops.len() < 2 || stops.len() > 4 { return no("A route has 2 to 4 stops.") }
+    for i in 0..stops.len() {
+        if c.atlas.unopened(stops[i]) { return no("${c.name(stops[i])} is not open yet.") }
+        if !c.fits(mode, stops[i]) || !c.atlas.takes(account, stops[i]) { return no(if mode == .Sea { "Every stop must be a port." } else { "Every stop must be an airport." }) }
+        if stops[i] == stops[(i + 1) % stops.len()] { return no("Two stops in a row are the same.") }
+    }
+    c.vehicles[at].route = stops.clone()
+    c.vehicles[at].empty = empty
+    c.vehicles[at].set_by = who
+    c.vehicles[at].waits = ""
+    yes("Route set. It runs while you or a company member is online.")
+}
+
+pub fn Cargo.end_route(mut c: Cargo, m: ic_market.Market, account: str, who: u64, vehicle: u32) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    let .Some(at) = c.mine(account, vehicle) else { return no("No such vehicle.") }
+    c.vehicles[at].route = []
+    c.vehicles[at].waits = ""
+    yes("Route ended. A trip under way still finishes.")
+}
+
+/// Sends out a vehicle that hauls or has a route, or gives what it waits for.
+fn Cargo.go_on(mut c: Cargo, mut m: ic_market.Market, at: u64) -> str {
+    let (account, who, place) = (c.vehicles[at].account.clone(), c.vehicles[at].set_by, c.vehicles[at].place)
+    if !somebody_here(m, account) && !c.works_away(m, account) { return "Waiting: a new trip starts when you or a company member is online." }
+    if role_in(m, account, who) < ic_market.PARTNER { return "Waiting: the person who set this up may no longer send it. Set it again." }
+    let boss = person_of(m, account, who)
+    let cap = c.cap_for(m, boss)
+    if c.earned_now(m, boss) >= cap || c.waiting(boss) > 0 { return "Waiting: your hired crews have earned the ${ic_core.money(cap)} for this hour. It sets out again in a later hour." }
+    let stuck = c.cannot(at, false)
+    if stuck != "" { return if stuck.starts_with("Waiting") { stuck } else { "Waiting: $stuck" } }
+    let (day, id) = (m.now / DAY, c.vehicles[at].id)
+    let tomorrow = "in ${std.num.max(1, (DAY - m.now % DAY) / 1200)} min"
+    let best: Option<Load> = .None
+    if c.vehicles[at].route.is_empty() {
+        let rate: f64 = -1.0e18
+        for (from, to) in c.atlas.roads {
+            if c.land(from) != c.land(place) || !c.atlas.serves(account, to) { continue }
+            let l = c.first_load(.Truck, from, to, day)
+            if l is .None { continue }
+            let p = c.plan(c.vehicles[at], from, to, true, false)
+            let r = (p.pay - p.cost()).to_f64() / p.minutes()
+            if r > rate {
+                rate = r
+                best = l
+            }
+        }
+        if best is .None { return "Waiting: no yard load on this land mass today; new ones appear $tomorrow." }
+    } else {
+        let route = c.vehicles[at].route.clone()
+        let stop = route.find_index({ p => p == place })
+        let next = if stop is .Some(s) { route[(s + 1) % route.len()] } else { route[0] }
+        let mode = RIDES[c.vehicles[at].ride].mode
+        if c.atlas.places[next.to_u64()].closed { return "Waiting: ${c.name(next)} is closed. Set the route again." }
+        // Between some places, a landing and any other for one, there never are loads.
+        if stop is .Some(_) && c.atlas.pairs(mode).contains((place, next)) && c.atlas.serves(account, place) && c.atlas.serves(account, next) { best = c.first_load(mode, place, next, day) }
+        if best is .None {
+            if stop is .Some(_) && !c.vehicles[at].empty { return "Waiting: no cargo from ${c.name(place)} to ${c.name(next)} today; new loads appear $tomorrow." }
+            return c.sail_empty(mut m, at, next)
+        }
+    }
+    let .Some(load) = best else { return "" }
+    let done = c.book(mut m, account, who, id, load, false)
+    if done.ok { "" } else { "Waiting: ${done.says}" }
+}
+
+fn Cargo.sail_empty(mut c: Cargo, mut m: ic_market.Market, at: u64, to: u32) -> str {
+    if to == c.vehicles[at].place { return c.vehicles[at].waits.clone() }
+    let all = c.plan(c.vehicles[at], to, to, false, false)
+    let plan = Plan { empty_km: all.empty_km }
+    plan.ticks[0] = all.ticks[0]
+    plan.costs[0] = all.costs[0]
+    let (who, sea) = (c.vehicles[at].set_by, RIDES[c.vehicles[at].ride].mode == .Sea)
+    let t = c.new_trip(m, at, who, if sea { .Sea } else { .Air }, to, to, plan, "empty")
+    let poor = c.pay_trip(mut m, mut t)
+    if poor != "" { return "Waiting: $poor" }
+    c.start(move t)
+    ""
+}
+
+// ---- under way ----
+
+fn Trip.go(mut t: Trip, step: TripStep, start: i64, ticks: i64) {
+    t.step = step
+    t.start = start
+    t.end = start + ticks
+}
+
+/// What a trip is doing, in one sentence.
+pub fn Cargo.sentence(c: Cargo, t: Trip, now: i64) -> str {
+    let left = "${std.num.max(1, (std.num.max(0, t.end - now) + 1199) / 1200)} min left."
+    match t.step {
+        .Position => "Coming empty to ${c.name(t.from)}, $left",
+        .Load => "Loading at ${c.name(t.from)}, $left",
+        .Travel => "On the way to ${c.name(t.to)}, $left",
+        .Unload => "Unloading at ${c.name(t.ends())}, $left",
+        .Return => if t.turned { "Turning back to ${c.name(t.from)}, $left" } else { "Coming back empty to ${c.name(t.home ?? t.from)}, $left" },
+        .Settle => "Booking the pay.",
+        .Wait => "Waiting: the storage at ${c.name(t.ends())} is full; make room and it unloads by itself.",
+    }
+}
+
+/// The part of the costs this step was planned to take is spent.
+fn Trip.spend(mut t: Trip) { t.escrow = std.num.max(0, t.escrow - t.costs[t.step.at()]) }
+
+fn Cargo.arrive(mut c: Cargo, i: u64, p: u32) {
+    let .Some(at) = c.vehicle(c.trips[i].vehicle) else { return }
+    c.vehicles[at].condition = std.num.max(0, c.vehicles[at].condition - WEAR)
+    c.vehicles[at].place = p
+}
+
+/// Puts what is aboard into its store. True when nothing is left aboard.
+fn Cargo.unload(mut c: Cargo, mut m: ic_market.Market, i: u64) -> bool {
+    c.divert(mut m, i)
+    let (account, to, aboard) = (c.trips[i].account.clone(), c.trips[i].ends(), c.trips[i].aboard.clone())
+    let cap = c.capacity(account, to)
+    let (all, over): (i64, i64) = (0, 0)
+    let left: Vec<Goods> = []
+    for g in aboard {
+        let n = c.insert(account, to, g, cap)
+        all += g.count.to_i64()
+        over += n.to_i64()
+        if c.is_bay(to) { c.note_landed(account, to, Goods { count: g.count - n, ..g }) }
+        if n > 0 { left.push(Goods { count: n, ..g }) }
+    }
+    c.trips[i].aboard = left
+    if over > 0 && !c.trips[i].turned && c.trips[i].via is .Some(via) && !c.shares(via, to) { c.hold_goods(mut m, i, via, "${c.name(to)} is full", over.to_f64() / all.to_f64()) }
+    c.trips[i].aboard.is_empty()
+}
+
+/// Goods bound for a Loading Bay that is no more are held at a port instead.
+fn Cargo.divert(mut c: Cargo, mut m: ic_market.Market, i: u64) {
+    let (account, to, via, turned) = (c.trips[i].account.clone(), c.trips[i].ends(), c.trips[i].via, c.trips[i].turned)
+    if c.trips[i].aboard.is_empty() || !c.is_bay(to) { return }
+    let bays = c.bays_of(account)
+    let stands = if via is .None { bays.any({ b => c.shares(b, to) }) } else { bays.contains(to) }
+    if stands { return }
+    let other = if turned { c.trips[i].to } else { c.trips[i].from }
+    let at: Option<u32> = if turned { .None } else { via }
+    if at is .None { at = c.own_hub(to, .Line) }
+    if at is .None { at = c.own_hub(other, .Line) }
+    c.hold_goods(mut m, i, at ?? c.home_port(), "it cannot be reached any more", 1.0)
+}
+
+/// Leaves what is aboard at a port or airport, whether there is room or not. `part` of the load missed its last truck.
+fn Cargo.hold_goods(mut c: Cargo, mut m: ic_market.Market, i: u64, at: u32, why: str, part: f64) {
+    let account = c.trips[i].account.clone()
+    for g in c.trips[i].aboard.clone() { let _ = c.insert(account, at, g, u64.MAX) }
+    c.trips[i].aboard = []
+    let refund = if c.trips[i].turned { 0 } else { whole(c.trips[i].door_fee.to_f64() * std.num.clamp(part, 0.0, 1.0)) }
+    let back = ""
+    if refund > 0 {
+        c.income(mut m, account, refund, "Truck fee back")
+        back = " ${ic_core.money(refund)} for the last truck is refunded."
+        c.trips[i].cost -= refund
+    }
+    c.trips[i].door_fee = 0
+    c.words.push(Word { account: account, text: "Not delivered: $why. Your goods are held at ${c.name(at)}: pick them up there or send them again.$back", keep: true })
+    if c.trips[i].turned { c.trips[i].from = at } else { c.trips[i].to = at }
+    c.trips[i].via = .None
+}
+
+/// The truck has brought the goods: the firm takes them on, with the fee the trip held for it.
+fn Cargo.hand_on(mut c: Cargo, m: ic_market.Market, i: u64, then: u32, now: i64) {
+    let (account, who, at, fee) = (c.trips[i].account.clone(), c.trips[i].sender, c.trips[i].to, c.trips[i].carry_fee)
+    let by = c.trips[i].carrier ?? .Line
+    let (_asks, travel) = c.firm_plan(by, at, then, c.trips[i].aboard.len())
+    let t = c.firm_trip(m, account, who, by, at, then, fee, travel, now)
+    t.escrow = fee
+    t.aboard = std.mem.take(mut c.trips[i].aboard)
+    c.trips[i].escrow = std.num.max(0, c.trips[i].escrow - fee)
+    c.trips[i].cost -= fee
+    c.trips[i].carry_fee = 0
+    c.trips[i].then = .None
+    c.start(move t)
+}
+
+/// Pays for a load. Its costs come back at once, the profit counts against the hourly limit.
+fn Cargo.settle(mut c: Cargo, mut m: ic_market.Market, i: u64) {
+    if c.trips[i].paid || c.trips[i].pay <= 0 { return }
+    c.trips[i].paid = true
+    let (account, boss, late) = (c.trips[i].account.clone(), c.trips[i].boss, c.trips[i].late)
+    let pay = if late { c.trips[i].pay * LATE_PAYS / 100 } else { c.trips[i].pay }
+    let place = c.name(c.trips[i].to)
+    let why = "Freight to $place"
+    let costs = std.num.min(pay, c.trips[i].cost)
+    let now = c.pays_now(m, account)
+    c.income(mut m, account, costs, "$why (costs back)")
+    if !now {
+        if pay > costs { c.held.push(HeldPay { boss: boss, account: account, why: why, hour: -1, sum: pay - costs }) }
+        return
+    }
+    c.count(mut m, boss, account, pay - costs, why)
+    c.tell(account, "Delivered to $place: ${ic_core.money(pay)}${if late { " (late, 15% less)." } else { "." }}")
+}
+
+fn Cargo.finish(mut c: Cargo, mut m: ic_market.Market, i: u64) {
+    let .Some(t) = c.trips.try_remove(i) else { return }
+    if t.paid && t.share > 0 { c.shares.push((t.account.clone(), t.share)) }
+    if t.turned { c.income(mut m, t.account, t.escrow, "Unused trip costs") }
+    let .Some(at) = c.vehicle(t.vehicle) else { return }
+    if !c.vehicles[at].mends || c.vehicles[at].condition >= 100 { return }
+    let (price, what) = (c.vehicles[at].mending(), "Repair ${lower(c.vehicles[at].ride)}")
+    if c.expense(mut m, t.account, t.sender, price, what) == "" { c.vehicles[at].condition = 100 }
+}
+
+/// One move of one trip; false when it has to wait for time or room.
+fn Cargo.advance(mut c: Cargo, mut m: ic_market.Market, i: u64) -> bool {
+    let (account, from, to, end) = (c.trips[i].account.clone(), c.trips[i].from, c.trips[i].to, c.trips[i].end)
+    if c.trips[i].step != .Wait && m.now < end { return false }
+    match c.trips[i].step {
+        .Wait => {
+            if !c.unload(mut m, i) { return false }
+            c.tell(account, "The goods are in storage at ${c.name(c.trips[i].ends())}.")
+            c.trips[i].go(.Settle, m.now, 0)
+        },
+        .Position => {
+            c.trips[i].spend()
+            c.arrive(i, from)
+            if c.trips[i].idle() {
+                c.finish(mut m, i)
+                return false
+            }
+            let ticks = c.trips[i].ticks[1]
+            c.trips[i].go(.Load, end, ticks)
+        },
+        .Load => {
+            c.trips[i].spend()
+            let ticks = c.trips[i].ticks[2]
+            c.trips[i].go(.Travel, end, ticks)
+            c.tell(account, "Left ${c.name(from)} for ${c.name(to)}.")
+        },
+        .Travel => {
+            c.trips[i].spend()
+            c.arrive(i, to)
+            c.pay_owner(mut m, i)
+            let ticks = c.trips[i].ticks[3]
+            c.trips[i].arrives = end
+            c.trips[i].late = c.trips[i].pay > 0 && end > c.trips[i].due + ticks
+            c.trips[i].go(.Unload, end, ticks)
+            c.tell(account, "Arrived at ${c.name(to)}.")
+        },
+        .Unload => {
+            c.trips[i].spend()
+            if !c.trips[i].turned && c.trips[i].then is .Some(then) { c.hand_on(m, i, then, end) }
+            if !c.unload(mut m, i) {
+                c.trips[i].go(.Wait, end, 0)
+                let says = c.sentence(c.trips[i], m.now)
+                c.tell(account, says)
+                return false
+            }
+            c.trips[i].go(.Settle, end, 0)
+        },
+        .Settle => {
+            c.settle(mut m, i)
+            if c.trips[i].turned || c.trips[i].home is .None {
+                c.finish(mut m, i)
+                return false
+            }
+            let ticks = c.trips[i].ticks[5]
+            c.trips[i].go(.Return, end, ticks)
+        },
+        .Return => {
+            if !c.trips[i].turned {
+                c.trips[i].spend()
+                c.arrive(i, c.trips[i].home ?? to)
+                c.finish(mut m, i)
+                return false
+            }
+            // A trip that turned back never left the place its vehicle is recorded at.
+            let ticks = if c.trips[i].aboard.is_empty() { 0 } else { LOAD_TICKS }
+            c.trips[i].go(.Unload, end, ticks)
+        },
+    }
+    true
+}
+
+/// Once a second.
+pub fn Cargo.tick(mut c: Cargo, mut m: ic_market.Market) {
+    if c.vehicles.is_empty() && c.trips.is_empty() && c.held.is_empty() && c.stores.is_empty() && c.crew.is_empty() && c.berths.is_empty() && c.bays.is_empty() && c.ports.is_empty() { return }
+    c.watch_companies(m)
+    let day = m.now / DAY
+    if c.taken.any({ l => l.day < day }) { c.taken.retain({ l => l.day >= day }) }
+    for id in c.trips.map({ t => t.id }) {
+        for _k in 0..12 {
+            let .Some(i) = c.trips.find_index({ t => t.id == id }) else { break }
+            if !c.advance(mut m, i) { break }
+        }
+    }
+    c.release(mut m)
+    for at in 0..c.vehicles.len() {
+        if !c.vehicles[at].hauls && c.vehicles[at].route.is_empty() || c.vehicles[at].set_by == 0 || c.trip_of(c.vehicles[at].id) is .Some(_) { continue }
+        let waits = c.go_on(mut m, at)
+        c.vehicles[at].waits = waits
+    }
+}

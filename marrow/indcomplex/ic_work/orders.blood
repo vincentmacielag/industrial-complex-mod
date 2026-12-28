@@ -1,0 +1,751 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The shop's orders. Every two seconds each owner's floor is looked over: what lies where, what is still to
+// be made, and which tasks that gives. Nothing is counted up, it is always worked out from what is there.
+
+pub const O_PLANNING: u8 = 0
+pub const O_BLOCKED: u8 = 1
+pub const O_MAKING: u8 = 2
+pub const O_LOADING: u8 = 3
+pub const O_SHIPPING: u8 = 4
+pub const O_DONE: u8 = 5
+pub const O_CANCELLED: u8 = 6
+pub const ORDER_TEXT: [str; 7] = ["Planning", "Stuck", "Making", "Loading", "Shipping", "Done", "Cancelled"]
+
+const LOOK_EVERY: i64 = 40
+const MAX_ORDER: i64 = 640
+const KEEP_DONE: u64 = 10
+
+@derive(bind.Pack)
+pub struct ShopOrder {
+    pub id: u32,
+    pub owner: u64,
+    /// The market's contract it is for, 0 for one the player made for the crate.
+    pub contract: u64 = 0,
+    pub item: u32,
+    pub qty: i64,
+    pub min_grade: i8 = -1,
+    /// Tick it is due, 0 for none.
+    pub deadline: i64 = 0,
+    pub state: u8 = 0,
+    pub note: str = "",
+    pub paused: bool = false,
+    /// Its owner paused all of theirs.
+    pub halted: bool = false,
+    /// The robot that has it, 0 for nobody.
+    pub bot: u32 = 0,
+    /// Pieces in the crate that are not this order's, -1 before the first look.
+    pub skip: i64 = -1,
+    pub seen: i64 = 0,
+    pub held: i64 = 0,
+    /// What its owner was told last, without the numbers, and what kinds of trouble it has.
+    pub said: str = "",
+    pub trouble: str = "",
+    /// Who it is made for and pays for its parts, empty for the owner's own account, and what it pays.
+    pub account: str = "",
+    pub pay: i64 = 0,
+    /// What its supplies cost so far, why the manager buys none, and whether the player may tell him to.
+    pub paid: i64 = 0,
+    pub not_bought: str = "",
+    pub ask: bool = false,
+    pub approved: bool = false,
+    /// Shipping was refused: why, and when to ask again.
+    pub refused: str = "",
+    pub ship_wait: i64 = 0,
+    /// It leaves by ship: robots load it into an Export Dock of the owner's, never into a crate. `held` is what it has.
+    pub sea: bool = false,
+    /// It is for a medicine, which the shops sell without a mark.
+    pub medicine: bool = false,
+    /// A customer ordered it: they take the faster circuit boards.
+    pub customer: bool = false,
+    /// The way it is to be sent, empty for the cheapest in time; and why nothing can bring it to its customer.
+    pub ship_by: str = "",
+    pub no_way: str = ""
+}
+
+pub fn ShopOrder.over(o: ShopOrder) -> bool { o.state >= O_DONE }
+fn ShopOrder.rests(o: ShopOrder) -> bool { o.paused || o.halted }
+fn ShopOrder.still(o: ShopOrder) -> bool { o.rests() || o.no_way != "" }
+fn ShopOrder.waits(o: ShopOrder) -> bool { !o.over() && !o.still() && o.state != O_SHIPPING }
+fn ShopOrder.busy(o: ShopOrder) -> bool { o.waits() && o.state != O_BLOCKED }
+fn ShopOrder.takes(o: ShopOrder, st: Stack) -> bool { st.id == o.item && st.wear & 0x7FFF == 0 && (o.min_grade < 0 || st.grade >= 0 && st.grade <= o.min_grade) }
+pub fn ShopOrder.payer(o: ShopOrder) -> str { if o.account.len() > 0 { o.account.clone() } else { "p:${o.owner}" } }
+fn ShopOrder.due(o: ShopOrder) -> i64 { if o.deadline <= 0 { i64.MAX } else { o.deadline } }
+
+pub fn Work.what(w: Work, o: ShopOrder) -> str { "${o.qty}x ${w.t.items.name(o.item)}" }
+
+/// What the last look at one owner's shop found. Made anew, never saved.
+pub struct ShopView {
+    pub dim: i32,
+    pub tasks: Vec<Task>,
+    /// Stores the owner's robots may use, and machines with finished parts in them.
+    pub boxes: Vec<Pos>,
+    pub outputs: Vec<Pos>,
+    pub crate_at: Option<Pos>,
+    /// The Export Dock of the owner's that exports go to.
+    pub dock_at: Option<Pos>,
+    /// Machines a player gave to a robot by hand.
+    pub linked: Vec<Pos>,
+    /// What there was to plan with, and what each order still had to have made.
+    base: Ledger,
+    spots: Vec<Spot>,
+    need: Vec<Need>
+}
+
+/// `n` pieces are still to be made; `loose` lie in the stores and `made` are on the machines.
+@derive(Copy)
+struct Need { order: u32, n: i64, loose: i64, made: i64 }
+
+fn ShopView.new() -> ShopView { ShopView { dim: 0, tasks: [], boxes: [], outputs: [], crate_at: .None, dock_at: .None, linked: [], base: Ledger.new(), spots: [], need: [] } }
+
+/// A player and an account they belong to, as the host last told them.
+@derive(bind.Pack)
+pub struct Side { pub who: u64, pub account: str }
+
+// ---- whose is what ----
+
+/// Is this player one of the account's people?
+pub fn Work.member(w: Work, who: u64, account: str) -> bool {
+    if account == "p:${who}" { return true }
+    for s in w.sides { if s.who == who && s.account == account { return true } }
+    false
+}
+
+/// What stands there was put down by this player.
+pub fn Work.belongs(mut w: Work, dim: i32, p: Pos, who: u64) { if who != 0 { w.placed.insert(cell_key(dim, p), who) } }
+
+/// Who put down what stands there, 0 when nobody did.
+pub fn Work.put_down_by(w: Work, dim: i32, p: Pos) -> u64 { w.placed.lookup(cell_key(dim, p)) ?? 0 }
+
+/// The same person, or two of one company.
+pub fn Work.same_side(w: Work, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    for s in w.sides { if s.who == a && w.member(b, s.account) { return true } }
+    false
+}
+
+fn Work.lot_at(w: Work, dim: i32, p: Pos) -> i64 {
+    let i = if dim == 0 { claim_at(w, p.x, p.z) } else { -1 }
+    if i >= 0 && w.claims[i.to_u64()].owner.len() > 0 { i } else { -1 }
+}
+
+/// The account of whoever owns what stands there: the holder of the lot, else who put it down, 0 for nobody.
+pub fn Work.owner_at(w: Work, dim: i32, p: Pos) -> u64 {
+    let lot = w.lot_at(dim, p)
+    if lot >= 0 {
+        let key = std.num.parse_u64(w.claims[lot.to_u64()].holder) ?? 0
+        if key != 0 { return key }
+    }
+    w.placed.lookup(cell_key(dim, p)) ?? 0
+}
+
+/// Two lots are two sites; with free land on either side places belong together within 32 blocks.
+fn Work.same_site(w: Work, dim: i32, a: Pos, b: Pos) -> bool {
+    let (x, y) = (w.lot_at(dim, a), w.lot_at(dim, b))
+    if x >= 0 && y >= 0 { x == y } else { a.dist_sqr(b) < RANGE * RANGE }
+}
+
+/// May this owner's robots and workers use what stands there? Never another person's things.
+pub fn Work.may_use(w: Work, who: u64, dim: i32, p: Pos) -> bool {
+    let lot = w.lot_at(dim, p)
+    if lot >= 0 && !w.of_lot(who, lot) { return false }
+    let by = w.placed.lookup(cell_key(dim, p)) ?? 0
+    by == 0 || w.same_side(who, by)
+}
+
+fn Work.of_lot(w: Work, who: u64, lot: i64) -> bool { w.member(who, w.claims[lot.to_u64()].owner) || w.claims[lot.to_u64()].partners.contains(who) }
+
+/// Others than this player use the lot too.
+fn Work.lot_shared(w: Work, who: u64, lot: i64) -> bool { w.claims[lot.to_u64()].shared || w.claims[lot.to_u64()].holder != "p:${who}" }
+
+/// May this player's robots and people take from the store there? Never from another person's, on shared land only from
+/// those on record as their own. A shipping crate asks `may_use`.
+pub fn Work.may_take(w: Work, who: u64, dim: i32, p: Pos) -> bool {
+    let by = w.placed.lookup(cell_key(dim, p)) ?? 0
+    let lot = w.lot_at(dim, p)
+    if lot >= 0 && !w.of_lot(who, lot) { return false }
+    by == who || by == 0 && (lot < 0 || !w.lot_shared(who, lot))
+}
+
+fn Work.kind_at(w: Work, dim: i32, p: Pos, kind: str) -> bool {
+    match w.cell_at(dim, p) { .Some(c) => c.role == .Store && w.t.machines[w.place_of(c).kind.to_u64()].kind == kind, .None => false }
+}
+
+fn Work.machine_at(w: Work, dim: i32, p: Pos) -> Option<u64> {
+    match w.cell_at(dim, p) { .Some(c) => if c.role == .Machine { .Some(c.idx) } else { .None }, .None => .None }
+}
+
+// ---- the list ----
+
+/// Goods a robot put into an Export Dock, for the host to book.
+pub struct DockLoad { pub owner: u64, pub dim: i32, pub at: Pos, pub stack: Stack, pub bot: u64 }
+
+/// The dock did not want `left` of a load: the robot has them in its hands again and tries elsewhere for a while.
+pub fn Work.dock_refused(mut w: Work, load: DockLoad, left: u32) {
+    if left == 0 { return }
+    let back = load.stack.with_count(left)
+    if load.bot < w.bots.len() {
+        w.bots[load.bot].skips.push(Skip { at: load.at, until: w.time + SKIP_TICKS })
+        for k in 0..w.bots[load.bot].carry.len() {
+            if !w.bots[load.bot].carry[k].is_empty() { continue }
+            w.bots[load.bot].carry[k] = back
+            return
+        }
+    }
+    w.dropped.push(Dropped { dim: load.dim, pos: load.at, stack: back })
+}
+
+/// Who put down what stands here, 0 when nobody is known.
+pub fn Work.placer(w: Work, dim: i32, p: Pos) -> u64 { w.placed.lookup(cell_key(dim, p)) ?? 0 }
+
+/// The owner's Export Dock nearest to a place on the shop floor.
+fn Work.dock_near(w: Work, who: u64, dim: i32, from: Pos) -> Option<Pos> {
+    let best: Option<Pos> = .None
+    for key in w.docks.keys_view() {
+        let p = key.pos()
+        if key.dim != dim || w.docks.lookup(key) != .Some(who) || p.dist_sqr(from) >= RANGE * RANGE { continue }
+        if best is .Some(b) && b.dist_sqr(from) <= p.dist_sqr(from) { continue }
+        best = .Some(p)
+    }
+    best
+}
+
+/// An Export Dock is whoever's who put it down, or used it first.
+pub fn Work.dock_owned(mut w: Work, dim: i32, p: Pos, who: u64) { if who != 0 && !w.docks.contains(cell_key(dim, p)) { w.docks.insert(cell_key(dim, p), who) } }
+pub fn Work.dock_gone(mut w: Work, dim: i32, p: Pos) { let _ = w.docks.remove(cell_key(dim, p)) }
+
+pub fn Work.order_at(w: Work, id: u32) -> Option<u64> {
+    for i in 0..w.orders.len() { if w.orders[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Work.tell(mut w: Work, who: u64, move text: str) {
+    w.notices.push(Notice { to: "p:${who}", dim: 0, pos: Pos.new(0, 0, 0), range: 0, text: text })
+}
+
+fn Work.cheer(mut w: Work, who: u64, move text: str) {
+    w.notices.push(Notice { to: "p:${who}", dim: 0, pos: Pos.new(0, 0, 0), range: 0, text: text, win: true })
+}
+
+fn Work.put_order(mut w: Work, move o: ShopOrder) -> u32 {
+    w.order_next += 1
+    o.id = w.order_next
+    o.halted = w.floor(o.owner).halt
+    w.orders.push(o)
+    w.order_next
+}
+
+/// Has the robots make a company's order for the crate; `account` pays for the parts. Gives its number, 0 when nobody can make it.
+pub fn Work.order_firm(mut w: Work, who: u64, account: str, item: u32, qty: i64, pay: i64) -> u32 {
+    let robot = w.has_hands(who)
+    for b in w.bots { if !b.packed && w.same_side(b.owner, who) { robot = true } }
+    if !robot || !orderable(w.t, item) || qty < 1 || qty > MAX_ORDER { return 0 }
+    w.put_order(ShopOrder { id: 0, owner: who, item: item, qty: qty, account: account.clone(), pay: pay })
+}
+
+/// Every shipping crate that the robots of these players may fill.
+pub fn Work.crates(w: Work, owners: Vec<u64>) -> Vec<(i32, Pos)> {
+    let out: Vec<(i32, Pos)> = []
+    for x in w.containers {
+        if w.t.machines[x.at.kind.to_u64()].kind == "CRATE" && owners.any({ who => w.may_use(who, x.at.dim, x.at.pos) }) { out.push((x.at.dim, x.at.pos)) }
+    }
+    out
+}
+
+/// Has the shop make something for the crate. Empty when it was taken.
+pub fn Work.order_new(mut w: Work, who: u64, item: u32, qty: i64) -> str {
+    if !orderable(w.t, item) { return "No machine makes that." }
+    if qty < 1 || qty > MAX_ORDER { return "An order is for 1 to ${MAX_ORDER} pieces." }
+    let any = false
+    for b in w.bots { if !b.packed && w.same_side(b.owner, who) { any = true } }
+    if !any && !w.has_hands(who) { return NEEDS_HANDS }
+    let _ = w.put_order(ShopOrder { id: 0, owner: who, item: item, qty: qty })
+    ""
+}
+
+/// Opens the order of a contract, once, for an owner who has a robot or people for it. True when it is new.
+pub fn Work.order_contract(mut w: Work, move o: ShopOrder) -> bool {
+    let robot = w.has_hands(o.owner)
+    for b in w.bots { if !b.packed && w.same_side(b.owner, o.owner) { robot = true } }
+    if !robot || !orderable(w.t, o.item) { return false }
+    for x in w.orders { if x.contract == o.contract { return false } }
+    let (who, what) = (o.owner, w.what(o))
+    let id = w.put_order(o)
+    let whose = if w.bots.any({ b => !b.packed && b.mode == MODE_TEND && b.on_orders() && w.same_side(b.owner, who) }) { "robots" } else { "workers" }
+    w.order_added(who, "Your ${whose} took order #${id}: ${what} (/robots status).")
+    true
+}
+
+pub fn Work.order_end(mut w: Work, i: u64, state: u8, note: str) {
+    let o = w.orders[i].clone()
+    if o.over() { return }
+    w.orders[i].state = state
+    w.orders[i].note = note.clone()
+    w.orders[i].bot = 0
+    // What a manual order leaves in the crate is not the next one's: that counts from there.
+    if o.contract == 0 {
+        for k in 0..w.orders.len() {
+            let p = w.orders[k].clone()
+            if k != i && p.contract == 0 && !p.over() && p.skip >= 0 && p.owner == o.owner && p.item == o.item { w.orders[k].skip = p.skip + o.held }
+        }
+    }
+    // One of a contract stays as long as the contract does, or it would be opened again.
+    let done: u64 = 0
+    let k = w.orders.len()
+    while k > 0 {
+        k -= 1
+        if w.orders[k].owner == o.owner && w.orders[k].over() && w.orders[k].contract == 0 {
+            done += 1
+            if done > KEEP_DONE { let _ = w.orders.try_remove(k) }
+        }
+    }
+}
+
+/// The truck was booked (`why` empty: the goods are out of the crate) or refused. It is over once they arrived.
+pub fn Work.order_shipped(mut w: Work, i: u64, why: str) {
+    if why.len() > 0 {
+        w.orders[i].refused = why.clone()
+        w.orders[i].ship_wait = w.time + 200
+        return w.stuck(i, "ship", why)
+    }
+    w.orders[i].bot = 0
+    w.set_order(i, O_SHIPPING, "Shipping")
+}
+
+fn Work.stuck(mut w: Work, i: u64, trouble: str, note: str) {
+    w.orders[i].trouble = trouble.clone()
+    w.set_order(i, O_BLOCKED, note)
+}
+
+fn Work.set_order(mut w: Work, i: u64, state: u8, note: str) {
+    let o = w.orders[i].clone()
+    if o.state == state && o.note == note { return }
+    w.orders[i].state = state
+    w.orders[i].note = note.clone()
+    // Each trouble is told once, not every time its numbers change; most hear of it from `nag` alone.
+    if state == O_BLOCKED && w.floor(o.owner).chat == CHAT_ALL && bare_words(note) != o.said {
+        w.orders[i].said = bare_words(note)
+        let parts = w.where_parts(o)
+        w.tell(o.owner, "[Robots] Order #${o.id} (${w.what(o)}): ${note}${if parts == "" { "" } else { " ${parts}" }}")
+    } else if state == O_MAKING { w.orders[i].said = "" }
+}
+
+/// What this player may not make in that world.
+fn Work.barred_for(w: Work, who: u64, dim: i32) -> Vec<Barred> { w.barred.filter({ b => b.who == who && (match b.at { .Some(at) => at.0 == dim, .None => true }) }) }
+
+pub fn Work.view_of(w: Work, owner: u64) -> Option<ShopView> { w.views.lookup(owner) }
+
+// ---- counting ----
+
+/// Stock by item and grade: A, B, C and ungraded.
+struct Count { by: Map<u32, [i64; 4]> = Map.new(), checked: Map<u32, i64> = Map.new() }
+
+fn Count.add(mut c: Count, st: Stack) {
+    if st.is_empty() || st.wear & 0x7FFF != 0 { return }
+    let have = c.by.lookup(st.id) ?? [0; 4]
+    have[if st.grade < 0 { 3 } else { std.num.min(st.grade.to_u64(), 2) }] += st.count.to_i64()
+    c.by.insert(st.id, have)
+    if st.inspected { add_to(mut c.checked, st.id, st.count.to_i64()) }
+}
+
+/// Takes up to `n` that meet the grade, the worst first.
+fn Count.take(mut c: Count, item: u32, n: i64, min_grade: i8) -> i64 {
+    let have = c.by.lookup(item) ?? return 0
+    let got: i64 = 0
+    let g = if min_grade < 0 { 3i64 } else { std.num.min(min_grade.to_i64(), 2) }
+    while g >= 0 && got < n {
+        let some = std.num.min(have[g.to_u64()], n - got)
+        have[g.to_u64()] -= some
+        got += some
+        g -= 1
+    }
+    c.by.insert(item, have)
+    got
+}
+
+fn Count.total(c: Count, item: u32) -> i64 {
+    let have = c.by.lookup(item) ?? [0; 4]
+    have[0] + have[1] + have[2] + have[3]
+}
+
+fn Count.unmarked(c: Count, item: u32) -> i64 { (c.by.lookup(item) ?? [0; 4])[3] }
+
+fn Count.rejects(c: Count, item: u32, min_grade: i8) -> i64 {
+    let have = c.by.lookup(item) ?? return 0
+    let n: i64 = 0
+    if min_grade >= 0 { for g in (min_grade.to_u64() + 1)..3 { n += have[g] } }
+    n
+}
+
+// ---- the look ----
+
+fn Work.spot_of(w: Work, i: u64, near: bool, claimed: bool) -> Spot {
+    let m = w.machines[i]
+    let def = w.t.machines[m.kind.to_u64()]
+    let best: i64 = (if def.tier >= 2 { 1 } else { 2 }) - (if m.has_upgrade(w.t, UP_PRECISION) { 1 } else { 0 })
+        - (if def.tier >= 3 || w.t.brands[m.brand.to_u64()].better > 0.0 { 1 } else { 0 })
+    let empty = true
+    for k in 0..12 { if !m.slots[stock_slot(k)].is_empty() { empty = false } }
+    Spot {
+        pos: m.pos, kind: m.kind, insert: m.insert_level(w.t), best: std.num.max(best, 0),
+        busy: claimed || m.off_orders || m.running || m.in_process, near: near, empty: empty,
+        deny: if m.damaged { "A machine is damaged: repair it first" } else if m.lot_rank < def.lot_rank { def.lot_text.clone() } else { "" },
+    }
+}
+
+/// Looks over the floors of everybody with an open order, and shares the orders out among the robots.
+pub fn orders_tick(mut w: Work) {
+    if w.time % LOOK_EVERY != 0 { return }
+    let owners: Vec<u64> = []
+    for o in w.orders { if !o.over() && !owners.contains(o.owner) { owners.push(o.owner) } }
+    for i in 0..w.views.len() {
+        let gone = w.views.keys_view()[w.views.len() - 1 - i]
+        if !owners.contains(gone) { w.views.insert(gone, ShopView.new()) }
+    }
+    for who in owners { w.look_over(who) }
+    w.share_out()
+}
+
+fn Work.look_over(mut w: Work, who: u64) {
+    let list: Vec<u64> = []
+    // What is on the way to its customer is made already.
+    for i in 0..w.orders.len() { if w.orders[i].owner == who && !w.orders[i].over() && w.orders[i].state != O_SHIPPING { list.push(i) } }
+    list.sort_by({ a, b => {
+        let x = w.orders[a]
+        let y = w.orders[b]
+        // Orders a robot is on keep their material.
+        let (p, q) = (x.bot == 0 || x.state == O_BLOCKED, y.bot == 0 || y.state == O_BLOCKED)
+        if p != q { return if q { .Less } else { .Greater } }
+        if x.due() != y.due() { return if x.due() < y.due() { .Less } else { .Greater } }
+        if x.id < y.id { .Less } else if x.id > y.id { .Greater } else { .Equal }
+    } })
+    let hands: Vec<Pos> = []
+    let view = ShopView.new()
+    let stock = Count {}
+    let solo = false
+    let any = false
+    for b in w.bots {
+        if b.packed || !w.same_side(b.owner, who) { continue }
+        any = true
+        if !b.on_orders() || b.mode != MODE_TEND || hands.len() > 0 && b.dim != view.dim { continue }
+        view.dim = b.dim
+        hands.push(match b.auto_at { .Some(p) => p, .None => b.block() })
+        solo = solo || b.auto_at is .Some(_)
+        for m in b.machines { view.linked.push(m) }
+        for st in b.carry { stock.add(st) }
+    }
+    if hands.len() == 0 { view.dim = w.hands_floor(who) }
+    if hands.len() == 0 && !w.has_hands(who) {
+        w.views.insert(who, view)
+        for i in list { w.set_order(i, O_PLANNING, if any { "Your robots are not on Auto, so nothing is being made. Put them on Auto to start." } else { "No tending robot or hired worker around that works on orders" }) }
+        return
+    }
+    let dim = view.dim
+
+    let spots: Vec<Spot> = []
+    let ledger = Ledger.new()
+    w.hands_count(who, dim, mut stock, mut ledger)
+    for i in 0..w.machines.len() {
+        let p = w.machines[i].pos
+        if w.machines[i].dim != dim || !w.may_use(who, dim, p) { continue }
+        let near = view.linked.contains(p)
+        for h in hands { if h.dist_sqr(p) < RANGE * RANGE && w.same_site(dim, h, p) { near = true } }
+        if !near && !w.hands_see(who, dim, p) { continue }
+        let claimed = w.holder(dim, p) > 0
+        let s = w.manned_spot(who, i, w.spot_of(i, near, claimed), claimed)
+        for k in 10..16 { if !w.machines[i].slots[k].is_empty() {
+            stock.add(w.machines[i].slots[k])
+            if !view.outputs.contains(p) { view.outputs.push(p) }
+        } }
+        if !claimed && !w.machines[i].in_process && (!w.machines[i].running || w.mans(who, dim, p) && w.machines[i].hand == 0) { for k in 0..12 { stock.add(w.machines[i].slots[stock_slot(k)]) } }
+        spots.push(s)
+    }
+    for s in spots { if view.dock_at is .None { view.dock_at = w.dock_near(who, dim, s.pos) } }
+    for h in hands { if view.dock_at is .None { view.dock_at = w.dock_near(who, dim, h) } }
+    let chosen = w.floor(who)
+    if chosen.dock_at is .Some(p) && w.docks.lookup(cell_key(dim, p)) == .Some(who) { for s in spots { if s.pos.dist_sqr(p) < RANGE * RANGE { view.dock_at = .Some(p) } } }
+    let crated = Count {}
+    for i in 0..w.containers.len() {
+        let at = w.containers[i].at
+        if at.dim != dim || w.containers[i].items.len() == 0 || !w.may_use(who, dim, at.pos) { continue }
+        let near = false
+        for s in spots { if w.same_site(dim, s.pos, at.pos) { near = true } }
+        for h in hands { if h.dist_sqr(at.pos) < RANGE * RANGE && w.same_site(dim, h, at.pos) { near = true } }
+        if !near { continue }
+        if w.t.machines[at.kind.to_u64()].kind == "CRATE" {
+            if view.crate_at is .Some(_) && chosen.crate_at != .Some(at.pos) { continue }
+            view.crate_at = .Some(at.pos)
+            crated = Count {}
+            for st in w.containers[i].items { crated.add(st) }
+            continue
+        }
+        if !w.may_take(who, dim, at.pos) { continue }
+        view.boxes.push(at.pos)
+        for st in w.containers[i].items {
+            stock.add(st)
+            if !st.is_empty() && w.t.items.is_insert[st.id.to_u64()] { ledger.inserts[std.num.min(w.t.items.ins_lvl[st.id.to_u64()].to_u64(), 3)] += st.count.to_i64() }
+        }
+    }
+    // What tasks in hand are still going to make.
+    for (at, h) in w.tasks_held() {
+        let o = w.order_at(h.task.order) ?? continue
+        if w.orders[o].owner != who { continue }
+        let (item, per) = h.task.makes(w.t)
+        let done = match w.machine_at(at, h.task.pos) { .Some(m) => std.num.max(w.machines[m].parts_made - h.base, 0) / per.to_i64(), .None => 0 }
+        add_to(mut ledger.coming, item, std.num.max(h.task.sets.to_i64() - done, 0) * per.to_i64())
+    }
+    for item in stock.by.keys_view() { ledger.stock.insert(item, stock.total(item)) }
+    for item in stock.checked.keys_view() { ledger.checked.insert(item, stock.checked.lookup(item) ?? 0) }
+
+    view.base = ledger.clone()
+    view.spots = spots.clone()
+    let used: Vec<Pos> = []
+    let freed: Map<u32, i64> = Map.new()
+    let finished: Vec<u32> = []
+    for i in list {
+        let o = w.orders[i].clone()
+        if o.still() {
+            if !o.sea { let _ = crated.take(o.item, o.held, -1) }
+            w.set_order(i, if o.state == O_BLOCKED && o.rests() { O_PLANNING } else { o.state }, if o.rests() { "Paused" } else { o.no_way.clone() })
+            continue
+        }
+        let skipped: i64 = 0
+        let has_crate = view.crate_at is .Some(_)
+        if o.contract == 0 && has_crate {
+            let has = crated.total(o.item)
+            let before = freed.lookup(o.item) ?? 0
+            if o.skip < 0 { o.skip = has + before } else if has < o.seen { o.skip = std.num.max(o.skip - (o.seen - has), 0) }
+            o.seen = has
+            skipped = crated.take(o.item, std.num.max(o.skip - before, 0), -1)
+        }
+        let loaded = if o.sea { o.held } else { crated.take(o.item, o.qty, o.min_grade) }
+        if has_crate && !o.sea { o.held = skipped + loaded }
+        w.orders[i].skip = o.skip
+        w.orders[i].seen = o.seen
+        w.orders[i].held = o.held
+        let no_crate = if o.sea { if view.dock_at is .Some(_) { "" } else { "No Export Dock you placed within ${RANGE} blocks of the machines" } } else if has_crate { "" } else { "Needs a Shipping Crate: craft it (4 oak planks + 4 iron ingots make 2). Place it within ${RANGE} blocks of the machines." }
+        if o.sea && loaded >= o.qty { continue }
+        if loaded >= o.qty {
+            if o.contract == 0 {
+                add_to(mut freed, o.item, o.held)
+                finished.push(o.id)
+            } else if no_crate.len() > 0 { w.stuck(i, "target", no_crate) } else if o.refused.len() > 0 && w.time < o.ship_wait { w.stuck(i, "ship", o.refused) } else { w.set_order(i, O_LOADING, "Ready in the crate") }
+            continue
+        }
+        let loose = stock.take(o.item, o.qty - loaded, o.min_grade)
+        let _ = take_from(mut ledger.stock, o.item, loose)
+        let made = take_from(mut ledger.coming, o.item, o.qty - loaded - loose)
+        let need = o.qty - loaded - loose - made
+        view.need.push(Need { order: o.id, n: need, loose: loose, made: made })
+        if loaded + loose >= o.qty {
+            let full = if o.sea { false } else { match view.crate_at { .Some(p) => match w.cell_at(dim, p) { .Some(c) => w.takes(c, Stack.of(o.item, 1), 0.0) == 0, .None => false }, .None => false } }
+            if no_crate.len() > 0 { w.stuck(i, "target", no_crate) } else if full { w.stuck(i, "target", "The shipping crate is full: make room") } else { w.set_order(i, O_LOADING, "Loading") }
+            continue
+        }
+        if need <= 0 {
+            w.set_order(i, O_MAKING, "Making ${w.what(o)}")
+            continue
+        }
+        if stock.rejects(o.item, o.min_grade) >= 2 * o.qty && o.min_grade >= 0 {
+            w.stuck(i, "grade", "Parts keep coming out below grade ${GRADE_NAMES[std.num.min(o.min_grade.to_u64(), 2)]}")
+            continue
+        }
+        let shop_made = o.medicine && o.min_grade >= 0 && crated.unmarked(o.item) + stock.unmarked(o.item) > 0
+        let aside = if shop_made { "; clean room made only, the shop medicine here does not count" } else { "" }
+        ledger.smt = if o.customer { smt_job(w.t) } else { .None }
+        let before = ledger.clone()
+        let mine = used.clone()
+        let shop = Shop { order: o.id, spots: spots, barred: w.barred_for(who, dim) }
+        let p = plan_order(w.t, shop, o.item, need, o.min_grade, mut ledger, mut mine)
+        spots = shop.spots
+        let tasks = if solo { w.for_robots(o, dim, p.tasks) } else { p.tasks.clone() }
+        if solo { for x in tasks { used.push(x.pos) } } else { used = mine }
+        // An order nothing can go on with holds no material back from the ones after it.
+        if p.tasks.len() == 0 && p.problems.len() > 0 { ledger = before }
+        for x in tasks { view.tasks.push(x.clone()) }
+        let manager = if p.missing.len() > 0 { w.why_unbought(o) } else { "" }
+        let coming = if p.problems.len() == 0 && no_crate.len() == 0 && manager == HE_ORDERS { w.supply_text(o, p.missing) } else { "" }
+        let words = if coming.len() > 0 { coming.clone() } else { w.words(o, p, view, no_crate) }
+        w.ask_sellers(o, p, no_crate)
+        if manager.len() > 0 && coming.len() == 0 { words = "${manager} ${words}" }
+        let working = p.tasks.len() > 0
+        for (_at, h) in w.tasks_held() { if h.task.order == o.id { working = true } }
+        w.orders[i].trouble = "${if p.missing.len() > 0 { "material " } else { "" }}${if p.no_machine.len() > 0 { "machine " } else { "" }}${if p.problems.len() > p.no_machine.len() { "problem " } else { "" }}${if no_crate == "" { "" } else { "target" }}"
+        if working { w.set_order(i, O_MAKING, "Making ${w.what(o)}${if p.clean() { "" } else { " (then: ${words})" }}${aside}") }
+        else if p.clean() { w.set_order(i, O_PLANNING, if p.waiting.len() > 0 { p.waiting.clone() } else { "Planning" }) }
+        else { w.set_order(i, if coming.len() > 0 { O_PLANNING } else { O_BLOCKED }, "${words}${aside}") }
+    }
+    w.views.insert(who, view)
+    for id in finished { if w.order_at(id) is .Some(i) {
+        w.cheer(who, "[Robots] Order ready: ${w.what(w.orders[i])} in the shipping crate.")
+        w.order_end(i, O_DONE, "Done")
+    } }
+}
+
+/// The tasks of one order that go out now: one for its robot, two when it has a deadline, and all for hired operators.
+fn Work.for_robots(w: Work, o: ShopOrder, dim: i32, planned: Vec<Task>) -> Vec<Task> {
+    let room: i64 = if o.deadline > 0 { 2 } else { 1 }
+    for b in w.bots { for h in b.holds() { if h.task.order == o.id { room -= 1 } } }
+    let out: Vec<Task> = [x.clone() for x in planned if w.mans(o.owner, dim, x.pos)]
+    for within in [true, false] {
+        for x in planned {
+            if w.mans(o.owner, dim, x.pos) { continue }
+            let reach = false
+            for b in w.bots { if (if o.bot == 0 { b.auto_at is .Some(_) } else { b.id == o.bot }) && b.covers(x.pos) && !b.skips(x.pos, w.time) { reach = true } }
+            if reach == within && room > 0 {
+                out.push(x.clone())
+                room -= 1
+            }
+        }
+    }
+    out
+}
+
+fn at_text(p: Pos) -> str { "${p.x} ${p.y} ${p.z}" }
+
+// ---- which robot does what ----
+
+/// The robot that holds a task on this machine, 0 for none, the highest number for a hired operator.
+fn Work.holder(w: Work, dim: i32, p: Pos) -> u32 {
+    for b in w.bots { if b.dim == dim { for h in b.holds() { if h.task.pos == p { return b.id } } } }
+    for h in w.hands { if h.dim == dim && h.hold is .Some(x) && x.task.pos == p { return u32.MAX } }
+    0
+}
+
+fn Work.has_task(w: Work, b: Bot, o: ShopOrder) -> bool {
+    let v = w.views.get_view(o.owner) ?? return false
+    for x in v.tasks { if x.order == o.id && b.covers(x.pos) && !b.skips(x.pos, w.time) && !w.is_manned(b.dim, x.pos) { return true } }
+    false
+}
+
+/// False when the order has open tasks and this robot can do none of them.
+fn Work.can_do(w: Work, b: Bot, o: ShopOrder) -> bool {
+    if w.has_task(b, o) { return true }
+    let v = w.views.get_view(o.owner) ?? return true
+    for x in v.tasks { if x.order == o.id { return false } }
+    true
+}
+
+/// The order gives this robot something to do now; a stuck one does not keep it from another.
+fn Work.active(w: Work, b: Bot, o: ShopOrder) -> bool {
+    if !o.busy() { return false }
+    if o.state == O_LOADING || w.has_task(b, o) { return true }
+    match b.hold { .Some(h) => h.task.order == o.id, .None => false }
+}
+
+/// Orders of robots that stopped are given back; free robots on Auto take the waiting ones, the most urgent first.
+fn Work.share_out(mut w: Work) {
+    let free: Vec<u64> = []
+    for i in 0..w.orders.len() {
+        let o = w.orders[i].clone()
+        if o.over() { continue }
+        if o.bot > 0 {
+            let keeps = false
+            for b in w.bots { if b.id == o.bot && b.works_alone() && !b.long_charge(w.time) && (w.can_do(b, o) || !w.other_can(b, o)) { keeps = true } }
+            if keeps { continue }
+            w.orders[i].bot = 0
+        }
+        if o.waits() { free.push(i) }
+    }
+    free.sort_by({ a, b => {
+        let x = w.orders[a]
+        let y = w.orders[b]
+        let (p, q) = (x.state == O_BLOCKED, y.state == O_BLOCKED)
+        if p != q { return if q { .Less } else { .Greater } }
+        if x.due() != y.due() { return if x.due() < y.due() { .Less } else { .Greater } }
+        if x.id < y.id { .Less } else if x.id > y.id { .Greater } else { .Equal }
+    } })
+    for k in 0..w.bots.len() {
+        let b = w.bots[k].clone()
+        if !b.works_alone() || b.charging || b.carries() { continue }
+        let (has, acts) = (false, false)
+        for o in w.orders { if o.bot == b.id && !o.over() {
+            has = true
+            acts = acts || w.active(b, o)
+        } }
+        if acts { continue }
+        // One it can start on now; with nothing else of its own, also one that waits for something.
+        let pick: Option<u64> = .None
+        let rounds: u64 = if has { 2 } else { 4 }
+        for round in 0..rounds {
+            for i in free {
+                let o = w.orders[i]
+                if pick is .Some(_) || o.bot > 0 || (o.owner == b.owner) != (round % 2 == 0) || !w.same_side(b.owner, o.owner) { continue }
+                if if round < 2 { o.state == O_LOADING || w.has_task(b, o) } else { w.can_do(b, o) } { pick = .Some(i) }
+            }
+        }
+        if pick is .Some(i) { w.orders[i].bot = b.id }
+    }
+}
+
+fn Work.other_can(w: Work, me: Bot, o: ShopOrder) -> bool {
+    for b in w.bots { if b.id != me.id && b.works_alone() && !b.charging && !b.carries() && w.has_task(b, o) { return true } }
+    false
+}
+
+/// A second robot helps only a late order, and only when no other order waits for a robot.
+fn Work.may_help(w: Work, o: ShopOrder) -> bool {
+    if o.deadline <= 0 { return false }
+    for x in w.orders { if x.bot == 0 && x.owner == o.owner && x.busy() { return false } }
+    let ticks: i64 = 0
+    if w.views.get_view(o.owner) is .Some(v) { for x in v.tasks { if x.order == o.id { ticks += task_ticks(w.t, x) } } }
+    for b in w.bots { for h in b.holds() { if h.task.order == o.id { ticks += task_ticks(w.t, h.task) } } }
+    w.time + ticks > o.deadline
+}
+
+fn task_ticks(t: Tables, x: Task) -> i64 { if x.wafer > 0 { 0 } else { t.jobs[x.job.to_u64()].ticks.to_i64() * x.sets.to_i64() } }
+
+/// May this robot carry and ship for the order?
+fn Work.may_work(w: Work, b: Bot, o: ShopOrder) -> bool { o.bot == b.id || o.bot == 0 && (b.auto_at is .None || !w.keeps_busy(b, o.id)) }
+
+fn Work.keeps_busy(w: Work, b: Bot, but: u32) -> bool {
+    for o in w.orders { if o.id != but && o.bot == b.id && w.active(b, o) { return true } }
+    false
+}
+
+/// The best open task for a robot: on Auto its own order first, then one nobody has, then helping a late one.
+fn Work.find_task(w: Work, b: Bot) -> Option<Task> {
+    let best: Option<Task> = .None
+    let best_rank: i64 = i64.MAX
+    let kept = w.keeps_busy(b, 0)
+    for owner in w.views.keys_view() {
+        let v = w.views.get_view(owner) ?? continue
+        if v.dim != b.dim || !w.same_side(b.owner, owner) { continue }
+        for x in v.tasks {
+            let m = w.machine_at(b.dim, x.pos) ?? continue
+            let o = w.order_at(x.order) ?? continue
+            let mach = w.machines[m]
+            if mach.off_orders || mach.running || mach.in_process || w.holder(b.dim, x.pos) > 0 || w.is_manned(b.dim, x.pos) || b.skips(x.pos, w.time) || w.orders[o].still() { continue }
+            let has = w.orders[o].bot
+            let rank: i64 = if b.auto_at is .Some(_) {
+                if !b.covers(x.pos) || !w.same_site(b.dim, b.block(), x.pos) { continue }
+                let pass: i64 = if has == b.id { 0 } else if has == 0 { if kept { continue } else { 2 } } else if w.may_help(w.orders[o]) { 4 } else { continue }
+                pass + if v.linked.contains(x.pos) { 1 } else { 0 }
+            } else {
+                if has != 0 && has != b.id { continue }
+                let mine = b.machines.contains(x.pos)
+                if !mine && (b.block().dist_sqr(x.pos) >= RANGE * RANGE || !w.same_site(b.dim, b.block(), x.pos)) { continue }
+                (if mine || b.machines.len() == 0 { 0 } else { 100 }) + if b.last_order == x.order { 0 } else { 1 }
+            }
+            let full = rank * 2 + if owner == b.owner { 0 } else { 1 }
+            if full < best_rank {
+                best_rank = full
+                best = .Some(x.clone())
+            }
+        }
+    }
+    best
+}
+
+/// Why a robot has nothing to do, in one reason.
+fn Work.idle_why(w: Work, who: u64) -> str {
+    let (open, paused, making) = (0u64, 0u64, 0u64)
+    for o in w.orders {
+        if o.owner != who || o.over() { continue }
+        open += 1
+        if o.paused { paused += 1 }
+        if o.state == O_MAKING { making += 1 }
+        if o.note.starts_with("Waiting for") { return "w${o.note[1..o.note.len()]}" }
+    }
+    if open == 0 { "no open orders" } else if paused == open { "the orders are paused" } else if making > 0 { "the other open jobs are taken" } else { "nothing to carry or make yet" }
+}

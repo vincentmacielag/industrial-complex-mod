@@ -1,0 +1,396 @@
+namespace ic_fight
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Police cars and helicopters that steer themselves. Who is chased, and when a unit is sent or called back, is the law's.
+
+@derive(Copy, Eq)
+pub enum Drive { Parked, Respond, Block, Leave }
+
+/// What a unit finds in one block.
+@derive(Copy, Eq)
+pub enum Footing { Open, Road, Ground, Wet, Unknown }
+
+/// The player a unit is after.
+@derive(Copy)
+pub struct Quarry {
+    pub at: Vec3
+    /// When any police unit saw them last.
+    pub seen: i64
+    pub rides: bool
+    pub stars: i32
+}
+
+@derive(Copy)
+pub struct Cruiser {
+    pub van: bool
+    pub drive: Drive
+    pub at: Vec3
+    /// Degrees, as the game counts them.
+    pub yaw: f64
+    /// Blocks a tick, below 0 in reverse.
+    pub speed: f64 = 0.0
+    pub health: f32
+    /// Degrees the front wheels are turned.
+    pub wheel: f64 = 0.0
+    age: i64 = 0
+    fall: f64 = 0.0
+    expires: i64 = 0
+    deployed: i64 = 0
+    known: Option<Vec3> = .None
+    search: Option<Vec3> = .None
+    search_at: i64 = 0
+    course: f64 = 0.0
+    clear: f64 = 12.0
+    reverse_until: i64 = 0
+    reverse_turn: f64 = 40.0
+    stuck: i32 = 0
+    last: Vec3
+    hopped: i64 = 0
+    window_at: i64 = 0
+    window: Vec3
+}
+
+@derive(Copy)
+pub struct Road { pub saw: bool = false, pub rams: bool = false, pub deploys: bool = false, pub gone: bool = false }
+
+pub const CAR_HALF: f64 = 1.05
+pub const CAR_HEIGHT: f64 = 1.7
+pub const RAM_DAMAGE: f32 = 4.0
+const CAR_STEP: f64 = 1.05
+const COURSES: [f64; 10] = [0.0, 20.0, -20.0, 45.0, -45.0, 75.0, -75.0, 110.0, -110.0, 150.0]
+
+pub fn Cruiser.new(van: bool, drive: Drive, at: Vec3, yaw: f64) -> Cruiser {
+    Cruiser { van: van, drive: drive, at: at, yaw: yaw, health: if van { 140.0 } else { 90.0 }, last: at, window: at }
+}
+
+pub fn Cruiser.dispatch(mut c: Cruiser, now: i64) {
+    c.drive = .Respond
+    c.expires = now + 7200
+    c.deployed = 0
+    c.known = .None
+    c.search = .None
+    c.window_at = 0
+    c.last = c.at
+}
+
+pub fn Cruiser.retire(mut c: Cruiser, now: i64) {
+    if c.drive == .Parked || c.drive == .Leave { return }
+    c.drive = .Leave
+    c.expires = now + 400
+}
+
+/// The way a yaw looks, flat.
+pub fn yaw_way(yaw: f64) -> Vec3 { vec3(-std.f64.sin(yaw * TO_RADIANS), 0.0, std.f64.cos(yaw * TO_RADIANS)) }
+/// The yaw that looks along a way, a float as in the original.
+pub fn way_yaw(x: f64, z: f64) -> f64 { (ic_core.mth_atan2(-x, z) * 57.2957763671875).to_f32().to_f64() }
+fn wrap_turn(a: f64) -> f64 { a - std.f64.floor(a / 360.0 + 0.5) * 360.0 }
+fn flat_sqr(a: Vec3, b: Vec3) -> f64 { (a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z) }
+fn cell(v: f64) -> i32 { std.f64.floor(v).to_i32() }
+
+/// The first block from `from` down to `from - deep` that holds something, and what.
+pub fn ground_from(x: i32, z: i32, from: i32, deep: i32, look: (i32, i32, i32) -> Footing) -> Option<(i32, Footing)> {
+    for d in 0..deep + 1 {
+        let f = look(x, from - d, z)
+        if f == .Unknown { return .None }
+        if f != .Open { return .Some((from - d, f)) }
+    }
+    .None
+}
+
+/// Dry ground with two free blocks on it.
+fn drivable(x: i32, z: i32, from: i32, deep: i32, look: (i32, i32, i32) -> Footing) -> Option<(i32, Footing)> {
+    let .Some((y, f)) = ground_from(x, z, from, deep, look) else { return .None }
+    if f == .Wet || look(x, y + 1, z) != .Open || look(x, y + 2, z) != .Open { return .None }
+    .Some((y, f))
+}
+
+/// How far the way is free, up to 14 blocks, and how much of it is road.
+fn Cruiser.probe(c: Cruiser, way: Vec3, look: (i32, i32, i32) -> Footing) -> (f64, f64) {
+    let y = cell(c.at.y - 0.05)
+    let (free, road) = (0.0f64, 0.0f64)
+    for k in 0..8 {
+        let s = 2.5 + 1.5 * k.to_f64()
+        let .Some((gy, f)) = drivable(cell(c.at.x + way.x * s), cell(c.at.z + way.z * s), y + 2, 4, look) else { break }
+        if gy - y > 1 || y - gy > 1 { break }
+        y = gy
+        free = s
+        if f == .Road { road += 0.4 }
+    }
+    (free, road)
+}
+
+fn Cruiser.choose(mut c: Cruiser, want: f64, look: (i32, i32, i32) -> Footing) {
+    let best: f64 = -1.0e9
+    for off in COURSES {
+        let yaw = want + off
+        let (free, road) = c.probe(yaw_way(yaw), look)
+        let score = free + road * 1.5 - std.f64.abs(off) * 0.06 - std.f64.abs(wrap_turn(yaw - c.yaw)) * 0.02
+        if score > best {
+            best = score
+            c.course = yaw
+            c.clear = free
+        }
+    }
+}
+
+/// One tick. `watched` is how far the nearest player is; `sees` looks from the car to the player it is after.
+pub fn Cruiser.step(mut c: Cruiser, after: Option<Quarry>, watched: f64, now: i64, mut rng: ic_core.Rng,
+    look: (i32, i32, i32) -> Footing, sees: () -> bool) -> Road {
+    let out = Road {}
+    c.age += 1
+    if c.drive == .Parked || c.expires > 0 && now > c.expires || c.drive == .Leave && c.age % 40 == 0 && watched > 70.0 {
+        out.gone = c.drive != .Parked
+        return out
+    }
+    if c.drive == .Respond && after is .None { c.retire(now) }
+    let aim = c.yaw
+    let pace = 0.0f64
+    if c.drive == .Respond && after is .Some(q) {
+        let near = std.f64.sqrt(flat_sqr(q.at, c.at))
+        out.saw = near < 45.0 && sees()
+        let fresh = out.saw || now - q.seen < 60
+        if fresh || c.known is .None { c.known = .Some(q.at) }
+        let goal = c.known ?? q.at
+        if !fresh && flat_sqr(c.at, goal) < 100.0 { goal = c.seek(goal, now, mut rng) }
+        let there = std.f64.sqrt(flat_sqr(goal, c.at))
+        let just_out = c.deployed > 0 && now - c.deployed < 300
+        let ready = c.deployed == 0 || now - c.deployed > 600
+        if !q.rides && (just_out || fresh && !ready && near <= 40.0) {
+            aim = way_yaw(q.at.x - c.at.x, q.at.z - c.at.z)
+        } else if fresh && near <= (if q.rides { 7.0 } else { 16.0 }) {
+            aim = way_yaw(q.at.x - c.at.x, q.at.z - c.at.z)
+            if !q.rides && ready && c.speed < 0.2 && out.saw {
+                out.deploys = true
+                c.deployed = now
+            }
+        } else {
+            if c.age % 5 == 0 { c.choose(way_yaw(goal.x - c.at.x, goal.z - c.at.z), look) }
+            aim = c.course
+            pace = if there > 30.0 { if look(cell(c.at.x), cell(c.at.y - 0.5), cell(c.at.z)) == .Road { 1.0 } else { 0.75 } }
+                else if q.rides { 0.7 } else if fresh { 0.5 } else { 0.35 }
+            if c.clear < 4.0 { pace = std.num.min(pace, 0.25) }
+        }
+        out.rams = c.speed > 0.3 && now % 10 == 0 && std.f64.abs(q.at.x - c.at.x) < CAR_HALF + 0.7 && std.f64.abs(q.at.z - c.at.z) < CAR_HALF + 0.7
+            && q.at.y < c.at.y + CAR_HEIGHT + 0.4 && q.at.y + 2.2 > c.at.y
+        if now % 20 == 0 { c.unstick(q, there, watched, out.saw, now, mut rng, look) }
+    } else if c.drive == .Leave {
+        if c.age % 10 == 0 { c.choose(if after is .Some(q) { way_yaw(c.at.x - q.at.x, c.at.z - q.at.z) } else { c.yaw }, look) }
+        aim = c.course
+        pace = 0.5
+    }
+    if c.reverse_until > now {
+        pace = -0.28
+        aim = c.yaw + c.reverse_turn
+    }
+    c.roll(aim, pace, look)
+    out
+}
+
+/// Out of sight: round the place they were seen last.
+fn Cruiser.seek(mut c: Cruiser, round: Vec3, now: i64, mut rng: ic_core.Rng) -> Vec3 {
+    if c.search is .Some(s) && now - c.search_at <= 160 && flat_sqr(c.at, s) >= 36.0 { return s }
+    let a = rng.next_f64() * FULL_TURN
+    let r = 12.0 + rng.next_f64() * 18.0
+    let to = vec_add3(round, std.f64.cos(a) * r, 0.0, std.f64.sin(a) * r)
+    c.search = .Some(to)
+    c.search_at = now
+    to
+}
+
+/// Every second: a car that does not get on backs out, and in the end turns up nearer where nobody looks.
+fn Cruiser.unstick(mut c: Cruiser, q: Quarry, there: f64, watched: f64, saw: bool, now: i64, mut rng: ic_core.Rng, look: (i32, i32, i32) -> Footing) {
+    let rested = now - c.hopped > 100
+    let moved = vec_dist_sqr(c.at, c.last)
+    if there > 12.0 && moved < 2.0 && c.reverse_until <= now {
+        c.stuck += 1
+        c.reverse_until = now + 28
+        c.reverse_turn = if rng.next_int(2) == 0 { 40.0 } else { -40.0 }
+        if rested && (c.stuck >= 6 || c.stuck >= 3 && watched > 36.0) { c.hop(q, now, mut rng, look) }
+    } else if moved > 6.0 { c.stuck = 0 }
+    c.last = c.at
+    if now - c.window_at < 160 { return }
+    let lost = c.window_at > 0 && vec_dist_sqr(c.at, c.window) < 196.0 && there > 28.0
+    if lost && c.deployed == 0 && now - c.hopped > 100 && !saw { c.hop(q, now, mut rng, look) }
+    c.window_at = now
+    c.window = c.at
+}
+
+fn Cruiser.hop(mut c: Cruiser, q: Quarry, now: i64, mut rng: ic_core.Rng, look: (i32, i32, i32) -> Footing) {
+    c.hopped = now
+    c.stuck = 0
+    let goal = c.known ?? q.at
+    let way = vec_norm(vec3(goal.x - c.at.x, 0.0, goal.z - c.at.z))
+    for k in 0..8 {
+        let s = 38.0 - k.to_f64() * 4.0 + (rng.next_f64() - 0.5) * 8.0
+        let x = cell(c.at.x + way.x * s + (rng.next_f64() - 0.5) * 12.0)
+        let z = cell(c.at.z + way.z * s + (rng.next_f64() - 0.5) * 12.0)
+        let .Some((y, _f)) = drivable(x, z, cell(c.at.y) + 20, 60, look) else { continue }
+        let to = vec3(x.to_f64() + 0.5, y.to_f64() + 1.0, z.to_f64() + 0.5)
+        if vec_dist_sqr(to, q.at) < 400.0 { continue }
+        c.at = to
+        return
+    }
+}
+
+/// Speed, turning and the ground under it. A wall stops it, a step of one block does not.
+fn Cruiser.roll(mut c: Cruiser, aim: f64, pace: f64, look: (i32, i32, i32) -> Footing) {
+    c.speed += clamp_f64(pace - c.speed, -0.07, 0.035)
+    let most = 2.0 + 5.5 * std.num.min(1.0, std.f64.abs(c.speed) / 0.4)
+    let turn = clamp_f64(wrap_turn(aim - c.yaw), -most, most) * (if c.speed < -0.01 { -1.0 } else { 1.0 })
+    c.wheel += (clamp_f64(turn * 4.0, -28.0, 28.0) * (if c.speed >= 0.0 { 1.0 } else { -1.0 }) - c.wheel) * 0.3
+    if std.f64.abs(c.speed) > 0.001 || c.wheel > 0.5 || c.wheel < -0.5 { c.yaw = wrap_turn(c.yaw + turn) }
+    let way = yaw_way(c.yaw)
+    let next = vec_add3(c.at, way.x * c.speed, 0.0, way.z * c.speed)
+    // the corner that goes ahead tells whether there is a wall, the middle how high the car stands
+    let nose = if c.speed < 0.0 { -CAR_HALF } else { CAR_HALF }
+    let feet = cell(c.at.y + CAR_STEP)
+    let blocked = look(cell(next.x + way.x * nose), feet, cell(next.z + way.z * nose)) != .Open || look(cell(next.x), feet, cell(next.z)) != .Open
+    if blocked && std.f64.abs(c.speed) > 0.001 {
+        next = c.at
+        if std.f64.abs(c.speed) > 0.15 { c.speed *= 0.4 }
+    }
+    let floor = match ground_from(cell(next.x), cell(next.z), cell(c.at.y + CAR_STEP), 4, look) { .Some((y, _f)) => y.to_f64() + 1.0, .None => next.y - 1.0e9 }
+    if next.y <= floor {
+        next.y = floor
+        c.fall = 0.0
+    } else {
+        c.fall += 0.08
+        next.y = std.num.max(next.y - c.fall, floor)
+    }
+    c.at = next
+}
+
+// ---- the helicopter ----
+
+@derive(Copy)
+pub struct Chopper {
+    pub flying: bool
+    pub at: Vec3
+    pub yaw: f64
+    pub speed: Vec3
+    pub health: f32 = 120.0
+    orbit: f64 = 0.0
+    expires: i64 = 0
+    next_shot: i64 = 0
+    age: i64 = 0
+}
+
+@derive(Copy)
+pub struct Flight {
+    pub saw: bool = false
+    pub gone: bool = false
+    /// Where the searchlight points.
+    pub light: Option<Vec3> = .None
+    /// Where a shot goes, and whether it hits.
+    pub shot: Option<(Vec3, bool)> = .None
+}
+
+pub const CHOPPER_DAMAGE: f32 = 4.0
+
+pub fn Chopper.new(at: Vec3, yaw: f64, flying: bool) -> Chopper { Chopper { flying: flying, at: at, yaw: yaw, speed: vec3(0.0, 0.0, 0.0) } }
+
+pub fn Chopper.dispatch(mut h: Chopper, now: i64) {
+    h.flying = true
+    h.expires = now + 9600
+}
+
+pub fn Chopper.retire(mut h: Chopper, now: i64) { if h.flying { h.expires = std.num.min(h.expires, now + 300) } }
+
+/// One tick. `after` is .None when it goes home, then `nearest` is the player it flies away from. `top` is the height of
+/// the ground or roof at a place, `sees` looks from below the cabin to the player.
+pub fn Chopper.step(mut h: Chopper, after: Option<Quarry>, nearest: Option<Vec3>, now: i64, mut rng: ic_core.Rng, top: (i32, i32) -> Option<i32>, sees: () -> bool) -> Flight {
+    let out = Flight {}
+    if !h.flying { return out }
+    h.age += 1
+    if now > h.expires {
+        out.gone = true
+        return out
+    }
+    let goal = h.at
+    if after is .Some(q) {
+        h.orbit += 0.012
+        let wide = if q.stars >= 5 { 16.0 } else { 20.0 }
+        goal = vec_add3(q.at, std.f64.cos(h.orbit) * wide, 0.0, std.f64.sin(h.orbit) * wide)
+        let roof = match top(cell(goal.x), cell(goal.z)) { .Some(y) => y.to_f64(), .None => q.at.y }
+        goal.y = std.num.max(q.at.y + 21.0, roof + 14.0)
+        out.light = .Some(vec_add3(q.at, 0.0, 0.5, 0.0))
+        out.saw = sees()
+        if out.saw && q.stars >= 5 && now >= h.next_shot && vec_dist_sqr(h.at, q.at) < 3025.0 {
+            h.next_shot = now + 7 + rng.next_int(6).to_i64()
+            let (x, y, z) = ((rng.next_f64() - 0.5) * 2.2, (rng.next_f64() - 0.5) * 1.2, (rng.next_f64() - 0.5) * 2.2)
+            out.shot = .Some((vec_add3(q.at, x, 1.0 + y, z), x * x + y * y + z * z < 0.85 * 0.85))
+        }
+    } else {
+        let near = match nearest { .Some(p) => vec_dist_sqr(p, h.at) < 22500.0, .None => false }
+        if !near && h.age % 40 == 0 {
+            out.gone = true
+            return out
+        }
+        let away = match nearest { .Some(p) => vec_norm(vec3(h.at.x - p.x, 0.0, h.at.z - p.z)), .None => vec3(1.0, 0.0, 0.0) }
+        goal = vec_add3(h.at, away.x * 60.0, 15.0, away.z * 60.0)
+    }
+    let d = vec_sub(goal, h.at)
+    let far = vec_len(d)
+    let want = if far < 0.01 { vec3(0.0, 0.0, 0.0) } else { vec_scale(d, std.num.min(1.0, far / 14.0) * 1.05 / far) }
+    h.speed = vec_add(h.speed, vec_scale(vec_sub(want, h.speed), 0.07))
+    h.at = vec_add(h.at, h.speed)
+    let face = match after { .Some(q) => way_yaw(q.at.x - h.at.x, q.at.z - h.at.z), .None => way_yaw(h.speed.x, h.speed.z) }
+    h.yaw = wrap_turn(h.yaw + clamp_f64(wrap_turn(face - h.yaw), -3.0, 3.0))
+    out
+}
+
+// ---- where units start ----
+
+/// Dry, flat, loaded ground `least` to `most` blocks away, a road if there is one. Its top is one above the block.
+pub fn arrival(round: Vec3, least: f64, most: f64, tries: i32, mut rng: ic_core.Rng, look: (i32, i32, i32) -> Footing) -> Option<Vec3> {
+    let found: Option<Vec3> = .None
+    for _i in 0..tries {
+        let a = rng.next_f64() * FULL_TURN
+        let d = least + rng.next_f64() * (most - least)
+        let x = cell(round.x + std.f64.cos(a) * d)
+        let z = cell(round.z + std.f64.sin(a) * d)
+        let .Some((y, f)) = drivable(x, z, cell(round.y) + 24, 80, look) else { continue }
+        let flat = true
+        for o in [(2i32, 0i32), (-2i32, 0i32), (0i32, 2i32), (0i32, -2i32)] {
+            let beside = ground_from(x + o.0, z + o.1, y + 3, 4, look)
+            flat = flat && beside is .Some((h, _g)) && h - y < 2 && y - h < 2
+        }
+        if !flat { continue }
+        let at = vec3(x.to_f64() + 0.5, y.to_f64() + 1.0, z.to_f64() + 0.5)
+        if f == .Road { return .Some(at) }
+        if found is .None { found = .Some(at) }
+    }
+    found
+}
+
+/// What a roadblock is made of, round `middle` (the top of its ground block) across a way that looks along `yaw`.
+pub struct Roadblock { pub cars: Vec<(Vec3, f64)>, pub barriers: Vec<Vec3>, pub officers: Vec<Vec3> }
+
+pub fn roadblock(middle: Vec3, yaw: f64, look: (i32, i32, i32) -> Footing) -> Option<Roadblock> {
+    let out = Roadblock { cars: [], barriers: [], officers: [] }
+    let ahead = yaw_way(yaw)
+    let across = yaw_way(yaw + 90.0)
+    let base = cell(middle.y) - 1
+    for k in [-1.0f64, 1.0f64] {
+        let x = cell(middle.x + across.x * 1.5 * k)
+        let z = cell(middle.z + across.z * 1.5 * k)
+        let .Some((y, f)) = ground_from(x, z, base + 4, 40, look) else { continue }
+        if f != .Wet { out.cars.push((vec3(x.to_f64() + 0.5, y.to_f64() + 1.0, z.to_f64() + 0.5), yaw + 90.0 - 12.0 * k)) }
+    }
+    if out.cars.len() == 0 { return .None }
+    for i in (-8i32)..9i32 {
+        let off = if i < 0 { -i } else { i }
+        if off < 3 { continue }
+        let x = cell(middle.x + across.x * i.to_f64())
+        let z = cell(middle.z + across.z * i.to_f64())
+        let .Some((y, f)) = ground_from(x, z, base + 4, 40, look) else { continue }
+        if f == .Wet || y - base > 2 || base - y > 2 || f != .Road && off > 5 || look(x, y + 1, z) != .Open { continue }
+        out.barriers.push(vec3(x.to_f64(), y.to_f64() + 1.0, z.to_f64()))
+    }
+    for side in [-2.5f64, 2.5f64] {
+        let x = cell(middle.x + across.x * side + ahead.x * 3.5)
+        let z = cell(middle.z + across.z * side + ahead.z * 3.5)
+        let y = match ground_from(x, z, base + 4, 40, look) { .Some((g, _f)) => g, .None => base }
+        out.officers.push(vec3(x.to_f64() + 0.5, y.to_f64() + 1.0, z.to_f64() + 0.5))
+    }
+    .Some(out)
+}

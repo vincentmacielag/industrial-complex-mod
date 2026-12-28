@@ -1,0 +1,509 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Building a line and its stations: which block goes where. Bed, bank and cutting, viaduct, tunnel, level crossings, and a
+// station's pad, platform, roof and office.
+
+/// The blocks a line is made of; what a name leaves out is as the block usually is.
+pub const WORK_BLOCKS: [str; 56] = ["minecraft:air", "minecraft:dirt", "minecraft:grass_block", "minecraft:coarse_dirt", "minecraft:stone_bricks",
+    "minecraft:stone_brick_wall", "minecraft:stone_brick_stairs", "minecraft:dark_oak_planks", "minecraft:dark_oak_slab", "minecraft:lantern[hanging=true]",
+    "minecraft:lantern", "minecraft:polished_andesite", "minecraft:yellow_terracotta", "minecraft:iron_block", "minecraft:red_concrete",
+    "minecraft:redstone_lamp", "minecraft:dark_oak_fence", "minecraft:stone_brick_slab", "minecraft:smooth_stone",
+    "minecraft:glass", "minecraft:spruce_planks", "indcomplex:street_lamp", "indcomplex:street_lamp[part_base=pole]", "indcomplex:street_lamp[part_base=head]",
+    "indcomplex:ballast[layers=1]", "indcomplex:ballast[layers=2]", "indcomplex:ballast[layers=3]", "indcomplex:ballast[layers=4]",
+    "indcomplex:ballast[layers=5]", "indcomplex:ballast[layers=6]", "indcomplex:ballast[layers=7]", "indcomplex:ballast",
+    "indcomplex:crossing_signal", "indcomplex:crossing_signal[facing=south]", "indcomplex:crossing_signal[facing=west]", "indcomplex:crossing_signal[facing=east]",
+    "minecraft:spruce_stairs", "minecraft:spruce_stairs[facing=south]", "minecraft:spruce_stairs[facing=west]", "minecraft:spruce_stairs[facing=east]",
+    "minecraft:dark_oak_stairs", "minecraft:dark_oak_stairs[facing=south]", "minecraft:dark_oak_stairs[facing=west]", "minecraft:dark_oak_stairs[facing=east]",
+    "indcomplex:ticket_desk", "indcomplex:ticket_desk[facing=south]", "indcomplex:ticket_desk[facing=west]", "indcomplex:ticket_desk[facing=east]",
+    "indcomplex:freight_desk", "indcomplex:freight_desk[facing=south]", "indcomplex:freight_desk[facing=west]", "indcomplex:freight_desk[facing=east]",
+    "minecraft:oak_wall_sign", "minecraft:oak_wall_sign[facing=south]", "minecraft:oak_wall_sign[facing=west]", "minecraft:oak_wall_sign[facing=east]"]
+
+const NOTHING: u8 = 0
+const DIRT: u8 = 1
+const GRASS: u8 = 2
+const COARSE_DIRT: u8 = 3
+const BRICK: u8 = 4
+const BRICK_WALL: u8 = 5
+const BRICK_STAIRS: u8 = 6
+const DARK_PLANKS: u8 = 7
+const DARK_SLAB: u8 = 8
+const HUNG_LANTERN: u8 = 9
+const LANTERN: u8 = 10
+const ANDESITE: u8 = 11
+const YELLOW: u8 = 12
+const IRON: u8 = 13
+const RED: u8 = 14
+const LAMP: u8 = 15
+const DARK_FENCE: u8 = 16
+const BRICK_SLAB: u8 = 17
+const SMOOTH: u8 = 18
+const GLASS: u8 = 19
+const PLANKS: u8 = 20
+const LAMP_POST: u8 = 21
+/// One layer of ballast; seven more follow.
+const BALLAST: u8 = 24
+/// These face north, and are followed by themselves facing south, west and east.
+const SIGNAL: u8 = 32
+const BENCH: u8 = 36
+const EAVES: u8 = 40
+const TICKETS: u8 = 44
+const FREIGHT: u8 = 48
+const SIGN: u8 = 52
+
+/// What stands in a place, as far as a builder of lines cares.
+@derive(Copy, Eq)
+pub enum Matter {
+    Air,
+    /// Gives way to a block that is put there: grass, water.
+    Loose,
+    Tree,
+    /// Cobblestone, a path: somebody walks here.
+    Road,
+    Other,
+}
+
+/// The blocks of the world where a line is built.
+pub service Plot {
+    /// The 32 blocks of a column from `low` up, in one look.
+    fn column(x: i64, low: i64, z: i64) -> Vec<u32>
+    fn put(x: i64, y: i64, z: i64, state: u32) -> ()
+    /// The highest block that stops a body, water not counted.
+    fn floor(x: i64, z: i64) -> i64
+    fn matter(state: u32) -> Matter
+    /// The world's number for one of `WORK_BLOCKS`.
+    fn number(name: str) -> u32
+}
+
+const LOWEST: i64 = -64
+const HIGHEST: i64 = 320
+/// Rails are laid this many metres at a time, and the land is shaped this far to either side.
+const WINDOW: u64 = 8
+const CAP: i64 = 22
+
+/// How far a line is laid, apart from its whole metres: with this it goes on in the middle of one, also after a restart.
+@derive(bind.Pack)
+pub struct Laying {
+    /// The columns that are done, a bit each for 16 by 4 of them: the land beside a curve is met more than once.
+    done: Map<(i64, i64), u64>
+    /// The next step of the metre that is being laid, whether it crosses a road, and a bit for each side on which the land is not to
+    /// be shaped any farther out.
+    step: u64
+    crossing: bool
+    stopped: u8
+}
+
+pub fn Laying.new() -> Laying { Laying { done: Map.new(), step: 0, crossing: false, stopped: 0 } }
+
+/// Marks a column as done; false when it was.
+fn Laying.add(mut l: Laying, x: i64, z: i64) -> bool {
+    let at = (x >> 4, z >> 2)
+    let was = l.done.lookup(at) ?? 0
+    let bit = 1u64 << ((x & 15) * 4 + (z & 3)).to_u64()
+    l.done.insert(at, was | bit)
+    was & bit == 0
+}
+
+/// Who builds a line.
+pub struct Works {
+    /// The world's numbers for `WORK_BLOCKS`, and what is known of all it has met.
+    numbers: Vec<u32>
+    known: Map<u32, Matter>
+    pub laying: Laying
+    /// The stations, where the land is not to be shaped.
+    pads: Vec<Tract>
+    sea: i64
+    /// The part of a column that was read last: its place, its lowest block, and all of it.
+    at: (i64, i64)
+    low: i64
+    here: Vec<u32>
+    /// How often the world was looked at or changed since this tick began, and how often it may be.
+    spent: u64
+    room: u64
+    /// Of the blocks that furnish a station: which one it is, and how many are there.
+    nth: u64
+    set: u64
+}
+
+/// `laying` is how far the line is that they go on with. They cannot work before they have learned their blocks.
+pub fn Works.new(n: Net, sea: i64, move laying: Laying) -> Works {
+    let pads: Vec<Tract> = []
+    for s in n.stations { pads.push(s.pad()) }
+    Works { numbers: [], known: Map.new(), laying: laying, pads: pads, sea: sea, at: (0, 0), low: 0, here: [], spent: 0, room: 0, nth: 0, set: 0 }
+}
+
+/// Asks for the numbers of so many more of `WORK_BLOCKS`; true, without asking, once all are known.
+pub fn Works.learn(mut w: Works, most: u64) -> bool needs { Plot } {
+    let from = w.numbers.len()
+    for k in from..std.num.min(from + most, WORK_BLOCKS.len()) { w.numbers.push(Plot.number(WORK_BLOCKS[k])) }
+    from == WORK_BLOCKS.len()
+}
+
+/// A new tick: what was read in the last one may have changed.
+fn Works.begin(mut w: Works, room: u64) {
+    w.here = []
+    w.spent = 0
+    w.room = room
+}
+
+fn Works.floor(mut w: Works, x: i64, z: i64) -> i64 needs { Plot } {
+    w.spent += 1
+    Plot.floor(x, z)
+}
+
+/// What stands in a place; most of the time it is known from the look at the block beside it.
+fn Works.state(mut w: Works, x: i64, y: i64, z: i64) -> u32 needs { Plot } {
+    if y < LOWEST || y >= HIGHEST { return w.numbers[NOTHING.to_u64()] }
+    let low = (y >> 5) * 32
+    if w.here.is_empty() || w.at != (x, z) || w.low != low {
+        w.here = Plot.column(x, low, z)
+        w.at = (x, z)
+        w.low = low
+        w.spent += 1
+    }
+    w.here[(y - low).to_u64()]
+}
+
+fn Works.put(mut w: Works, x: i64, y: i64, z: i64, block: u8) needs { Plot } {
+    if y < LOWEST || y >= HIGHEST { return }
+    let now = w.state(x, y, z)
+    let state = w.numbers[block.to_u64()]
+    if now == state || block == NOTHING && w.matter(now) == .Air { return }
+    Plot.put(x, y, z, state)
+    w.here[(y - w.low).to_u64()] = state
+    w.spent += 1
+}
+
+fn Works.matter(mut w: Works, state: u32) -> Matter needs { Plot } {
+    if w.known.lookup(state) is .Some(m) { return m }
+    let m = Plot.matter(state)
+    w.known.insert(state, m)
+    m
+}
+
+fn Works.clear(mut w: Works, x: i64, z: i64, from: i64, to: i64) needs { Plot } { for y in from..to { w.put(x, y, z, NOTHING) } }
+
+/// The land the next stretch of a line needs, or the one after that.
+pub fn Line.next_land(l: Line, after: bool) -> Tract {
+    let from = std.num.min(l.laid + (if after { WINDOW } else { 0 }), l.track.len() - 1)
+    let p = Tract.around(l.track.x[from].to_i64(), l.track.z[from].to_i64(), 0)
+    for i in from..std.num.min(from + WINDOW, l.track.len()) {
+        let (x, z) = (l.track.x[i].to_i64(), l.track.z[i].to_i64())
+        p = Tract { x0: std.num.min(p.x0, x), z0: std.num.min(p.z0, z), x1: std.num.max(p.x1, x), z1: std.num.max(p.z1, z) }
+    }
+    p.grow(CAP + 2)
+}
+
+/// Goes on with a line, eight metres at most, and opens it with the last one, which has a tick of its own: the timetable is made
+/// by driving the whole line twice. It stops after the column with which it has looked at the world or changed it `room` times,
+/// and goes on from there the next time: what is built does not depend on `room`.
+pub fn Works.lay(mut w: Works, mut l: Line, room: u64) needs { Plot } {
+    w.begin(room)
+    let last = l.track.len() - 1
+    let to = if l.laid < last { std.num.min(l.laid + WINDOW, last) } else { last + 1 }
+    while l.laid < to && w.metre(mut l, l.laid) { l.laid += 1 }
+    if l.runs() { l.open() }
+}
+
+/// Which way a line lies at one of its points: the step to its left.
+pub fn Path.aside(p: Path, i: u64) -> Option<(f64, f64)> {
+    let (a, b) = (if i > 0 { i - 1 } else { 0 }, std.num.min(i + 1, p.len() - 1))
+    let (dx, dz) = (round_f32(p.x[b] - p.x[a]), round_f32(p.z[b] - p.z[a]))
+    let long = ic_core.hypot(dx, dz)
+    if long < 1.0e-6 { .None } else { .Some((-dz / long, dx / long)) }
+}
+
+fn block_of(v: f64) -> i64 { std.f64.floor(v).to_i64() }
+
+/// Goes on with a metre: whether it crosses a road, then its columns from the middle out, on both sides in turn, and last the
+/// pieces of a pier. False when there is no room for all of it.
+fn Works.metre(mut w: Works, mut l: Line, i: u64) -> bool needs { Plot } {
+    let .Some((nx, nz)) = l.track.aside(i) else { return true }
+    let (x, z, p) = (l.track.x[i], l.track.z[i], l.track.y[i])
+    let last = l.track.len() - 1
+    let what = l.track.flag[i]
+    let portal = i == 0 || i == last || l.track.flag[i - 1] != TUNNEL || l.track.flag[i + 1] != TUNNEL
+    let columns: u64 = if what != TUNNEL { CAP.to_u64() * 4 + 1 } else if portal { 29 } else { 21 }
+    let pieces: u64 = if what == VIADUCT && i % 18 == 9 { 6 } else { 0 }
+    while w.laying.step <= columns + pieces {
+        if w.spent >= w.room { return false }
+        let n = w.laying.step
+        w.laying.step += 1
+        if n == 0 {
+            w.laying.stopped = 0
+            w.laying.crossing = what != TUNNEL && what != VIADUCT && w.crosses(mut l, i, nx, nz)
+            continue
+        }
+        if n > columns {
+            w.pier(x, z, nx, nz, p, n - columns - 1)
+            continue
+        }
+        let (off, side) = ((n / 2).to_f64() * 0.5, if n & 1 == 0 { 1u8 } else { 2u8 })
+        if w.laying.stopped & side != 0 && off > 3.6 { continue }
+        let lat = if side == 1 { off } else { -off }
+        let (bx, bz) = (block_of(x + nx * lat), block_of(z + nz * lat))
+        if !w.laying.add(bx, bz) { continue }
+        let touched = match what {
+            2 => w.tunnel(bx, bz, off, p, portal, i % 8 == 0),
+            1 => w.deck(bx, bz, off, p),
+            _ => if off > 3.1 { w.bank(bx, bz, off, p) } else { w.bed(bx, bz, off, p, w.laying.crossing) },
+        }
+        if !touched && off > 3.6 { w.laying.stopped |= side }
+    }
+    w.laying.step = 0
+    true
+}
+
+/// Whether a line crosses a road at one of its points; the first one of a crossing gets its signals.
+fn Works.crosses(mut w: Works, mut l: Line, i: u64, nx: f64, nz: f64) -> bool needs { Plot } {
+    let (x, z, p) = (l.track.x[i], l.track.z[i], l.track.y[i])
+    let (cx, cz) = (block_of(x), block_of(z))
+    let ground = w.floor(cx, cz)
+    let there = w.state(cx, ground, cz)
+    if w.matter(there) != .Road || std.f64.abs((ground + 1).to_f64() - (p - 0.2)) > 1.3 { return false }
+    let known = l.crossings.len()
+    if known > 0 && i <= l.crossings[known - 1].at.to_u64() + 6 { return true }
+    l.crossings.push(Crossing { at: i.to_u32(), x: cx, y: block_of(p), z: cz })
+    for side in [-1.0f64, 1.0] {
+        let (sx, sz) = (block_of(x + nx * 3.9 * side), block_of(z + nz * 3.9 * side))
+        let face = if std.f64.abs(nx) > std.f64.abs(nz) { if nx * side > 0.0 { 2u8 } else { 3u8 } } else if nz * side > 0.0 { 0u8 } else { 1u8 }
+        let top = w.floor(sx, sz)
+        w.put(sx, top + 1, sz, SIGNAL + face)
+    }
+    true
+}
+
+/// The top block of a bed at a height, and its layers of ballast from 1 to 8.
+fn bed_top(surface: f64) -> (i64, u8) {
+    let eighths = std.f64.floor(surface * 8.0 + 0.5).to_i64()
+    let top = (eighths - 1) >> 3
+    (top, (eighths - top * 8).to_u8())
+}
+
+fn ballast(layers: u8) -> u8 { BALLAST + layers - 1 }
+
+fn bed_height(off: f64, p: f64) -> f64 { p - (if off <= 2.1 { 0.2 } else { 0.45 }) }
+
+fn Works.bed(mut w: Works, x: i64, z: i64, off: f64, p: f64, crossing: bool) -> bool needs { Plot } {
+    let ground = w.floor(x, z)
+    let (top, layers) = bed_top(bed_height(off, p))
+    w.clear(x, z, top + 1, ground + 1)
+    for y in ground + 1..top { w.put(x, y, z, COARSE_DIRT) }
+    if top > ground + 1 { w.put(x, top - 1, z, ballast(8)) }
+    if crossing {
+        // a deck as high as the road
+        w.put(x, top, z, if layers > 4 { DARK_PLANKS } else { DARK_SLAB })
+        w.put(x, top - 1, z, DARK_PLANKS)
+    } else { w.put(x, top, z, ballast(layers)) }
+    w.clear(x, z, top + 1, top + 9)
+    true
+}
+
+/// A bank down to lower land or a cutting up to higher; what lies between stays.
+fn Works.bank(mut w: Works, x: i64, z: i64, off: f64, p: f64) -> bool needs { Plot } {
+    if w.pads.any({ b => b.has(x, z) }) { return false }
+    let tree = w.floor(x, z)
+    let ground = w.soil(x, z, tree)
+    let slope = (off - 3.1) / 1.5
+    let (fill, cut) = (block_of(p - 0.45 - slope), block_of(p - 0.45 + slope))
+    if fill > ground {
+        if fill > ground + 40 { return false }
+        for y in ground + 1..fill { w.put(x, y, z, DIRT) }
+        w.put(x, fill, z, if ground + 1 < w.sea && fill < w.sea { DIRT } else { GRASS })
+        w.clear(x, z, fill + 1, fill + 1 + std.num.clamp(tree - fill, 5, 30))
+        return true
+    }
+    if ground > cut {
+        if ground - cut > 28 { return false }
+        w.clear(x, z, cut + 1, std.num.max(ground, tree) + 1)
+        w.put(x, cut, z, GRASS)
+        w.clear(x, z, ground + 1, ground + 8)
+        return true
+    }
+    if off < 6.0 { w.clear(x, z, ground + 1, tree + 1) }
+    off < 6.0
+}
+
+/// The ground under trees and plants.
+fn Works.soil(mut w: Works, x: i64, z: i64, from: i64) -> i64 needs { Plot } {
+    let y = from
+    for _ in 0..40 {
+        let there = w.state(x, y, z)
+        let m = w.matter(there)
+        if y <= LOWEST || m == .Road || m == .Other { break }
+        y -= 1
+    }
+    y
+}
+
+fn Works.deck(mut w: Works, x: i64, z: i64, off: f64, p: f64) -> bool needs { Plot } {
+    if off > 3.1 { return false }
+    let (top, layers) = bed_top(bed_height(off, p))
+    w.put(x, top - 1, z, BRICK)
+    w.put(x, top, z, ballast(layers))
+    w.put(x, top + 1, z, if off > 2.4 { BRICK_WALL } else { NOTHING })
+    w.clear(x, z, top + 2, top + 9)
+    true
+}
+
+/// One of the six columns of a pier, which is three blocks wide and two along the track, down to the ground.
+fn Works.pier(mut w: Works, x: f64, z: f64, nx: f64, nz: f64, p: f64, piece: u64) needs { Plot } {
+    let (top, _) = bed_top(p - 0.2)
+    let (a, b) = ((piece / 2).to_f64() - 1.0, (piece % 2).to_f64())
+    let (bx, bz) = (block_of(x + nx * a - nz * b), block_of(z + nz * a + nx * b))
+    let ground = w.floor(bx, bz)
+    for y in ground + 1..top - 1 { w.put(bx, y, bz, BRICK) }
+    w.put(bx, top - 2, bz, BRICK_STAIRS)
+}
+
+fn Works.tunnel(mut w: Works, x: i64, z: i64, off: f64, p: f64, portal: bool, lit: bool) -> bool needs { Plot } {
+    let (top, layers) = bed_top(p - 0.2)
+    let wide = if portal { 5.6 } else { 4.6 }
+    if off <= wide {
+        w.put(x, top, z, if off <= 3.0 { ballast(layers) } else { BRICK })
+        w.put(x, top - 1, z, BRICK)
+    }
+    let touched = off <= wide
+    for y in top + 1..top + (if portal { 12 } else { 10 }) {
+        let up = y.to_f64() + 0.5 - (top.to_f64() + 3.5)
+        let from_middle = if up <= 0.0 { off } else { ic_core.hypot(off, up) }
+        if off <= 3.0 && (up <= 0.0 || from_middle <= 3.5) { w.put(x, y, z, NOTHING) } else if from_middle <= wide { w.put(x, y, z, BRICK) } else { continue }
+        touched = true
+    }
+    if off < 0.6 && lit { w.put(x, top + 7, z, HUNG_LANTERN) }
+    touched
+}
+
+// ---- stations ----
+
+/// A pad along the track and to its side.
+const PAD_FROM: i64 = -98
+const PAD_TO: i64 = 100
+const PAD_BEHIND: i64 = -9
+const PAD_DEEP: i64 = 22
+
+pub fn Station.pad(s: Station) -> Tract {
+    let ((ax, az), (bx, bz)) = (s.spot(PAD_FROM, PAD_BEHIND), s.spot(PAD_TO, PAD_DEEP))
+    Tract { x0: std.num.min(ax, bx), z0: std.num.min(az, bz), x1: std.num.max(ax, bx), z1: std.num.max(az, bz) }
+}
+
+/// Where the clerk stands, and where the sign with the station's name hangs.
+pub fn Station.office(s: Station) -> (i64, i64, i64) {
+    let (x, z) = s.spot(0, 14)
+    (x, s.y, z)
+}
+pub fn Station.sign(s: Station) -> (i64, i64, i64) {
+    let (x, z) = s.spot(0, 9)
+    (x, s.y + 3, z)
+}
+
+/// Where the heads of its street lamps are: seven behind the track and seven behind the building.
+pub fn Station.lamps(s: Station) -> Vec<(i64, i64, i64)> {
+    let out: Vec<(i64, i64, i64)> = []
+    if s.nation == SPAWN { return out }
+    for k in 0..7i64 {
+        for l in [-5i64, 20] {
+            let (x, z) = s.spot(k * 20 - 60, l)
+            out.push((x, s.y + 4, z))
+        }
+    }
+    out
+}
+
+/// Sets a block of a station's furniture, unless it is there from an earlier tick or there is no more room in this one.
+fn Works.set(mut w: Works, s: Station, along: i64, aside: i64, y: i64, block: u8) needs { Plot } {
+    w.nth += 1
+    if w.nth <= w.set || w.spent >= w.room { return }
+    w.set = w.nth
+    let (x, z) = s.spot(along, aside)
+    w.put(x, y, z, block)
+}
+
+/// A block that looks to the platform's side of the track, or with -1 away from it.
+fn Station.facing(s: Station, block: u8, way: i64) -> u8 {
+    let (lx, lz) = s.across()
+    block + (if lz * way < 0 { 0 } else if lz * way > 0 { 1 } else if lx * way < 0 { 2 } else { 3 })
+}
+
+/// Goes on with a station: levels its pad column by column, then puts up block by block what stands on it. `done` of these steps
+/// are behind it; how many are then, `.None` when it is ready. `room` is as for `lay`. That of the spawn town stands already and
+/// only gets its buffers.
+pub fn Works.station(mut w: Works, s: Station, done: u64, room: u64) -> Option<u64> needs { Plot } {
+    w.begin(room)
+    let floor = s.y - 1
+    if s.nation == SPAWN {
+        w.nth = 0
+        w.set = done
+        w.buffers(s)
+        return if w.set < w.nth { .Some(w.set) } else { .None }
+    }
+    let deep = PAD_DEEP - PAD_BEHIND + 1
+    let all = ((PAD_TO - PAD_FROM + 1) * deep).to_u64()
+    let k = done
+    while k < all && w.spent < room {
+        let (a, l) = (PAD_FROM + k.to_i64() / deep, PAD_BEHIND + k.to_i64() % deep)
+        k += 1
+        // the bed belongs to the line
+        if std.i64.abs(l) <= 3 { continue }
+        let (x, z) = s.spot(a, l)
+        let ground = w.floor(x, z)
+        let platform = std.i64.abs(a) < 55 && l >= 4 && l <= 7
+        for y in ground + 1..floor { w.put(x, y, z, DIRT) }
+        w.clear(x, z, floor + 1, std.num.max(ground, floor + 9) + 1)
+        w.put(x, floor, z, if !platform { GRASS } else if l == 4 { YELLOW } else { ANDESITE })
+    }
+    if k < all { return .Some(k) }
+    w.nth = 0
+    w.set = k - all
+    w.furnish(s, floor)
+    if w.set < w.nth { .Some(all + w.set) } else { .None }
+}
+
+/// The buffers at the dead end of a station.
+fn Works.buffers(mut w: Works, s: Station) needs { Plot } {
+    let g = s.y - 1
+    for l in -2..3i64 {
+        for a in -92..-88i64 { if a == -92 || std.i64.abs(l) == 2 { w.set(s, a, l, g + 1, IRON) } }
+        w.set(s, -92, l, g + 2, if l == 0 { RED } else { IRON })
+    }
+    w.set(s, -92, 0, g + 3, LAMP)
+}
+
+fn Works.furnish(mut w: Works, s: Station, g: i64) needs { Plot } {
+    w.buffers(s)
+    // the roof over the platform and its posts
+    for k in 0..11i64 {
+        let a = k * 8 - 40
+        for y in 1..6i64 { w.set(s, a, 7, g + y, if y == 4 { LANTERN } else { DARK_FENCE }) }
+    }
+    for a in -42..43i64 {
+        for l in 3..9i64 { w.set(s, a, l, g + 6, if l == 3 || l == 8 { BRICK_SLAB } else { DARK_SLAB }) }
+        if a % 8 == 0 { w.set(s, a, 5, g + 5, HUNG_LANTERN) }
+        if a % 2 == 0 { w.set(s, a, 3, g + 5, DARK_FENCE) }
+    }
+    for k in 0..5i64 { for a in 0..2i64 { w.set(s, k * 15 - 30 + a, 7, g + 1, s.facing(BENCH, -1)) } }
+    w.office(s, g)
+    w.set(s, -6, 12, g + 1, s.facing(TICKETS, -1))
+    w.set(s, 6, 12, g + 1, s.facing(FREIGHT, -1))
+    for a in [-8i64, 0, 8] { w.set(s, a, 14, g + 4, HUNG_LANTERN) }
+    for a in -5..6i64 { if std.i64.abs(a) > 1 { w.set(s, a, 16, g + 1, PLANKS) } }
+    w.set(s, 0, 9, g + 4, s.facing(SIGN, -1))
+    for k in 0..7i64 { for l in [-5i64, 20] { for y in 1..6i64 { w.set(s, k * 20 - 60, l, g + y, LAMP_POST + (if y == 1 { 0 } else if y < 5 { 1 } else { 2 })) } } }
+}
+
+/// The office behind the platform, with a door to it.
+fn Works.office(mut w: Works, s: Station, g: i64) needs { Plot } {
+    for a in -12..13i64 {
+        let off = std.i64.abs(a)
+        for l in 10..18i64 {
+            w.set(s, a, l, g, SMOOTH)
+            for y in 1..5i64 {
+                let window = y == 2 || y == 3
+                let wall = if y == 1 { BRICK } else if y == 4 { DARK_PLANKS } else if off == 12 { if l % 4 == 2 { BRICK } else { GLASS } } else if l == 10 && off % 4 != 2 { GLASS } else { BRICK }
+                let open = off < 12 && l > 10 && l < 17 || l == 10 && off <= 1 && y < 4
+                w.set(s, a, l, g + y, if open { NOTHING } else { wall })
+            }
+            w.set(s, a, l, g + 5, if off >= 11 || l <= 11 || l >= 16 { BRICK_SLAB } else { DARK_SLAB })
+        }
+    }
+    for a in -13..14i64 { for l in [9i64, 18] { w.set(s, a, l, g + 5, s.facing(EAVES, if l == 9 { 1 } else { -1 })) } }
+}

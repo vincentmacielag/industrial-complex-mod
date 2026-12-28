@@ -1,0 +1,97 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Kits: a whole yard out of one item. What stands where is rows of kit_plan.tsv, seen from the gate: `u` to the right,
+// `v` away from the builder, `h` up from the ground. Rows run in order, so a later one may cut into an earlier one.
+// Blocks without a namespace are the game's. In a block's name {F} is the way the builder looks, {B} back, {L} left and {R} right; "@" marks one of our own.
+
+const WELLS: [i64; 3] = [3, 13, 23]
+const WELL_V: i64 = 6
+
+/// A yard being built. Not saved: as in the original, one that is not finished when the server stops stays as it is.
+pub struct Yard {
+    pub kit: u64,
+    /// Its near left corner, on the ground.
+    pub at: Pos,
+    /// The way the builder looks; machines are placed as if by that hand.
+    pub face: u8,
+    pub dim: i32,
+    pub player: u32,
+    pub key: u64,
+    /// The old ground of each column.
+    pub tops: Vec<i64> = [],
+    pub wet: [bool; 3] = [false; 3],
+    pub step: u64 = 0,
+    pub stall: u64 = 0
+}
+
+pub struct YardPart { pub cells: Vec<Pos>, pub block: str, pub ours: Option<u32>, pub face: u8, pub load: Stack }
+
+fn forward(face: u8) -> (i64, i64) { match face { 0 => (0, 1), 1 => (-1, 0), 2 => (0, -1), _ => (1, 0) } }
+
+pub fn Tables.kit_of(t: Tables, item: u32) -> Option<u64> {
+    for r in 0..t.kits_t.len() { if text_value(t.kits_t, r, "id") == t.items.ids[item.to_u64()] { return .Some(r) } }
+    .None
+}
+pub fn Tables.kit_title(t: Tables, kit: u64) -> str { text_value(t.kits_t, kit, "title") }
+/// How wide, deep and high its yard is.
+pub fn Tables.kit_size(t: Tables, kit: u64) -> (i64, i64, i64) { (int_value(t.kits_t, kit, "width"), int_value(t.kits_t, kit, "depth"), int_value(t.kits_t, kit, "high")) }
+
+/// The yard starts one block ahead of the click, with its gate in the middle.
+pub fn Yard.new(t: Tables, kit: u64, clicked: Pos, face: u8, dim: i32, player: u32, key: u64) -> Yard {
+    let y = Yard { kit: kit, at: clicked, face: face, dim: dim, player: player, key: key }
+    y.at = y.pos(-(t.kit_size(kit).0 / 2), 1, 0)
+    y
+}
+
+pub fn Yard.pos(y: Yard, u: i64, v: i64, h: i64) -> Pos {
+    let (fx, fz) = forward(y.face)
+    y.at.offset(fx * v - fz * u, h, fz * v + fx * u)
+}
+
+/// Looks for oil under the wells; why it is not worth building there, or "".
+pub fn Work.yard_oil(mut w: Work, mut y: Yard, biome_at: (Tables, i64, i64) -> f64) -> str {
+    if text_value(w.t.kits_t, y.kit, "id") != "oil_field_kit" { return "" }
+    for i in 0..3 {
+        let p = y.pos(WELLS[i], WELL_V, 1)
+        y.wet[i] = w.rich_at(p.x, p.z, biome_at) >= 0.2
+    }
+    if y.wet[0] || y.wet[1] || y.wet[2] { return "" }
+    let d = nearest_deposit(w.t, mut w.oil, w.seed, y.at.x, y.at.z, SURVEY_REACH, biome_at)
+    if !d.exists { return "there is no oil under this site and no known deposit within ${SURVEY_REACH} blocks (use an Oil Survey Kit to look elsewhere)" }
+    let far = std.f64.round(ic_core.hypot((d.x - y.at.x).to_f64(), (d.z - y.at.z).to_f64())).to_i64()
+    "there is no oil under this site; the nearest known deposit is about ${far} blocks ${compass(d.x - y.at.x, d.z - y.at.z)} (use an Oil Survey Kit to pin it down)"
+}
+
+/// What to say of the wells when it is done.
+pub fn Yard.note(y: Yard, t: Tables) -> str {
+    if text_value(t.kits_t, y.kit, "id") != "oil_field_kit" { return "" }
+    let n: u64 = 0
+    for x in y.wet { if x { n += 1 } }
+    " (${n} of 3 wells on oil${if n < 3 { ", the rest are capped dry holes" } else { "" }})"
+}
+
+/// One row of the plan; `.None` when it is another kit's or not for a well like this.
+pub fn Yard.part(y: Yard, t: Tables, r: u64) -> Option<YardPart> {
+    let rows = t.kit_plan_t
+    if text_value(rows, r, "kit") != text_value(t.kits_t, y.kit, "id") { return .None }
+    let well = int_value(rows, r, "well")
+    if well != 0 && y.wet[(std.num.max(well, -well) - 1).to_u64()] != (well > 0) { return .None }
+    let (u1, v1) = (int_value(rows, r, "u1"), int_value(rows, r, "v1"))
+    let every = std.num.max(int_value(rows, r, "every"), 1)
+    let cells: Vec<Pos> = []
+    for h in int_value(rows, r, "h1")..int_value(rows, r, "h2") + 1 {
+        for v in v1..int_value(rows, r, "v2") + 1 {
+            for u in u1..int_value(rows, r, "u2") + 1 { if (u - u1) % every == 0 && (v - v1) % every == 0 { cells.push(y.pos(u, v, h)) } }
+        }
+    }
+    let name = text_value(rows, r, "block")
+    let side = y.face.to_u64()
+    for (mark, turn) in [("{B}", 0u64), ("{L}", 1), ("{F}", 2), ("{R}", 3)] { name = name.replace(mark, SIDES[(side + turn) % 4]) }
+    let load = Stack.empty()
+    let give = text_value(rows, r, "load")
+    let star = give.find("*") ?? 0
+    if star > 0 { load = Stack.of(t.item(give[star + 1..give.len()]), (std.num.parse_i64(give[0..star]) ?? 0).to_u32()) }
+    let face = int_value(rows, r, "face")
+    .Some(YardPart { cells: cells, ours: if name.starts_with("@") { .Some(t.machine(name[1..name.len()])) } else { .None }, block: if name.contains(":") { name.clone() } else { "minecraft:${name}" },
+        face: if face > 0 { face.to_u8() } else { y.face }, load: load })
+}

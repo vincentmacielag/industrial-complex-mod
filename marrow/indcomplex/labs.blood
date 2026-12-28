@@ -1,0 +1,283 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Drug labs in the world: a spot near a player, the building, its guards, and the ground around it, which is graded
+// from the building's height to the land's. ic_realm has the rules of labs, ic_site those of the ground.
+
+/// The ground is graded at least and at most this far around the lot.
+const GRADE_LEAST: i64 = 5
+const GRADE_MOST: i64 = 32
+const SHORE: i64 = 63
+const LAB_SEEN: i64 = 90
+/// The box in which a tree is looked for around one of its blocks, and how many blocks of it are felled at most.
+const TREE_WIDE: i64 = 21
+const TREE_TALL: i64 = 32
+const TREE_MOST: u64 = 900
+const BASE_STONE: [str; 6] = ["minecraft:stone", "minecraft:granite", "minecraft:diorite", "minecraft:andesite", "minecraft:tuff", "minecraft:deepslate"]
+
+/// The posts of a lab that are manned. Not saved: after a restart the first guards are there and others join them.
+pub struct LabWatch { site: i64, up: Vec<u64> }
+
+fn is_lab(gang: str) -> bool { gang.starts_with(ic_realm.LAB_HOUSE) }
+
+// ---- finding a spot ----
+
+/// One spot 70 to 130 blocks from the first player who has not enough labs around them.
+fn Game.try_lab(mut g: Game, players: [u32]) needs { marrow.Core, marrow.Assets, marrow.WorldRead } {
+    for id in players {
+        if marrow.WorldRead.player_vitals(id) is .Some(v) && v.game_mode == marrow.GAME_MODE_SPECTATOR { continue }
+        let .Some((dim, x, _y, z, _yaw)) = ic_host.server_player_pose(id) else { continue }
+        if dim != 0 || g.lands.realm.labs_enough(std.f64.floor(x).to_i64(), std.f64.floor(z).to_i64()) { continue }
+        let turn = g.lands.rng.next_f64() * std.f64.PI * 2.0
+        let far = 70.0 + g.lands.rng.next_f64() * 60.0
+        let _ = g.lab_at(std.f64.floor(x + std.f64.cos(turn) * far + 0.5).to_i64(), std.f64.floor(z + std.f64.sin(turn) * far + 0.5).to_i64())
+        return
+    }
+}
+
+/// Has a drug lab built with its middle here, or says why not.
+fn Game.lab_at(mut g: Game, x: i64, z: i64) -> str needs { marrow.Core, marrow.Assets, marrow.WorldRead } {
+    let nation = nation_at(mut g, 0, x, z)
+    let .Some(h) = ic_realm.lab_house(g.lands.t, nation) else { return "There is no such building." }
+    let (x0, z0) = (x - h.w / 2, z - h.d / 2)
+    let lot = ic_site.Area { x0: x0 - 2, z0: z0 - 2, x1: x0 + h.w + 2, z1: z0 + h.d + 2 }
+    if !area_loaded(lot.grow(2)) { return "The ground is not loaded." }
+    if g.lands.realm.lab_crowded(x, z) { return "Another such place is too near." }
+    if (town_edge(g, x, z) ?? 100.0) < 100.0 { return "It is too near a town." }
+    if g.realty.open {
+        if g.realty.map.line_at(x, z, 45) is .Some(_) { return "A road is too near." }
+    }
+    if g.realty.asked && !g.realty.land.wild(lot, lot) { return "The land is owned or planned for something." }
+    if g.folk.people.network.locs.any({ l => (l.pad.x - x).abs() < 60 && (l.pad.z - z).abs() < 60 }) { return "The Black Ledger is too near." }
+    if map_builds(mut g, lot) { return "The map builds something here." }
+    let heights: Vec<i64> = []
+    for i in 0..(h.w + 4) / 5 { for k in 0..(h.d + 4) / 5 {
+        let .Some(y) = g.builders.soil(x0 + i * 5, z0 + k * 5) else { return "There is water or something built at ${x0 + i * 5} ${z0 + k * 5}." }
+        heights.push(y)
+    } }
+    let .Some(y) = ic_realm.hideout_level(1, heights) else { return "The ground is too steep." }
+    let .Some(shape) = g.captured.get(h.gang) else { return "The building is missing." }
+    let crates = crates_in(shape, h).map { c => (ic_realm.Spot3 { x: x0 + c.0.x, y: y + c.0.y, z: z0 + c.0.z }, c.1) }
+    let gang = ic_realm.lab_gang(g.lands.t, nation, mut g.lands.rng)
+    let _ = g.lands.realm.raise_lab(g.lands.t, h, gang, x0, y, z0, crates, mut g.lands.rng)
+    ""
+}
+
+// ---- guards ----
+
+/// The posts that are manned at this lab.
+fn lab_up(g: Game, site: i64) -> Vec<u64> {
+    for w in g.builders.labs { if w.site == site { return w.up.clone() } }
+    g.lands.realm.lab_first(site)
+}
+
+fn man_lab(mut g: Game, site: i64, move up: Vec<u64>) {
+    g.builders.labs = g.builders.labs.filter { w => w.site != site }
+    g.builders.labs.push(LabWatch { site: site, up: up })
+}
+
+/// Sends new guards to labs near players that have too few left.
+fn labs_guard(mut g: Game, here: [(i64, i64)]) needs { marrow.WorldRead } {
+    for i in 0..g.lands.realm.crime.sites.len() {
+        let (site, x, z) = (g.lands.realm.crime.sites[i].id, g.lands.realm.crime.sites[i].x, g.lands.realm.crime.sites[i].z)
+        if g.lands.realm.crime.sites[i].kind != ic_realm.LAB || !g.lands.realm.hideout_stands(site) || !ic_host.is_loaded(0, x.to_i32(), z.to_i32()) { continue }
+        if !here.any({ p => (p.0 - x) * (p.0 - x) + (p.1 - z) * (p.1 - z) < LAB_SEEN * LAB_SEEN }) { continue }
+        let up = lab_up(g, site)
+        for post in g.lands.realm.lab_guards_due(site, up, mut g.lands.rng) {
+            let at = g.lands.realm.posts_of(site)[post]
+            let .Some(y) = marrow.WorldRead.heightmap_y(0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, at.x.to_i32(), at.z.to_i32()) else { continue }
+            g.lands.realm.level_post(site, post, y.to_i64())
+            up.push(post)
+        }
+        man_lab(mut g, site, move up)
+    }
+}
+
+// ---- the ground around it ----
+
+/// Goes on with the ground around a lab: a row of one chunk each tick, then the trees.
+fn grade_step(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.lands.realm.hideouts.grades.len() {
+        let o = g.lands.realm.hideouts.grades[i].clone()
+        let lot = ic_site.Area { x0: o.x0, z0: o.z0, x1: o.x1, z1: o.z1 }
+        let ring = lot.grow(GRADE_MOST + 2)
+        let (cx, cz) = (ring.x0 >> 4, ring.z0 >> 4)
+        let down = (ring.z1 >> 4) - cz + 1
+        let all = ((ring.x1 >> 4) - cx + 1) * down
+        if o.done == (1u64 << all.to_u32()) - 1 {
+            if o.trees.is_empty() {
+                let _ = try g.lands.realm.hideouts.grades.remove(i)
+                return
+            }
+            let t = o.trees[o.trees.len() - 1]
+            if !area_loaded(ic_site.Area { x0: t.x - 2, z0: t.z - 2, x1: t.x + 2, z1: t.z + 2 }) { continue }
+            plant_tree(t, ic_site.blend_hash(lot.x0 * 31 + lot.z0, t.x, t.z, 2))
+            let _ = try g.lands.realm.hideouts.grades[i].trees.pop()
+            return
+        }
+        let at = o.chunk
+        if at < 0 { for n in 0..all { if at < 0 && o.done & (1u64 << n.to_u32()) == 0 && chunk_ringed(cx + n / down, cz + n % down) { at = n } } }
+        if at < 0 || !chunk_ringed(cx + at / down, cz + at % down) { continue }
+        let row = if o.chunk < 0 { 0 } else { o.row }
+        let worked = false
+        while row < 16 && !worked {
+            let z = (cz + at % down) * 16 + row
+            for k in 0..16i64 {
+                let x = (cx + at / down) * 16 + k
+                let far = ic_site.blend_distance(lot.x0, lot.z0, lot.x1, lot.z1, x, z)
+                if far <= 0.0 || far >= GRADE_MOST.to_f64() { continue }
+                worked = true
+                if grade_column(mut g, lot, o.y, x, z, far) is .Some(t) { g.lands.realm.hideouts.grades[i].trees.push(t) }
+            }
+            row += 1
+        }
+        if row < 16 {
+            g.lands.realm.hideouts.grades[i].chunk = at
+            g.lands.realm.hideouts.grades[i].row = row
+        } else {
+            g.lands.realm.hideouts.grades[i].done = o.done | (1u64 << at.to_u32())
+            g.lands.realm.hideouts.grades[i].chunk = -1
+            g.lands.realm.hideouts.grades[i].row = 0
+        }
+        return
+    }
+}
+
+/// Whether this chunk and all around it are loaded.
+fn chunk_ringed(cx: i64, cz: i64) -> bool needs { marrow.WorldRead } { area_loaded(ic_site.Area { x0: cx * 16 - 16, z0: cz * 16 - 16, x1: cx * 16 + 31, z1: cz * 16 + 31 }) }
+
+/// Brings one column to its height between the lot's and its own. Water, buildings and land that is somebody's stay.
+/// The place of a tree when one is to stand here later.
+fn grade_column(mut g: Game, lot: ic_site.Area, level: i64, x: i64, z: i64, far: f64) -> Option<ic_realm.Spot3> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.realty.asked && !(g.realty.land.at(x, z) is .Free) { return .None }
+    let free = marrow.WorldRead.heightmap_y(0, marrow.HEIGHTMAP_WORLD_SURFACE, x.to_i32(), z.to_i32())?
+    let cells: [u32; 40] = [0; 40]
+    let low = std.num.max(free - COLUMN.to_i32() + 1, WORLD_FLOOR)
+    if marrow.WorldRead.get_blocks(0, x.to_i32(), low, z.to_i32(), 1, COLUMN, 1, mut cells) != COLUMN { return .None }
+    let at: u64 = 40
+    let snowy = false
+    for i in 0..40u64 {
+        if at < 40 { break }
+        let stuff = g.builders.what(cells[39 - i]).0
+        if stuff == .Fluid { return .None }
+        if stuff == .Solid { at = 39 - i }
+        if stuff == .Grown && bare_name(ic_host.state_name(cells[39 - i])) == "minecraft:snow" { snowy = true }
+    }
+    if at == 40 { return .None }
+    let own = ic_host.state_name(cells[at])
+    if !ic_site.blend_natural(own) { return .None }
+    let ground = low.to_i64() + at.to_i64()
+    let share = far / ic_site.blend_width((ground - level).abs(), GRADE_LEAST, GRADE_MOST, 1.0).to_f64()
+    let to = ic_site.blend_target(ground, level, share, SHORE)
+    if to > ground {
+        // The bank of a water is no higher than a beach.
+        for s in [(1i64, 0i64), (-1i64, 0i64), (0i64, 1i64), (0i64, -1i64)] {
+            if g.builders.what(ic_host.get_block(0, (x + s.0).to_i32(), (ground + 1).to_i32(), (z + s.1).to_i32())).0 == .Fluid { to = std.num.min(to, std.num.max(ground, SHORE + 1)) }
+        }
+    }
+    if to == ground { return .None }
+    let (top, under) = ic_site.blend_family(own)
+    let skin = ic_host.state_like(top) ?? if bare_name(own) == top { cells[at] } else { return .None }
+    let .Some(inner) = ic_host.state_like(under) else { return .None }
+    for i in at + 1..40u64 {
+        if cells[i] == 0 { continue }
+        let y = low.to_i64() + i.to_i64()
+        if is_wood(ic_host.state_name(cells[i])) && ic_host.get_block(0, x.to_i32(), y.to_i32(), z.to_i32()) != 0 { fell_tree(x, y, z) }
+        ic_host.set_block(0, x.to_i32(), y.to_i32(), z.to_i32(), 0)
+    }
+    if to > ground {
+        let deep = if is_base_stone(top) { inner } else { ic_host.state_like("minecraft:stone") ?? inner }
+        for y in ground..to { ic_host.set_block(0, x.to_i32(), y.to_i32(), z.to_i32(), if y < to - 4 { deep } else { inner }) }
+    } else {
+        for y in to + 1..ground + 1 { ic_host.set_block(0, x.to_i32(), y.to_i32(), z.to_i32(), 0) }
+        for y in to - 2..to {
+            let old = ic_host.get_block(0, x.to_i32(), y.to_i32(), z.to_i32())
+            if g.builders.what(old).0 != .Air && !is_base_stone(ic_host.state_name(old)) { ic_host.set_block(0, x.to_i32(), y.to_i32(), z.to_i32(), inner) }
+        }
+    }
+    ic_host.set_block(0, x.to_i32(), to.to_i32(), z.to_i32(), skin)
+    let (grass, podzol) = (top == "minecraft:grass_block", top == "minecraft:podzol")
+    let above = (to + 1).to_i32()
+    if snowy && (grass || podzol || top == "minecraft:snow_block" || top == "minecraft:dirt") {
+        let _ = ic_host.set_named_block(0, x.to_i32(), above, z.to_i32(), "minecraft:snow")
+        return .None
+    }
+    // Plants on the outer half, now and then a tree.
+    if share < 0.5 { return .None }
+    let seed = lot.x0 * 31 + lot.z0
+    if (grass || podzol) && !snowy && share >= 0.62 && ic_site.blend_hash(seed, x, z, 1) < 0.012 { return .Some(ic_realm.Spot3 { x: x, y: to + 1, z: z }) }
+    let q = ic_site.blend_hash(seed, x, z, 3)
+    let plant = if grass {
+        if q < 0.2 { "short_grass" } else if q < 0.215 { "fern" } else if q >= 0.23 { "" } else if ic_site.blend_hash(seed, x, z, 4) < 0.5 { "dandelion" } else { "cornflower" }
+    } else if podzol { if q < 0.12 { "fern" } else if q < 0.2 { "short_grass" } else { "" } }
+    else if (top == "minecraft:sand" || top == "minecraft:red_sand") && q < 0.012 { "dead_bush" } else { "" }
+    if plant != "" { let _ = ic_host.set_named_block(0, x.to_i32(), above, z.to_i32(), "minecraft:$plant") }
+    .None
+}
+
+fn is_base_stone(state: str) -> bool {
+    let name = bare_name(state)
+    BASE_STONE.any({ n => n == name })
+}
+
+fn is_wood(state: str) -> bool {
+    let name = bare_name(state)
+    name.starts_with("minecraft:") && (name.ends_with("_log") || name.ends_with("_leaves") || name.ends_with("_wood"))
+}
+
+/// Takes away the whole tree that this block is part of, so that no crown is left hanging.
+fn fell_tree(x: i64, y: i64, z: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let half = TREE_WIDE / 2
+    let (x0, y0, z0) = (x - half, y - 6, z - half)
+    let cells = Vec.filled<u32>((TREE_WIDE * TREE_WIDE * TREE_TALL).to_u64(), 0)
+    if marrow.WorldRead.get_blocks(0, x0.to_i32(), y0.to_i32(), z0.to_i32(), TREE_WIDE.to_u32(), TREE_TALL.to_u32(), TREE_WIDE.to_u32(), mut cells) == 0 { return }
+    let wood: Map<u32, bool> = Map.new()
+    let queue: Vec<(i64, i64, i64)> = [(half, 6, half)]
+    let next: u64 = 0
+    while next < queue.len() && next < TREE_MOST {
+        let (a, b, c) = queue[next]
+        next += 1
+        ic_host.set_block(0, (x0 + a).to_i32(), (y0 + b).to_i32(), (z0 + c).to_i32(), 0)
+        for da in -1..2i64 { for db in -1..2i64 { for dc in -1..2i64 {
+            let (i, j, k) = (a + da, b + db, c + dc)
+            if i < 0 || j < 0 || k < 0 || i >= TREE_WIDE || j >= TREE_TALL || k >= TREE_WIDE { continue }
+            let n = ((j * TREE_WIDE + k) * TREE_WIDE + i).to_u64()
+            let state = cells[n]
+            if state == 0 { continue }
+            // Every cell is looked at once.
+            cells[n] = 0
+            let yes = match wood.lookup(state) { .Some(w) => w, .None => is_wood(ic_host.state_name(state)) }
+            wood.insert(state, yes)
+            if yes && !(da == 0 && db == 0 && dc == 0) { queue.push((i, j, k)) }
+        } } }
+    }
+}
+
+/// A small round oak or birch, or a spruce on podzol. Its leaves stay.
+fn plant_tree(at: ic_realm.Spot3, luck: f64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+    let soil = bare_name(ic_host.state_name(ic_host.get_block(0, x, y - 1, z)))
+    if ic_host.get_block(0, x, y, z) != 0 || (soil != "minecraft:grass_block" && soil != "minecraft:podzol") { return }
+    let spruce = soil == "minecraft:podzol"
+    let kind = if spruce { "spruce" } else if luck < 0.25 { "birch" } else { "oak" }
+    let .Some(log) = ic_host.state_like("minecraft:${kind}_log") else { return }
+    let .Some(leaf) = ic_host.state_like("minecraft:${kind}_leaves[persistent=true]") else { return }
+    let tall = 4 + (luck * 3.0).to_i32() % 3
+    for i in 0..tall { ic_host.set_block(0, x, y + i, z, log) }
+    if spruce {
+        for i in 2..tall { leaf_ring(x, y + i, z, std.num.min(2, (tall - i + 1) / 2 + (if i == 2 { 1 } else { 0 })), leaf) }
+        ic_host.set_block(0, x, y + tall, z, leaf)
+        return
+    }
+    leaf_ring(x, y + tall - 2, z, 2, leaf)
+    leaf_ring(x, y + tall - 1, z, 2, leaf)
+    leaf_ring(x, y + tall, z, 1, leaf)
+    ic_host.set_block(0, x, y + tall + 1, z, leaf)
+    ic_host.set_block(0, x, y + tall, z, log)
+}
+
+fn leaf_ring(x: i32, y: i32, z: i32, wide: i32, leaf: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in -wide..wide + 1 { for k in -wide..wide + 1 {
+        if i.abs() == wide && k.abs() == wide && wide > 1 { continue }
+        if ic_host.get_block(0, x + i, y, z + k) == 0 { ic_host.set_block(0, x + i, y, z + k, leaf) }
+    } }
+}

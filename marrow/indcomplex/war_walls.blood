@@ -1,0 +1,318 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Walls in the world: raiders who find no way blow a hole, and builders put back what was broken. What that costs, and what is on
+// whose list, are ic_war's.
+
+/// How often a raider's patience is looked at, and how often builders put a block back.
+const BREACH_TICKS: i64 = 100
+const WALL_TICKS: i64 = 5
+const STORES_TICKS: i64 = 200
+const MENDERS: u64 = 2
+const MENDER_BLOCKS: i64 = 96
+/// Keys of builders who mend walls lie above everybody else's.
+const MENDER: u64 = 1099511627776
+
+/// The containers on somebody's land, looked up anew once in a while.
+struct Stocks { key: u64, until: i64, at: Vec<marrow.BlockEntityPos> }
+
+fn is_fort_block(name: str) -> bool { name.starts_with("indcomplex:fort_") }
+
+// ---- breaking ----
+
+/// Raiders who stand still far from what they go for, with nobody to shoot at, blow a hole into the wall before them.
+fn raid_breaches(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for r in 0..g.camp.war.raids.len() {
+        if !(g.camp.war.raids[r].phase is .Wave { .. }) { continue }
+        let goal = g.camp.war.raids[r].goal
+        for u in 0..g.camp.war.raids[r].units.len() {
+            let unit = g.camp.war.raids[r].units[u].id
+            if g.camp.war.raids[r].units[u].ally || g.camp.war.raids[r].units[u].down || g.camp.war.raids[r].units[u].vehicle != "" { continue }
+            let .Some(m) = g.folk.cast.member(Area.War.number(), unit * 2 + FIGHTER) else { continue }
+            if g.folk.cast.members[m].aims || war_body(g.folk, unit * 2 + FIGHTER) is .None { continue }
+            let at = g.camp.war.raids[r].units[u].at
+            let (dx, dz) = ((goal.x - at.x).to_f64(), (goal.z - at.z).to_f64())
+            let far = ic_core.hypot(dx, dz)
+            if far < 7.0 && !g.camp.war.raids[r].units[u].hidden { continue }
+            let waited = g.camp.war.raids[r].stuck(u, at)
+            if waited == 0 || far < 0.5 { continue }
+            raid_breach(mut g, r, u, at, dx / far, dz / far, waited)
+        }
+    }
+}
+
+/// Two wide, four high and three deep, from the first fort block within three steps.
+fn raid_breach(mut g: Game, r: u64, u: u64, at: ic_war.Spot, tx: f64, tz: f64, waited: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let owner = g.camp.war.raids[r].owner
+    for i in 1..4i64 {
+        let q = ic_war.Spot { x: whole(at.x.to_f64() + 0.5 + tx * i.to_f64()), y: at.y, z: whole(at.z.to_f64() + 0.5 + tz * i.to_f64()) }
+        let name = ic_host.block_name(0, q.x.to_i32(), q.y.to_i32(), q.z.to_i32())
+        if !is_fort_block(name) { continue }
+        if g.camp.war.raids[r].place is .Some(p) { if !p.has(q.x, q.z) { continue } }
+        if !g.camp.war.raids[r].may_breach(waited, ic_war.is_hard(name)) { return }
+        let along = tz.abs() > tx.abs()
+        let step: i64 = if along { if tz > 0.0 { 1 } else { -1 } } else if tx > 0.0 { 1 } else { -1 }
+        for w in 0..2i64 { for h in 0..4i64 { for deep in 0..3i64 {
+            let _ = wall_break(mut g, owner, ic_war.Spot { x: q.x + (if along { w } else { deep * step }), y: q.y + h, z: q.z + (if along { deep * step } else { w }) })
+        } } }
+        let (x, y, z) = (q.x.to_f64() + 0.5, q.y.to_f64() + 1.0, q.z.to_f64() + 0.5)
+        ic_host.puff("minecraft:explosion_emitter", 0, (x, y, z), (0.0, 0.0, 0.0), 0.0, 1)
+        ic_host.noise("minecraft:entity.generic.explode", 0, x, y, z, 3.0, 1.0, .Hostile)
+        g.camp.war.raids[r].breaches += 1
+        g.camp.war.raids[r].units[u].stuck = 0
+        g.camp.forts.version += 1
+        return
+    }
+}
+
+/// Raiders break one block of a fort. Nothing else breaks, nothing drops, and it is remembered.
+fn wall_break(mut g: Game, owner: u64, at: ic_war.Spot) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+    let state = ic_host.get_block(0, x, y, z)
+    if state == 0 { return false }
+    let name = ic_host.state_name(state)
+    if !is_fort_block(name) { return false }
+    if g.realty.land.at(at.x, at.z) is .Owned { deed } { if !fort_lot(g, deed).open_to(owner) { return false } }
+    // what a gun stands on stays
+    if g.camp.war.book.guns.any({ e => e.at.x == at.x && e.at.z == at.z && e.at.y == at.y + 1 }) { return false }
+    g.camp.war.broke(owner, at, name)
+    ic_host.put_state(0, x, y, z, 0)
+    true
+}
+
+/// At a site only somebody who sees what they go for holds it: behind a wall they do not.
+fn raid_hides(mut g: Game, r: u64) needs { marrow.WorldRead } {
+    if g.camp.war.raids[r].place is .None || g.camp.war.book.forts.is_empty() { return }
+    let goal = g.camp.war.raids[r].goal
+    for u in 0..g.camp.war.raids[r].units.len() {
+        let at = g.camp.war.raids[r].units[u].at
+        let near = !g.camp.war.raids[r].units[u].down && (at.x - goal.x).abs() < 8 && (at.z - goal.z).abs() < 8 && (at.y - goal.y).abs() < 9
+        g.camp.war.raids[r].units[u].hidden = near && wall_between(at, goal)
+    }
+}
+
+fn wall_between(at: ic_war.Spot, goal: ic_war.Spot) -> bool needs { marrow.WorldRead } {
+    let from = (at.x.to_f64() + 0.5, at.y.to_f64() + 1.62, at.z.to_f64() + 0.5)
+    let way = ((goal.x - at.x).to_f64(), goal.y.to_f64() + 1.0 - from.1, (goal.z - at.z).to_f64())
+    let steps = std.f64.ceil(ic_core.hypot(ic_core.hypot(way.0, way.2), way.1) * 2.0).to_i64()
+    for i in 1..steps {
+        let t = i.to_f64() / steps.to_f64()
+        let q = ic_war.Spot { x: whole(from.0 + way.0 * t), y: whole(from.1 + way.1 * t), z: whole(from.2 + way.2 * t) }
+        if q == goal || ic_host.get_block(0, q.x.to_i32(), q.y.to_i32(), q.z.to_i32()) == 0 { continue }
+        if is_fort_block(ic_host.block_name(0, q.x.to_i32(), q.y.to_i32(), q.z.to_i32())) { return true }
+    }
+    false
+}
+
+// ---- mending ----
+
+/// Whether something can be put there without taking anything away.
+fn wall_is_free(at: ic_war.Spot) -> bool needs { marrow.WorldRead } {
+    let m = ic_host.matter(ic_host.get_block(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32()))
+    m.air || m.loose
+}
+
+fn walls_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    if now % BREACH_TICKS == 17 && g.camp.war.raids.len() > 0 { raid_breaches(mut g) }
+    if now % 20 == 9 && g.camp.war.book.breaches.len() > 0 { walls_back(mut g) }
+    if g.camp.war.book.damage.is_empty() { return }
+    if now % BREACH_TICKS == 19 { walls_sweep(mut g) }
+    if now % WALL_TICKS == 2 { walls_mend(mut g, c) }
+}
+
+/// After any end but a lost fight, whatever was broken goes back for nothing, as soon as its ground is there.
+fn walls_back(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let left: Vec<ic_war.Breach> = []
+    let all = std.mem.replace(mut g.camp.war.book.breaches, [])
+    for b in all {
+        if g.camp.war.raid(b.owner) is .Some(_) || !ic_host.is_loaded(0, b.at.x.to_i32(), b.at.z.to_i32()) {
+            left.push(b.clone())
+            continue
+        }
+        if wall_is_free(b.at) { ic_host.put_state(0, b.at.x.to_i32(), b.at.y.to_i32(), b.at.z.to_i32(), ic_host.state_like(b.state) ?? 0) }
+        g.camp.forts.version += 1
+    }
+    g.camp.war.book.breaches = left
+}
+
+/// Land that was sold and spots somebody has filled come off the lists.
+fn walls_sweep(mut g: Game) needs { marrow.WorldRead } {
+    let day = market_day(g)
+    let gone: Map<(u64, ic_war.Spot), bool> = Map.new()
+    for d in g.camp.war.book.damage {
+        for i in d.all {
+            let sold = i.on_land && !(if g.realty.land.at(i.at.x, i.at.z) is .Owned { deed } { fort_lot(g, deed).open_to(d.owner) } else { false })
+            if sold || (ic_host.is_loaded(0, i.at.x.to_i32(), i.at.z.to_i32()) && !wall_is_free(i.at)) { gone.insert((d.owner, i.at), true) }
+        }
+    }
+    if gone.is_empty() { return }
+    g.camp.war.walls_sweep({ owner, i => gone.contains((owner, i.at)) }, mut g.trade.market, day)
+}
+
+/// A block on every list where the fight is over and the money is paid.
+fn walls_mend(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for d in 0..g.camp.war.book.damage.len() {
+        let owner = g.camp.war.book.damage[d].owner
+        if g.camp.war.walls_paid(d) == 0 || g.camp.war.raid(owner) is .Some(_) { continue }
+        let .Some(n) = g.camp.war.next_wall(d, { q => wall_ready(g, q) }) else { continue }
+        let (at, state) = (g.camp.war.book.damage[d].all[n].at, g.camp.war.book.damage[d].all[n].state.clone())
+        if !wall_is_free(at) { continue }
+        if g.camp.war.book.damage[d].all[n].payer is .Stock {
+            if !wall_take(mut g, owner, player_in(g, c, owner), bare_state(state)) {
+                // spent on something else since: it waits for money again
+                g.camp.war.book.damage[d].all[n].status = .Open
+                g.camp.war.book.damage[d].all[n].payer = .Nobody
+                continue
+            }
+        }
+        ic_host.put_state(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), ic_host.state_like(state) ?? 0)
+        ic_host.noise("minecraft:block.stone.place", 0, at.x.to_f64() + 0.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5, 0.8, 0.9)
+        g.camp.forts.version += 1
+        if g.camp.war.wall_up(d, n) { g.trade.market.tell(owner, "Builders: your repairs are finished.") }
+    }
+}
+
+/// There with all round it, no open gate's leaf, and nobody in the way.
+fn wall_ready(g: Game, q: ic_war.Spot) -> bool needs { marrow.WorldRead } {
+    if !chunk_ringed(q.x >> 4, q.z >> 4) { return false }
+    if g.camp.war.book.forts.any({ o => o.items.any({ i => i.open && i.gate.contains(q) }) }) { return false }
+    let (x, y, z) = (q.x.to_f64(), q.y.to_f64(), q.z.to_f64())
+    !ic_host.is_taken(0, (x, y, z), (x + 1.0, y + 1.0, z + 1.0), 0.0, true)
+}
+
+fn player_in(g: Game, c: Crowd, key: u64) -> Option<u32> {
+    for n in 0..c.count { if g.trade.accounts.lookup(c.ids[n]) == .Some(key) { return .Some(c.ids[n]) } }
+    .None
+}
+
+/// Two builders beside what is mended next, while somebody is near enough to see them.
+fn walls_crew(mut g: Game, c: Crowd, mut parts: Vec<ic_people.Part>) needs { marrow.WorldRead } {
+    for d in 0..g.camp.war.book.damage.len() {
+        if g.camp.war.walls_paid(d) == 0 || g.camp.war.raid(g.camp.war.book.damage[d].owner) is .Some(_) { continue }
+        let .Some(n) = g.camp.war.next_wall(d, { q => wall_ready(g, q) }) else { continue }
+        let at = g.camp.war.book.damage[d].all[n].at
+        let near = false
+        for i in 0..c.count { if c.dims[i] == 0 && (c.xs[i] - at.x).abs() < MENDER_BLOCKS && (c.zs[i] - at.z).abs() < MENDER_BLOCKS { near = true } }
+        if !near { continue }
+        for man in 0..MENDERS {
+            let q = wall_stand(mut g, at, man.to_i64())
+            let key = MENDER + d * 8 + man * 2
+            let p = war_part(key, g.folk.new_name(Area.War.number(), key), "civilian", if man == 0 { "minecraft:iron_shovel" } else { "minecraft:iron_pickaxe" }, q, q)
+            parts.push(ic_people.Part { safe: true, ..p })
+        }
+    }
+}
+
+/// A place to stand next to the work: ground not far below or above it.
+fn wall_stand(mut g: Game, at: ic_war.Spot, man: i64) -> ic_war.Spot needs { marrow.WorldRead } {
+    for far in 2..5i64 { for side in 0..4i64 {
+        let turn = (side + man * 2) % 4
+        let x = at.x + (if turn == 0 { far } else if turn == 2 { -far } else { man })
+        let z = at.z + (if turn == 1 { far } else if turn == 3 { -far } else { man })
+        if war_ground(mut g, x, z) is .Some(s) { if (s.y - at.y).abs() <= 4 { return s } }
+    } }
+    ic_war.Spot { y: at.y + 1, ..at }
+}
+
+// ---- the owner's own blocks ----
+
+/// Which of the lists `stores` has the containers on this player's land, no older than ten seconds.
+fn stocks_of(mut g: Game, key: u64) -> u64 needs { marrow.WorldRead } {
+    let now = g.lands.realm.now
+    for i in 0..g.camp.stores.len() { if g.camp.stores[i].key == key && g.camp.stores[i].until > now { return i } }
+    let all: Vec<marrow.BlockEntityPos> = []
+    if g.camp.war.boss(key) is .Some(b) {
+        for p in g.camp.war.bosses[b].places {
+            for a in p.land { for k in ic_host.containers_in(0, a.x0.to_i32(), WORLD_FLOOR, a.z0.to_i32(), a.x1.to_i32(), WAR_TOP, a.z1.to_i32()) { if !ic_host.is_unopened(0, k.x, k.y, k.z) { all.push(k) } } }
+        }
+    }
+    g.camp.stores.retain({ s => s.key != key && s.until > now })
+    g.camp.stores.push(Stocks { key: key, until: now + STORES_TICKS, at: all })
+    g.camp.stores.len() - 1
+}
+
+/// The fort block in a stack, "" for anything else and for one with marks on it.
+fn fort_item(g: Game, h: ic_host.StackInfo) -> str needs { marrow.WorldRead } {
+    if h.count == 0 { return "" }
+    let name = g.trade.name_of(h.bits)
+    if !name.contains(":") { name = "indcomplex:$name" }
+    if is_fort_block(name) && ic_host.marks_read(h.meta).1 { name } else { "" }
+}
+
+/// How many fort blocks of each kind the player has with them and in the containers on their land.
+fn walls_stock(mut g: Game, player: Option<u32>, key: u64) -> Map<str, i64> needs { marrow.WorldRead } {
+    let out: Map<str, i64> = Map.new()
+    let wants = if g.camp.war.damage_of(key) is .Some(d) { g.camp.war.book.damage[d].own } else { false }
+    if !wants { return out }
+    if player is .Some(id) { for s in 0..HANDS { walls_count(g, ic_host.player_stack_get(id, s.to_u16()), mut out) } }
+    let i = stocks_of(mut g, key)
+    for k in g.camp.stores[i].at { for s in 0..STORAGE_SLOTS { walls_count(g, ic_host.storage_get(0, k.x, k.y, k.z, s), mut out) } }
+    out
+}
+
+fn walls_count(g: Game, h: ic_host.StackInfo, mut out: Map<str, i64>) needs { marrow.WorldRead } {
+    let name = fort_item(g, h)
+    if name == "" { return }
+    let many = (out.lookup(name) ?? 0) + h.count.to_i64()
+    out.insert(name, many)
+}
+
+/// Takes one of these blocks out of the player's things.
+fn wall_take(mut g: Game, key: u64, player: Option<u32>, block: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if player is .Some(id) { for s in 0..HANDS { if fort_item(g, ic_host.player_stack_get(id, s.to_u16())) == block { return take_stack(id, s, 1) } } }
+    let i = stocks_of(mut g, key)
+    for k in g.camp.stores[i].at {
+        for s in 0..STORAGE_SLOTS {
+            let h = ic_host.storage_get(0, k.x, k.y, k.z, s)
+            if fort_item(g, h) == block { return ic_host.storage_take(0, k.x, k.y, k.z, some_of(h, 1)) > 0 }
+        }
+    }
+    false
+}
+
+// ---- the list and the player ----
+
+fn walls_act(mut g: Game, player: u32, key: u64, act: ic_ui.Action) -> str needs { marrow.WorldRead } {
+    let stock = walls_stock(mut g, .Some(player), key)
+    let day = market_day(g)
+    g.camp.war.walls_click(key, act, g.realty.land, mut g.trade.market, day, stock)
+}
+
+/// A lost fight: what was broken goes on the owner's list.
+fn walls_lost(mut g: Game, player: Option<u32>, owner: u64, who: str) needs { marrow.WorldRead } {
+    let stock = walls_stock(mut g, player, owner)
+    let day = market_day(g)
+    let line = g.camp.war.walls_lost(owner, who, g.realty.land, mut g.trade.market, day, stock)
+    if line != "" { g.trade.market.tell(owner, "Builders: $line") }
+}
+
+/// A player put a block down where one is on a list: that entry is done with.
+fn walls_placed(mut g: Game, ev: ic_host.Event) {
+    if ev.dim != 0 || g.camp.war.book.damage.is_empty() { return }
+    let at = war_spot(ev)
+    let day = market_day(g)
+    g.camp.war.walls_sweep({ _owner, i => i.at == at }, mut g.trade.market, day)
+}
+
+/// A player broke something next to damage: they are changing that part, so the builders leave it alone.
+fn walls_touched(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead } {
+    if ev.dim != 0 || g.camp.war.book.damage.is_empty() { return }
+    let m = ic_host.matter(ic_host.get_block(0, ev.x, ev.y, ev.z))
+    // grass and snow are no building
+    if m.loose && !m.air { return }
+    g.camp.war.walls_changed(war_spot(ev))
+}
+
+/// What the walls round a place were worth when they were last counted.
+struct RingSeen { place: u64, machines: u64, version: u64, until: i64, worth: ic_war.Defence }
+
+/// What the walls of forts add to the defence of a place, counted anew when something was built or broken, and once a minute.
+fn war_ring(mut g: Game, p: ic_war.Place) -> Option<ic_war.Defence> needs { marrow.WorldRead } {
+    if g.camp.war.book.forts.is_empty() || !p.wild { return .None }
+    let (now, version, machines) = (g.lands.realm.now, g.camp.forts.version, p.machines.len())
+    for s in g.camp.rings { if s.place == p.key && s.version == version && s.machines == machines && s.until > now { return .Some(s.worth) } }
+    let worth = g.camp.war.ring(p, { q, state => !ic_host.is_loaded(0, q.x.to_i32(), q.z.to_i32()) || bare_state(ic_host.block_name(0, q.x.to_i32(), q.y.to_i32(), q.z.to_i32())) == bare_state(state) })
+    g.camp.rings.retain({ s => s.place != p.key })
+    g.camp.rings.push(RingSeen { place: p.key, machines: machines, version: version, until: now + PLACES_TICKS, worth: worth })
+    .Some(worth)
+}

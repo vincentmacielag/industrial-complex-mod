@@ -1,0 +1,369 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// How an order gets made: which machine makes which part, down to the raw material, with what is really in
+// the stores. Robots and hired workers take their tasks from here; the words say what is missing.
+
+/// Robots work machines, stores and crates this far from each other on free land.
+pub const RANGE: i64 = 32
+
+// No robot makes these, not even as a step on the way.
+const FORBIDDEN: [str; 4] = ["manpads_missile", "manpads", "sam_launcher", "radar_dish"]
+const INSERT_NAMES: [str; 4] = ["", "carbide", "ceramic", "CBN"]
+const GRADE_NAMES: [str; 3] = ["A", "B", "C"]
+const NO_LAB: str = "No CMM Quality Lab of yours to inspect the wafers: put one on your lot"
+
+/// One machine's part of an order. `wafer` is the item a lab inspects instead of making `job`.
+@derive(bind.Pack)
+pub struct Task {
+    pub order: u32,
+    pub job: u32,
+    pub wafer: u32,
+    pub pos: Pos,
+    pub sets: u32,
+    /// The items chosen for the ingredients, in the order of the job.
+    pub picks: Vec<u32>
+}
+
+fn Task.same(a: Task, b: Task) -> bool { a.order == b.order && a.job == b.job && a.wafer == b.wafer && a.pos == b.pos }
+
+/// What one finished set gives.
+fn Task.makes(a: Task, t: Tables) -> (u32, u32) {
+    if a.wafer > 0 { (a.wafer, 1) } else { (t.jobs[a.job.to_u64()].output, std.num.max(t.jobs[a.job.to_u64()].out_count, 1)) }
+}
+
+/// One machine of the owner as the planner sees it.
+struct Spot {
+    pos: Pos
+    kind: u32
+    insert: u8
+    best: i64
+    busy: bool
+    near: bool
+    empty: bool
+    deny: str
+}
+
+/// Material: what is really there, and what tasks in hand are about to make.
+struct Ledger {
+    stock: Map<u32, i64>
+    coming: Map<u32, i64>
+    checked: Map<u32, i64>
+    /// Spare inserts in the stores by level.
+    inserts: [i64; 4]
+    /// For an order of a customer: the job for circuit boards with logic chips, and those chips.
+    smt: Option<(u32, u32)> = .None
+}
+
+fn Ledger.new() -> Ledger { Ledger { stock: Map.new(), coming: Map.new(), checked: Map.new(), inserts: [0; 4] } }
+
+fn add_to(mut m: Map<u32, i64>, item: u32, n: i64) {
+    let had = m.lookup(item) ?? 0
+    m.insert(item, had + n)
+}
+
+fn take_from(mut m: Map<u32, i64>, item: u32, n: i64) -> i64 {
+    let had = m.lookup(item) ?? 0
+    let got = std.num.clamp(n, 0, had)
+    if got > 0 { m.insert(item, had - got) }
+    got
+}
+
+fn Ledger.held(l: Ledger, item: u32) -> i64 { (l.stock.lookup(item) ?? 0) + (l.coming.lookup(item) ?? 0) }
+
+fn Ledger.has_insert(l: Ledger, level: u8) -> bool {
+    for i in level.to_u64()..4 { if l.inserts[i] > 0 { return true } }
+    false
+}
+
+/// A step no machine here can do, and what hangs only under it.
+struct NoMachine { item: u32, job: u32, count: i64, line: str, under: Vec<u32>, under_lines: Vec<str> }
+
+struct Plan {
+    tasks: Vec<Task> = []
+    missing: Vec<(u32, i64)> = []
+    problems: Vec<str> = []
+    no_machine: Vec<NoMachine> = []
+    waiting: str = ""
+    taken: Vec<Pos> = []
+}
+
+fn Plan.clean(p: Plan) -> bool { p.missing.len() == 0 && p.problems.len() == 0 }
+fn Plan.score(p: Plan) -> u64 { p.problems.len() * 1000 + p.missing.len() }
+
+fn Plan.lack(mut p: Plan, item: u32, n: i64) {
+    for i in 0..p.missing.len() {
+        if p.missing[i].0 == item {
+            p.missing[i] = (item, p.missing[i].1 + n)
+            return
+        }
+    }
+    p.missing.push((item, n))
+}
+
+fn Plan.problem(mut p: Plan, move line: str) { if !p.problems.contains(line) { p.problems.push(line) } }
+
+fn Plan.add(mut p: Plan, move o: Plan) {
+    for (item, n) in o.missing { p.lack(item, n) }
+    for s in o.problems { p.problem(s.clone()) }
+    for x in o.tasks { p.tasks.push(x.clone()) }
+    for x in o.no_machine { p.no_machine.push(x.clone()) }
+    for x in o.taken { if !p.taken.contains(x) { p.taken.push(x) } }
+    if p.waiting.len() == 0 { p.waiting = o.waiting.clone() }
+}
+
+const SMT: str = "circuit_board_smt"
+
+fn smt_job(t: Tables) -> Option<(u32, u32)> {
+    for j in 0..t.jobs.len() { if t.jobs[j].id == SMT { return .Some((j.to_u32(), t.item("logic_chip"))) } }
+    .None
+}
+
+/// The jobs that give each item, the easiest machine and the fastest first.
+fn makers_of(t: Tables) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for _i in 0..t.items.ids.len() { out.push([]) }
+    for j in 0..t.jobs.len() {
+        // Only made for customers who ask for it.
+        if t.jobs[j].id != SMT { out[t.jobs[j].output.to_u64()].push(j.to_u32()) }
+    }
+    for i in 0..out.len() {
+        out[i].sort_by({ a, b => {
+            let x = t.jobs[a.to_u64()]
+            let y = t.jobs[b.to_u64()]
+            if x.min_tier != y.min_tier { return if x.min_tier < y.min_tier { .Less } else { .Greater } }
+            let (p, q) = (x.ticks.to_u64() * y.out_count.to_u64(), y.ticks.to_u64() * x.out_count.to_u64())
+            if p < q { .Less } else if p > q { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        } })
+    }
+    out
+}
+
+pub fn is_forbidden(t: Tables, item: u32) -> bool {
+    for id in FORBIDDEN { if t.items.ids[item.to_u64()] == id { return true } }
+    false
+}
+
+/// May a player order this from the shop?
+pub fn orderable(t: Tables, item: u32) -> bool { item > 0 && item.to_u64() < t.makers.len() && t.makers[item.to_u64()].len() > 0 && !is_forbidden(t, item) }
+
+fn runs(t: Tables, kind: u32, job: u32) -> bool { can_run(t, kind, job) && sizing_fits(t, kind, job) }
+
+fn machine_for(t: Tables, job: u32) -> str {
+    let names: Vec<str> = []
+    for k in 0..t.machines.len() {
+        if names.len() < 2 && t.machines[k].role == .Machine && runs(t, k.to_u32(), job) { names.push(t.machines[k].display.clone()) }
+    }
+    if names.len() == 0 { "machine that is not there any more" } else { std.text.join(names, " or ") }
+}
+
+// The items an ingredient may be, without what is being made on the way down here.
+fn accepted(t: Tables, inp: JobInput, path: Vec<u32>, out: u32) -> Vec<u32> {
+    let ok: Vec<u32> = []
+    for a in inp.alts { if a != out && !path.contains(a) && !is_forbidden(t, a) { ok.push(a) } }
+    ok
+}
+
+// The newer ways to make a chip are taken only by a shop that has the machine or the wafers for them.
+fn planned(t: Tables, job: u32, l: Ledger, shop: Shop) -> bool {
+    let id = t.jobs[job.to_u64()].id
+    if id != "sawn_wafer_saw" && !id.contains("_euv") { return true }
+    let step = if id == "sawn_wafer_saw" { id.clone() } else if id.starts_with("ai_") { "ai_euv_wafer" } else { "processor_euv_wafer" }
+    if id != "sawn_wafer_saw" && l.held(t.item(step)) >= 4 { return true }
+    let need = t.job(step)
+    for s in shop.spots { if runs(t, s.kind, need) && shop.denies(s, t.jobs[need.to_u64()].output).len() == 0 { return true } }
+    false
+}
+
+/// Everything a plan of one order is made from.
+struct Shop { order: u32, spots: Vec<Spot>, barred: Vec<Barred> = [] }
+
+/// What a player's robots may not make, everywhere (`at` .None) or in one machine, and why. The host fills it in.
+pub struct Barred { pub who: u64, pub item: u32, pub at: Option<(i32, Pos)> = .None, pub why: str }
+
+fn Shop.denies(shop: Shop, s: Spot, item: u32) -> str {
+    if s.deny.len() > 0 { return s.deny.clone() }
+    for b in shop.barred { if b.item == item && (match b.at { .Some(at) => at.1 == s.pos, .None => true }) { return b.why.clone() } }
+    ""
+}
+
+/// Make `n` of `item`. Machines that get a task are added to `used`.
+fn plan_order(t: Tables, shop: Shop, item: u32, n: i64, min_grade: i8, mut l: Ledger, mut used: Vec<Pos>) -> Plan {
+    let p = Plan { taken: used.clone() }
+    plan_item(t, shop, item, n, min_grade, mut l, [], mut p)
+    used = p.taken.clone()
+    p
+}
+
+fn plan_item(t: Tables, shop: Shop, item: u32, n: i64, min_grade: i8, mut l: Ledger, path: Vec<u32>, mut p: Plan) {
+    if is_forbidden(t, item) { return p.problem("Robots never make ${t.items.name(item)}") }
+    let ways: Vec<u32> = []
+    let own: Vec<u32> = []
+    // However long the way down is, it ends: nothing is made out of itself.
+    let list: Vec<u32> = []
+    if l.smt is .Some((j, chip)) && t.jobs[j.to_u64()].output == item && l.held(chip) > 0 { list.push(j) }
+    for j in t.makers[item.to_u64()] { list.push(j) }
+    for j in list {
+        let whole = true
+        for inp in t.jobs[j.to_u64()].inputs { if accepted(t, inp, path, item).len() == 0 { whole = false } }
+        if !whole { continue }
+        ways.push(j)
+        if planned(t, j, l, shop) { own.push(j) }
+    }
+    if ways.len() == 0 { return p.lack(item, n) }
+    if own.len() > 0 { ways = own }
+    let best: Option<(Plan, Ledger)> = .None
+    for j in ways {
+        let trial = l.clone()
+        let one = Plan { taken: p.taken.clone() }
+        plan_job(t, shop, item, j, n, min_grade, mut trial, path, mut one)
+        let clean = one.clean()
+        let better = match best { .Some(b) => one.score() < b.0.score(), .None => true }
+        if better { best = .Some((one, trial)) }
+        if clean { break }
+    }
+    if best is .Some(b) {
+        l = b.1.clone()
+        p.add(b.0.clone())
+    }
+}
+
+fn plan_job(t: Tables, shop: Shop, item: u32, j: u32, n: i64, min_grade: i8, mut l: Ledger, path: Vec<u32>, mut p: Plan) {
+    let job = t.jobs[j.to_u64()]
+    let per = std.num.max(job.out_count, 1).to_i64()
+    let sets = (n + per - 1) / per
+    let able: Vec<u64> = []
+    let free: Vec<u64> = []
+    let deny = ""
+    let (wrong_grade, busy, far) = (false, false, false)
+    for i in 0..shop.spots.len() {
+        let s = shop.spots[i]
+        if !runs(t, s.kind, j) { continue }
+        let why = shop.denies(s, item)
+        if why.len() > 0 {
+            deny = why
+            continue
+        }
+        // Clean rooms and chip machines put their own mark on the part, whatever the machine's grade.
+        if min_grade >= 0 && job.mark_grade < 0 && (!job.graded || s.best > min_grade.to_i64()) {
+            wrong_grade = true
+            continue
+        }
+        able.push(i)
+        if s.busy || p.taken.contains(s.pos) { busy = true } else if !s.near { far = true } else { free.push(i) }
+    }
+    let name = t.items.name(item)
+    let line = "No machine of yours makes ${name}: needs a ${machine_for(t, j)}"
+    if able.len() == 0 {
+        p.problem(if deny.len() > 0 { deny.clone() } else if wrong_grade {
+            "${name} needs grade ${GRADE_NAMES[std.num.min(min_grade.to_u64(), 2)]}: no precision kit or good enough machine"
+        } else { line.clone() })
+    }
+    let level = job.insert_level
+    if level > 0 && able.len() > 0 && !l.has_insert(level) {
+        free.retain({ i => shop.spots[i].insert >= level })
+        let some = false
+        for i in able { if shop.spots[i].insert >= level { some = true } }
+        if !some { p.problem("Needs a ${INSERT_NAMES[level.to_u64()]} insert in a supply chest") }
+    }
+    // The better graded machine first, then one that already holds some stock.
+    free.sort_by({ a, b => {
+        let (x, y) = (spot_rank(shop.spots[a], min_grade), spot_rank(shop.spots[b], min_grade))
+        if x < y || x == y && a < b { .Less } else if a == b { .Equal } else { .Greater }
+    } })
+
+    let ready = sets
+    let picks: Vec<u32> = []
+    let deeper = path.clone()
+    deeper.push(item)
+    let had = p.missing.clone()
+    let said = p.problems.clone()
+    for inp in job.inputs {
+        let count = inp.count.to_i64()
+        let want = count * sets
+        let ok = accepted(t, inp, deeper, item)
+        if ok.len() == 0 { return p.problem("No way to make ${name}") }
+        let pick = ok[0]
+        let (got, later) = (0i64, 0i64)
+        if inp.inspected {
+            got = take_from(mut l.checked, pick, want)
+            let _ = take_from(mut l.stock, pick, got)
+            later = take_from(mut l.coming, pick, want - got)
+            let raw = take_from(mut l.stock, pick, want - got - later)
+            if want > got { plan_lab(t, shop, pick, raw, mut p) }
+            later += raw
+        } else {
+            let found = false
+            for a in ok {
+                let some = take_from(mut l.stock, a, want - got)
+                if some > 0 && !found {
+                    pick = a
+                    found = true
+                }
+                got += some
+            }
+            for a in ok { later += take_from(mut l.coming, a, want - got - later) }
+            if !found { for a in ok { if orderable(t, a) {
+                pick = a
+                break
+            } } }
+        }
+        ready = std.num.min(ready, got / count)
+        picks.push(pick)
+        if want - got - later > 0 { plan_item(t, shop, pick, want - got - later, -1, mut l, deeper, mut p) }
+    }
+    if able.len() == 0 && deny.len() == 0 && !wrong_grade {
+        let gap = NoMachine { item: item, job: j, count: n, line: line, under: [], under_lines: [] }
+        for (i, _n) in p.missing {
+            let before = false
+            for (k, _m) in had { if k == i { before = true } }
+            if !before { gap.under.push(i) }
+        }
+        for s in p.problems { if !said.contains(s) { gap.under_lines.push(s.clone()) } }
+        p.no_machine.push(gap)
+    }
+    let taken = p.taken.clone()
+    free.retain({ i => !taken.contains(shop.spots[i].pos) })
+    if free.len() == 0 {
+        if able.len() > 0 && p.waiting.len() == 0 {
+            let machine = t.machines[shop.spots[able[0]].kind.to_u64()].display
+            p.waiting = if busy { "Waiting for a free ${machine}" } else if far { "No free robot near the ${machine}" } else { "" }
+        }
+        return
+    }
+    let most: i64 = 1
+    for inp in job.inputs { most = std.num.max(most, inp.count.to_i64()) }
+    let cap = std.num.max(64 / most, 1)
+    let split = std.num.min(free.len().to_i64(), std.num.max(ready, 0))
+    let left = ready
+    for i in 0..split {
+        if left <= 0 { break }
+        let some = std.num.min(cap, (left + split - i - 1) / (split - i))
+        left -= some
+        let at = shop.spots[free[i.to_u64()]].pos
+        p.tasks.push(Task { order: shop.order, job: j, wafer: 0, pos: at, sets: some.to_u32(), picks: picks.clone() })
+        p.taken.push(at)
+    }
+}
+
+fn spot_rank(s: Spot, min_grade: i8) -> i64 { (if min_grade >= 0 { s.best * 2 } else { 0 }) + if s.empty { 1 } else { 0 } }
+
+/// Hands `n` wafers to a free lab; with none to inspect it only says when there is no lab at all.
+fn plan_lab(t: Tables, shop: Shop, item: u32, n: i64, mut p: Plan) {
+    let (labs, near) = (false, false)
+    let free: Option<Pos> = .None
+    for s in shop.spots {
+        if !t.machines[s.kind.to_u64()].lab { continue }
+        labs = true
+        near = near || s.near
+        if free is .None && !s.busy && s.near && !p.taken.contains(s.pos) { free = .Some(s.pos) }
+    }
+    if !labs { return p.problem(NO_LAB.clone()) }
+    if !near { return p.problem("Your CMM Quality Lab is out of your robots' reach: move a robot next to it and switch it to Auto there") }
+    if n <= 0 { return }
+    let .Some(at) = free else {
+        if p.waiting.len() == 0 { p.waiting = "Waiting for a free CMM Quality Lab" }
+        return
+    }
+    p.tasks.push(Task { order: shop.order, job: u32.MAX, wafer: item, pos: at, sets: std.num.min(n, 64).to_u32(), picks: [item] })
+    p.taken.push(at)
+}

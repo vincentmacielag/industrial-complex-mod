@@ -1,0 +1,856 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The client's half of guns: sends the trigger, and shows recoil, aiming, tracers, sparks and the ammo display.
+
+const TICKS_PER_S: f32 = 20.0
+const TRACER_SPEED: f32 = 340.0
+const TRACER_LONG: f32 = 9.0
+const RAIL_S: f32 = 0.35
+const MAX_TRACERS: u64 = 256
+const SPARKS: u32 = 4096
+// A thing in flight that nobody has said anything about for so long is gone.
+const FLIGHT_TICKS: u32 = 400
+
+/// Burnt powder in front of a barrel, for a few frames.
+struct Flash { at: [f64; 3], mine: bool, rail: bool, size: f32, turn: f32, age: f32 }
+const FLASH_S: f32 = 0.055
+
+struct Flying { p: ic_fight.Projectile, old: [f64; 3], ticks: u32, stopped: bool }
+
+/// So near to the camera a rocket is a model; farther off a small picture does.
+const ROCKET_NEAR: f64 = 64.0
+
+fn Flying.at(f: Flying, part: f64) -> [f64; 3] {
+    [f.old[0] + (f.p.x - f.old[0]) * part, f.old[1] + (f.p.y - f.old[1]) * part + 0.1, f.old[2] + (f.p.z - f.old[2]) * part]
+}
+
+/// Which model flies there, seen from `eye`; none for what is thrown and for what is far off.
+fn Flying.model(f: Flying, at: [f64; 3], eye: [f64; 3]) -> Option<str> {
+    let (x, y, z) = (at[0] - eye[0], at[1] - eye[1], at[2] - eye[2])
+    if x * x + y * y + z * z > ROCKET_NEAR * ROCKET_NEAR { return .None }
+    match f.p.kind { ic_fight.PROJ_RPG => .Some("rpg_rocket"), MOUNT_SHELL => .Some("rpg_rocket"), MOUNT_MISSILE => .Some("manpads_missile"), ic_fight.PROJ_SUIT_MISSILE => .Some("rpg_rocket"), ic_fight.PROJ_SAM => .Some("manpads_missile"), _ => .None }
+}
+
+/// Things to fire that are no gun, by where their shape is behind those of the guns.
+const RPG: i32 = 16
+const MANPADS: i32 = 17
+
+@derive(Copy)
+struct Tracer { from: [f64; 3], way: [f32; 3], len: f32, rail: bool, age: f32 }
+
+/// The mounted gun the player sits at, as the server last told of it.
+@derive(Copy)
+struct Mounted { gun: u64, rounds: u16, heat: u8, jam: bool, left: u16, yaw: f32 }
+
+/// Without a word for so long the player no longer sits there.
+const MOUNT_TICKS: u32 = 20
+
+pub struct GunView {
+    pub t: ic_fight.Tables
+    mount: Option<Mounted>
+    mount_age: u32
+    names: Vec<str>
+    pub guns: Map<u64, u32>
+    pub ammo: Vec<u64>
+    pub held: ic_fight.HeldGun
+    flying: Vec<Flying>
+    flashes: Vec<Flash>
+    /// The player's own eyes, last tick and now; a camera elsewhere looks at the player from outside.
+    eyes: [[f64; 3]; 2]
+    /// What the hand holds: a gun, `RPG` or `MANPADS`, or -1.
+    view: i32
+    shapes: Vec<GunShape>
+    parts: Vec<GunPart>
+    racked: Vec<Racked>
+    /// What the seeker has in its box: ticks of lock, from 1, its width and place.
+    seek: (u8, f32)
+    seek_at: [f64; 3]
+    half: f32
+    items: Vec<marrow.WorldItemInstance>
+    /// Items other areas want drawn in this frame: all go out in one call.
+    lent: Vec<marrow.WorldItemInstance>
+    /// From the eye to the muzzle as it was last drawn, in the world's directions.
+    outside: bool
+    muzzle: Option<[f32; 3]>
+    eject: [f32; 3]
+    eye: [f64; 3]
+    cam: anim.Quat
+    raise: f32
+    bolt_age: u32
+    bolt_total: u32
+    ticks: u32
+    kick_old: f32
+    spare: u32
+    sent: u8
+    was_down: bool
+    was_reload: bool
+    aim: f32
+    aim_old: f32
+    kick: f32
+    spread: f32
+    recover: f32
+    turn: [f32; 2]
+    reload_age: u32
+    reload_total: u32
+    hit_ticks: u32
+    hit_head: bool
+    hit_kill: bool
+    tracers: Vec<Tracer>
+    beams: Vec<marrow.BeamSegment>
+    sparks: particle.ParticlePool
+    spark_bytes: Vec<u8>
+    /// The picture of a puff, 0 until something smokes.
+    soft: u32
+    glow: u32
+    seed: u64
+    last_ns: u64
+}
+
+pub fn GunView.new() -> GunView {
+    let t = ic_fight.Tables.load_text(fight_table)
+    let items = ic_core.Table.parse(items_tsv())
+    let names: Vec<str> = []
+    for i in 0..t.gun_names.len() + 2 { names.push(items.text(items.row(shape_id(t, i)) ?? 0, items.col("name")).to_owned()) }
+    let guns = gun_items(t)
+    let ammo = ammo_items(t)
+    GunView { t: t, mount: .None, mount_age: 0, names: names, guns: guns, ammo: ammo, held: ic_fight.HeldGun.empty(), flying: [], flashes: [], eyes: [[0.0; 3]; 2], view: -1, shapes: gun_shapes(), parts: [], racked: [], seek: (0, 0.0), seek_at: [0.0; 3], half: 0.7, items: [], lent: [],
+        outside: false, muzzle: .None, eject: [0.0, 0.0, 0.0], eye: [0.0, 0.0, 0.0], cam: anim.quat_identity(), raise: 0.0, bolt_age: 99, bolt_total: 6, ticks: 0, kick_old: 0.0, spare: 0, sent: 0, was_down: false, was_reload: false,
+        aim: 0.0, aim_old: 0.0, kick: 0.0, spread: 0.0, recover: 0.0, turn: [0.0, 0.0], reload_age: 0, reload_total: 0, hit_ticks: 0, hit_head: false, hit_kill: false,
+        tracers: [], beams: [], sparks: particle.ParticlePool.new(SPARKS), spark_bytes: Vec.filled<u8>(SPARKS.to_u64() * particle.PARTICLE_INSTANCE_BYTES, 0), soft: 0, glow: 0,
+        seed: 0x5EED, last_ns: 0 }
+}
+
+fn shape_id(t: ic_fight.Tables, i: u64) -> str {
+    if i == RPG.to_u64() { "rpg_launcher" } else if i == MANPADS.to_u64() { "manpads" } else { t.gun_names[i].clone() }
+}
+
+fn GunView.zoom(v: GunView) -> f32 {
+    if v.view < 0 { 1.0 } else { gun_zoom(v.shapes[v.view.to_u64()], v.held) }
+}
+
+fn near_zero(x: f32) -> f32 { if x < 0.01 { 0.0 } else { x } }
+
+/// Whether a press of a key or button is the gun's alone. The game then neither swings, digs nor punches with it;
+/// the trigger itself is read in `tick`. Machines and doors of this mod still open.
+pub fn GunView.swallows(v: GunView, p: ic_host.Press) -> bool needs { marrow.WorldRead } {
+    (v.mount is .Some(_) && p.attack) || (v.view >= 0 && (p.attack || (p.use && !ic_host.looks_at_our_block())))
+}
+
+/// All that changes how a gun looks.
+fn gun_look(view: i32, h: ic_fight.HeldGun) -> (i32, u32) { (view, gun_pack(h) >> 9) }
+
+/// One tick; gives what the server has to hear, if anything changed.
+pub fn GunView.tick(mut v: GunView, screen_open: bool) -> Option<u8> needs { marrow.Input, marrow.InputWrite, marrow.WorldRead, marrow.Ui } {
+    let slot = ic_host.my_slot()
+    let creative = ic_host.my_creative()
+    let old = v.held
+    let st = ic_host.player_stack_get(0, slot)
+    let old_view = v.view
+    v.held = held_gun(v.guns, st, slot, creative)
+    v.held.slot = slot.to_i32()
+    v.view = if v.held.gun >= 0 { v.held.gun } else if st.count > 0 && is_item(st.bits, item_hash("rpg_launcher")) { RPG }
+        else if st.count > 0 && is_item(st.bits, item_hash("manpads")) { MANPADS } else { -1 }
+    v.sit_at_gun()
+    let armed = v.view >= 0
+    v.eyes[0] = v.eyes[1]
+    v.eyes[1] = ic_host.my_eyes()
+    v.fly_on()
+    if old_view != v.view || old.slot != v.held.slot {
+        v.reload_total = 0
+        v.raise = 0.0
+        v.bolt_age = 99
+    }
+    if gun_look(old_view, old) != gun_look(v.view, v.held) {
+        if armed { gun_model(v.shapes[v.view.to_u64()], shape_id(v.t, v.view.to_u64()), v.held, mut v.parts) } else { v.parts.clear() }
+    }
+    v.raise = std.num.min(v.raise + 1.0 / RAISE_TICKS, 1.0f32)
+    v.bolt_age = std.num.min(v.bolt_age + 1, 99)
+    v.ticks += 1
+    v.kick_old = v.kick
+    v.spare = 0
+    if armed {
+        let ammo = if v.view == RPG { item_hash("rpg_rocket") } else if v.view == MANPADS { item_hash("manpads_missile") } else { v.ammo[v.view.to_u64()] }
+        for s in 0..ic_host.OFF_HAND + 1 {
+            if !is_ammo_slot(s) { continue }
+            let st = ic_host.player_stack_get(0, s)
+            if is_item(st.bits, ammo) { v.spare += st.count }
+        }
+    }
+    let keys = if (armed || v.mount is .Some(_)) && !screen_open { ic_host.gun_keys() } else { ic_host.GunKeys {} }
+    v.aim_old = v.aim
+    let want = keys.aim && v.reload_total == 0
+    v.aim = std.f32.clamp(v.aim + (if want { 0.2f32 } else { -0.2f32 }), 0.0, 1.0)
+    v.kick = near_zero(v.kick * 0.74)
+    v.spread *= 0.9
+    v.hit_ticks -= std.num.min(v.hit_ticks, 1)
+    if v.reload_total > 0 {
+        v.reload_age += 1
+        if v.reload_age > v.reload_total { v.reload_total = 0 }
+    }
+    // The view jumps up at once and settles back most of the way.
+    if v.recover > 0.01 {
+        let back = v.recover * 0.3
+        v.turn[1] += back
+        v.recover -= back
+    }
+    if v.turn[0] != 0.0 || v.turn[1] != 0.0 { ic_host.turn_view(v.turn[0], v.turn[1]) }
+    v.turn = [0.0, 0.0]
+
+    let bits = (if keys.fire { TRIGGER_DOWN } else { 0 }) | (if v.aim > 0.5 { TRIGGER_AIM } else { 0 })
+    let once = (if keys.fire && !v.was_down { TRIGGER_PULLED } else { 0 }) | (if keys.reload && !v.was_reload { TRIGGER_RELOAD } else { 0 })
+    v.was_down = keys.fire
+    v.was_reload = keys.reload
+    if once == 0 && bits == v.sent { return .None }
+    v.sent = bits
+    .Some(bits | once)
+}
+
+/// At a mounted gun the hand is empty, and the view turns no further than the gun does.
+fn GunView.sit_at_gun(mut v: GunView) needs { marrow.Input } {
+    v.mount_age += 1
+    if v.mount_age > MOUNT_TICKS { v.mount = .None }
+    let .Some(m) = v.mount else { return }
+    v.view = -1
+    let arc = v.t.fortify_guns[m.gun].arc
+    let (yaw, pitch) = ic_host.view_angles()
+    let off = way_round(m.yaw, yaw)
+    v.turn[0] += std.f32.clamp(off, -arc, arc) - off
+    v.turn[1] += std.f32.clamp(pitch, -35.0, 22.0) - pitch
+}
+
+pub fn GunView.hear(mut v: GunView, n: FightNews) {
+    match n {
+        .Kick { pitch, yaw, kick } => {
+            if kick <= 0.0001 { return }
+            v.turn = [v.turn[0] + yaw, v.turn[1] - pitch]
+            v.recover += pitch * 0.6
+            v.kick = std.f32.clamp(kick / 3.2, 0.35, 2.4)
+            v.kick_old = v.kick
+            if v.held.gun >= 0 {
+                let g = v.t.guns[v.held.gun.to_u64()]
+                v.bolt_age = 0
+                v.bolt_total = if g.bolt_action { 16 } else if g.pump { 12 } else { std.num.max(3, std.num.min(g.delay, 7)).to_u32() }
+            }
+            v.spread = std.num.min(1.0f32, v.spread + 0.6)
+        },
+        .Seek { ticks, wide, x, y, z } => {
+            v.seek = (ticks, wide)
+            v.seek_at = [x, y, z]
+        },
+        .Reload { ticks } => {
+            v.reload_total = ticks.to_u32()
+            v.reload_age = 0
+        },
+        .Flight { id, kind, age, x, y, z, vx, vy, vz } => {
+            let p = ic_fight.Projectile.new_projectile(kind, 0, id.to_u64())
+            p.x = x
+            p.y = y
+            p.z = z
+            p.vx = vx.to_f64()
+            p.vy = vy.to_f64()
+            p.vz = vz.to_f64()
+            p.age = age.to_i64()
+            p.fuse = 1000
+            for i in 0..v.flying.len() {
+                if v.flying[i].p.id != p.id { continue }
+                v.flying[i].p = p
+                v.flying[i].stopped = false
+                return
+            }
+            v.flying.push(Flying { p: p, old: [x, y, z], ticks: 0, stopped: false })
+        },
+        .Blast { id, power, x, y, z } => {
+            for i in 0..v.flying.len() {
+                if v.flying[i].p.id != id.to_u64() { continue }
+                let _ = v.flying.swap_remove(i) ?? return
+                break
+            }
+            if power > 0.0 { v.boom([x, y, z], power) }
+        },
+        .Mount { gun, rounds, heat, jam, left, yaw } => {
+            v.mount = if gun.to_u64() < v.t.fortify_guns.len() { .Some(Mounted { gun: gun.to_u64(), rounds: rounds, heat: heat, jam: jam, left: left, yaw: yaw }) } else { .None }
+            v.mount_age = 0
+        },
+        .SuitState { flags: _, waits: _ } => {},
+        .Drone { feed: _ } => {},
+        .Marked { id: _ } => {},
+        .Turret { gun: _, what, x, y, z, tx, ty, tz } => {
+            if what == 3 { v.boom([x, y, z], 1.5) } else if what < 3 { v.beam([x, y, z], [tx, ty, tz], false, true, true) }
+        },
+        .Suit { player: _, fx, x, y, z, tx, ty, tz } => v.suit_fx(fx, [x, y, z], [tx, ty, tz]),
+        .Hit { head, kill } => {
+            v.hit_ticks = 7
+            v.hit_head = head
+            v.hit_kill = kill
+        },
+        .Shot { gun, quiet, mine, x, y, z, ends } => {
+            let from = [x, y, z]
+            if mine && v.muzzle is .Some(m) {
+                for k in 0..3u64 { from[k] = v.eye[k] + m[k].to_f64() }
+                v.shell()
+            }
+            if gun.to_u64() >= v.t.guns.len() { return }
+            let rail = v.t.gun_names[gun.to_u64()] == "rail_rifle"
+            for e in ends {
+                v.beam(from, [x + e.x.to_f64(), y + e.y.to_f64(), z + e.z.to_f64()], rail, !quiet || rail, e.sparks)
+            }
+            // Behind a scope the own barrel is not to be seen.
+            if !quiet && !(mine && v.muzzle is .None && !v.outside) {
+                v.seed += 1
+                v.flashes.push(Flash { at: from, mine: mine && v.muzzle is .Some(_), rail: rail, size: v.shapes[gun.to_u64()].flash, turn: (v.seed % 63).to_f32() * 0.1, age: 0.0 })
+            }
+        },
+    }
+}
+
+/// A shot from here to there; only `lit` ones leave a tracer.
+fn GunView.beam(mut v: GunView, from: [f64; 3], to: [f64; 3], rail: bool, lit: bool, sparks: bool) {
+    let d: [f32; 3] = [(to[0] - from[0]).to_f32(), (to[1] - from[1]).to_f32(), (to[2] - from[2]).to_f32()]
+    let len = std.f32.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+    if len < 0.01 || !std.f32.is_finite(len) { return }
+    let way = [d[0] / len, d[1] / len, d[2] / len]
+    if lit && v.tracers.len() < MAX_TRACERS { v.tracers.push(Tracer { from: from, way: way, len: len, rail: rail, age: 0.0 }) }
+    if sparks { v.splash(to, way) }
+}
+
+/// What others and the wearer see of a suit at work; the numbers are those of `suit_fx` on the server.
+fn GunView.suit_fx(mut v: GunView, fx: u8, at: [f64; 3], to: [f64; 3]) {
+    // Jump, pound and heavy landing throw up dust; thrusters burn at the boots.
+    if fx == 0 || fx == 3 || fx == 12 {
+        let dust = puff(if fx == 3 { 0.35 } else { 0.18 }, 0.9, 0xB8AE9CB0, 0x90887800, false)
+        dust.speed_min = 1.5
+        dust.speed_max = if fx == 3 { 7.0 } else { 3.0 }
+        let _ = particle.emit_burst(mut v.sparks, dust, at[0], at[1] + 0.15, at[2], if fx == 3 { 90 } else { 30 }, mut v.seed)
+    } else if fx == 1 || fx == 2 {
+        let fire = puff(0.12, 0.3, 0xFFD070FF, 0xFF401000, true)
+        fire.speed_min = 0.2
+        fire.speed_max = 0.8
+        fire.gravity = 6.0
+        let _ = particle.emit_burst(mut v.sparks, fire, at[0], at[1] + (if fx == 1 { 0.1 } else { 1.9 }), at[2], 10, mut v.seed)
+    } else if fx == 6 || fx == 8 {
+        v.beam([at[0], at[1] + 1.35, at[2]], to, fx == 6, true, true)
+    }
+}
+
+/// Puts the rockets near the camera on the stage, nose ahead and turning around it.
+pub fn GunView.send_off(v: GunView, mut stage: ic_scene.Stage, now: f64) needs { marrow.Gpu } {
+    stage.clear_own()
+    if v.flying.len() == 0 { return }
+    let c = marrow.Gpu.camera_pose()
+    for f in v.flying {
+        let at = f.at(c.partial_tick.to_f64())
+        let .Some(model) = f.model(at, [c.x, c.y, c.z]) else { continue }
+        stage.put_own(ic_scene.prop_id(Area.Fight.number(), 1u64 << 54 | f.p.id & 0xFFFF_FFFF), ic_scene.Prop { model: ic_scene.model_key(model), flags: ic_mesh.MF_ENGINE,
+            x: at[0], y: at[1], z: at[2], yaw: std.f64.atan2(-f.p.vx, f.p.vz) / 6.283185307179586, pitch: -std.f64.atan2(f.p.vy, ic_core.hypot(f.p.vx, f.p.vz)) / 6.283185307179586, roll: now * 1.5 })
+    }
+}
+
+/// Flies on until the server tells what became of it, by the server's own rules.
+fn GunView.fly_on(mut v: GunView) needs { marrow.WorldRead } {
+    let dim = ic_host.my_dim()
+    let i = 0u64
+    while i < v.flying.len() {
+        v.flying[i].ticks += 1
+        let p = v.flying[i].p
+        v.flying[i].old = [p.x, p.y, p.z]
+        if v.flying[i].ticks > FLIGHT_TICKS {
+            let _ = v.flying.swap_remove(i) ?? return
+            continue
+        }
+        if is_mounts(p.kind) && !v.flying[i].stopped {
+            // straight on: what turns a missile the server says every tick
+            if p.kind == MOUNT_SHELL { p.vy -= 0.012 }
+            let to = ic_fight.vec3(p.x + p.vx, p.y + p.vy, p.z + p.vz)
+            v.flying[i].stopped = clip_blocks(dim, ic_fight.vec3(p.x, p.y, p.z), to).hit
+            p.x = to.x
+            p.y = to.y
+            p.z = to.z
+            p.age += 1
+            v.flying[i].p = p
+            v.trail(p)
+        } else if !v.flying[i].stopped {
+            v.flying[i].stopped = fly(v.t.rules, usual_blasts(v.t.rules), mut p, [], { a, b => clip_blocks(dim, a, b) }).detonated
+            v.flying[i].p = p
+            v.trail(p)
+        }
+        i += 1
+    }
+}
+
+/// A color as strong as its alpha says: added light knows no alpha.
+fn dimmed(c: u32) -> u32 {
+    let a = c & 0xFF
+    let out = a
+    for shift in [8u32, 16, 24] { out |= (((c >> shift) & 0xFF) * a / 255) << shift }
+    out
+}
+
+fn puff(size: f32, life: f32, from: u32, to: u32, glow: bool) -> particle.EmitterDef {
+    let d = particle.EmitterDef.default()
+    d.shape = .Sphere
+    d.life_min = life * 0.6
+    d.life_max = life
+    d.size_start = size
+    d.size_end = size * 2.2
+    d.col_start = if glow { dimmed(from) } else { from }
+    d.col_end = if glow { dimmed(to) } else { to }
+    d.gravity = -0.15
+    d.rot_max = 6.28
+    d.blend = if glow { .Additive } else { .Alpha }
+    d.emissive = if glow { 255 } else { 0 }
+    d
+}
+
+fn GunView.trail(mut v: GunView, p: ic_fight.Projectile) {
+    if is_thrown(p.kind) && p.age % 2 != 0 { return }
+    let smoke = if is_thrown(p.kind) { puff(0.05, 0.5, 0x808080A0, 0x80808000, false) } else { puff(0.1, 1.4, 0x8C8C8C70, 0x70707000, false) }
+    smoke.speed_min = 0.02
+    smoke.speed_max = 0.12
+    // Right behind the launcher it would hide everything.
+    let far = std.f64.abs(p.x - v.eye[0]) + std.f64.abs(p.y - v.eye[1]) + std.f64.abs(p.z - v.eye[2])
+    if far < 4.0 { return }
+    let n: u32 = if is_thrown(p.kind) { 1 } else { 4 }
+    for k in 0..n {
+        let back = 0.3 + k.to_f64() / n.to_f64()
+        let _ = particle.emit_burst(mut v.sparks, smoke, p.x - p.vx * back, p.y - p.vy * back, p.z - p.vz * back, 1, mut v.seed)
+    }
+    if is_thrown(p.kind) { return }
+    let fire = puff(0.1, 0.12, 0xC0803050, 0xA0300800, true)
+    let _ = particle.emit_burst(mut v.sparks, fire, p.x - p.vx * 0.2, p.y - p.vy * 0.2, p.z - p.vz * 0.2, 3, mut v.seed)
+}
+
+/// A blast: a flash, a ball of fire that turns to dark smoke, dust along the ground, and clods and glowing bits thrown about.
+fn GunView.boom(mut v: GunView, at: [f64; 3], power: f32) {
+    let flash = puff(power * 1.3, 0.14, 0xFFF2D0FF, 0xFFB04000, true)
+    v.emit(flash, at, 0.0, 2)
+    let fire = puff(power * 0.34, 0.55, 0xFF9A38B0, 0xB0280000, true)
+    fire.radius = power * 0.2
+    fire.speed_min = power * 0.5
+    fire.speed_max = power * 2.4
+    fire.drag = 4.0
+    v.emit(fire, at, 0.0, 44)
+    let burnt = puff(power * 0.32, 1.1, 0xE8752CFF, 0x2A252200, false)
+    burnt.radius = power * 0.25
+    burnt.speed_min = power * 0.4
+    burnt.speed_max = power * 1.9
+    burnt.drag = 3.5
+    burnt.gravity = -0.8
+    v.emit(burnt, at, 0.1, 34)
+    let smoke = puff(power * 0.36, 3.6, 0x38342FD8, 0x6A666200, false)
+    smoke.radius = power * 0.45
+    smoke.speed_min = power * 0.15
+    smoke.speed_max = power * 1.3
+    smoke.drag = 1.8
+    smoke.gravity = -0.7
+    v.emit(smoke, at, 0.3, 46)
+    let dust = puff(power * 0.26, 1.6, 0x9C8E7890, 0x8A7E6C00, false)
+    dust.shape = .Ring
+    dust.radius = power * 0.3
+    dust.speed_min = power * 1.2
+    dust.speed_max = power * 2.6
+    dust.drag = 2.6
+    v.emit(dust, at, 0.15, 30)
+    let clods = puff(0.12, 1.5, 0x4A3B2AFF, 0x3A3026FF, false)
+    clods.blend = .Cutout
+    clods.size_end = 0.05
+    clods.speed_min = power * 1.5
+    clods.speed_max = power * 4.0
+    clods.vel_y = power * 1.4
+    clods.gravity = 16.0
+    v.emit(clods, at, 0.2, 40)
+    let bits = puff(0.16, 1.2, 0xFFE09AFF, 0xFF501000, true)
+    bits.size_end = 0.05
+    bits.speed_min = power * 1.8
+    bits.speed_max = power * 4.6
+    bits.gravity = 13.0
+    v.emit(bits, at, 0.0, 46)
+}
+
+fn GunView.emit(mut v: GunView, d: particle.EmitterDef, at: [f64; 3], up: f64, n: u32) { let _ = particle.emit_burst(mut v.sparks, d, at[0], at[1] + up, at[2], n, mut v.seed) }
+
+/// Dust and sparks where a bullet hits a block, thrown back towards the shooter.
+fn GunView.splash(mut v: GunView, at: [f64; 3], way: [f32; 3]) {
+    let d = particle.EmitterDef.default()
+    d.shape = .Sphere
+    d.radius = 0.03
+    d.speed_min = 0.6
+    d.speed_max = 2.6
+    d.vel_x = -way[0] * 1.6
+    d.vel_y = 0.8 - way[1] * 1.6
+    d.vel_z = -way[2] * 1.6
+    d.gravity = 9.0
+    d.life_min = 0.12
+    d.life_max = 0.35
+    d.size_start = 0.05
+    d.size_end = 0.01
+    d.col_start = 0xFFD48AFF
+    d.col_end = 0xFF7A2000
+    d.blend = .Additive
+    d.emissive = 255
+    let _ = particle.emit_burst(mut v.sparks, d, at[0], at[1], at[2], 7, mut v.seed)
+    d.speed_min = 0.1
+    d.speed_max = 0.5
+    d.gravity = -0.2
+    d.life_min = 0.4
+    d.life_max = 0.8
+    d.size_start = 0.08
+    d.size_end = 0.28
+    d.col_start = 0x9A948C90
+    d.col_end = 0x9A948C00
+    d.blend = .Alpha
+    d.emissive = 0
+    let _ = particle.emit_burst(mut v.sparks, d, at[0], at[1], at[2], 3, mut v.seed)
+}
+
+/// The empty case flies out to the right.
+fn GunView.shell(mut v: GunView) {
+    let out = in_world(v.cam, [2.2, 2.0, 0.6])
+    let d = particle.EmitterDef.default()
+    d.speed_min = 0.0
+    d.speed_max = 0.5
+    d.vel_x = out[0]
+    d.vel_y = out[1]
+    d.vel_z = out[2]
+    d.gravity = 11.0
+    d.life_min = 0.5
+    d.life_max = 0.7
+    d.size_start = 0.006
+    d.size_end = 0.006
+    d.col_start = 0xD8A848FF
+    d.col_end = 0xD8A848FF
+    d.blend = .Cutout
+    let _ = particle.emit_burst(mut v.sparks, d, v.eye[0] + v.eject[0].to_f64(), v.eye[1] + v.eject[1].to_f64(), v.eye[2] + v.eject[2].to_f64(), 1, mut v.seed)
+}
+
+/// A star of short rays around each muzzle that just fired, and a longer one straight ahead of the player's own.
+fn GunView.draw_flashes(mut v: GunView, dt: f32) {
+    let i = 0u64
+    while i < v.flashes.len() {
+        v.flashes[i].age += dt
+        let f = v.flashes[i]
+        if f.age > FLASH_S {
+            let _ = v.flashes.swap_remove(i) ?? return
+            continue
+        }
+        i += 1
+        let at = f.at
+        if f.mine {
+            let .Some(m) = v.muzzle else { continue }
+            at = [v.eye[0] + m[0].to_f64(), v.eye[1] + m[1].to_f64(), v.eye[2] + m[2].to_f64()]
+        }
+        let left = 1.0 - f.age / FLASH_S
+        let long = (if f.mine { 0.055f32 } else { 0.3f32 }) * f.size * (0.6 + 0.4 * left)
+        let fade = (255.0 * left).to_u32()
+        let core: u32 = if f.rail { 0xC8F4FF00 } else { 0xFFF2C000 }
+        let rim: u32 = if f.rail { 0x3090FF00 } else { 0xFF801800 }
+        for k in 0..6 {
+            let turn = f.turn + k.to_f32() * 1.0472
+            let far = if k % 2 == 0 { long } else { long * 0.6 }
+            let way = in_world(v.cam, [std.f32.cos(turn) * far, std.f32.sin(turn) * far, -0.4 * far])
+            v.beams.push(ic_host.streak(v.eye, at, [at[0] + way[0].to_f64(), at[1] + way[1].to_f64(), at[2] + way[2].to_f64()], long * 0.4, core | fade, rim))
+        }
+    }
+}
+
+/// Brings things nearer through the sight and slows the mouse as much. Gives how far the sight is at the eye, and how much nearer.
+fn GunView.sight(v: GunView, part: f32, flying: bool) -> (f32, f32) needs { marrow.Gpu } {
+    let aim = smooth(mix(part, v.aim_old, v.aim))
+    let near = 1.0 + (v.zoom() - 1.0) * aim
+    // A drone's camera has a lens of its own.
+    if !flying { ic_host.zoom(near) }
+    ic_host.turn_slower(if flying { 1.0 } else { near })
+    (aim, near)
+}
+
+/// Draws what flies through the world.
+pub fn GunView.draw_world(mut v: GunView, flying: bool) needs { marrow.Core, marrow.Gpu } {
+    let now = ic_host.clock_ns()
+    let dt = if v.last_ns == 0 { 0.0f32 } else { std.num.min((now - v.last_ns).to_f32() / 1.0e9, 0.1f32) }
+    v.last_ns = now
+    let (aim, near) = v.sight(ic_host.lens(1.0).part, flying)
+    v.draw_gun(ic_host.lens(near), aim)
+    let eye = v.eye
+    if v.tracers.len() == 0 && v.sparks.alive_count == 0 && v.flashes.len() == 0 { return }
+    v.beams.clear()
+    v.draw_flashes(dt)
+    let i = 0u64
+    while i < v.tracers.len() {
+        v.tracers[i].age += dt
+        let r = v.tracers[i]
+        let head = if r.rail { r.len } else { std.num.min(r.age * TRACER_SPEED, r.len) }
+        let tail = if r.rail { 0.0f32 } else { std.num.max(r.age * TRACER_SPEED - TRACER_LONG, 0.0f32) }
+        if (r.rail && r.age > RAIL_S) || tail >= r.len {
+            let _ = v.tracers.swap_remove(i) ?? return
+            continue
+        }
+        let fade = if r.rail { (255.0 * (1.0 - r.age / RAIL_S)).to_u32() } else { 255 }
+        v.beams.push(ic_host.streak(eye, along(r, tail), along(r, head), if r.rail { 0.06 } else { 0.025 },
+            if r.rail { 0x59D9FF00 | fade } else { 0xFFB04000 }, if r.rail { 0xC8F4FF00 | fade } else { 0xFFF0B0FF }))
+        i += 1
+    }
+    ic_host.draw_streaks(v.beams)
+    v.sparks.step(dt)
+    if v.soft == 0 && v.sparks.alive_count > 0 {
+        let puff = ic_mesh.puff_pixels()
+        v.soft = ic_host.soft_picture(ic_mesh.FX_TEX_W, ic_mesh.FX_TEX_H, puff)
+        v.glow = ic_host.soft_picture(ic_mesh.FX_TEX_W, ic_mesh.FX_TEX_H, ic_host.glow_pixels(puff))
+    }
+    ic_host.draw_sparks(v.sparks, eye, v.soft, v.glow, mut v.spark_bytes.view_of_mut())
+}
+
+/// An item on a gun rack, as its prop tells of it.
+struct Racked { id: u64, look: u32, item: u32, at: [f64; 3], turn: anim.Quat, parts: Vec<GunPart>, seen: bool }
+
+/// Follows the racks and missiles in sight. The parts of a gun are only looked up when another one hangs there.
+pub fn GunView.see_props(mut v: GunView, stage: ic_scene.Stage, now: f64) needs { marrow.Ui } {
+    let model = ic_scene.model_key(RACK_ITEM)
+    let missile = ic_scene.model_key("tactical_missile")
+    for r in mut v.racked { r.seen = false }
+    for i in 0..stage.len() {
+        if stage.model(i) != missile && stage.model(i) != model { continue }
+        let p = stage.at(i, now)
+        if p.model == missile { v.smoke_behind(p) }
+        if p.model != model { continue }
+        let id = stage.id(i)
+        let k = v.racked.len()
+        for j in 0..v.racked.len() { if v.racked[j].id == id { k = j } }
+        if k < v.racked.len() && v.racked[k].look == p.look && v.racked[k].item == p.flags {
+            v.racked[k].seen = true
+            // A thrown stick of dynamite is drawn like this too, and moves.
+            v.racked[k].at = [p.x, p.y, p.z]
+            continue
+        }
+        let parts: Vec<GunPart> = []
+        let gun = (p.look >> GUN_BITS).to_u64()
+        if gun > 0 && gun <= v.t.guns.len() { gun_model(v.shapes[gun - 1], shape_id(v.t, gun - 1), gun_unpack((gun - 1).to_u32(), p.look & 0xF_FFFF, 0, false), mut parts) }
+        // The barrel points to the right of who looks at the rack.
+        let r = Racked { id: id, look: p.look, item: p.flags, at: [p.x, p.y, p.z], turn: turned(1, (90.0 - (p.yaw * 360.0 + 180.0)).to_f32()), parts: move parts, seen: true }
+        if k < v.racked.len() { v.racked[k] = move r } else { v.racked.push(move r) }
+    }
+    v.racked.retain({ r => r.seen })
+}
+
+/// The trail of a big missile; its tail is five and a half blocks behind its middle.
+fn GunView.smoke_behind(mut v: GunView, p: ic_scene.Prop) {
+    let yaw = p.yaw * 6.283185307179586
+    let pitch = p.pitch * 6.283185307179586
+    let way: [f64; 3] = [-std.f64.sin(yaw) * std.f64.cos(pitch), -std.f64.sin(pitch), std.f64.cos(yaw) * std.f64.cos(pitch)]
+    let smoke = puff(0.55, 2.8, 0xA8A6A2A0, 0x80808000, false)
+    smoke.speed_min = 0.05
+    smoke.speed_max = 0.5
+    for k in 0..5u64 {
+        let back = 5.8 + k.to_f64() * 0.5
+        let _ = particle.emit_burst(mut v.sparks, smoke, p.x - way[0] * back, p.y - way[1] * back, p.z - way[2] * back, 1, mut v.seed)
+    }
+}
+
+/// The longest gun is 46 pixels and has to fit the block.
+const RACK_SCALE: f32 = 0.92 / 2.9
+
+fn rack_draws(r: Racked, mut out: Vec<marrow.WorldItemInstance>) {
+    if r.look == 0 {
+        out.push(ic_host.item_at(r.item.to_u64() << 32, 0, r.at, [r.turn.x, r.turn.y, r.turn.z, r.turn.w], [0.5, 0.5, 0.5]))
+        return
+    }
+    for part in r.parts {
+        let o = in_world(r.turn, [part.off[0] / 16.0 * RACK_SCALE, part.off[1] / 16.0 * RACK_SCALE, part.off[2] / 16.0 * RACK_SCALE])
+        out.push(ic_host.item_at(part.item, part.meta, [r.at[0] + o[0].to_f64(), r.at[1] + o[1].to_f64(), r.at[2] + o[2].to_f64()], [r.turn.x, r.turn.y, r.turn.z, r.turn.w], [RACK_SCALE, RACK_SCALE, RACK_SCALE]))
+    }
+}
+
+/// The gun in front of the camera instead of the game's own hand, which would swing with every shot.
+fn GunView.draw_gun(mut v: GunView, l: ic_host.Lens, aim: f32) needs { marrow.Gpu } {
+    v.eye = l.eye
+    v.half = l.half
+    v.muzzle = .None
+    v.items.clear()
+    v.cam = camera_turn(l.yaw, l.pitch)
+    for f in v.flying {
+        let at = f.at(l.part.to_f64())
+        if f.model(at, l.eye) is .Some(_) { continue }
+        let what = match f.p.kind { ic_fight.PROJ_FRAG => "frag_grenade", ic_fight.PROJ_G40 => "grenade_40mm", ic_fight.PROJ_SUIT_GRENADE => "grenade_40mm", ic_fight.PROJ_SAM => "manpads_missile", _ => "rpg_rocket" }
+        let size: f32 = if is_thrown(f.p.kind) { 0.3 } else { 0.5 }
+        v.items.push(ic_host.item_at(item_hash(what), 0, at,
+            [v.cam.x, v.cam.y, v.cam.z, v.cam.w], [size, size, size]))
+    }
+    for r in v.racked { rack_draws(r, mut v.items) }
+    v.draw_held(l, aim)
+    for d in v.lent { v.items.push(d) }
+    ic_host.draw_items(v.items)
+}
+
+/// A gun of ours is in the hand, and drawn in its place.
+pub fn GunView.armed(v: GunView) -> bool { v.view >= 0 && v.parts.len() > 0 }
+
+/// Where the player's own eyes are in this frame, wherever the camera is.
+pub fn GunView.eyes_now(v: GunView, part: f32) -> [f64; 3] {
+    let out = v.eyes[1]
+    for k in 0..3 { out[k] = v.eyes[0][k] + (v.eyes[1][k] - v.eyes[0][k]) * part.to_f64() }
+    out
+}
+
+fn GunView.draw_held(mut v: GunView, l: ic_host.Lens, aim: f32) needs { marrow.Gpu } {
+    let armed = v.armed()
+    v.outside = far_apart(v.eyes_now(l.part), l.eye) > 1.0 || !l.first_person
+    if !armed || v.outside { return }
+    // From here on the scope fills the screen.
+    if v.zoom() >= 3.9 && aim > 0.9 { return }
+    let g = v.shapes[v.view.to_u64()]
+    let m = GunMotion { aim: aim, kick: mix(l.part, v.kick_old, v.kick), raise: v.raise, time: v.ticks.to_f32() + l.part,
+        bolt: if v.bolt_age <= v.bolt_total { hump((v.bolt_age.to_f32() + l.part) / v.bolt_total.to_f32()) } else { 0.0 },
+        reload: if v.reload_total > 0 { (v.reload_age.to_f32() + l.part) / v.reload_total.to_f32() } else { -1.0 } }
+    let p = gun_pose(g, v.held, m, l.flat)
+    v.muzzle = .Some(in_world(v.cam, p.point([g.muzzle[0], g.muzzle[1], g.muzzle[2] - 2.0])))
+    v.eject = in_world(v.cam, p.point(g.eject))
+    gun_draws(g, v.parts, p, m, l.eye, v.cam, mut v.items)
+}
+
+fn along(r: Tracer, d: f32) -> [f64; 3] {
+    [r.from[0] + (r.way[0] * d).to_f64(), r.from[1] + (r.way[1] * d).to_f64(), r.from[2] + (r.way[2] * d).to_f64()]
+}
+
+fn cross_part(cx: f32, cy: f32, gap: f32, grow: f32, color: u32) needs { marrow.Ui } {
+    for b in [ic_host.box(gap, -1.0, 5.0, 2.0), ic_host.box(-gap - 5.0, -1.0, 5.0, 2.0), ic_host.box(-1.0, gap, 2.0, 5.0), ic_host.box(-1.0, -gap - 5.0, 2.0, 5.0)] {
+        ic_host.fill(ic_host.box(cx + b.x - grow, cy + b.y - grow, b.w + 2.0 * grow, b.h + 2.0 * grow), color)
+    }
+}
+
+fn alpha(a: f32) -> u32 { std.f32.clamp(a * 255.0, 0.0, 255.0).to_u32() }
+
+/// How hot a mounted gun is or how far its reload, what is in it, and a cross to aim with.
+fn GunView.draw_mount(v: GunView, m: Mounted) needs { marrow.Ui } {
+    let (w, h) = ic_host.viewport()
+    let cx = std.f32.floor(w / 2.0)
+    let cy = std.f32.floor(h / 2.0)
+    let (x, y) = (cx - 50.0, h - 52.0)
+    let heat = std.num.min(m.heat.to_f32(), 100.0f32)
+    let reload = v.t.fortify_guns[m.gun].reload
+    let full = if reload == 0 { heat } else { 100.0 * (1.0 - m.left.to_f32() / reload.to_f32()) }
+    let color: u32 = if reload > 0 { if m.left > 0 { 0xE8A030FF } else { 0x60C060FF } } else if m.jam || heat >= 90.0 { 0xE03030FF } else if heat > 60.0 { 0xE8A030FF } else { 0x60C060FF }
+    let line = v.t.fortify_guns[m.gun].title.clone()
+    if reload == 0 { line = "$line   rounds ${m.rounds}   ${if m.jam { "OVERHEAT" } else { "heat ${heat.to_i32()}%" }}" }
+    else { line = "$line   ammo ${m.rounds}   ${if m.left > 0 { "RELOADING" } else if m.rounds > 0 { "READY" } else { "EMPTY" }}" }
+    ic_host.fill(ic_host.box(x - 2.0, y - 2.0, 104.0, 10.0), 0x000000AA)
+    ic_host.fill(ic_host.box(x, y, full, 6.0), color)
+    ic_host.glyph("ic.mount", line, cx - ic_host.measure(line) / 2.0, y - 12.0, 0xFFFFFFFF)
+    ic_host.fill(ic_host.box(cx - 1.0, cy - 8.0, 2.0, 16.0), 0xFFFFFFCC)
+    ic_host.fill(ic_host.box(cx - 8.0, cy - 1.0, 16.0, 2.0), 0xFFFFFFCC)
+}
+
+/// Guns and drones show a cross of their own instead of the game's.
+fn Client.own_cross(c: Client) needs { marrow.Ui } { ic_host.hide_cross(c.gun.view >= 0 || c.drone.on()) }
+
+pub fn GunView.draw_hud(v: GunView) needs { marrow.Ui } {
+    if v.mount is .Some(m) {
+        v.draw_mount(m)
+        return
+    }
+    if v.view < 0 { return }
+    let (w, h) = ic_host.viewport()
+    let cx = std.f32.floor(w / 2.0)
+    let cy = std.f32.floor(h / 2.0)
+    let aim = smooth(v.aim)
+    let scoped = v.zoom() >= 3.9
+    let loose = v.view >= RPG
+    if scoped && aim > 0.55 { draw_scope(w, h, cx, cy, std.num.min((aim - 0.55) / 0.4, 1.0f32)) }
+    else if aim >= 0.5 && !loose {
+        let a = alpha((aim - 0.5) * 2.0)
+        if v.held.optic == 1 {
+            ic_host.fill(ic_host.box(cx - 4.0, cy - 4.0, 8.0, 8.0), 0xFF303000 | a / 5)
+            ic_host.fill(ic_host.box(cx - 2.0, cy - 2.0, 4.0, 4.0), 0xFF303000 | a)
+        } else if v.held.optic == 2 {
+            // a ring with a dot
+            for k in 0..48 {
+                let turn = k.to_f32() * 0.1309
+                ic_host.fill(ic_host.box(cx + std.f32.cos(turn) * 10.0 - 0.5, cy + std.f32.sin(turn) * 10.0 - 0.5, 1.5, 1.5), 0x60FF4000 | a)
+            }
+            ic_host.fill(ic_host.box(cx - 1.0, cy - 1.0, 2.0, 2.0), 0x40FF6000 | a)
+        }
+        ic_host.fill(ic_host.box(cx, cy, 1.0, 1.0), 0xFFFFFFB0)
+    } else {
+        let gap = std.f32.round((if loose { 8.0f32 } else { 3.0 + v.spread * 9.0 + v.kick * 3.0 }) * (if v.held.under == ic_fight.ATT_LASER_MODULE { 0.7f32 } else { 1.0f32 }))
+        cross_part(cx, cy, gap, 1.0, 0x00000090)
+        cross_part(cx, cy, gap, 0.0, 0xFFFFFFE0)
+    }
+    if v.hit_ticks > 0 {
+        let c: u32 = (if v.hit_kill { 0xFF303000u32 } else if v.hit_head { 0xFFD04000 } else { 0xFFFFFF00 }) | alpha(v.hit_ticks.to_f32() / 7.0)
+        for k in 3..9 {
+            let d = k.to_f32()
+            for s in [[-1.0f32, -1.0f32], [1.0f32, -1.0f32], [-1.0f32, 1.0f32], [1.0f32, 1.0f32]] { ic_host.fill(ic_host.box(cx + s[0] * d, cy + s[1] * d, 1.0, 1.0), c) }
+        }
+    }
+    if v.view == MANPADS && v.seek.0 > 0 { v.draw_seeker(w, h) }
+    let base = h - 14.0
+    let mag = if loose { if v.reload_total == 0 && (v.spare > 0 || v.held.creative) { "1" } else { "0" } } else { "${v.held.mag}" }
+    let low = if loose { mag == "0" } else { v.held.mag * 4 <= ic_fight.gun_capacity(v.t, v.t.guns[v.view.to_u64()], v.held.ext_mag) }
+    let spare = if v.held.creative { " / \u{221E}" } else { " / ${v.spare}" }
+    let rx = w - 10.0 - ic_host.measure(spare)
+    ic_host.glyph_big(mag, rx + 1.0 - ic_host.measure(mag) * 2.5, base - 22.0, 2.5, if low { 0xFF5040FF } else { 0xFFFFFFFF })
+    ic_host.glyph("ic.ammo", spare, rx, base - 11.0, 0xB0B8C0FF)
+    let name = v.names[v.view.to_u64()]
+    ic_host.glyph("ic.gun", name, w - 14.0 - ic_host.measure(name), base - 38.0, 0xE8C040FF)
+    let gun = v.t.guns[if loose { 0 } else { v.view.to_u64() }]
+    let how = if loose { "LAUNCHER" } else if gun.auto { "AUTO" } else if gun.bolt_action { "BOLT" } else if gun.pump { "PUMP" } else { "SEMI" }
+    let info = if v.held.muzzle == ic_fight.ATT_SUPPRESSOR { "${how}  SUPP" } else { how.clone() }
+    ic_host.glyph("", info, w - 14.0 - ic_host.measure(info), base - 50.0, 0x8090A0FF)
+    if v.reload_total > 0 {
+        let x = w - 104.0
+        ic_host.fill(ic_host.box(x - 1.0, base + 1.0, 92.0, 5.0), 0x000000A0)
+        ic_host.fill(ic_host.box(x, base + 2.0, 90.0 * v.reload_age.to_f32() / v.reload_total.to_f32(), 3.0), 0xE8C040FF)
+        ic_host.glyph("ic.reload", "RELOADING", x, base - 62.0, 0xE8C040FF)
+    }
+}
+
+const LOCK_TICKS: f32 = 30.0
+
+/// Four corners around the aircraft, and how far the lock has come.
+fn GunView.draw_seeker(v: GunView, w: f32, h: f32) needs { marrow.Ui } {
+    let to = anim.quat_rotate_vec(anim.Quat { x: -v.cam.x, y: -v.cam.y, z: -v.cam.z, w: v.cam.w },
+        math.V3 { x: (v.seek_at[0] - v.eye[0]).to_f32(), y: (v.seek_at[1] - v.eye[1]).to_f32(), z: (v.seek_at[2] - v.eye[2]).to_f32() })
+    let far = -to.z
+    if far < 1.0 { return }
+    let focal = h / 2.0 / v.half
+    let x = std.f32.floor(w / 2.0 + to.x / far * focal)
+    let y = std.f32.floor(h / 2.0 - to.y / far * focal)
+    let half = std.f32.floor(std.f32.clamp(v.seek.1 * 0.6 / far * focal, 14.0, 90.0))
+    let ticks = v.seek.0.to_f32() - 1.0
+    let locked = ticks >= LOCK_TICKS
+    let c: u32 = if locked { 0xFF3030FF } else { 0xFFD040FF }
+    let long = std.num.max(6.0f32, half / 3.0)
+    for s in [[-1.0f32, -1.0f32], [1.0f32, -1.0f32], [-1.0f32, 1.0f32], [1.0f32, 1.0f32]] {
+        let cx = x + s[0] * half
+        let cy = y + s[1] * half
+        ic_host.fill(ic_host.box(if s[0] < 0.0 { cx } else { cx - long }, if s[1] < 0.0 { cy } else { cy - 2.0 }, long, 2.0), c)
+        ic_host.fill(ic_host.box(if s[0] < 0.0 { cx } else { cx - 2.0 }, if s[1] < 0.0 { cy } else { cy - long }, 2.0, long), c)
+    }
+    if !locked { ic_host.fill(ic_host.box(x - half, y + half + 6.0, 2.0 * half * ticks / LOCK_TICKS, 3.0), c) }
+    let text = "${if locked { "LOCK" } else { "TRACKING" }} ${far.to_i64()} m"
+    ic_host.glyph("ic.seek", text, x - ic_host.measure(text) / 2.0, y + half + 12.0, c)
+}
+
+/// A round sight picture out of bars, black around it, with a fine cross and range dots.
+fn draw_scope(w: f32, h: f32, cx: f32, cy: f32, show: f32) needs { marrow.Ui } {
+    let black = alpha(show)
+    let r = std.num.min(w, h) * 0.46
+    let y = 0.0f32
+    while y < h {
+        let d = y + 1.0 - cy
+        let half = if d * d < r * r { std.f32.sqrt(r * r - d * d) } else { 0.0f32 }
+        ic_host.fill(ic_host.box(0.0, y, cx - half, 2.0), black)
+        ic_host.fill(ic_host.box(cx + half, y, w - cx - half, 2.0), black)
+        y += 2.0
+    }
+    let c = alpha(show * 0.92)
+    let gap = 14.0f32
+    ic_host.fill(ic_host.box(cx - r, cy, r - gap, 1.0), c)
+    ic_host.fill(ic_host.box(cx + gap, cy, r - gap, 1.0), c)
+    ic_host.fill(ic_host.box(cx, cy - r, 1.0, r - gap), c)
+    ic_host.fill(ic_host.box(cx, cy + gap, 1.0, r - gap), c)
+    for k in 1..5 {
+        let d = gap + k.to_f32() * 8.0
+        ic_host.fill(ic_host.box(cx - 1.0, cy + d, 3.0, 1.0), c)
+        ic_host.fill(ic_host.box(cx + d, cy - 1.0, 1.0, 3.0), c)
+        ic_host.fill(ic_host.box(cx - d, cy - 1.0, 1.0, 3.0), c)
+    }
+    ic_host.fill(ic_host.box(cx, cy, 1.0, 1.0), 0xFF201000 | black)
+}

@@ -1,0 +1,397 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(Copy, bind.Pack)
+pub struct DesertTemper {
+    pub player: u64
+    pub hostile_until: i64
+    pub peace_until: i64
+    pub aim_count: i64
+    pub seen_trade_until: i64
+}
+
+@derive(bind.Pack)
+pub struct DesertSite {
+    pub id: i64
+    pub kind: str
+    pub name: str
+    pub x: i64
+    pub y: i64
+    pub z: i64
+    pub seed: i64
+    pub market: bool
+    pub state: i64
+    pub state_until: i64
+    pub closed_until: i64
+    pub play_min: f64
+    pub next_raid_min: f64
+    pub enemy: str
+    pub kills: i64
+    /// How many fighters it has while nobody is dead, and when that was last looked after; 0 before a player came by.
+    pub guards: i64
+    pub topped_at: i64
+    /// Its row in desert_places.tsv, -1 without one.
+    pub place: i64
+}
+
+@derive(bind.Pack)
+pub struct DesertState {
+    pub war_nation: str
+    pub war_change_at: i64
+    pub next_id: i64
+    pub sites: Vec<DesertSite>
+    pub tempers: Vec<DesertTemper>
+}
+
+pub fn DesertState.new() -> DesertState {
+    DesertState { war_nation: "red_mesa", war_change_at: 0, next_id: 1, sites: [], tempers: [] }
+}
+
+pub fn desert_site_radius(kind: str) -> i64 {
+    if kind == "insurgent_city" { 88 } else { 32 }
+}
+
+pub fn desert_fighter_cap(kind: str) -> i64 {
+    if kind == "insurgent_city" { 24 } else { 6 }
+}
+
+pub fn desert_village_names(tables: Tables) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in 0..tables.desert_sites.len() {
+        if tables.desert_sites.text(row, 0) == "insurgent_village" {
+            let pool = "${tables.desert_sites.text(row, 8)}"
+            for name in pool.split("|") { out.push(name.clone()) }
+            if out.len() > 0 { return out }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn desert_site_identity(tables: Tables, world_seed: i64, cx: i64, cz: i64, kind: str
+    ) -> (i64, bool, str, i64, i64, i64) {
+    let seed = world_seed * 31 ^ cx * 73856093 ^ cz * 19349663
+    let city = kind == "insurgent_city"
+    let market = city || ((seed >> 7) & 1) == 0
+    let names = desert_village_names(tables)
+    let name = if city { "Kharad Port" }
+        else if names.len() > 0 {
+            let shifted = seed >> 11
+            let raw = shifted % names.len().to_i64()
+            let index = if raw < 0 { raw + names.len().to_i64() } else { raw }
+            names[index.to_u64()].clone()
+        } else { "Tarn Hadra" }
+    let random = ic_core.Rng.new(seed)
+    let next_raid = 25 + random.next_int(21).to_i64()
+    (seed, market, name, next_raid, desert_site_radius(kind), desert_fighter_cap(kind))
+}
+
+pub fn desert_pick_enemy(tables: Tables, mut rng: ic_core.Rng) -> str {
+    if rng.next_int(100) < 55 { return "red_mesa" }
+    let ids = ["ostrand", "brinehold", "saltmarsh", "ironhaven", "valemont", "verdant"]
+    let weights: Vec<i64> = []
+    let total: i64 = 0
+    for index in 0..ids.len() {
+        let id = ids[index]
+        if nation_exists(tables, id) {
+            let aggression = policy_of(tables, id).aggression
+            let weight = if aggression < 5 { 5 } else { aggression }
+            weights.push(weight)
+            total += weight
+        }
+    }
+    if total <= 0 { return "red_mesa" }
+    let k = rng.next_int(total.to_u64()).to_i64()
+    let slot: i64 = 0
+    for index in 0..ids.len() {
+        if nation_exists(tables, ids[index]) {
+            k -= weights[slot.to_u64()]
+            if k < 0 { return ids[index].clone() }
+            slot += 1
+        }
+    }
+    ids[0].clone()
+}
+
+pub fn Realm.desert_war_tick(mut realm: Realm, tables: Tables, now: i64, mut rng: ic_core.Rng
+    ) -> str {
+    if realm.desert.war_change_at == 0 {
+        realm.desert.war_change_at = now + 48000 + rng.next_int(48000).to_i64()
+        return realm.desert.war_nation.clone()
+    }
+    if now > realm.desert.war_change_at {
+        if rng.next_int(100) < 35 {
+            realm.desert.war_nation = desert_pick_enemy(tables, mut rng)
+        }
+        realm.desert.war_change_at = now + 48000 + rng.next_int(48000).to_i64()
+    }
+    realm.desert.war_nation.clone()
+}
+
+fn temper_slot(realm: Realm, player: u64) -> i64 {
+    for index in 0..realm.desert.tempers.len() {
+        if realm.desert.tempers[index].player == player { return index.to_i64() }
+    }
+    -1
+}
+
+fn temper_index(mut realm: Realm, player: u64) -> u64 {
+    let slot = temper_slot(realm, player)
+    if slot >= 0 { return slot.to_u64() }
+    realm.desert.tempers.push(DesertTemper {
+        player: player, hostile_until: 0, peace_until: 0, aim_count: 0, seen_trade_until: 0,
+    })
+    realm.desert.tempers.len() - 1
+}
+
+pub fn Realm.desert_hostile(realm: Realm, player: u64, now: i64) -> bool {
+    let slot = temper_slot(realm, player)
+    slot >= 0 && realm.desert.tempers[slot.to_u64()].hostile_until > now
+}
+
+pub fn Realm.desert_peaceful(realm: Realm, player: u64, now: i64) -> bool {
+    let slot = temper_slot(realm, player)
+    slot >= 0 && realm.desert.tempers[slot.to_u64()].peace_until > now
+}
+
+pub struct TemperProvoke {
+    pub marked: bool
+    pub first: bool
+    pub message: str
+}
+
+@derive(Copy)
+pub struct TemperProvokeState {
+    pub grave: bool
+    pub creative: bool
+    pub spectator: bool
+}
+
+pub fn Realm.desert_provoke(mut realm: Realm, tables: Tables, player: u64, now: i64, why: str,
+    state: TemperProvokeState) -> TemperProvoke {
+    let none = TemperProvoke { marked: false, first: false, message: "" }
+    if state.creative || state.spectator { return none }
+    if !(state.grave || !realm.desert_peaceful(player, now)) { return none }
+    let was = realm.desert_hostile(player, now)
+    let index = temper_index(mut realm, player)
+    let anger = rule_int(tables, "desert_anger_ticks", 12000)
+    realm.desert.tempers[index].hostile_until = now + anger
+    if state.grave { realm.desert.tempers[index].peace_until = 0 }
+    let message = if !was {
+        desert_marked(why)
+    } else { "" }
+    TemperProvoke { marked: true, first: !was, message: message }
+}
+
+pub fn Realm.desert_peace(mut realm: Realm, tables: Tables, player: u64, now: i64, ticks: i64,
+    message: str) -> str {
+    let index = temper_index(mut realm, player)
+    realm.desert.tempers[index].hostile_until = 0
+    realm.desert.tempers[index].peace_until = now + ticks
+    message.clone()
+}
+
+pub fn Realm.desert_aim_tick(mut realm: Realm, tables: Tables, player: u64, now: i64,
+    aimed: bool) -> bool {
+    let index = temper_index(mut realm, player)
+    if aimed {
+        realm.desert.tempers[index].aim_count += 1
+        if realm.desert.tempers[index].aim_count >= 2 {
+            let result = realm.desert_provoke(tables, player, now, "you aimed a gun at them",
+                TemperProvokeState { grave: false, creative: false, spectator: false })
+            return result.marked
+        }
+    } else {
+        realm.desert.tempers[index].aim_count = 0
+    }
+    false
+}
+
+pub struct TemperTick {
+    pub provoked: bool
+    pub why: str
+    pub cooled: bool
+    pub message: str
+}
+
+pub struct TemperTickState {
+    pub inside: bool
+    pub marked: bool
+    pub marked_why: str
+    pub enemy_standing: i64
+    pub is_war_nation: bool
+}
+
+pub fn Realm.desert_temper_tick(mut realm: Realm, tables: Tables, player: u64, now: i64,
+    state: TemperTickState) -> TemperTick {
+    let out = TemperTick { provoked: false, why: "", cooled: false, message: "" }
+    let calm_state = TemperProvokeState { grave: false, creative: false, spectator: false }
+    if state.inside && state.marked && state.is_war_nation {
+        let result = realm.desert_provoke(tables, player, now, state.marked_why, calm_state)
+        out.provoked = result.marked
+        out.why = state.marked_why.clone()
+    }
+    if state.inside && !state.marked && state.is_war_nation {
+        let index = temper_index(mut realm, player)
+        let seen = realm.desert.tempers[index].seen_trade_until
+        if state.enemy_standing >= 30 && (seen == 0 || seen < now) {
+            realm.desert.tempers[index].seen_trade_until =
+                now + rule_int(tables, "desert_trade_cooldown", 6000)
+            let result = realm.desert_provoke(tables, player, now,
+                "you deal openly with their enemy", calm_state)
+            out.provoked = result.marked
+            out.why = "you deal openly with their enemy"
+        }
+    }
+    let slot = temper_slot(realm, player)
+    if slot >= 0 {
+        let until = realm.desert.tempers[slot.to_u64()].hostile_until
+        if until != 0 && until <= now {
+            realm.desert.tempers[slot.to_u64()].hostile_until = 0
+            out.cooled = true
+            out.message = "The Dust Reckoning has cooled off. Watch yourself."
+        }
+    }
+    out
+}
+
+fn raid_site_slot(realm: Realm, site_id: i64) -> i64 {
+    for index in 0..realm.desert.sites.len() {
+        if realm.desert.sites[index].id == site_id { return index.to_i64() }
+    }
+    -1
+}
+
+pub fn Realm.desert_add_site(mut realm: Realm, tables: Tables, kind: str, x: i64, y: i64,
+    z: i64, world_seed: i64) -> i64 {
+    let id = realm.desert.next_id
+    realm.desert.next_id += 1
+    let identity = desert_site_identity(tables, world_seed, x, z, kind)
+    realm.desert.sites.push(DesertSite {
+        id: id, kind: kind.clone(), name: identity.2, x: x, y: y, z: z, seed: identity.0,
+        market: identity.1, state: 0, state_until: 0, closed_until: 0, play_min: 0.0,
+        next_raid_min: identity.3.to_f64(), enemy: "red_mesa", kills: 0, guards: 0,
+        topped_at: 0, place: -1,
+    })
+    id
+}
+
+pub struct DesertRaidStep {
+    pub warning: bool
+    pub started: bool
+    pub finished: bool
+    pub cleanup: bool
+    pub message: str
+    pub enemy: str
+    pub raiders: i64
+    pub extra_fighters: i64
+    pub vehicle: str
+    pub won: bool
+    pub kills: i64
+}
+
+fn empty_raid() -> DesertRaidStep {
+    DesertRaidStep {
+        warning: false, started: false, finished: false, cleanup: false, message: "",
+        enemy: "", raiders: 0, extra_fighters: 0, vehicle: "", won: false, kills: 0,
+    }
+}
+
+pub fn Realm.desert_raid_tick(mut realm: Realm, tables: Tables, site_id: i64, now: i64,
+    near_player: bool, alive_raiders: i64, mut rng: ic_core.Rng) -> DesertRaidStep {
+    let out = empty_raid()
+    let slot = raid_site_slot(realm, site_id)
+    if slot < 0 { return out }
+    let index = slot.to_u64()
+    let state = realm.desert.sites[index].state
+    let site = realm.desert.sites[index].clone()
+    let enemy_name = nation_name(tables, site.enemy)
+    if state == 0 {
+        if !near_player || (!site.market && site.kind != "insurgent_city") { return out }
+        realm.desert.sites[index].play_min += 0.016666666666666666
+        if realm.desert.sites[index].play_min >= site.next_raid_min && now >= site.closed_until {
+            let enemy = if rng.next_int(100).to_i64() < 70 { realm.desert.war_nation.clone() }
+                else { desert_pick_enemy(tables, mut rng) }
+            realm.desert.sites[index].enemy = enemy.clone()
+            realm.desert.sites[index].state = 1
+            realm.desert.sites[index].state_until = now + 1200
+            out.warning = true
+            out.enemy = enemy.clone()
+            out.message = "${nation_name(tables, enemy)} troops are heading for ${site.name}. Raid in about a minute."
+        }
+    } else if state == 1 {
+        if now >= site.state_until {
+            realm.desert.sites[index].state = 2
+            realm.desert.sites[index].state_until = now + 4800 + rng.next_int(2400).to_i64()
+            realm.desert.sites[index].kills = 0
+            let cap = if site.kind == "insurgent_city" { 6 } else { 4 }
+            let stealth = if cap < 6 { cap } else { 6 }
+            let raiders = stealth
+            let extra = if site.kind == "insurgent_city" { 3 } else { 2 }
+            let aggression = policy_of(tables, site.enemy).aggression
+            let vehicle = if aggression >= 60 && rng.next_bool() { "helicopter" }
+                else { "apc" }
+            out.started = true
+            out.enemy = site.enemy.clone()
+            out.raiders = raiders
+            out.extra_fighters = extra
+            out.vehicle = vehicle
+            out.message = "Soldiers of ${enemy_name} are attacking ${site.name}!"
+        }
+    } else if state == 2 {
+        let deadline_hit = now >= site.state_until
+        let wiped_early = alive_raiders == 0 && now >= site.state_until - 4800 + 1800
+        if deadline_hit || wiped_early {
+            let won = alive_raiders == 0
+            realm.desert.sites[index].state = 3
+            realm.desert.sites[index].state_until = now + 300
+            out.finished = true
+            out.won = won
+            out.enemy = site.enemy.clone()
+            out.kills = site.kills
+            out.message = if won {
+                "The raid on ${site.name} was beaten back. ${enemy_name} withdrew."
+            } else {
+                "${enemy_name} troops pulled out of ${site.name} after a hard fight."
+            }
+        }
+    } else if state == 3 {
+        if now >= site.state_until {
+            realm.desert.sites[index].state = 0
+            realm.desert.sites[index].play_min = 0.0
+            let extra_raid = rng.next_int(21).to_i64()
+            realm.desert.sites[index].next_raid_min = (25 + extra_raid).to_f64()
+            realm.desert.sites[index].closed_until =
+                now + 12000 + rng.next_int(3000).to_i64()
+            out.cleanup = true
+            out.message = "Clean-up in ${site.name}. The market reopens in about ten minutes."
+        }
+    }
+    out
+}
+
+pub struct DesertKill {
+    pub bounty: i64
+    pub peace: bool
+    pub message: str
+}
+
+pub fn Realm.desert_raider_killed(mut realm: Realm, tables: Tables, mut market: ic_market.Market,
+    player: u64, site_id: i64, now: i64, day: i64) -> DesertKill {
+    let out = DesertKill { bounty: 0, peace: false, message: "" }
+    let slot = raid_site_slot(realm, site_id)
+    if slot < 0 { return out }
+    let index = slot.to_u64()
+    if realm.desert.sites[index].state != 2 { return out }
+    realm.desert.sites[index].kills += 1
+    let name = realm.desert.sites[index].name.clone()
+    let bounty = rule_int(tables, "desert_raider_bounty", 150)
+    market.deposit(player, bounty, "Bounty: raider killed defending ${name}", day, "")
+    out.bounty = bounty
+    if realm.desert.sites[index].kills == 2 && !realm.desert_hostile(player, now) {
+        out.peace = true
+        out.message = realm.desert_peace(tables, player, now,
+            rule_int(tables, "desert_peace_ticks", 36000),
+            "You fought for ${name}. The people there will not forget it.")
+    }
+    out
+}

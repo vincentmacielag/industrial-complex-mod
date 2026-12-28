@@ -1,0 +1,308 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Mounted guns: where they stand, whose they are, what is in them and where they point. The numbers of each kind are
+// `fight`'s; the caller puts them into the world and seats whoever mans one.
+
+/// How far a gunner can lift a gun and lower it, in degrees.
+const LIFT: f64 = 35.0
+const LOWER: f64 = 22.0
+
+/// How near its gun a guard has to be to man it, and how far they may be pushed from it, both squared.
+const MAN_NEAR: i64 = 6
+const MAN_FAR: i64 = 16
+/// How far away somebody who is to man a gun looks for one.
+const GUN_REACH: i64 = 48
+/// How exactly a gun has to point before a guard fires it, in degrees to the side and up.
+const AIMED_YAW: f64 = 3.0
+const AIMED_PITCH: f64 = 6.0
+
+/// In the order of `fight`'s table.
+@derive(Copy, Eq, bind.Pack)
+pub enum GunKind { Mg50, Mg30, Recoilless, Tow, Spike }
+
+pub const GUN_KINDS: [GunKind; 5] = [.Mg50, .Mg30, .Recoilless, .Tow, .Spike]
+
+pub fn GunKind.row(k: GunKind) -> u64 { match k { .Mg50 => 0, .Mg30 => 1, .Recoilless => 2, .Tow => 3, .Spike => 4 } }
+
+/// They fire rockets, one at a time.
+pub fn GunKind.launches(k: GunKind) -> bool { k == .Recoilless || k == .Tow || k == .Spike }
+/// Their missiles are for vehicles and aircraft alone.
+pub fn GunKind.for_rides(k: GunKind) -> bool { k == .Tow || k == .Spike }
+
+/// What keeps a gun from firing: `cool` and `fires` change it.
+@derive(Copy, Eq, bind.Pack)
+pub enum Barrel {
+    Ready
+    /// Too hot, until it has cooled down to 40.
+    Jammed
+    /// The next rocket goes in, for so many ticks more.
+    Loading { left: i64 }
+}
+
+/// Who is behind it.
+@derive(Copy, Eq, bind.Pack)
+pub enum Gunner { Nobody, Player { key: u64 }, Guard { id: u64 } }
+
+@derive(bind.Pack)
+pub struct Emplaced {
+    pub at: Spot
+    pub kind: GunKind
+    /// Where it was put up to point, in degrees as the game counts them.
+    pub yaw: f64
+    pub owner: u64
+    pub rounds: i64
+    /// Degrees away from `yaw`, and up.
+    pub turned: f64
+    pub lifted: f64
+    pub gunner: Gunner = .Nobody
+    pub barrel: Barrel = .Ready
+    pub heat: i64 = 0
+    /// The ticks of the last shot and of the next one at the earliest.
+    pub fired: i64 = 0, pub next: i64 = 0
+    /// A Spike that nobody mans fires on its own.
+    pub auto: bool = true
+}
+
+/// The shortest way round.
+fn turn_between(from: f64, to: f64) -> f64 {
+    let d = to - from
+    d - std.f64.floor(d / 360.0 + 0.5) * 360.0
+}
+
+/// The gun follows its gunner's eyes as far as it can turn.
+pub fn Emplaced.aim(mut e: Emplaced, t: ic_fight.Tables, yaw: f64, pitch: f64) {
+    let arc = t.fortify_guns[e.kind.row()].arc.to_f64()
+    e.turned = std.f64.clamp(turn_between(e.yaw, yaw), 0.0 - arc, arc)
+    e.lifted = std.f64.clamp(0.0 - pitch, 0.0 - LOWER, LIFT)
+}
+
+/// One tick of its barrel. True when a rocket has just gone in.
+pub fn Emplaced.cool(mut e: Emplaced, now: i64) -> bool {
+    if e.heat == 0 && e.barrel == .Ready { return false }
+    let left = match e.barrel { .Loading { left } => left, _ => 0 }
+    let o = ic_fight.emplaced_tick_state(e.heat.to_i32(), e.barrel == .Jammed, left.to_i32(), now, e.fired)
+    e.heat = o.heat.to_i64()
+    e.barrel = if o.jam { .Jammed } else if o.reload > 0 { .Loading { left: o.reload.to_i64() } } else { .Ready }
+    left > 0 && e.barrel == .Ready
+}
+
+/// One round leaves it. True when that was too much for the barrel. A guard fires a machine gun a little slower.
+pub fn Emplaced.fires(mut e: Emplaced, t: ic_fight.Tables, now: i64) -> bool {
+    let k = e.kind.row()
+    e.rounds -= 1
+    e.fired = now
+    if e.kind.launches() {
+        e.next = now + 10
+        e.barrel = .Loading { left: t.fortify_guns[k].reload.to_i64() }
+        return false
+    }
+    e.next = now + t.fortify_guns[k].delay.to_i64() + (if e.gunner is .Player { .. } { 0 } else { 2 })
+    e.heat = ic_fight.emplaced_heat_shot(t.fortify_guns[k].kind, e.heat.to_i32()).to_i64()
+    if !ic_fight.emplaced_jam_after_shot(e.heat.to_i32()) { return false }
+    e.barrel = .Jammed
+    true
+}
+
+pub fn Emplaced.can_fire(e: Emplaced, now: i64) -> bool { e.rounds > 0 && e.barrel == .Ready && now >= e.next }
+
+/// Fires without a player: a guard mans it, or it is a Spike left to itself.
+pub fn Emplaced.fights(e: Emplaced) -> bool {
+    match e.gunner { .Guard { .. } => true, .Player { .. } => false, .Nobody => e.kind == .Spike && e.auto && e.owner != 0 }
+}
+
+/// The way it points, in the degrees of a player's view.
+pub fn Emplaced.view(e: Emplaced) -> (f64, f64) { (e.yaw + e.turned, 0.0 - e.lifted) }
+
+/// Yaw and pitch of a way.
+fn angles(way: ic_fight.Vec3) -> (f64, f64) {
+    (std.f64.atan2(0.0 - way.x, way.z) * 57.29577951308232, 0.0 - std.f64.atan2(way.y, ic_core.hypot(way.x, way.z)) * 57.29577951308232)
+}
+
+/// Whether it could be turned that way.
+pub fn Emplaced.reaches(e: Emplaced, t: ic_fight.Tables, way: ic_fight.Vec3) -> bool {
+    let (yaw, pitch) = angles(way)
+    std.f64.abs(turn_between(e.yaw, yaw)) <= t.fortify_guns[e.kind.row()].arc.to_f64() && pitch >= -10.0 - LIFT && pitch <= LOWER + 5.0
+}
+
+/// Turns it that way, as fast as its gunner can. True when it points there.
+pub fn Emplaced.turn_to(mut e: Emplaced, t: ic_fight.Tables, way: ic_fight.Vec3) -> bool {
+    let step = t.fortify_guns[e.kind.row()].turn.to_f64()
+    let (yaw, pitch) = angles(way)
+    e.turned = turn_between(0.0, e.turned + std.f64.clamp(turn_between(e.yaw + e.turned, yaw), 0.0 - step, step))
+    e.lifted += std.f64.clamp(std.f64.clamp(0.0 - pitch, 0.0 - LOWER, LIFT) - e.lifted, 0.0 - step, step)
+    std.f64.abs(turn_between(e.yaw + e.turned, yaw)) < AIMED_YAW && std.f64.abs(pitch + e.lifted) < AIMED_PITCH
+}
+
+/// The block behind it, where a guard stands who mans it.
+pub fn Emplaced.stand(e: Emplaced) -> Spot {
+    let yaw = e.yaw / 57.29577951308232
+    Spot { x: std.f64.floor(e.at.x.to_f64() + 0.5 + std.f64.sin(yaw)).to_i64(), y: e.at.y, z: std.f64.floor(e.at.z.to_f64() + 0.5 - std.f64.cos(yaw)).to_i64() }
+}
+
+/// How many of this item fit; 0 when the gun does not take it.
+pub fn Emplaced.room(e: Emplaced, t: ic_fight.Tables, item: str) -> i64 {
+    ic_fight.emplaced_ammo_space(t, e.kind.row().to_i32(), item, e.rounds.to_i32()).to_i64()
+}
+
+/// Puts in what fits and answers how many of the item it took.
+pub fn Emplaced.load(mut e: Emplaced, t: ic_fight.Tables, item: str, count: i64) -> i64 {
+    let n = ic_fight.emplaced_add_accepted(std.num.min(count, 4096).to_i32(), e.room(t, item).to_i32())
+    let per = ic_fight.emplaced_per(t, e.kind.row().to_i32(), item)
+    e.rounds = ic_fight.emplaced_ammo_after(t.fortify_guns[e.kind.row()].max, e.rounds.to_i32(), n, per).to_i64()
+    n.to_i64()
+}
+
+/// The items it takes.
+pub fn GunKind.takes(k: GunKind, t: ic_fight.Tables) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in t.fortify_ammo { if a.gun == t.fortify_guns[k.row()].kind { out.push(a.item.clone()) } }
+    out
+}
+
+pub fn War.gun_at(w: War, at: Spot) -> Option<u64> {
+    for i in 0..w.book.guns.len() { if w.book.guns[i].at == at { return .Some(i) } }
+    .None
+}
+
+/// Puts one up with the rounds that were packed with it; false where another stands.
+pub fn War.gun_up(mut w: War, t: ic_fight.Tables, kind: GunKind, at: Spot, yaw: f64, owner: u64, rounds: i64) -> bool {
+    if w.gun_at(at) is .Some(_) { return false }
+    w.book.guns.push(Emplaced { at: at, kind: kind, yaw: yaw, owner: owner, rounds: std.num.max(0, std.num.min(rounds, t.fortify_guns[kind.row()].max.to_i64())), turned: 0.0, lifted: 0.0 })
+    true
+}
+
+/// Whether the boss may use it: it is theirs or nobody's, or stands on land they own or share.
+pub fn War.gun_open(w: War, i: u64, b: u64) -> bool {
+    let at = w.book.guns[i].at
+    w.book.guns[i].owner == 0 || w.book.guns[i].owner == w.bosses[b].who.key || w.bosses[b].places.any { p => p.has(at.x, at.z) }
+}
+
+/// A blast of a raid at `by`: those of the devices that stand within 6 blocks are out of order until the raid is over.
+pub fn War.knock(mut w: War, owner: u64, by: Spot, devices: Vec<Spot>) {
+    let .Some(r) = w.raid(owner) else { return }
+    for s in devices {
+        if far(s, by) + (s.y - by.y) * (s.y - by.y) <= 36 && !w.raids[r].knocked.contains(s) { w.raids[r].knocked.push(s) }
+    }
+}
+
+pub fn War.knocked(w: War, at: Spot) -> bool { w.raids.any({ r => r.knocked.contains(at) }) }
+
+/// What the loaded guns on a site add to its defence. One that nobody mans is none, unless it fires on its own.
+pub fn War.gun_worth(w: War, t: ic_fight.Tables, p: Place) -> i64 {
+    let sum: i64 = 0
+    for e in w.book.guns {
+        if e.rounds <= 0 || !p.has(e.at.x, e.at.z) || w.knocked(e.at) || !(e.fights() || e.gunner is .Player { .. }) { continue }
+        sum += ic_fight.emplaced_defense(t.fortify_guns[e.kind.row()].defense, e.gunner is .Guard { .. }).to_i64()
+    }
+    sum
+}
+
+/// Somebody sits down at it, 0 for nobody; a guard who was there is relieved.
+pub fn War.sits(mut w: War, i: u64, key: u64) {
+    if key != 0 { w.book.guns[i].gunner = .Player { key: key } }
+    else if w.book.guns[i].gunner is .Player { .. } { w.book.guns[i].gunner = .Nobody }
+}
+
+/// Every half second: who left their gun, or has no business there any more, is off it.
+pub fn War.stand_down(mut w: War) {
+    for n in 0..w.book.guns.len() {
+        let .Guard { id } = w.book.guns[n].gunner else { continue }
+        let there: Task = .Crew { gun: .Some(w.book.guns[n].at) }
+        let keeps = match w.guard(id) { .Some(i) => w.book.guards[i].duty == .Here && w.book.guards[i].task == there, .None => false }
+        if !keeps { w.book.guns[n].gunner = .Nobody }
+    }
+}
+
+/// Every half second of a guard who is to man a gun and stands at `at`: picks the nearest of their boss's guns that
+/// nobody else has, and mans it once they are there.
+pub fn War.man_gun(mut w: War, i: u64, at: Spot) {
+    let .Crew { gun } = w.book.guards[i].task else { return }
+    let me: Gunner = .Guard { id: w.book.guards[i].id }
+    let mine: Option<u64> = match gun { .Some(s) => w.gun_at(s), .None => .None }
+    if mine is .Some(n) && !w.gun_free(n, i) { mine = .None }
+    if mine is .None { mine = w.nearest_gun(i, at) }
+    let .Some(n) = mine else {
+        w.book.guards[i].task = .Crew { gun: .None }
+        return
+    }
+    w.book.guards[i].task = .Crew { gun: .Some(w.book.guns[n].at) }
+    let to = w.book.guns[n].stand()
+    let away = far(at, to) + (at.y - to.y) * (at.y - to.y)
+    if w.book.guns[n].gunner == .Nobody && away < MAN_NEAR { w.book.guns[n].gunner = me }
+    else if w.book.guns[n].gunner == me && away > MAN_FAR { w.book.guns[n].gunner = .Nobody }
+}
+
+/// Whether a gun is this guard's to man: their boss's, with nobody else at it or on the way to it.
+fn War.gun_free(w: War, n: u64, i: u64) -> bool {
+    let id = w.book.guards[i].id
+    let me: Gunner = .Guard { id: id }
+    let there: Task = .Crew { gun: .Some(w.book.guns[n].at) }
+    if w.book.guns[n].owner != w.book.guards[i].owner || (w.book.guns[n].gunner != .Nobody && w.book.guns[n].gunner != me) { return false }
+    !w.book.guards.any({ g => g.id != id && g.task == there })
+}
+
+fn War.nearest_gun(w: War, i: u64, at: Spot) -> Option<u64> {
+    let best: Option<u64> = .None
+    let near = GUN_REACH * GUN_REACH + 1
+    for n in 0..w.book.guns.len() {
+        let to = w.book.guns[n].at
+        let away = far(at, to) + (at.y - to.y) * (at.y - to.y)
+        if away >= near || !w.gun_free(n, i) { continue }
+        near = away
+        best = .Some(n)
+    }
+    best
+}
+
+/// Its screen, `.None` when it is gone or not for this boss.
+pub fn War.page_gun(w: War, t: ic_fight.Tables, b: u64, at: Spot, market: ic_market.Market) -> Option<ic_ui.Page> {
+    let .Some(i) = w.gun_at(at) else { return .None }
+    if !w.gun_open(i, b) { return .None }
+    let e = w.book.guns[i].clone()
+    let gun = t.fortify_guns[e.kind.row()].clone()
+    let p = ic_ui.Page.new(gun.title)
+    p.bar("Loaded", e.rounds, gun.max.to_i64(), if e.rounds == 0 { .Bad } else { .Plain })
+    let names = ""
+    for item in e.kind.takes(t) { names = if names == "" { market.item_name(item) } else { "$names, ${market.item_name(item)}" } }
+    p.row("Takes", names, .Muted)
+    let (state, tone): (str, ic_ui.Tone) = match e.barrel {
+        .Jammed => ("Too hot, it cools down", .Bad),
+        .Loading { left } => ("Reloading, ${left / 20 + 1} s", .Warn),
+        .Ready => if e.rounds > 0 { ("Ready", .Good) } else { ("Empty", .Bad) },
+    }
+    p.row("State", state, tone)
+    if !e.kind.launches() { p.bar("Heat", std.num.min(e.heat, 100), 100, if e.heat >= 90 { .Bad } else if e.heat > 60 { .Warn } else { .Plain }) }
+    p.row("Gunner", match e.gunner {
+        .Guard { id } => match w.guard(id) { .Some(n) => w.title(w.book.guards[n]), .None => "nobody" },
+        .Player { .. } => "a player",
+        .Nobody => if e.fights() { "fires on its own" } else { "nobody" },
+    }, .Plain)
+    p.button(DO_LOAD, 0, 0, "Load from inventory")
+    p.button(DO_MAN, 0, 0, "Man the gun")
+    p.button(DO_PACK, 0, 0, "Pack up")
+    if e.kind == .Spike { p.button(DO_AUTO, 0, 0, if e.auto { "Auto: on" } else { "Auto: off (manual)" }) }
+    .Some(p)
+}
+
+/// Loads it with everything it takes out of the boss's things.
+pub fn War.gun_fill(mut w: War, t: ic_fight.Tables, i: u64, b: u64, held: [ic_market.Held], mut turn: Turn) -> str {
+    let n: i64 = 0
+    for h in held {
+        if !h.plain { continue }
+        let got = w.book.guns[i].load(t, h.item, h.count)
+        if got > 0 { turn.takes.push((w.bosses[b].who.key, h.slot, got)) }
+        n += got
+    }
+    let kind = w.book.guns[i].kind
+    if n > 0 { w.book.guns[i].says_loaded() }
+    else if w.book.guns[i].full(t) { "${t.fortify_guns[kind.row()].title} is full." }
+    else { "You carry no ammo for it." }
+}
+
+pub fn Emplaced.says_loaded(e: Emplaced) -> str { "Loaded: ${e.rounds} rounds." }
+
+/// Not even the smallest of its ammo fits.
+fn Emplaced.full(e: Emplaced, t: ic_fight.Tables) -> bool {
+    for item in e.kind.takes(t) { if e.room(t, item) > 0 { return false } }
+    true
+}

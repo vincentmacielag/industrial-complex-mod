@@ -1,0 +1,479 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The tablet: a home screen with the apps of every area, the guide and its paid steps, the news, where shop computers
+// stand, and what players report.
+
+const HOME: u32 = 0
+const GUIDE: u32 = 1
+const NEWS: u32 = 2
+const WANTED: u32 = 3
+const REPORT: u32 = 4
+/// Everybody's reports, opened only by the command for operators.
+const REPORTS: u32 = 5
+
+const DO_APP: u32 = 10
+const DO_STORY: u32 = 11
+const DO_TRAVEL: u32 = 12
+const DO_POINT: u32 = 13
+
+const STEP_TICKS: u64 = 100
+const NEAR_REACH: i64 = 8
+const STORIES: u64 = 120
+/// How far away a report still names the block that is looked at.
+const REPORT_SIGHT: f64 = 24.0
+
+/// Where a shop computer stands and whose it is.
+@derive(Copy, bind.Pack)
+pub struct Computer { pub owner: u64, pub dim: i32, pub x: i32, pub y: i32, pub z: i32 }
+
+pub struct Tablet {
+    pub book: ic_guide.Book
+    pub state: ic_guide.State
+    pub computers: Vec<Computer>
+    looks: Vec<ic_guide.Look>
+    /// The newest story each account had read before it opened the news: what came later is new.
+    read: Map<u64, u64>
+    /// What the player whose steps are looked at carries, by its place in `Trade.names`.
+    held: Vec<u64>
+}
+
+pub fn Tablet.new() -> Tablet { Tablet { book: ic_guide.Book.parse(guide_text()), state: ic_guide.State.new(), computers: [], looks: [], read: Map.new(), held: Vec.with_capacity<u64>(HANDS) } }
+
+/// What a player has open in the guide, by their account.
+fn Tablet.look(mut t: Tablet, key: u64) -> u64 {
+    for i in 0..t.looks.len() { if t.looks[i].player == key { return i } }
+    t.looks.push(ic_guide.Look.new(key))
+    t.looks.len() - 1
+}
+
+// ---- apps ----
+
+/// An app on the home screen; `order` says how far to the front it stands.
+pub struct App { pub order: u32, pub label: str, pub item: str, pub color: u32, pub badge: u32, pub view: View }
+
+fn tablet_app(kind: u32) -> View { View { area: .Tablet, kind: kind, anchored: false } }
+
+fn tablet_apps(g: Game, key: u64, mut out: Vec<App>) {
+    let fresh = true
+    for r in g.tablet.state.readers { if r.p == key && r.opened { fresh = false } }
+    out.push(App { order: 10, label: "Guide", item: "minecraft:book", color: 0x2563EBFF, badge: if fresh { 1 } else { 0 }, view: tablet_app(GUIDE) })
+    out.push(App { order: 40, label: "News", item: "minecraft:paper", color: 0xB91C1CFF, badge: g.trade.market.news_unread(key).to_u32(), view: tablet_app(NEWS) })
+    out.push(App { order: 41, label: "Wanted", item: "indcomplex:wanted_board", color: 0x7F1D1DFF, badge: most_wanted(g).len().to_u32(), view: tablet_app(WANTED) })
+    out.push(App { order: 90, label: "Report", item: "minecraft:writable_book", color: 0x4B5563FF, badge: 0, view: tablet_app(REPORT) })
+}
+
+fn all_apps(g: Game, key: u64) -> Vec<App> {
+    let out: Vec<App> = []
+    for a in AREAS { area_apps(g, a, key, mut out) }
+    out.sort_by { x, y => x.order.cmp(y.order) }
+    out
+}
+
+// ---- pages ----
+
+/// Something on the tablet was opened, whichever way.
+fn tablet_enter(mut g: Game, player: u32, v: View) -> View needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if v.kind == GUIDE {
+        let who = g.tablet.state.reader(key)
+        g.tablet.state.readers[who].opened = true
+    }
+    let n = g.trade.market.news.stories.len()
+    if v.kind == NEWS { g.tablet.read.insert(key, g.trade.market.news_read_to(key)) }
+    if v.kind == NEWS && n > 0 { g.trade.market.news_seen(key, g.trade.market.news.stories[n - 1].id) }
+    v
+}
+
+fn tablet_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if key == 0 { return .None }
+    if v.kind == HOME { return .Some(page_home(g, key)) }
+    if v.kind == NEWS { return .Some(page_news(g, player, key, v)) }
+    if v.kind == WANTED { return .Some(page_wanted(mut g, key)) }
+    let l = g.tablet.look(key)
+    if v.kind == GUIDE {
+        let who = g.tablet.state.reader(key)
+        let p = ic_guide.page_guide(g.tablet.book, g.tablet.state, g.tablet.looks[l], who, v.tab)
+        p.fill_keys(g.keys_of(player))
+        return .Some(p)
+    }
+    .Some(ic_guide.page_reports(g.tablet.state, g.tablet.looks[l], v.kind == REPORTS))
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The time of day as the original shows it: a day starts at six.
+fn clock_text(now: i64) -> str {
+    let t = now % DAY
+    "Day ${now / DAY + 1}, ${two((t / 1000 + 6) % 24)}:${two(t % 1000 * 60 / 1000)}"
+}
+
+fn ago(ticks: i64) -> str {
+    let min = ticks / 1200
+    if min < 1 { "just now" } else if min < 60 { "$min min ago" } else if min < 2880 { "${min / 60} h ago" } else { "${min / 1440} d ago" }
+}
+
+fn page_home(g: Game, key: u64) -> ic_ui.Page {
+    let m = g.trade.market
+    let p = ic_ui.Page.new("Tablet")
+    p.row(clock_text(m.now), ic_core.money(m.balance(key)), .Good)
+    let top: Option<u64> = .None
+    let i = m.news.stories.len()
+    while i > 0 {
+        i -= 1
+        let s = m.news.stories[i]
+        if top is .None { top = .Some(i) }
+        if s.big && m.now - s.time < DAY {
+            top = .Some(i)
+            break
+        }
+    }
+    if top is .Some(at) {
+        let s = m.news.stories[at]
+        p.widgets.push(.List { verb: DO_STORY, heads: ["The Industrial Times", ""], widths: [5, 1], show: 3,
+            lines: [ic_ui.Line { a: s.id.to_i64(), cells: [s.headline.clone(), ago(m.now - s.time)], tone: if s.big { .Warn } else { .Plain } }] })
+    }
+    p.widgets.push(.Split { shares: [3, 1, 1] })
+    p.field(ic_ui.VERB_SEARCH, 0, "Type to search the guide", "", 40)
+    p.widgets.push(.Next)
+    p.button(DO_TRAVEL, 0, 0, "Spawn")
+    p.widgets.push(.Next)
+    p.button(DO_TRAVEL, 1, 0, "Back")
+    p.widgets.push(.End)
+    let tiles: Vec<ic_ui.Tile> = []
+    for a in all_apps(g, key) {
+        tiles.push(ic_ui.Tile { a: tiles.len().to_i64(), label: a.label.clone(), item: ic_ui.item_id(a.item), color: a.color, badge: a.badge })
+    }
+    p.widgets.push(.Tiles { verb: DO_APP, tiles: tiles })
+    let prices = ""
+    let shown: u64 = 0
+    for c in m.p.listed {
+        let days = m.stock_history_len(m.p.co_id[c])
+        if days < 2 || shown == 6 { continue }
+        let now = m.stock_price(m.p.co_id[c])
+        let before = m.stock_history_at(m.p.co_id[c], days - 2)
+        let change = if before > 0.0 { (now / before - 1.0) * 100.0 } else { 0.0 }
+        if shown > 0 { prices.push("    ") }
+        prices.push("${m.p.co_ticker[c]} $$${std.text.fmt_f64_fixed(now, 2)} ${if change >= 0.0 { "+" } else { "" }}${std.text.fmt_f64_fixed(change, 1)}%")
+        shown += 1
+    }
+    p.text(if prices == "" { "Markets open. Prices change every day." } else { prices }, .Muted)
+    p
+}
+
+fn page_news(g: Game, player: u32, key: u64, v: View) -> ic_ui.Page needs { marrow.WorldRead } {
+    let m = g.trade.market
+    let p = ic_ui.Page.new("The Industrial Times")
+    let n = m.news.stories.len()
+    if n == 0 {
+        p.text("No news yet. Make some.", .Muted)
+        return p
+    }
+    // There is room for twelve tabs.
+    let kinds = m.news_kinds_now()
+    p.tabs = ["All"]
+    for k in kinds { if p.tabs.len() < 12 { p.tabs.push(m.news_kind_label(k)) } }
+    p.tab = if v.tab.to_u64() < p.tabs.len() { v.tab } else { 0 }
+    let shown: Vec<u64> = []
+    let i = n
+    while i > 0 && shown.len() < STORIES {
+        i -= 1
+        if p.tab == 0 || m.news.stories[i].kind == kinds[p.tab.to_u64() - 1] { shown.push(i) }
+    }
+    let at = shown[0]
+    for k in shown { if m.news.stories[k].id.to_i64() == v.id { at = k } }
+    let read = g.tablet.read.lookup(key) ?? 0
+    let lines: Vec<ic_ui.Line> = []
+    for k in shown {
+        let s = m.news.stories[k]
+        lines.push(ic_ui.Line { a: s.id.to_i64(), cells: [s.headline.clone(), if s.id > read { "NEW" } else { "" }, ago(m.now - s.time)], tone: if s.big { .Warn } else { .Plain }, chosen: k == at })
+    }
+    p.widgets.push(.Split { shares: [6, 5] })
+    p.widgets.push(.List { verb: DO_STORY, heads: [], widths: [7, 1, 2], lines: lines, show: 10 })
+    p.widgets.push(.Next)
+    let s = m.news.stories[at]
+    p.heading(s.headline)
+    p.text("${m.news_kind_label(s.kind)}${if s.big { ", BREAKING" } else { "" }}, day ${s.time / DAY + 1}", .Accent)
+    if s.detail != "" { p.text(s.detail, .Plain) }
+    if s.players != "" { p.row("Who", s.players, .Plain) }
+    if s.amount != 0 { p.row("Money", ic_core.money(s.amount), .Good) }
+    if s.has_pos {
+        let far = ""
+        if ic_host.server_player_pose(player) is .Some((_dim, x, _y, z, _yaw)) {
+            let (dx, dz) = (s.x.to_f64() + 0.5 - x, s.z.to_f64() + 0.5 - z)
+            far = "  (${whole(std.f64.sqrt(dx * dx + dz * dz))} m ${compass(dx, dz)})"
+        }
+        p.row("Where", "${s.x}, ${s.y}, ${s.z}$far", .Plain)
+        p.button(DO_POINT, s.id.to_i64(), 1, "Set waypoint")
+        p.button(DO_POINT, s.id.to_i64(), 0, "Clear waypoint")
+    }
+    p.widgets.push(.End)
+    p
+}
+
+/// Everybody here with a star or more, the most wanted first: their account, who they are in the game, their stars.
+fn most_wanted(g: Game) -> Vec<(u64, u32, i64)> {
+    let out: Vec<(u64, u32, i64)> = []
+    for player in g.trade.accounts.keys_view() {
+        let .Some(key) = g.trade.accounts.lookup(player) else { continue }
+        let stars = g.lands.realm.stars(key)
+        if stars > 0 { out.push((key, player, stars)) }
+    }
+    out.sort_by { a, b => if a.2 != b.2 { b.2.cmp(a.2) } else { a.0.cmp(b.0) } }
+    out
+}
+
+fn page_wanted(mut g: Game, key: u64) -> ic_ui.Page needs { marrow.WorldRead } {
+    let p = ic_ui.Page.new("Wanted")
+    let own = g.lands.realm.stars(key)
+    p.row("Your status", if own > 0 { ic_realm.star_text(own) } else { "Clean record" }, if own > 0 { .Bad } else { .Good })
+    let lines: Vec<ic_ui.Line> = []
+    for w in most_wanted(g) {
+        let .Some((dim, x, _y, z, _yaw)) = ic_host.server_player_pose(w.1) else { continue }
+        let nation = nation_at(mut g, dim, whole(x), whole(z))
+        let land = ic_realm.nation_name(g.lands.t, nation)
+        lines.push(ic_ui.Line { a: 0, cells: ["${ic_host.player_name(w.1)}${if w.0 == key { "  (you)" } else { "" }}", ic_realm.star_text(w.2), if land == "" { "open country" } else { "$land territory" }] })
+    }
+    if lines.is_empty() {
+        p.text("Nobody is wanted right now.\nRob a bank or hit a cash truck and you will be on this list.", .Muted)
+        return p
+    }
+    p.widgets.push(.List { verb: 0, heads: ["Name", "Stars", "Where"], widths: [2, 1, 2], lines: lines, show: 12 })
+    p
+}
+
+fn within(at: ic_work.Pos, x: i64, z: i64, reach: i64) -> bool { std.num.max(at.x - x, x - at.x) <= reach && std.num.max(at.z - z, z - at.z) <= reach }
+
+/// Everything that works within `reach` blocks: its name, what it makes, how it does, where it stands.
+fn floor_lines(g: Game, dim: i32, x: i64, z: i64, reach: i64) -> Vec<ic_ui.Line> {
+    let out: Vec<ic_ui.Line> = []
+    let w = g.work
+    for m in w.machines {
+        if m.dim != dim || !within(m.pos, x, z, reach) { continue }
+        let job = m.job_of(w.t)
+        let on = m.running && m.status == ic_work.ST_WORKING
+        out.push(floor_line(g, m.kind, if job == u32.MAX { "-" } else { w.t.items.name(w.t.jobs[job.to_u64()].output) }, ic_work.status_text(m.status), on, m.pos))
+    }
+    for s in w.smelters {
+        if s.dim != dim || !within(s.pos, x, z, reach) { continue }
+        let known = s.active >= 0 && s.active.to_u64() < w.t.smelts.len()
+        out.push(floor_line(g, s.type_idx, if known { w.t.items.name(w.t.smelts[s.active.to_u64()].output) } else { "-" },
+            ic_work.smelter_says(w.t, s), s.running, s.pos))
+    }
+    for s in w.gens {
+        if s.dim != dim || !within(s.pos, x, z, reach) { continue }
+        out.push(floor_line(g, s.type_idx, "Power", if s.enabled && s.running { "Running" } else if s.enabled { "Idle" } else { "Switched off" }, s.enabled && s.running, s.pos))
+    }
+    out
+}
+
+fn floor_line(g: Game, kind: u32, makes: str, state: str, on: bool, at: ic_work.Pos) -> ic_ui.Line {
+    let def = g.work.t.machines[kind.to_u64()]
+    ic_ui.Line { a: 0, cells: [def.display.clone(), makes.clone(), state.clone(), "${at.x} ${at.y} ${at.z}"],
+        item: ic_ui.item_id("indcomplex:${def.id}"), tone: if on { .Good } else { .Plain } }
+}
+
+fn tablet_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let key = g.trade.account(player)
+    let l = g.tablet.look(key)
+    if v.kind == HOME && act.verb == DO_APP {
+        let apps = all_apps(g, key)
+        if act.a >= 0 && act.a.to_u64() < apps.len() { g.go(player, apps[act.a.to_u64()].view) }
+    } else if v.kind == HOME && act.verb == DO_STORY {
+        g.go(player, View { id: act.a, ..tablet_app(NEWS) })
+    } else if v.kind == HOME && act.verb == DO_TRAVEL {
+        return travel_ask(mut g, player, act.a == 1)
+    } else if v.kind == HOME && act.verb == ic_ui.VERB_SEARCH && act.text.trim() != "" {
+        g.tablet.looks[l].ask(g.tablet.book, act.text)
+        g.go(player, View { tab: ic_guide.TAB_BOOK, ..tablet_app(GUIDE) })
+    } else if v.kind == NEWS && act.verb == DO_POINT {
+        if act.b == 0 {
+            stop_way(player)
+            return "Waypoint cleared."
+        }
+        for s in g.trade.market.news.stories {
+            if s.id.to_i64() != act.a || !s.has_pos { continue }
+            point_to(player, ic_site.Goal { name: s.headline.clone(), x: s.x, z: s.z })
+            return "Waypoint set: follow the arrow at the top of the screen."
+        }
+    } else if v.kind == NEWS && act.verb == DO_STORY {
+        g.turn(player, View { id: act.a, ..v })
+    } else if v.kind == GUIDE {
+        ic_guide.act_guide(g.tablet.book, mut g.tablet.looks[l], act)
+    } else if v.kind == REPORT && act.verb == ic_guide.DO_REPORT {
+        return file_report(mut g, player, act.text)
+    } else if v.kind == REPORT || v.kind == REPORTS {
+        ic_guide.act_reports(mut g.tablet.looks[l], act)
+    }
+    ""
+}
+
+// ---- reports ----
+
+/// Files what a player says went wrong, with what the server knows about where they are; gives the line to tell them.
+fn file_report(mut g: Game, player: u32, text: str) -> str needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let key = g.trade.account(player)
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return "" }
+    if ic_guide.one_line(text, ic_guide.MAX_TEXT) == "" { return "Write what went wrong first." }
+    let at = (std.f64.floor(x).to_i64(), std.f64.floor(y).to_i64(), std.f64.floor(z).to_i64())
+    let m = g.trade.market
+    let facts: Vec<str> = ["where: ${at.0} ${at.1} ${at.2} in dimension $dim, ${clock_text(m.now)}",
+        "money: ${ic_core.money(m.balance(key))}, reputation ${m.rep(key)}, company: ${if m.payer(key) is .Some(b) { m.biz.list[b].name } else { "none" }}"]
+    let hand = ic_host.player_stack_get(player, ic_host.selected_slot(player))
+    facts.push("held: ${if hand.count == 0 { "nothing" } else if g.trade.by_bits.lookup(hand.bits) is .Some(n) { "${hand.count}x ${g.trade.names[n]}" } else { "something of the game's own" }}")
+    if bot_in_sight(g, player) is .Some(id) && g.work.bot_at(id) is .Some(b) { facts.push("looks at: robot $id, ${g.work.bot_def(b).display}") }
+    else if ic_host.sight(player) is .Some((d, eye, way)) && ic_host.block_ray(d, [eye.0, eye.1, eye.2], [way.0, way.1, way.2], REPORT_SIGHT) is .Some((hit, face)) {
+        let block = [whole(hit[0] - face[0] * 0.01), whole(hit[1] - face[1] * 0.01), whole(hit[2] - face[2] * 0.01)]
+        facts.push("looks at: ${ic_host.block_name(d, block[0].to_i32(), block[1].to_i32(), block[2].to_i32())} at ${block[0]} ${block[1]} ${block[2]}")
+    }
+    if g.garage.ridden_by(key) is .Some(i) { facts.push("rides: ${g.garage.m.t.ids[g.garage.m.v[i].profile.to_u64()]}") }
+    for c in m.board.contracts { if c.winner == key && c.state == 1 { facts.push("order: #${c.id}, ${c.qty}x ${c.item}, ${c.delivered} delivered") } }
+    for near in floor_lines(g, dim, at.0, at.2, NEAR_REACH) { facts.push("near: ${near.cells[0]} at ${near.cells[3]}, ${near.cells[1]}, ${near.cells[2]}") }
+    let from = m.acct.hist.len()
+    let last: u64 = 0
+    while from > 0 && last < 5 {
+        from -= 1
+        if m.acct.hist[from].p == key {
+            facts.push("account: ${m.acct.hist[from].line}")
+            last += 1
+        }
+    }
+    let id = g.tablet.state.report(key, ic_host.player_name(player), text, facts, m.now)
+    if id == 0 { return "That is a lot of reports in an hour. Please try again later." }
+    let _ = ic_host.send_player(player, ic_host.channel_hash(CH_CHAT), [1u8])
+    "Saved as report $id. Thanks!"
+}
+
+// ---- steps ----
+
+/// Pays a step out, once.
+fn step_done(mut g: Game, player: u32, key: u64, who: u64, at: u64) needs { marrow.WorldWrite } {
+    if !g.tablet.state.finish(g.tablet.book, who, at) { return }
+    let title = g.tablet.book.steps[at].title.clone()
+    let reward = g.tablet.book.steps[at].reward
+    let name = g.trade.market.player_name(key)
+    g.trade.market.deposit(key, reward, "Guide: $title", g.trade.market.now / DAY, name)
+    let next = g.tablet.state.next_step(g.tablet.book, who)
+    let then = if next < g.tablet.book.steps.len() { " Next: ${g.tablet.book.steps[next].title}." } else { " That was the last step." }
+    let _ = ic_host.tell(player, "[Guide] Done: $title  +${ic_core.money(reward)}.$then")
+}
+
+/// The player used or placed `item`, which is what some steps wait for.
+fn tablet_used(mut g: Game, player: u32, item: u64) needs { marrow.WorldWrite } {
+    let .Some(n) = g.trade.by_bits.lookup(item) else { return }
+    let .Some(key) = g.trade.accounts.lookup(player) else { return }
+    let who = g.tablet.state.reader(key)
+    for i in 0..g.tablet.book.steps.len() {
+        if g.tablet.book.steps[i].used(g.trade.names[n]) { step_done(mut g, player, key, who, i) }
+    }
+}
+
+/// Notes in `held` which goods a player carries.
+fn note_held(mut g: Game, player: u32) needs { marrow.WorldRead } {
+    g.tablet.held.clear()
+    for s in 0..HANDS {
+        let h = ic_host.player_stack_get(player, s.to_u16())
+        if h.count > 0 && g.trade.by_bits.lookup(h.bits) is .Some(n) { g.tablet.held.push(n) }
+    }
+}
+
+/// `Deed.shared_with` without gathering all that is known of a player: this is asked again and again.
+fn has_part(m: ic_market.Market, d: ic_site.Deed, key: u64) -> bool {
+    if d.owner.key == key || d.partners.any({ p => p.key == key }) { return true }
+    if d.company != "" { return m.biz.list.any({ b => b.id == d.company && b.role(key) >= 0 }) }
+    !(d.what is .Lot { .. }) && m.together(d.owner.key, key)
+}
+
+/// Can this be seen by looking? "used" and "usedx" are noticed when they happen.
+fn need_met(g: Game, key: u64, need: ic_guide.Need) -> bool {
+    if need.what == "has" { return g.tablet.held.any({ n => g.trade.names[n] == need.arg }) }
+    if need.what == "rep" { return g.trade.market.rep(key) >= need.n }
+    if need.what == "bal" { return g.trade.market.balance(key) >= need.n }
+    if need.what == "wanted" { return g.lands.realm.stars(key) > 0 }
+    if need.what == "prop" { return g.realty.land.deeds.any({ d => has_part(g.trade.market, d, key) }) }
+    if need.what == "standing" {
+        for s in g.lands.realm.standing { if s.player == key && s.value != ic_realm.nation_start_standing(g.lands.t, s.nation) { return true } }
+    }
+    if need.what == "hist" { for h in g.trade.market.acct.hist { if h.p == key && h.line.contains(need.arg) { return true } } }
+    false
+}
+
+fn tablet_tick(mut g: Game, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..players.len() {
+        if (g.clock + i) % STEP_TICKS != 43 { continue }
+        let .Some(key) = g.trade.accounts.lookup(players[i]) else { continue }
+        let who = g.tablet.state.reader(key)
+        // The slots are read once for all steps, and only while one of them asks for something carried.
+        let noted = false
+        for at in 0..g.tablet.book.steps.len() {
+            if g.tablet.state.readers[who].done.contains(g.tablet.book.steps[at].id) { continue }
+            if !noted && g.tablet.book.steps[at].needs.any({ n => n.what == "has" }) {
+                note_held(mut g, players[i])
+                noted = true
+            }
+            let met = false
+            for need in g.tablet.book.steps[at].needs { if need_met(g, key, need) { met = true } }
+            if met { step_done(mut g, players[i], key, who, at) }
+        }
+    }
+}
+
+// ---- the item and the shop computer ----
+
+fn tablet_blocks() -> Vec<u64> { [content.id_hash("indcomplex", "shop_computer")] }
+
+fn tablet_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(n) = g.trade.by_bits.lookup(ev.item_hash) else { return false }
+    g.trade.names[n] == "tablet" && g.trade.account(ev.player_id) != 0 && g.open(ev.player_id, tablet_app(HOME))
+}
+
+fn computer_at(t: Tablet, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    for i in 0..t.computers.len() {
+        let c = t.computers[i]
+        if c.dim == dim && c.x == x && c.y == y && c.z == z { return .Some(i) }
+    }
+    .None
+}
+
+fn tablet_place(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(ev.player_id)
+    if key == 0 || computer_at(g.tablet, ev.dim, ev.x, ev.y, ev.z) is .Some(_) { return }
+    g.tablet.computers.push(Computer { owner: key, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z })
+}
+
+fn tablet_break(mut g: Game, ev: ic_host.Event) {
+    let .Some(i) = computer_at(g.tablet, ev.dim, ev.x, ev.y, ev.z) else { return }
+    let _ = g.tablet.computers.swap_remove(i) ?? return
+}
+
+fn tablet_use(mut g: Game, ev: ic_host.Event) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    // One that came from /setblock had no player to place it: whoever uses it first owns it.
+    tablet_place(mut g, ev)
+    let .Some(i) = computer_at(g.tablet, ev.dim, ev.x, ev.y, ev.z) else { return .None }
+    let owner = g.tablet.computers[i].owner
+    let key = g.trade.account(ev.player_id)
+    let shared = owner == key
+    for b in g.trade.market.biz.list { if b.role(owner) >= 0 && b.role(key) >= 0 { shared = true } }
+    // On somebody's land its own rules count, whoever put the computer there.
+    shared = shares_land(g, ev.player_id, key, ev.dim, ev.x.to_i64(), ev.z.to_i64()) ?? shared
+    if !shared {
+        let _ = ic_host.tell(ev.player_id, "This computer belongs to someone else.")
+        return .None
+    }
+    .Some(View { area: .Office, kind: FLOORS, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z })
+}
+
+// ---- save ----
+
+fn tablet_save(g: Game) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(ic_guide.SAVE_VERSION).finish()
+    bind.Pack.pack(g.tablet.state, mut out.items)
+    bind.Pack.pack(g.tablet.computers, mut out.items)
+    out
+}
+
+fn tablet_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let (state, computers): (ic_guide.State, Vec<Computer>) = ic_core.unpacked(ic_core.SaveReader.new(move data, ic_guide.SAVE_VERSION)?)?
+    g.tablet.state = state
+    g.tablet.computers = computers
+}

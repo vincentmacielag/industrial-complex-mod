@@ -1,0 +1,440 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The webcast of a launch, live or again. The server sends the flight's record; the client works out every picture from it,
+// so it may stop, go back and run faster by itself.
+
+// ---- the server's side
+
+fn send_cast(g: Game, player: u32, flight: ic_space.Flight, first: bool) needs { marrow.Net } {
+    tell_space(player, .Cast { film: flight.film(), owner: owner_name(g.trade.market, flight.owner), tick: std.num.clamp(g.cosmos.now - flight.start, -100_000, 100_000).to_i32(), first })
+}
+
+/// `/webcast` and `/webcast replay`; gives the answer in words when there is nothing to see.
+fn Game.webcast(mut g: Game, player: u32, replay: bool) -> str needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let key = g.trade.account(player)
+    let .Some(i) = g.cosmos.space.to_watch({ flight => belongs(g.trade.market, flight.owner, key) }, replay) else { return g.cosmos.catalog.say("webcast_none", []) }
+    let id = g.cosmos.space.flights[i].id
+    g.watch_flight(player, id)
+    ""
+}
+
+/// Starts a flight's webcast for a player, live while it is under way.
+fn Game.watch_flight(mut g: Game, player: u32, id: u64) needs { marrow.Net } {
+    g.cosmos.viewers.retain { v => v.0 != player }
+    for flight in g.cosmos.space.flights.clone() {
+        if flight.id != id { continue }
+        if flight.active() { g.cosmos.viewers.push((player, id)) }
+        send_cast(g, player, flight, true)
+    }
+}
+
+/// A line in the chat with a link in it, `label`, which runs a command.
+fn tell_link(player: u32, before: str, label: str, run: str, after: str, color: str = "aqua") -> bool needs { marrow.WorldWrite } {
+    ic_host.tell_json(player, "${std.json.encode(before)},{\"text\":${std.json.encode(label)},\"color\":\"$color\",\"underlined\":true,\"click_event\":{\"action\":\"run_command\",\"command\":${std.json.encode(run)}}},${std.json.encode(after)}")
+}
+
+/// Once a second: tells about countdowns that began, and those who watch what became of their launch.
+fn webcast_step(mut g: Game) needs { marrow.WorldWrite, marrow.Net } {
+    let flights = [flight.clone() for flight in g.cosmos.space.flights if flight.active()]
+    for flight in flights {
+        if !(flight.phase is .Countdown) || g.cosmos.announced.contains(flight.id) { continue }
+        g.cosmos.announced.push(flight.id)
+        for person in g.cosmos.people {
+            if !belongs(g.trade.market, flight.owner, person.key) { continue }
+            let _ = tell_link(person.player, "[Space] ${g.cosmos.catalog.say("webcast_on", [])} ", "[Watch live]", "/webcast", " or type /webcast")
+        }
+    }
+    g.cosmos.announced.retain { id => flights.any { f => f.id == id } }
+    let left: Vec<(u32, u64)> = []
+    for (player, id) in g.cosmos.viewers.clone() {
+        for flight in g.cosmos.space.flights.clone() {
+            if flight.id != id { continue }
+            send_cast(g, player, flight, false)
+            if flight.active() { left.push((player, id)) }
+        }
+    }
+    g.cosmos.viewers = left
+}
+
+// ---- the client's side
+
+const CAST_FROM: f64 = -100.0
+const CAST_AFTER: f64 = 40.0
+const CAST_DIM: u32 = 0x9FB0C0FF
+const CAST_GOLD: u32 = 0xFFD873FF
+/// From here on one hears the launch itself.
+const CAST_HEARD: f64 = 640.0
+/// Above so many metres the planet is seen instead of the ground.
+const PLANET_FROM: f64 = 40_000.0
+
+pub struct CastView {
+    flight: Option<ic_space.Flight>
+    catalog: Option<ic_space.Catalog>
+    owner: str
+    /// What is on: the props of the player's own world without its rockets, and the flight's.
+    pub stage: ic_scene.Stage
+    live: bool
+    paused: bool
+    speed: f64
+    /// The tick that was shown at the second `since`.
+    from: f64
+    since: f64
+    choice: Option<ic_space.Camera>
+    words: bool
+    /// Ground for where the player's game has none, and whether the picture is from so high that the planet is under it.
+    pub floor: Vec<ic_mesh.Patch>
+    pub high: bool
+    /// The camera is ours.
+    pub away: bool
+    heard: f64
+    /// The screen that frees the mouse was open, and its button was down a frame ago.
+    framed: bool
+    held: bool
+}
+
+pub fn CastView.new() -> CastView {
+    CastView { flight: .None, catalog: .None, owner: "", stage: ic_scene.Stage.new(), live: false, paused: false, speed: 1.0, from: 0.0, since: 0.0, choice: .None, words: true, floor: [], high: false, away: false, heard: 0.0, framed: false, held: false }
+}
+
+pub fn CastView.on(v: CastView) -> bool { v.flight is .Some(_) }
+
+pub fn CastView.hear(mut v: CastView, film: str, owner: str, tick: i32, first: bool, now: f64) {
+    // Whoever closed it does not get it back with the next news.
+    if !first && !v.on() { return }
+    if v.catalog is .None { v.catalog = .Some(space_catalog()) }
+    let .Some(catalog) = v.catalog else { return }
+    let .Some(flight) = ic_space.film_open(catalog, film) else { return }
+    if !first && v.flight is .Some(old) && old.id != flight.id { return }
+    if first {
+        v.owner = owner.clone()
+        v.live = flight.active()
+        v.paused = false
+        v.speed = 1.0
+        v.choice = .None
+        v.words = true
+        v.from = if v.live { tick.to_f64() } else { CAST_FROM }
+        v.since = now
+        v.heard = v.from
+        v.framed = false
+        v.held = true
+    }
+    v.flight = .Some(flight)
+    // Small differences are the way of the packet; a server that runs slow or fast is followed.
+    if v.live && (v.time(now) - tick.to_f64()).abs() > 4.0 {
+        v.from = tick.to_f64()
+        v.since = now
+    }
+}
+
+fn CastView.length(v: CastView) -> f64 { match v.flight { .Some(flight) => flight.length().to_f64(), .None => 0.0 } }
+
+pub fn CastView.time(v: CastView, now: f64) -> f64 {
+    let gone = if v.paused { 0.0 } else { (now - v.since) * 20.0 * v.speed }
+    std.f64.min(v.from + gone, v.length() + CAST_AFTER)
+}
+
+fn CastView.running(v: CastView, now: f64) -> bool { v.live && v.time(now) < v.length() }
+
+/// Goes on from a tick; a launch that was live becomes a replay.
+fn CastView.go(mut v: CastView, now: f64, tick: f64) {
+    v.from = std.f64.clamp(tick, CAST_FROM, v.length() + CAST_AFTER)
+    v.since = now
+    v.live = false
+    v.heard = v.from
+}
+
+/// What a button does; the keys do the same.
+@derive(Copy)
+pub enum CastDoes { Camera(Option<ic_space.Camera>), Start, Skip(f64), Pause, Faster }
+
+const CAST_CAMERAS: [Option<ic_space.Camera>; 6] = [.None, .Some(.Chase), .Some(.Booster), .Some(.Pad), .Some(.Track), .Some(.Tower)]
+
+pub fn CastView.press(mut v: CastView, does: CastDoes, now: f64) {
+    let at = v.time(now)
+    match does {
+        .Camera(camera) => v.choice = camera,
+        .Start => v.go(now, CAST_FROM),
+        .Skip(ticks) => v.go(now, at + ticks),
+        .Pause => {
+            v.go(now, at)
+            v.paused = !v.paused
+        },
+        .Faster => {
+            v.go(now, at)
+            v.speed = if v.speed >= 4.0 { 1.0 } else { v.speed * 2.0 }
+        },
+    }
+}
+
+/// The buttons there are now: what is written on each, whether it is the chosen camera, and what it does.
+pub fn CastView.buttons(v: CastView, now: f64) -> Vec<(str, bool, CastDoes)> {
+    let out: Vec<(str, bool, CastDoes)> = []
+    let .Some(flight) = v.flight else { return out }
+    for i in 0..(if flight.big() { 6u64 } else { 5u64 }) {
+        let name = match CAST_CAMERAS[i] { .Some(camera) => camera_words(camera, flight.plan), .None => "AUTO" }
+        out.push((name, v.choice == CAST_CAMERAS[i], .Camera(CAST_CAMERAS[i])))
+    }
+    if v.running(now) { return out }
+    out.push(("|<", false, .Start))
+    out.push(("-5s", false, .Skip(-100.0)))
+    out.push((if v.paused { "PLAY" } else { "PAUSE" }, false, .Pause))
+    out.push(("+5s", false, .Skip(100.0)))
+    out.push(("${v.speed.to_i64()}x", false, .Faster))
+    out
+}
+
+/// The number of the screen that is open while a webcast runs, so that there is a mouse to press its buttons with.
+pub const CAST_SCREEN: u16 = 1302
+
+/// Every tick: opens the screen, and ends the webcast when the player closed it.
+pub fn CastView.frame(mut v: CastView) needs { marrow.Ui } {
+    let id = ic_host.screen_id()
+    if !v.on() {
+        if id == CAST_SCREEN.to_u32() { ic_host.close_local() }
+        v.framed = false
+    } else if id == CAST_SCREEN.to_u32() { v.framed = true }
+    else if v.framed && id == 0 { v.flight = .None }
+    else if id == 0 { let _ = ic_host.open_local(CAST_SCREEN) }
+}
+
+/// Whether a press is the webcast's. The body stands still meanwhile.
+pub fn CastView.swallows(mut v: CastView, p: ic_host.Press, now: f64) -> bool {
+    let .Some(flight) = v.flight else { return false }
+    if p.key < 0 { return p.attack || p.use || p.wheel != 0.0 }
+    let free = !v.running(now)
+    match p.key {
+        256 => if !p.again { v.flight = .None },
+        72 => if !p.again { v.words = !v.words },
+        48 | 49 | 50 | 51 | 52 | 53 => if p.key < 53 || flight.big() { v.press(.Camera(CAST_CAMERAS[(p.key - 48).to_u64()]), now) },
+        32 => if free && !p.again { v.press(.Pause, now) },
+        262 => if free { v.press(.Skip(100.0), now) },
+        263 => if free { v.press(.Skip(-100.0), now) },
+        82 => if free {
+            v.press(.Start, now)
+            v.paused = false
+        },
+        88 => if free && !p.again { v.press(.Faster, now) },
+        _ => return !left_to_game(p.key),
+    }
+    true
+}
+
+fn CastView.shot(v: CastView, flight: ic_space.Flight, catalog: ic_space.Catalog, tick: f64) -> ic_space.Shot {
+    match v.choice {
+        .Some(camera) => ic_space.Shot { camera, booster: camera == .Booster },
+        .None => flight.shot(catalog, tick).single(tick),
+    }
+}
+
+/// Sets the stage and the camera for this frame; false when no webcast is on.
+pub fn CastView.film(mut v: CastView, world: ic_scene.Stage, now: f64) -> bool needs { marrow.Gpu, marrow.WorldRead } {
+    v.floor.clear()
+    v.high = false
+    if !v.on() {
+        if v.away {
+            ic_host.camera_free()
+            ic_host.zoom(1.0)
+        }
+        v.away = false
+        return false
+    }
+    let .Some(flight) = v.flight else { return false }
+    let .Some(catalog) = v.catalog else { return false }
+    v.away = true
+    let tick = v.time(now)
+    let props: Vec<(u64, ic_scene.Prop)> = []
+    for i in 0..world.len() {
+        let id = world.id(i)
+        let p = ic_scene.Prop { spin: 0.0, ..world.at(i, now) }
+        // Bodies have no bit 54, blocks of a launch site do. The low four bits tell a flight's or a rocket's body from a tower's arms.
+        if id >> 56 == Area.Space.number().to_u64() && id >> 54 & 1 == 0 {
+            let part = id & 15
+            if part <= 8 { continue }
+            if part == 9 && ic_core.hypot(p.x - flight.pad.x.to_f64() - 0.5, p.z - flight.pad.z.to_f64() - 0.5) < 2.0 && flight.arms(tick) is .Some(arms) {
+                p.pitch = arms.0.to_f64() / 360.0
+                p.y = arms.1
+            }
+        }
+        props.push((id, p))
+    }
+    for body in flight.pictured(catalog, tick) { props.push((ic_scene.prop_id(Area.Space.number(), body.key), body_prop(body, 0))) }
+    for one in payload_props(flight, catalog, tick) { props.push(one) }
+    let cam = flight.cam(catalog, tick, v.shot(flight, catalog, tick))
+    v.high = flight.pose(catalog, cam.body, tick).height > PLANET_FROM
+    // Whoever is far away has no chunks there, and the server tells them of no mount and no pad.
+    let (mount, pad) = (flight.mount, flight.pad)
+    if !v.high && (marrow.Gpu.camera_pose().dim != 0 || !ic_host.is_loaded(0, mount.x.to_i32(), mount.z.to_i32())) {
+        v.floor = cast_floor(mount, pad)
+        let here = marrow.Gpu.camera_pose().dim
+        props.push((piece_id(0, mount), ic_scene.Prop { dim: here, ..piece_prop(.Mount, mount, 0.0) }))
+        if !flight.big() && pad != mount { props.push((piece_id(0, pad), ic_scene.Prop { dim: here, ..piece_prop(.Pad, pad, 0.0) })) }
+    }
+    v.stage.set(props)
+    ic_host.set_camera(cam.eye, cam.yaw, cam.pitch)
+    ic_host.see_wide(cam.fov.to_f32())
+    true
+}
+
+/// The countdown and the roar, for those too far away to hear the launch itself.
+pub fn CastView.sound(mut v: CastView, now: f64) needs { marrow.Ui, marrow.Gpu, marrow.WorldRead } {
+    let .Some(flight) = v.flight else { return }
+    let (before, tick) = (v.heard, v.time(now))
+    v.heard = tick
+    if tick <= before || tick - before > 8.0 || flight.never_lit() { return }
+    let me = ic_host.my_eyes()
+    if v.live && marrow.Gpu.camera_pose().dim == 0 && ic_core.hypot(me[0] - flight.mount.x.to_f64(), me[2] - flight.mount.z.to_f64()) < CAST_HEARD { return }
+    if tick < 0.0 && std.f64.floor(tick / 20.0) != std.f64.floor(before / 20.0) { ic_host.ring("minecraft:block.note_block.pling", 1.0, 0.5) }
+    if before < 0.0 && tick >= 0.0 { ic_host.ring(ic_space.ROAR, 1.0, 0.8) }
+}
+
+/// Land around both, and concrete under each, a little higher so that they do not flicker into each other.
+fn cast_floor(mount: ic_space.Pos, pad: ic_space.Pos) -> Vec<ic_mesh.Patch> {
+    let (mx, mz) = (mount.x.to_f64() + 0.5, mount.z.to_f64() + 0.5)
+    let (px, pz) = (pad.x.to_f64() + 0.5, pad.z.to_f64() + 0.5)
+    [ic_mesh.Patch { x: (mx + px) / 2.0, y: std.num.min(mount.y, pad.y).to_f64() - 0.3, z: (mz + pz) / 2.0, half: ic_mesh.LAND_HALF },
+        ic_mesh.Patch { x: mx, y: mount.y.to_f64() - 0.02, z: mz, half: 9.5, paved: true },
+        ic_mesh.Patch { x: px, y: pad.y.to_f64() - 0.02, z: pz, half: 7.5, paved: true }]
+}
+
+fn camera_words(camera: ic_space.Camera, plan: ic_space.Plan) -> str {
+    match camera {
+        .Chase => "CHASE",
+        .Booster => if plan is .Return { "ONBOARD" } else { "BOOSTER" },
+        .Pad => "PAD",
+        .Track => "TRACKING",
+        .Tower => "TOWER",
+        _ => "PAYLOAD",
+    }
+}
+
+fn cast_title(plan: ic_space.Plan) -> str {
+    match plan {
+        .Hop => "CRICKET HOP",
+        .Orbit => "HERON LAUNCH",
+        .Fire => "STATIC FIRE TEST",
+        .Ascent => "ANVIL + ARGOSY",
+        .Return => "ARGOSY RETURN",
+    }
+}
+
+fn capitals(text: str) -> str {
+    let raw: [u8] = text
+    std.text.from_utf8_lossy([if b >= 97 && b <= 122 { b - 32 } else { b } for b in raw])
+}
+
+fn big_mid(text: str, x: f32, y: f32, size: f32, color: u32) needs { marrow.Ui } { ic_host.glyph_big(text, std.f32.round(x - ic_host.measure(text) * size / 2.0), y, size, color) }
+
+/// The engines of a stage from below, the burning ones bright.
+fn engine_rings(model: str, lit: u64, cx: f32, cy: f32) needs { marrow.Ui } {
+    let ship = model == "argosy_ship"
+    let rings: Vec<u64> = if ship { [3, 3] } else if model.starts_with("anvil") { [3, 10, 20] } else if model == "heron_booster" || model.starts_with("heron_stack") { [1, 8] }
+        else if model.starts_with("fairing") { [] } else { [1] }
+    let half: f32 = if rings.len() == 3 { 1.0 } else { 3.0 }
+    let bit: u64 = 0
+    for r in 0..rings.len() {
+        let wide = if ship { 4.0 + r.to_f64() * 7.0 } else if rings[r] == 1 { 0.0 } else if rings.len() == 2 { 11.0 } else { 4.0 + r.to_f64() * 6.5 }
+        for i in 0..rings[r] {
+            let a = i.to_f64() * 6.283185307179586 / rings[r].to_f64() + (if ship && r == 1 { 1.0471975511965976 } else { 0.0 })
+            let (x, y) = (cx + std.f64.floor(std.f64.cos(a) * wide + 0.5).to_f32(), cy + std.f64.floor(std.f64.sin(a) * wide + 0.5).to_f32())
+            let ink: u32 = if lit >> bit & 1 != 0 { 0xFFE9A8FF } else { 0x46505AFF }
+            ic_host.fill(ic_host.box(x - half, y - half + 1.0, half * 2.0, half * 2.0 - 2.0), ink)
+            if half > 1.0 { ic_host.fill(ic_host.box(x - half + 1.0, y - half, half * 2.0 - 2.0, half * 2.0), ink) }
+            else { ic_host.fill(ic_host.box(x - 1.0, y - 1.0, 2.0, 2.0), ink) }
+            bit += 1
+        }
+    }
+}
+
+/// Lays out the buttons above the readouts, cameras left and replay right, and presses the one that was clicked.
+fn CastView.draw_buttons(mut v: CastView, now: f64, w: f32, low: f32) needs { marrow.Ui, marrow.Input } {
+    let (mx, my, down) = ic_host.pointer()
+    let clicked = down && !v.held && ic_host.screen_id() == CAST_SCREEN.to_u32()
+    v.held = down
+    let list = v.buttons(now)
+    let replay: f32 = -2.0
+    for i in 0..list.len() { if !(list[i].2 is .Camera(_)) { replay += ic_host.measure(list[i].0) + 10.0 } }
+    let (x, y): (f32, f32) = (6.0, low - 16.0)
+    let moved = false
+    let hit: Option<CastDoes> = .None
+    for i in 0..list.len() {
+        let (name, on, does) = list[i]
+        let wide = ic_host.measure(name) + 8.0
+        if !(does is .Camera(_)) && !moved {
+            moved = true
+            // A small window has them in a row of their own.
+            if x + replay + 8.0 > w - 6.0 { y -= 16.0 }
+            x = w - 6.0 - replay
+        }
+        let over = mx >= x && mx < x + wide && my >= y && my < y + 13.0
+        ic_host.fill(ic_host.box(x, y, wide, 13.0), if on { 0x4C7FB8E0 } else if over { 0x4A5866E0 } else { 0x202830D0 })
+        ic_host.glyph("ic.cast.button$i", name, x + 4.0, y + 3.0, 0xFFFFFFFF)
+        if over && clicked { hit = .Some(does) }
+        x += wide + 2.0
+    }
+    if hit is .Some(does) { v.press(does, now) }
+}
+
+pub fn CastView.draw_hud(mut v: CastView, now: f64) needs { marrow.Ui, marrow.Input } {
+    let .Some(flight) = v.flight else { return }
+    let .Some(catalog) = v.catalog else { return }
+    let (w, h) = ic_host.viewport()
+    let mid = std.f32.floor(w / 2.0)
+    if flight.never_lit() {
+        ic_host.fill(ic_host.box(0.0, 0.0, w, h), 0x000000FF)
+        word_mid(catalog.say("webcast_stopped", []), mid, h / 2.0 - 4.0, 0xFFFFFFFF)
+        word_mid("Press Esc to close.", mid, h / 2.0 + 10.0, CAST_DIM)
+        return
+    }
+    if !v.words {
+        word("SIMULATED FEED", w - 6.0 - ic_host.measure("SIMULATED FEED"), 5.0, 0xFFFFFFC0)
+        return
+    }
+    let tick = v.time(now)
+    let length = std.f64.max(1.0, v.length())
+    let shot = v.shot(flight, catalog, tick)
+    ic_host.fill(ic_host.box(0.0, 0.0, w, 36.0), 0x00000090)
+    ic_host.glyph("ic.cast.title", cast_title(flight.plan), 6.0, 4.0, 0xFFFFFFFF)
+    word(v.owner, 6.0, 14.0, 0xB8C8D8FF)
+    ic_host.glyph("ic.cast.camera", "${camera_words(shot.camera, flight.plan)} CAMERA", 6.0, 24.0, CAST_DIM)
+    let running = v.running(now)
+    let tag = if running { "LIVE" } else if v.live { "FINISHED" } else if v.paused { "REPLAY PAUSED" } else if v.speed > 1.0 { "REPLAY x${v.speed.to_i64()}" } else { "REPLAY" }
+    let left = w - 6.0 - ic_host.measure(tag)
+    ic_host.glyph("ic.cast.tag", tag, left, 4.0, 0xFFFFFFFF)
+    if running { ic_host.fill(ic_host.box(left - 8.0, 5.0, 5.0, 5.0), 0xFF3030FF) }
+    word("SIMULATED FEED", w - 6.0 - ic_host.measure("SIMULATED FEED"), 14.0, CAST_DIM)
+
+    let low = h - 58.0
+    ic_host.fill(ic_host.box(0.0, low, w, 58.0), 0x000000A0)
+    let booster = flight.filmed(catalog, tick, true)
+    let other = flight.filmed(catalog, tick, false)
+    let shown = if shot.booster || shot.camera == .Booster { booster } else { other }
+    let q = flight.pose(catalog, shown, tick)
+    let (speed, height) = q.readout()
+    word("SPEED", 6.0, low + 6.0, CAST_DIM)
+    ic_host.glyph("ic.cast.speed", speed, 48.0, low + 6.0, 0xFFFFFFFF)
+    word("HEIGHT", 6.0, low + 18.0, CAST_DIM)
+    ic_host.glyph("ic.cast.height", height, 48.0, low + 18.0, 0xFFFFFFFF)
+    let model = flight.model(catalog, shown)
+    if model.contains("booster") { word("BOOSTER", 6.0, low - 4.0, CAST_GOLD) } else if model == "argosy_ship" { word("SHIP", 6.0, low - 4.0, CAST_GOLD) }
+    else if v.choice is .None && flight.shot(catalog, tick).split { word("UPPER STAGE", 6.0, low - 4.0, CAST_GOLD) }
+    engine_rings(model, q.lit, w - 34.0, low + 24.0)
+    big_mid(ic_space.cast_clock(tick), mid, low + 4.0, 1.5, 0xFFFFFFFF)
+
+    let (x0, x1, y): (f32, f32, f32) = (100.0, w - 84.0, low + 24.0)
+    ic_host.fill(ic_host.box(x0, y, x1 - x0, 2.0), 0xFFFFFF60)
+    ic_host.fill(ic_host.box(x0, y, (x1 - x0) * std.f64.clamp(tick / length, 0.0, 1.0).to_f32(), 2.0), 0xFFFFFFFF)
+    for moment in flight.timeline {
+        ic_host.fill(ic_host.box(std.f32.round(x0 + (x1 - x0) * (moment.tick.to_f64() / length).to_f32()) - 1.0, y - 2.0, 3.0, 6.0), if moment.tick.to_f64() <= tick { 0xFFFFFFFF } else { 0x606870FF })
+    }
+    let (last, next) = flight.events_around(tick)
+    let label = if last is .Some(m) { catalog.events[m.event].label.clone() } else { "Countdown" }
+    ic_host.glyph("ic.cast.event", label, std.f32.round(mid - ic_host.measure(label) / 2.0), y + 6.0, CAST_GOLD)
+    if next is .Some(m) { word_mid("Next: ${catalog.events[m.event].label}", mid, y + 16.0, CAST_DIM) }
+    let last_key = if flight.big() { "5" } else { "4" }
+    word_mid(if running { "0-$last_key camera   H words   Esc close" } else { "0-$last_key camera   Space pause   < > 5 s   X speed   R again   H words   Esc close" }, mid, h - 10.0, CAST_DIM)
+
+    if tick < 0.0 { big_mid(ic_space.cast_clock(tick), mid, h / 3.0, 4.0, 0xFFFFFFFF) }
+    else if last is .Some(m) && tick - m.tick.to_f64() < 50.0 { big_mid(capitals(label), mid, 48.0, 1.5, 0xFFFFFFFF) }
+    if tick >= length - 40.0 { for i in 0..flight.report.len() { word_mid(flight.report[i], mid, 68.0 + i.to_f32() * 10.0, 0xFFFFFFFF) } }
+    v.draw_buttons(now, w, low - 6.0)
+}

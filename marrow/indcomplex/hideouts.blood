@@ -1,0 +1,332 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Hideouts in the world: a spot is looked for near players, the ground is cleared, and the building is put down, a
+// little each tick. Where they may stand and what is in them are ic_realm's rules, whose land it is are ic_site's.
+
+/// Ground is cleared in pieces this wide and one block deep, so that no piece writes more than a tick may.
+const YARD_PIECE: i64 = 16
+const HIDEOUT_BLOCKS: u64 = 250
+const GUARD_LOOK: i64 = 20
+/// How far below a building the ground is filled up, and how far down soil is looked for under trees.
+const FILL_DOWN: i64 = 12
+const COLUMN: u32 = 40
+const HIDEOUT_PINS: u64 = 40
+/// How many rings of spots, eight blocks apart, are looked at around one an operator asked for.
+const ASKED_RINGS: i64 = 6
+
+/// The building that is being put up; read again after a restart.
+struct Site { id: i64, top: i64, placing: Placing }
+
+pub struct SiteRaiser {
+    site: Option<Site>
+    /// What the states met so far are, and whether they are soil.
+    met: Map<u32, (ic_site.Stuff, bool)>
+    /// Spots an operator asked for: who wants to know what came of it, and what is to stand there.
+    pub asked: Vec<(u32, str, i64, i64)>
+    watch: Vec<SiteWatch>
+    labs: Vec<LabWatch>
+    pub contacts: Contacts
+    /// The middle of what was finished last and how far it reaches, for operators to look at.
+    newest: Option<(ic_realm.Spot3, i64, str)>
+}
+
+pub fn SiteRaiser.new() -> SiteRaiser { SiteRaiser { site: .None, met: Map.new(), asked: [], watch: [], labs: [], contacts: Contacts.new(), newest: .None } }
+
+fn SiteRaiser.what(mut b: SiteRaiser, state: u32) -> (ic_site.Stuff, bool) needs { marrow.WorldRead } {
+    if b.met.lookup(state) is .Some(known) { return known }
+    let name = if state == 0 { "minecraft:air" } else { ic_host.state_name(state) }
+    let found = (ic_site.stuff_of(name), ic_site.is_soil(name))
+    b.met.insert(state, found)
+    found
+}
+
+/// The height of the natural ground here, below trees and grass.
+fn SiteRaiser.soil(mut b: SiteRaiser, x: i64, z: i64) -> Option<i64> needs { marrow.WorldRead } {
+    let top = marrow.WorldRead.heightmap_y(0, marrow.HEIGHTMAP_WORLD_SURFACE, x.to_i32(), z.to_i32())?
+    let cells: [u32; 40] = [0; 40]
+    let low = std.num.max(top - COLUMN.to_i32() + 1, WORLD_FLOOR)
+    if marrow.WorldRead.get_blocks(0, x.to_i32(), low, z.to_i32(), 1, COLUMN, 1, mut cells) != COLUMN { return .None }
+    let column: Vec<ic_site.Stuff> = []
+    let soil: Vec<bool> = []
+    for i in 0..40u64 {
+        let (stuff, good) = b.what(cells[39 - i])
+        column.push(stuff)
+        soil.push(good)
+    }
+    let i = ic_site.soil_in(column, { i => soil[i] })?
+    .Some(low.to_i64() + 39 - i.to_i64())
+}
+
+fn area_loaded(a: ic_site.Area) -> bool needs { marrow.WorldRead } { marrow.is_area_loaded(0, a.x0.to_i32(), a.z0.to_i32(), a.x1.to_i32(), a.z1.to_i32()) }
+
+/// All that is cleared for a building whose lowest corner is x, z: it and the ground before and behind it.
+fn yard(h: ic_realm.HideoutHouse, x: i64, z: i64) -> ic_site.Area {
+    let rim: i64 = if is_lab(h.gang) { 0 } else if h.tier == 0 { -1 } else { 1 }
+    ic_site.Area { x0: x - h.left, z0: z - h.back, x1: x + h.w + rim, z1: z + h.d + rim }
+}
+
+fn house_name(gang: str, tier: i64) -> str { if gang.starts_with(LEDGER_HOUSE) || is_lab(gang) { gang.clone() } else if tier == 0 { CAMP_HOUSE } else { "stash_${gang}_t$tier" } }
+
+/// The captured building without the air above its ground, which is cleared anyway, and without the bare earth that lay
+/// in front of it where it was captured.
+fn trimmed(move s: ic_site.Packed, h: ic_realm.HideoutHouse) -> ic_site.Packed {
+    let air = s.pal.map { p => p == "minecraft:air" }
+    let earth = s.pal.map { p => p == "minecraft:dirt" }
+    let pos: Vec<u64> = []
+    let idx: Vec<u16> = []
+    for i in 0..s.pos.len() {
+        let y = (s.pos[i] / (s.w * s.d).to_u64()).to_i64()
+        let z = (s.pos[i] / s.w.to_u64()).to_i64() % s.d
+        let kind = s.idx[i].to_u64()
+        let x = s.pos[i].to_i64() % s.w
+        // Around a lab the captured earth is one block wide on all sides.
+        let bare = if is_lab(h.gang) { x < h.left || z < h.back || x >= h.left + h.w || z >= h.back + h.d } else { z < h.back - 2 || h.tier == 0 }
+        if (air[kind] && y > h.ground) || (earth[kind] && bare) { continue }
+        pos.push(s.pos[i])
+        idx.push(s.idx[i])
+    }
+    s.pos = pos
+    s.idx = idx
+    s
+}
+
+/// Crates and safes of a building, from its lowest corner and ground.
+fn crates_in(s: ic_site.Packed, h: ic_realm.HideoutHouse) -> Vec<(ic_realm.Spot3, bool)> {
+    let out: Vec<(ic_realm.Spot3, bool)> = []
+    for i in 0..s.pos.len() {
+        let name = s.pal[s.idx[i].to_u64()]
+        if !name.starts_with("indcomplex:stash_crate") { continue }
+        let at = s.pos[i].to_i64()
+        out.push((ic_realm.Spot3 { x: at % s.w - h.left, y: at / (s.w * s.d) - h.ground, z: at / s.w % s.d - h.back }, name.contains("cash=true")))
+    }
+    out
+}
+
+// ---- finding a spot ----
+
+/// How far it is to the edge of the nearest town; `.None` while nobody knows where this world's towns will stand.
+fn town_edge(g: Game, x: i64, z: i64) -> Option<f64> {
+    if g.realty.open { return .Some(g.realty.map.edge(x, z)) }
+    if !g.lands.realm.planning.known || (!g.lands.realm.planning.done && g.settings.on(ic_core.FACTIONS_BUILD_NATIONS)) { return .None }
+    .Some(g.lands.realm.settled_edge(x, z))
+}
+
+/// Whether the map builds something here, or slopes the land to a town of an ordinary world. That comes first, and stays.
+fn map_builds(mut g: Game, a: ic_site.Area) -> bool needs { marrow.Assets, marrow.WorldRead } {
+    for cx in (a.x0 >> 4).to_i32()..((a.x1 >> 4) + 1).to_i32() { for cz in (a.z0 >> 4).to_i32()..((a.z1 >> 4) + 1).to_i32() {
+        let stands = if g.realty.open { g.built.what(cx, cz) is .Some(_) } else { g.built.twin_at(cx, cz) is .Some(_) }
+        if stands || g.built.is_due(cx, cz) { return true }
+    } }
+    false
+}
+
+/// Looks at one spot near this player and has a hideout built there if it is a good one.
+fn Game.try_hideout(mut g: Game, px: i64, pz: i64) -> bool needs { marrow.Core, marrow.Assets, marrow.WorldRead } {
+    if g.lands.realm.hideouts_enough(px, pz) { return false }
+    let turn = g.lands.rng.next_f64() * std.f64.PI * 2.0
+    let far = 55.0 + g.lands.rng.next_f64() * 60.0
+    g.hideout_at(std.f64.floor(px.to_f64() + std.f64.cos(turn) * far + 0.5).to_i64(), std.f64.floor(pz.to_f64() + std.f64.sin(turn) * far + 0.5).to_i64()) == ""
+}
+
+/// Has a hideout built with its middle here, or says why not.
+fn Game.hideout_at(mut g: Game, x: i64, z: i64) -> str needs { marrow.Core, marrow.Assets, marrow.WorldRead } {
+    let .Some(edge) = town_edge(g, x, z) else { return "Where the towns of this world will stand is not known yet." }
+    let .Some((tier, city)) = ic_realm.hideout_tier(edge, mut g.lands.rng) else { return "It is too near a town, or neither near one nor far from all." }
+    let nation = nation_at(mut g, 0, x, z)
+    let gang = ic_realm.hideout_gang(g.lands.t, nation, mut g.lands.rng)
+    let .Some(h) = ic_realm.hideout_house(g.lands.t, gang, tier) else { return "There is no such building." }
+    let (x0, z0) = (x - h.w / 2, z - h.d / 2)
+    let lot = ic_site.Area { x0: x0 - 3, z0: z0 - 3, x1: x + h.w / 2 + 3, z1: z + h.d / 2 + 3 }
+    let all = yard(h, x0, z0)
+    if !area_loaded(all) || !area_loaded(lot) { return "The ground is not loaded." }
+    if g.lands.realm.hideouts_crowd(x, z) { return "Another such place is too near." }
+    if g.realty.asked && !g.realty.land.wild(lot, ic_site.Area { x0: lot.x0, z0: all.z0, x1: lot.x1, z1: lot.z1 }) { return "The land is owned or planned for something." }
+    if g.realty.open && g.realty.map.line_at(x, z, std.num.max(h.w, h.d) / 2 + 30) is .Some(_) { return "A road is too near." }
+    if g.folk.people.network.locs.any({ l => (l.pad.x - x).abs() < 60 && (l.pad.z - z).abs() < 60 }) { return "The Black Ledger is too near." }
+    if map_builds(mut g, all) { return "The map builds something here." }
+    let heights: Vec<i64> = []
+    loop (i = lot.x0) {
+        if i > lot.x1 { break }
+        loop (k = lot.z0) {
+            if k > lot.z1 { break }
+            let .Some(y) = g.builders.soil(i, k) else { return "There is water or something built at $i $k." }
+            heights.push(y)
+            continue(k + 3)
+        }
+        continue(i + 3)
+    }
+    let .Some(y) = ic_realm.hideout_level(tier, heights) else { return "The ground is too steep." }
+    let .Some(shape) = g.captured.get(house_name(gang, tier)) else { return "The building is missing." }
+    let crates = crates_in(shape, h).map { c => (ic_realm.Spot3 { x: x0 + c.0.x, y: y + c.0.y, z: z0 + c.0.z }, c.1) }
+    let _ = g.lands.realm.raise_hideout(g.lands.t, h, city, x0, y, z0, crates, mut g.lands.rng)
+    ""
+}
+
+// ---- building ----
+
+/// Clears one piece of the lot, and fills up holes under it.
+fn SiteRaiser.clear(mut b: SiteRaiser, a: ic_site.Area, piece: i64, ground: i64, top: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let across = (a.width() + YARD_PIECE - 1) / YARD_PIECE
+    let x0 = a.x0 + piece % across * YARD_PIECE
+    let wide = std.num.min(YARD_PIECE, a.x1 - x0 + 1)
+    let z = (a.z0 + piece / across).to_i32()
+    let low = ground - FILL_DOWN
+    let tall = (top - low + 1).to_u64()
+    let cells = Vec.filled<u32>(tall * wide.to_u64(), 0)
+    if marrow.WorldRead.get_blocks(0, x0.to_i32(), low.to_i32(), z, wide.to_u32(), tall.to_u32(), 1, mut cells) == 0 { return }
+    let dirt = ic_host.state_id("minecraft:dirt") ?? 0
+    for i in 0..wide.to_u64() {
+        let x = (x0 + i.to_i64()).to_i32()
+        // What is filled up shows at the edge, so it is made of what lies below: sandstone in a desert.
+        let fill = dirt
+        for down in 1..FILL_DOWN.to_u64() {
+            let below = cells[(FILL_DOWN.to_u64() - down) * wide.to_u64() + i]
+            if b.what(below).0 != .Solid { continue }
+            let own = ic_host.state_name(below)
+            let (_top, under) = ic_site.blend_family(own)
+            if ic_site.blend_natural(own) { fill = ic_host.state_like(under) ?? dirt }
+            break
+        }
+        for up in FILL_DOWN.to_u64() + 1..tall {
+            if cells[up * wide.to_u64() + i] != 0 { ic_host.set_block(0, x, (low + up.to_i64()).to_i32(), z, 0) }
+        }
+        for down in 0..FILL_DOWN.to_u64() {
+            let up = FILL_DOWN.to_u64() - down
+            if b.what(cells[up * wide.to_u64() + i]).0 == .Solid { if down == 0 { continue } else { break } }
+            ic_host.set_block(0, x, (low + up.to_i64()).to_i32(), z, fill)
+        }
+    }
+}
+
+/// Goes on with a building whose ground is loaded; false when there is none.
+fn Game.raise_step(mut g: Game) -> bool needs { marrow.Core, marrow.Assets, marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.lands.realm.hideouts.raising.len() {
+        let r = g.lands.realm.hideouts.raising[i].clone()
+        let .Some(h) = ic_realm.hideout_house(g.lands.t, r.gang, r.tier) else { continue }
+        let a = yard(h, r.x, r.z)
+        if !area_loaded(a) { continue }
+        // Somebody bought the land before the first block was moved.
+        if r.cleared == 0 && r.done == 0 && g.realty.land.deeds.any({ d => d.area.meets(a) }) {
+            g.lands.realm.drop_hideout(r.site)
+            return true
+        }
+        if !(g.builders.site is .Some(s) && s.id == r.site) {
+            let .Some(whole) = g.captured.get(house_name(r.gang, r.tier)) else { continue }
+            let top = r.y + whole.h - h.ground + 3
+            // Placing takes the height of the capture's own ground.
+            let y = r.y + whole.ground_y - h.ground
+            let placing = Placing.new(trimmed(whole, h), 0, a.x0.to_i32(), y.to_i32(), a.z0.to_i32())
+            placing.done = std.num.min(r.done.to_u64(), placing.total())
+            g.builders.site = .Some(Site { id: r.site, top: top, placing: placing })
+        }
+        let .Some(s) = std.mem.replace(mut g.builders.site, .None) else { return false }
+        // The ground around a lab is graded afterwards; until then it stays as it is.
+        let bare = if is_lab(r.gang) { ic_site.Area { x0: r.x, z0: r.z, x1: r.x + h.w - 1, z1: r.z + h.d - 1 } } else { a }
+        if r.cleared < (bare.width() + YARD_PIECE - 1) / YARD_PIECE * bare.depth() {
+            g.builders.clear(bare, r.cleared, r.y, s.top)
+            g.lands.realm.hideouts.raising[i].cleared += 1
+        } else if s.placing.step(HIDEOUT_BLOCKS) {
+            g.built.raised(s.placing)
+            g.lands.realm.hideout_done(r.site)
+            g.builders.newest = .Some((ic_realm.Spot3 { x: r.x + h.w / 2, y: r.y, z: r.z + h.d / 2 }, std.num.max(h.w, h.d) / 2, house_name(r.gang, r.tier)))
+            if g.lands.realm.camp_of(r.site) is .Some(c) { g.camp_done(c) }
+            if r.gang.starts_with(LEDGER_HOUSE) { g.ledger_done(r) }
+            if is_lab(r.gang) { g.lands.realm.grade_lab(h, r) }
+            return true
+        } else { g.lands.realm.hideouts.raising[i].done = s.placing.done.to_i64() }
+        g.builders.site = .Some(s)
+        return true
+    }
+    false
+}
+
+/// Shows the crates of a site open or shut, as they are.
+fn show_crates(g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for c in g.lands.realm.crime.sites[i].crates {
+        let (x, y, z) = (c.at.x.to_i32(), c.at.y.to_i32(), c.at.z.to_i32())
+        if !ic_host.is_loaded(0, x, z) { continue }
+        let name = ic_host.state_name(ic_host.get_block(0, x, y, z))
+        if !name.starts_with("indcomplex:stash_crate") || name.contains("open=${c.looted}") { continue }
+        if ic_host.state_like(name.replace("open=${!c.looted}", "open=${c.looted}")) is .Some(state) { ic_host.set_block(0, x, y, z, state) }
+    }
+}
+
+/// Has what an operator asked for built here or a little beside it, and says what came of it.
+fn Game.raise_near(mut g: Game, what: str, x: i64, z: i64) -> str needs { marrow.Core, marrow.Data, marrow.Assets, marrow.WorldRead } {
+    let first = ""
+    for ring in 0..ASKED_RINGS { for i in -ring..ring + 1 { for k in -ring..ring + 1 {
+        if std.num.max(i.abs(), k.abs()) != ring { continue }
+        let (px, pz) = (x + i * 8, z + k * 8)
+        let why = if what == "camp" { g.camp_at(px, pz) } else if what == "hideout" { g.hideout_at(px, pz) } else if what == "lab" { g.lab_at(px, pz) } else { g.ledger_at(what, px, pz) }
+        if why == "" {
+            let name = if what.starts_with(LEDGER_HOUSE) { "Black Ledger" } else { g.lands.realm.crime.sites[g.lands.realm.crime.sites.len() - 1].name.clone() }
+            return "Being built at $px $pz: $name."
+        }
+        if first == "" { first = why }
+    } } }
+    "Nothing is built at $x $z. $first"
+}
+
+/// Puts an operator before, above or behind what was finished last.
+fn Game.visit(mut g: Game, player: u32, side: str) -> str needs { marrow.WorldWrite } {
+    let .Some((at, reach, house)) = g.builders.newest.clone() else { return "Nothing was built yet." }
+    let (up, out, yaw, pitch): (i64, i64, f32, f32) = if side == "above" { (reach + 16, reach + 16, 180.0, 40.0) } else if side == "back" { (reach + 4, -reach - 14, 0.0, 25.0) } else { (1, reach + 12, 180.0, 0.0) }
+    let _ = ic_host.teleport_facing(player, 0, [at.x.to_f64() + 0.5, (at.y + up).to_f64(), (at.z + out).to_f64() + 0.5], yaw, pitch)
+    "At ${at.x} ${at.y} ${at.z}: $house."
+}
+
+/// Every tick: builds what is begun, has the guards there, and now and then looks for a new spot near players.
+pub fn Game.build_hideouts(mut g: Game) needs { marrow.Core, marrow.Data, marrow.Assets, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let busy = g.raise_step()
+    if !busy { grade_step(mut g) }
+    for (player, what, x, z) in std.mem.take(mut g.builders.asked) {
+        let said = g.raise_near(what, x, z)
+        if player == 0 { ic_host.log(said) } else { let _ = ic_host.tell(player, said) }
+    }
+    hideout_orders(mut g)
+    let now = g.lands.realm.now
+    let ids: [u32; 1024] = [0; 1024]
+    let n = ic_host.player_list(mut ids).to_u64()
+    ledger_tick(mut g, ids[0..n])
+    if now % GUARD_LOOK != 1 { return }
+    let here: Vec<(i64, i64)> = []
+    for id in ids[0..n] {
+        if ic_host.server_player_pose(id) is .Some((dim, x, _y, z, _yaw)) && dim == 0 { here.push((std.f64.floor(x).to_i64(), std.f64.floor(z).to_i64())) }
+    }
+    hideout_watch(mut g, here)
+    if now % ic_realm.LAB_SCAN == 201 { labs_guard(mut g, here) }
+    let parts = hideout_parts(mut g, here)
+    ledger_parts(mut g, here, mut parts)
+    g.folk.cast.show(mut g.folk.crowd, HIDEOUT_CAST, parts, g.folk.now)
+    raiders_look(mut g, ids[0..n])
+    if !busy { g.look_for_camps(here) }
+    if !busy && g.realty.asked && now % ic_realm.LAB_SCAN == 201 { g.try_lab(ids[0..n]) }
+    if now % ic_realm.HIDEOUT_SCAN != 41 { return }
+    for i in 0..g.lands.realm.crime.sites.len() {
+        let (x, z) = (g.lands.realm.crime.sites[i].x, g.lands.realm.crime.sites[i].z)
+        if here.any({ p => (p.0 - x).abs() < 140 && (p.1 - z).abs() < 140 }) { show_crates(g, i) }
+    }
+    if busy || !g.realty.asked { return }
+    for p in here { if g.try_hideout(p.0, p.1) { return } }
+}
+
+// ---- the map in the Crime app ----
+
+/// The places a player knows around them, as a map; `.None` in worlds without one and for those who know no place.
+fn hideout_map(g: Game, key: u64, x: i64, z: i64) -> Option<ic_ui.Widget> {
+    if !g.realty.open { return .None }
+    let pins = g.lands.realm.hideout_pins(g.lands.t, key)
+    if pins.is_empty() { return .None }
+    pins.sort_by { a, b => ((a.x - x).abs() + (a.z - z).abs()).cmp((b.x - x).abs() + (b.z - z).abs()) }
+    // As close as shows the nearest of them well.
+    let wide: i64 = 576
+    while wide < 9216 && ((pins[0].x - x).abs() > wide * 2 / 5 || (pins[0].z - z).abs() > wide / 6) { wide *= 2 }
+    let markers: Vec<ic_ui.Marker> = []
+    for p in pins {
+        if markers.len() >= HIDEOUT_PINS { break }
+        let tone: ic_ui.Tone = if p.gang == "" { .Good } else { .Warn }
+        markers.push(ic_ui.Marker { x: p.x.to_f32(), y: p.z.to_f32(), label: p.name.clone(), tone: tone, a: -1 })
+    }
+    markers.push(ic_ui.Marker { x: x.to_f32(), y: z.to_f32(), label: "You", tone: .Accent, a: -2 })
+    .Some(.Land { verb: 0, x: x, z: z, wide: wide, patches: [], markers: markers })
+}

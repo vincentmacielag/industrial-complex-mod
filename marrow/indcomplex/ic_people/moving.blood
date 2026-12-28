@@ -1,0 +1,396 @@
+namespace ic_people
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Movers take a whole workshop to another property of the same owner: price and time, what goes together, and where it
+// lands. Whoever owns the things (machines, storage, shops) hands them over as `Load`s and takes the new places back.
+
+@derive(Copy, Eq)
+pub enum LoadKind {
+    Machine,
+    Storage,
+    Crew,
+}
+
+pub struct Load {
+    pub key: str
+    /// What a player calls it, and how many items are in it.
+    pub label: str
+    pub items: i64 = 0
+    pub kind: LoadKind
+    pub at: Block
+    /// Every block of it; the controller comes first. Empty for people and robots.
+    pub cells: Vec<Block>
+    /// Places of other things that it works with.
+    pub refs: Vec<Block>
+    /// Why it cannot go. "": it can.
+    pub stay: str
+    /// Things with the same number go together.
+    pub group: u64
+}
+
+@derive(Copy)
+pub struct MoveQuote {
+    pub fee: i64
+    pub seconds: i64
+}
+
+fn java_round(value: f64) -> i64 { std.f64.floor(value + 0.5).to_i64() }
+
+pub fn move_quote(machines: i64, storage: i64, crew: i64, distance: f64) -> MoveQuote {
+    let trips = std.num.max(1, (3 * machines + storage + crew + 19) / 20)
+    let raw = java_round((500 + 150 * machines + 40 * storage + 60 * crew).to_f64()
+        + trips.to_f64() * distance * 0.25)
+    let fee = java_round(std.num.clamp(raw, 750, 20000).to_f64() / 50.0) * 50
+    let seconds = std.num.clamp(java_round((30 + 20 * trips).to_f64() + distance / 25.0), 60, 300)
+    MoveQuote { fee: fee, seconds: seconds }
+}
+
+pub fn quote_loads(loads: Vec<Load>, distance: f64) -> MoveQuote {
+    let machines: i64 = 0
+    let storage: i64 = 0
+    let crew: i64 = 0
+    for load in loads {
+        match load.kind {
+            .Machine => machines += 1,
+            .Storage => storage += 1,
+            .Crew => crew += 1,
+        }
+    }
+    move_quote(machines, storage, crew, distance)
+}
+
+fn load_at(loads: Vec<Load>, at: Block) -> Option<u64> {
+    for index in 0..loads.len() {
+        for cell in loads[index].cells { if same_block(cell, at) { return .Some(index) } }
+    }
+    .None
+}
+
+/// Numbers what is linked alike. A machine stays if somebody who stays works on it.
+pub fn link_loads(mut loads: Vec<Load>) {
+    for index in 0..loads.len() { loads[index].group = index }
+    let changed = true
+    while changed {
+        changed = false
+        for index in 0..loads.len() {
+            for ref_index in 0..loads[index].refs.len() {
+                let .Some(other) = load_at(loads, loads[index].refs[ref_index]) else { continue }
+                let first = std.num.min(loads[index].group, loads[other].group)
+                let second = std.num.max(loads[index].group, loads[other].group)
+                if first == second { continue }
+                for member in 0..loads.len() { if loads[member].group == second { loads[member].group = first } }
+                changed = true
+            }
+        }
+    }
+    for index in 0..loads.len() {
+        if loads[index].kind != .Crew || loads[index].stay == "" { continue }
+        let who = loads[index].label.clone()
+        for ref_index in 0..loads[index].refs.len() {
+            let .Some(other) = load_at(loads, loads[index].refs[ref_index]) else { continue }
+            if loads[other].stay == "" { loads[other].stay = "$who (stays) works on it" }
+        }
+    }
+}
+
+/// What goes when these are ticked: a linked group goes whole, less what cannot.
+pub fn chosen_loads(loads: Vec<Load>, ticked: [str]) -> Vec<Load> {
+    let out: Vec<Load> = []
+    for load in loads {
+        if load.stay != "" { continue }
+        let goes = false
+        for other in loads {
+            if other.group != load.group || other.stay != "" { continue }
+            for key in ticked { if key == other.key { goes = true } }
+        }
+        if goes { out.push(load.clone()) }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Lot {
+    pub dim: i32
+    pub x0: i32
+    pub z0: i32
+    pub x1: i32
+    pub z1: i32
+    /// The height people walk on.
+    pub floor: i32
+}
+
+fn in_lot(lot: Lot, at: Block) -> bool {
+    at.x >= lot.x0 && at.x <= lot.x1 && at.z >= lot.z0 && at.z <= lot.z1
+}
+
+fn rotated(x: i32, z: i32, quarter: u8) -> (i32, i32) {
+    match quarter {
+        0 => (x, z),
+        1 => (-z, x),
+        2 => (-x, -z),
+        _ => (z, -x),
+    }
+}
+
+/// Where a block goes: turned around `base` by quarters, clockwise, and set down from `to` on.
+@derive(Copy)
+pub struct Landing {
+    pub base: Block
+    pub quarter: u8
+    pub to: Block
+}
+
+pub fn Landing.of(landing: Landing, from: Block) -> Block {
+    let (x, z) = rotated(from.x - landing.base.x, from.z - landing.base.z, landing.quarter)
+    block(landing.to.dim, landing.to.x + x, landing.to.y + from.y - landing.base.y, landing.to.z + z)
+}
+
+@derive(Copy, Eq)
+pub enum Ground {
+    /// Air, away from doors and people.
+    Free,
+    /// Holds what stands on it.
+    Firm,
+    Other,
+}
+
+fn fits(load: Load, landing: Landing, lot: Lot, taken: Vec<Block>, ground: (Block) -> Ground) -> bool {
+    let low: i32 = std.i32.MAX
+    for cell in load.cells {
+        let at = landing.of(cell)
+        if !in_lot(lot, at) || ground(at) != .Free { return false }
+        for other in taken { if same_block(other, at) { return false } }
+        low = std.num.min(low, at.y)
+    }
+    for cell in load.cells {
+        let at = landing.of(cell)
+        if at.y != low { continue }
+        let below = block(at.dim, at.x, at.y - 1, at.z)
+        let held = ground(below) == .Firm
+        for other in taken { if same_block(other, below) { held = true } }
+        if !held { return false }
+    }
+    true
+}
+
+pub struct Layout {
+    /// One per load; None waits on the truck.
+    pub landings: Vec<Option<Landing>>
+    pub down: u64
+}
+
+/// Sets the whole workshop down as it stood if that fits somewhere on the lot in one of four turns, else as much of it as
+/// fits, then what is left one by one. Something linked to a thing that stays on the truck waits with it.
+pub fn lay_out(loads: Vec<Load>, base: Block, lot: Lot, ground: (Block) -> Ground) -> Layout {
+    let best: Vec<Option<Landing>> = []
+    for _load in loads { best.push(.None) }
+    let all: u64 = 0
+    for load in loads { if load.cells.len() > 0 { all += 1 } }
+    let most: u64 = 0
+    for quarter in 0..4u8 {
+        for lift in 0..3i32 {
+            // on the floor, one up, one down
+            let y = lot.floor + if lift == 2 { -1 } else { lift }
+            for x in lot.x0..=lot.x1 {
+                for z in lot.z0..=lot.z1 {
+                    if most == all { break }
+                    let corner = turned_corner(loads, base, quarter)
+                    let landing = Landing { base: base, quarter: quarter,
+                        to: block(lot.dim, x - corner.x, y, z - corner.z) }
+                    let taken: Vec<Block> = []
+                    let count: u64 = 0
+                    for load in loads {
+                        if load.cells.len() == 0 || !fits(load, landing, lot, taken, ground) { continue }
+                        for cell in load.cells { taken.push(landing.of(cell)) }
+                        count += 1
+                    }
+                    if count <= most { continue }
+                    most = count
+                    let retaken: Vec<Block> = []
+                    for index in 0..loads.len() {
+                        let fit = loads[index].cells.len() > 0 && fits(loads[index], landing, lot, retaken, ground)
+                        if fit { for cell in loads[index].cells { retaken.push(landing.of(cell)) } }
+                        best[index] = if fit { .Some(landing) } else { .None }
+                    }
+                }
+            }
+        }
+    }
+    lay_rest(loads, base, lot, ground, mut best)
+    wait_together(loads, mut best)
+    let down: u64 = 0
+    for landing in best { if landing is .Some(_) { down += 1 } }
+    Layout { landings: best, down: down }
+}
+
+fn turned_corner(loads: Vec<Load>, base: Block, quarter: u8) -> Block {
+    let low_x: i32 = std.i32.MAX
+    let low_z: i32 = std.i32.MAX
+    for load in loads {
+        for cell in load.cells {
+            let (x, z) = rotated(cell.x - base.x, cell.z - base.z, quarter)
+            low_x = std.num.min(low_x, x)
+            low_z = std.num.min(low_z, z)
+        }
+    }
+    block(base.dim, low_x, 0, low_z)
+}
+
+fn lay_rest(loads: Vec<Load>, base: Block, lot: Lot, ground: (Block) -> Ground, mut best: Vec<Option<Landing>>) {
+    let taken: Vec<Block> = []
+    let quarter: u8 = 0
+    for index in 0..loads.len() {
+        let .Some(landing) = best[index] else { continue }
+        quarter = landing.quarter
+        for cell in loads[index].cells { taken.push(landing.of(cell)) }
+    }
+    for index in 0..loads.len() {
+        if best[index] is .Some(_) || loads[index].cells.len() == 0 || loads[index].refs.len() > 0 { continue }
+        let own = loads[index].at
+        let low = own.y
+        for cell in loads[index].cells { low = std.num.min(low, cell.y) }
+        // at the height it had, then with its lowest block on the floor
+        let heights: [i32; 4] = [lot.floor + own.y - base.y, lot.floor + 1 + own.y - base.y,
+            lot.floor + own.y - low, lot.floor + 1 + own.y - low]
+        for y in heights {
+            for x in lot.x0..=lot.x1 {
+                for z in lot.z0..=lot.z1 {
+                    if best[index] is .Some(_) { break }
+                    let landing = Landing { base: own, quarter: quarter, to: block(lot.dim, x, y, z) }
+                    if !fits(loads[index], landing, lot, taken, ground) { continue }
+                    for cell in loads[index].cells { taken.push(landing.of(cell)) }
+                    best[index] = .Some(landing)
+                }
+            }
+        }
+    }
+}
+
+fn wait_together(loads: Vec<Load>, mut best: Vec<Option<Landing>>) {
+    let changed = true
+    while changed {
+        changed = false
+        for index in 0..loads.len() {
+            if best[index] is .None { continue }
+            for at in loads[index].refs {
+                if load_at(loads, at) is .Some(other) {
+                    if best[other] is .None {
+                        best[index] = .None
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy, bind.Pack)
+pub struct MoveJob {
+    pub id: i64
+    pub hirer: u64
+    /// Entry in the roster's employers: whose property it is and who paid.
+    pub employer: u64
+    pub from_lot: i64
+    pub to_lot: i64
+    pub fee: i64
+    pub ready_at: i64
+    pub on_truck: bool
+}
+
+@derive(bind.Pack)
+pub struct Movers {
+    pub next_id: i64
+    pub jobs: Vec<MoveJob>
+    /// What each job was told to take, in the order of the jobs.
+    pub ticked: Vec<Vec<str>>
+}
+
+pub fn Movers.new() -> Movers { Movers { next_id: 1, jobs: [], ticked: [] } }
+
+/// Why a lot cannot be sold now. "": it can.
+pub fn Movers.busy(movers: Movers, lot: i64) -> str {
+    for job in movers.jobs {
+        if !job.on_truck && (job.from_lot == lot || job.to_lot == lot) { return "Cancel your movers first." }
+    }
+    ""
+}
+
+pub struct MoveRequest {
+    pub hirer: u64
+    /// Roster entries of the owners of both lots.
+    pub from_employer: u64
+    pub to_employer: u64
+    pub from_lot: i64
+    pub to_lot: i64
+    pub both_built: bool
+    pub distance: f64
+}
+
+/// "" when hired and paid.
+pub fn Movers.hire(mut movers: Movers, roster: Roster, mut market: ic_market.Market, request: MoveRequest,
+    loads: Vec<Load>, now: i64, day: i64) -> str {
+    let payer = roster.employers[request.from_employer]
+    if payer.standing(market, request.hirer) != OWNER
+        || roster.employers[request.to_employer].standing(market, request.hirer) != OWNER {
+        return "Only the owner can hire movers (for company property, the company's Owner)."
+    }
+    if request.from_lot == request.to_lot { return "Pick another property to move to." }
+    if request.from_employer != request.to_employer {
+        return "Nothing moves between personal and company property."
+    }
+    if !request.both_built { return "Not yet: the building is not finished." }
+    for job in movers.jobs {
+        if !job.on_truck && job.hirer == request.hirer { return "You already have movers waiting. One job at a time." }
+    }
+    if movers.busy(request.from_lot) != "" || movers.busy(request.to_lot) != "" {
+        return "Movers are already booked for that property."
+    }
+    if loads.len() == 0 { return "Nothing ticked that the movers can take." }
+    let quote = quote_loads(loads, request.distance)
+    if !payer.debit(mut market, quote.fee, "Movers", day) {
+        return "Not enough money: the movers cost ${ic_core.money(quote.fee)}."
+    }
+    let keys: Vec<str> = []
+    for load in loads { keys.push(load.key.clone()) }
+    movers.jobs.push(MoveJob {
+        id: movers.next_id, hirer: request.hirer, employer: request.from_employer, from_lot: request.from_lot,
+        to_lot: request.to_lot, fee: quote.fee, ready_at: now + quote.seconds * 20, on_truck: false,
+    })
+    movers.ticked.push(keys)
+    movers.next_id += 1
+    ""
+}
+
+/// Ends a job that costs `cost` in the end; the rest of the fee goes back to who paid it. What went back.
+pub fn Movers.close(mut movers: Movers, roster: Roster, mut market: ic_market.Market, index: u64, cost: i64, day: i64) -> i64 {
+    let job = movers.jobs[index]
+    let back = std.num.max(0, job.fee - cost)
+    if back > 0 {
+        if market.biz_find(roster.employers[job.employer].biz) is .Some(company) {
+            market.biz_income(company, 0, back, "Movers refund", day)
+        } else {
+            // a company that closed: to whoever hired
+            market.add_personal(job.hirer, back, "Movers refund", day)
+        }
+    }
+    let _ = movers.jobs.try_remove(index)
+    let _ = movers.ticked.try_remove(index)
+    back
+}
+
+/// The whole fee goes back. False: no such job.
+pub fn Movers.cancel(mut movers: Movers, roster: Roster, mut market: ic_market.Market, id: i64, day: i64) -> bool {
+    for index in 0..movers.jobs.len() {
+        if movers.jobs[index].id != id { continue }
+        let _ = movers.close(roster, mut market, index, 0, day)
+        return true
+    }
+    false
+}
+
+/// The job whose movers are there now.
+pub fn Movers.due(movers: Movers, now: i64) -> Option<u64> {
+    for index in 0..movers.jobs.len() {
+        if !movers.jobs[index].on_truck && now >= movers.jobs[index].ready_at { return .Some(index) }
+    }
+    .None
+}

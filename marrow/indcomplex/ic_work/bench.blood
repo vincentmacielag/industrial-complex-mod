@@ -1,0 +1,121 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The Machine Build Bench: a CNC machine out of parts of the player's choice, which it keeps for life.
+
+pub const BENCH: u8 = 8
+const BUILD_SLOTS: [str; 7] = ["base", "ways", "screws", "spindle", "drive", "control", "enclosure"]
+const SLOT_WORDS: [str; 7] = ["Base", "Ways", "Ball screws", "Spindle", "Drives", "Control", "Enclosure (optional)"]
+pub const DO_FRAME: u32 = 83
+pub const DO_ASSEMBLE: u32 = 84
+
+/// Which part of a slot this is, counted from 1; 0 when it does not go there.
+fn choice_in(t: Tables, slot: u64, id: str) -> u32 {
+    let n: u32 = 0
+    for part in t.build_parts {
+        if part.slot != BUILD_SLOTS[slot] { continue }
+        n += 1
+        if part.id == id { return n }
+    }
+    0
+}
+
+/// The parts of a build as an item carries them: two bits a slot, 0 for a machine from a dealer.
+pub fn build_mark(t: Tables, spec: str) -> u32 {
+    let mark: u32 = 0
+    for id in spec.split(",") { for s in 0..BUILD_SLOTS.len() { mark |= choice_in(t, s, id) << (s * 2).to_u32() } }
+    mark
+}
+
+pub fn build_spec(t: Tables, mark: u32) -> str {
+    let spec = ""
+    for s in 0..BUILD_SLOTS.len() {
+        for part in t.build_parts {
+            if part.slot == BUILD_SLOTS[s] && choice_in(t, s, part.id) == mark >> (s * 2).to_u32() & 3 { spec.push("${if spec == "" { "" } else { "," }}${part.id}") }
+        }
+    }
+    spec
+}
+
+/// The parts in a machine of this kind, with how many of each.
+pub fn build_needs(t: Tables, kind: u32, spec: str) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    for f in t.build_frames {
+        if f.machine != kind { continue }
+        for id in spec.split(",") { for s in 0..BUILD_SLOTS.len() { if choice_in(t, s, id) > 0 { out.push((id.clone(), f.counts[s])) } } }
+    }
+    out
+}
+
+fn Work.bench_room(w: Work, i: u64, slot: u64, id: str) -> u32 {
+    if slot < BUILD_SLOTS.len() && choice_in(w.t, slot, id) > 0 { w.t.build_frames[w.nodes[i].frame.to_u64()].counts[slot] } else { 0 }
+}
+
+fn Work.bench_spec(w: Work, i: u64) -> str {
+    let mark: u32 = 0
+    for s in 0..BUILD_SLOTS.len() {
+        let one = w.nodes[i].slots[s]
+        if !one.is_empty() { mark |= choice_in(w.t, s, w.t.items.ids[one.id.to_u64()]) << (s * 2).to_u32() }
+    }
+    build_spec(w.t, mark)
+}
+
+/// What still keeps it from being put together, or "".
+fn Work.bench_lacks(w: Work, i: u64) -> str {
+    let counts = w.t.build_frames[w.nodes[i].frame.to_u64()].counts
+    for s in 0..BUILD_SLOTS.len() {
+        let have = w.nodes[i].slots[s].count
+        if have < counts[s] && (have > 0 || s + 1 < BUILD_SLOTS.len()) { return "${SLOT_WORDS[s]}: ${have} of ${counts[s]} parts are in" }
+    }
+    ""
+}
+
+/// Uses the parts up: the kind of machine that is ready now and its parts, or why there is none.
+pub fn Work.assemble(mut w: Work, i: u64) -> Result<(u32, str), str> {
+    let lacks = w.bench_lacks(i)
+    if lacks != "" { return .Err(lacks) }
+    let spec = w.bench_spec(i)
+    for s in 0..BUILD_SLOTS.len() { w.nodes[i].slots[s] = Stack.empty() }
+    .Ok((w.t.build_frames[w.nodes[i].frame.to_u64()].machine, spec))
+}
+
+fn Work.choose_frame(mut w: Work, i: u64, to: i64) -> str {
+    if to < 0 || to >= w.t.build_frames.len().to_i64() { return "" }
+    for s in w.nodes[i].slots { if !s.is_empty() { return "Take the fitted parts back before changing the machine class." } }
+    w.nodes[i].frame = to.to_u8()
+    ""
+}
+
+/// "speed x1.05, better grade +10%, worse grade +0%"
+pub fn build_words(t: Tables, spec: str) -> str {
+    let (speed, better, worse) = build_odds(t, spec)
+    "speed x${fmt_fixed(speed, 2)}, better grade +${std.f64.round(better * 100.0).to_i64()}%, worse grade +${std.f64.round(worse * 100.0).to_i64()}%"
+}
+
+fn page_bench(w: Work, i: u64) -> ic_ui.Page {
+    let c = Cell { role: .Node, idx: i }
+    let p = ic_ui.Page.new(w.title(c))
+    let frame = w.nodes[i].frame.to_u64()
+    p.widgets.push(.Split { shares: [4, 5] })
+    p.grid("Parts: base, ways, screws, spindle, drives, control, enclosure", 0, 7, w.shown_grid(c, 0, BUILD_SLOTS.len()))
+    let lacks = w.bench_lacks(i)
+    p.text("Fitted so far: ${build_words(w.t, w.bench_spec(i))}", .Plain)
+    p.button_if(DO_ASSEMBLE, 0, 0, "Assemble the ${w.t.machines[w.t.build_frames[frame].machine.to_u64()].display}", lacks)
+    p.widgets.push(.Inventory)
+    p.widgets.push(.Next)
+    for f in 0..w.t.build_frames.len() {
+        let def = w.t.machines[w.t.build_frames[f].machine.to_u64()]
+        p.button_if(DO_FRAME, f.to_i64(), 0, "${def.display} (dealer ${ic_core.money(def.price)})", if f == frame { "This is what it builds now" } else { "" })
+    }
+    let lines: Vec<ic_ui.Line> = []
+    for s in 0..BUILD_SLOTS.len() {
+        for part in w.t.build_parts {
+            if part.slot != BUILD_SLOTS[s] { continue }
+            let item = w.t.item(part.id)
+            lines.push(ic_ui.Line { a: -1, cells: [SLOT_WORDS[s].clone(), "${w.t.build_frames[frame].counts[s]} ${w.t.items.name(item)}", part.name.clone()], item: w.t.items.hashes[item.to_u64()], tone: if w.nodes[i].slots[s].id == item && !w.nodes[i].slots[s].is_empty() { .Good } else { .Plain } })
+        }
+    }
+    p.widgets.push(.List { verb: 0, heads: ["Slot", "One of these", "What it is"], widths: [3, 5, 4], lines: lines, show: 8 })
+    p.text("The machine keeps these parts for life.", .Muted)
+    p.widgets.push(.End)
+    p
+}

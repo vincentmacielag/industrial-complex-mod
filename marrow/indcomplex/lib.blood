@@ -1,0 +1,584 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Industrial Complex content registration. Every fact comes from the tables in
+// registry_tables.blood (read via ic_core.Table).
+
+/// Mod namespace shared by every content id and asset path.
+pub const NS: str = "indcomplex"
+
+/// Parses every embedded work table from the generated text file.
+pub fn load_embedded_tables(first: [str]) -> ic_work.Tables {
+    ic_work.Tables.load_text(work_table, first)
+}
+
+/// Returns the number of registered block rows read from the embedded blocks table.
+pub fn block_count() -> u64 {
+    ic_core.Table.parse(blocks_tsv()).len()
+}
+
+/// Returns the number of registered item rows read from the embedded items table.
+pub fn item_count() -> u64 {
+    ic_core.Table.parse(items_tsv()).len()
+}
+
+/// Returns the number of registered entity rows read from the embedded entities table.
+pub fn entity_count() -> u64 {
+    ic_core.Table.parse(entities_tsv()).len()
+}
+
+priv fn find_byte(s: str, ch: u8, from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.len() && s.byte(i) != ch {
+        i += 1u64
+    }
+    i
+}
+
+/// How wide or high an entity type is. A live entity has the size of its type, so a vehicle's is the one it drives with:
+/// the original gives its gunboat another size than it registers.
+fn body_size(et: ic_core.Table, r: u64, vehicles: ic_core.Table, side: str) -> f32 {
+    if vehicles.row(et.text(r, et.col("id"))) is .Some(v) { f32_of(vehicles, v, side) } else { f32_of(et, r, side) }
+}
+
+/// How wide and high the game makes an entity of a type, whatever it is asked for.
+fn type_size(et: ic_core.Table, r: u64, vehicles: ic_core.Table) -> (f32, f32) {
+    // one stands every three metres along a car of a train
+    if et.text(r, et.col("id")) == "train" { return (CAR_WIDE.to_f32(), CAR_HIGH.to_f32()) }
+    (body_size(et, r, vehicles, "width"), body_size(et, r, vehicles, "height"))
+}
+
+priv fn f32_of(t: ic_core.Table, r: u64, name: str) -> f32 {
+    t.num(r, t.col(name)).to_f32()
+}
+
+priv fn tool_mask(tool: str) -> u16 {
+    if tool.starts_with("pickaxe") { content.TOOL_PICKAXE }
+    else if tool.starts_with("axe") { content.TOOL_AXE }
+    else if tool.starts_with("shovel") { content.TOOL_SHOVEL }
+    else if tool.starts_with("hoe") { content.TOOL_HOE }
+    else { 0u16 }
+}
+
+priv fn tool_tier(tool: str, needs_tool: bool) -> u8 {
+    if !needs_tool { 0u8 }
+    else if tool.contains(":diamond") { 4u8 }
+    else if tool.contains(":iron") { 3u8 }
+    else if tool.contains(":stone") { 2u8 }
+    else { 1u8 }
+}
+
+/// The game's own block behind a class of the original. It joins, turns and opens by itself, and brings its states and shapes along.
+priv fn base_of(bt: ic_core.Table, id: str, class: str) -> content.BlockBase {
+    match class {
+        "TrapDoorBlock" => .Trapdoor,
+        "WallBlock" => .Wall,
+        "FenceBlock" => .Fence,
+        "IronBarsBlock" => .Pane,
+        "DoorBlock" => .Door,
+        "SlabBlock" => .Slab,
+        "FenceGateBlock" => .FenceGate,
+        "StairBlock" => .Stairs { of: stairs_of(bt, id) },
+        _ => .None,
+    }
+}
+
+/// The block that stairs are cut from; how they stand explosions comes from it.
+priv fn stairs_of(bt: ic_core.Table, id: str) -> str {
+    if !id.starts_with("fort_") {
+        for end in ["", "s", "_planks", "_block"] {
+            let of = "${id[0..id.len() - 7]}$end"
+            if bt.row(of) is .Some(_) { return "$NS:$of" }
+        }
+    }
+    "minecraft:stone"
+}
+
+priv fn state_bits_of(props: str) -> u16 {
+    let bits: u16 = 0u16
+    if props.len() == 0u64 { return bits }
+    let from: u64 = 0u64
+    while from <= props.len() {
+        let end: u64 = find_byte(props, '|', from)
+        let item = props[from..end]
+        let eq: u64 = find_byte(item, '=', 0u64)
+        let name = if eq < item.len() { item[0u64..eq] } else { item }
+        let vals = if eq < item.len() { item[eq + 1u64..item.len()] } else { "" }
+        if name == "facing" {
+            if vals.contains("down") { bits |= content.STATE_FACING_6 } else { bits |= content.STATE_FACING }
+        } else if name == "axis" && vals == "x,y,z" {
+            bits |= content.STATE_AXIS
+        } else if vals == "true,false" {
+            if name == "lit" { bits |= content.STATE_LIT }
+            else if name == "powered" { bits |= content.STATE_POWERED }
+            else if name == "open" { bits |= content.STATE_OPEN }
+            else if name == "active" { bits |= content.STATE_ACTIVE }
+            else if name == "waterlogged" { bits |= content.STATE_WATERLOGGED }
+        }
+        if end >= props.len() { break }
+        from = end + 1u64
+    }
+    bits
+}
+
+priv fn render_layer_of(lt: ic_core.Table, id: str) -> u8 {
+    match lt.row(id) {
+        .Some(r) => lt.int(r, lt.col("render_layer")).to_u8(),
+        .None => 0u8,
+    }
+}
+
+/// How many pixels past its block a shape may reach: a registry refuses more. Only the scanner and the sale sign have a wider outline.
+priv const OUTLINE_PAST: f64 = 8.0
+priv const COLLISION_PAST: f64 = 16.0
+
+/// Quarter pixels, at most `past` pixels outside the block.
+priv fn quarter(px: f64, past: f64) -> i16 {
+    let v: f64 = std.f64.clamp(px, -past, 16.0 + past) * 4.0
+    if v >= 0.0f64 { (v + 0.5f64).to_i16() } else { (v - 0.5f64).to_i16() }
+}
+
+priv fn parse_box(one: str, past: f64) -> content.QuarterBox {
+    let v: [f64; 6] = [0.0f64; 6]
+    let from: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 6u64 && from <= one.len() {
+        let end: u64 = find_byte(one, ',', from)
+        v[k] = std.num.parse_f64(one[from..end]) ?? 0.0f64
+        k += 1u64
+        if end >= one.len() { from = one.len() + 1u64 } else { from = end + 1u64 }
+    }
+    content.QuarterBox.new(quarter(v[0], past), quarter(v[1], past), quarter(v[2], past),
+        quarter(v[3], past), quarter(v[4], past), quarter(v[5], past))
+}
+
+priv fn boxes_of(shape: str, past: f64) -> Vec<content.QuarterBox> {
+    let out: Vec<content.QuarterBox> = Vec.new()
+    if shape.len() == 0u64 || shape == "none" { return out }
+    if shape == "full" {
+        out.push(content.QuarterBox.full_cube())
+        return out
+    }
+    let from: u64 = 0u64
+    while from <= shape.len() {
+        let end: u64 = find_byte(shape, '|', from)
+        let one = parse_box(shape[from..end], past)
+        if !content.QuarterBox.is_empty(one) { out.push(one) }
+        if end >= shape.len() { break }
+        from = end + 1u64
+    }
+    out
+}
+
+priv fn block_prop_hashes(bp: ic_core.Table, id: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let r: u64 = 0u64
+    while r < bp.len() {
+        if bp.text(r, bp.col("id")) == id {
+            out.push(content.id_hash(NS, bp.text(r, bp.col("prop"))))
+        }
+        r += 1u64
+    }
+    out
+}
+
+priv fn attr_val(attrs: str, key: str) -> f32 {
+    if attrs.len() == 0u64 { return 0.0f32 }
+    let from: u64 = 0u64
+    while from <= attrs.len() {
+        let end: u64 = find_byte(attrs, '|', from)
+        let tok = attrs[from..end]
+        let eq: u64 = find_byte(tok, '=', 0u64)
+        if eq < tok.len() && tok[0u64..eq] == key {
+            let rest = tok[eq + 1u64..tok.len()]
+            let colon: u64 = find_byte(rest, ':', 0u64)
+            return (std.num.parse_f64(rest[0u64..colon]) ?? 0.0f64).to_f32()
+        }
+        if end >= attrs.len() { break }
+        from = end + 1u64
+    }
+    0.0f32
+}
+
+priv fn food_part(food: str, second: bool) -> f64 {
+    if food.len() == 0u64 { return 0.0f64 }
+    let comma: u64 = find_byte(food, ',', 0u64)
+    if !second { return std.num.parse_f64(food[0u64..comma]) ?? 0.0f64 }
+    if comma >= food.len() { return 0.0f64 }
+    std.num.parse_f64(food[comma + 1u64..food.len()]) ?? 0.0f64
+}
+
+priv fn armor_slot_of(armor: str) -> u8 {
+    if armor.starts_with("head") { content.ARMOR_HEAD }
+    else if armor.starts_with("chest") { content.ARMOR_CHEST }
+    else if armor.starts_with("legs") { content.ARMOR_LEGS }
+    else if armor.starts_with("feet") { content.ARMOR_FEET }
+    else { content.ARMOR_NONE }
+}
+
+priv fn block_sound(event: str) -> content.BlockSound {
+    match event {
+        "block.metal.break" => .Metal,
+        "block.wood.break" => .Wood,
+        "block.glass.break" => .Glass,
+        "block.netherite_block.break" => .NetheriteBlock,
+        "block.deepslate.break" => .Deepslate,
+        "block.deepslate_bricks.break" => .DeepslateBricks,
+        "block.wool.break" => .Wool,
+        "block.grass.break" => .Grass,
+        "block.mud_bricks.break" => .MudBricks,
+        "block.gravel.break" => .Gravel,
+        "block.snow.break" => .Snow,
+        "block.chain.break" => .Chain,
+        "block.copper.break" => .Copper,
+        "block.nether_bricks.break" => .NetherBricks,
+        "block.sand.break" => .Sand,
+        _ => .Stone,
+    }
+}
+
+/// An id of ours has no namespace in the tables.
+priv fn full_id(id: view str) -> str { if id.len() == 0 || id.contains(":") { id.to_owned() } else { "${NS}:${id}" } }
+
+priv fn sorted_block_index(bt: ic_core.Table, target: str) -> u32 {
+    let h: u64 = content.id_hash(NS, target)
+    let idx: u32 = 0u32
+    let r: u64 = 0u64
+    while r < bt.len() {
+        if content.id_hash(NS, bt.text(r, bt.col("id"))) < h { idx += 1u32 }
+        r += 1u64
+    }
+    idx
+}
+
+/// Whether entities of this type are the body of something the scene draws: they carry riders and take clicks and hits.
+priv fn is_hull(cars: ic_core.Table, id: str) -> bool {
+    // No closure here: Blood 0.0.25 would take it for one that keeps `id`, and refuse the callers.
+    for g in GUN_TYPES { if g == id { return true } }
+    cars.row(id) is .Some(_) || id.starts_with("traffic_") || id == "supply_truck" || id == "escort_car" || id == "coaster_car" || id == POLICE_CAR || id == POLICE_HELICOPTER
+}
+
+// Where riders of a vehicle sit. On a cushion they sit as on a chair, a player's hips 0.6 above their feet.
+priv fn seats_of(seats: ic_core.Table, cars: ic_core.Table, id: str) -> Vec<content.EntitySeat> {
+    let out: Vec<content.EntitySeat> = []
+    let lift: f64 = if cars.row(id) is .Some(car) && cars.text(car, cars.col("cushion")) == "1" { cars.num(car, cars.col("seat_lift")) + 0.6f64 } else { 0.0f64 }
+    let r: u64 = 0u64
+    while r < seats.len() {
+        if seats.text(r, seats.col("id")) == id && out.len() < 16u64 {
+            out.push(content.entity_seat(seats.num(r, seats.col("x")).to_f32(), (seats.num(r, seats.col("y")) + lift).to_f32(),
+                seats.num(r, seats.col("z")).to_f32()))
+        }
+        r += 1u64
+    }
+    if out.len() == 0u64 { out.push(content.entity_seat(0.0f32, lift.to_f32(), 0.0f32)) }
+    out
+}
+
+/// The keys of the mod that players can choose: id, the key it starts with as GLFW numbers it, and whether it also counts while a screen is open.
+const KEYS: [(str, u16, bool); 19] = [("world_map", 74, true), ("minimap", 77, false), ("minimap_zoom", 66, false), ("clock", 75, false), ("guide_item", 73, true),
+    ("reload", 82, false), ("nvg", 78, false), ("vehicle_horn", 72, false), ("vehicle_up", 82, false), ("vehicle_down", 70, false), ("vehicle_action", 71, false),
+    ("vehicle_missile", 86, false), ("ship_horn", 72, false), ("drone_exit", 86, false), ("drone_view", 67, false),
+    ("suit_missiles", 90, false), ("suit_fire", 88, false), ("suit_cycle", 85, false), ("suit_toggle", 89, false)]
+
+/// The game takes such an entity for an animal: it must not fall, drown, drift, cry out, or be cleared away when all are far.
+const HULL_FLAGS: u32 = content.ENT_NO_GRAVITY | content.ENT_PERSISTENT | content.ENT_NO_DROWN | content.ENT_NO_FLUID_PUSH | content.ENT_SILENT_DEFAULT_SOUNDS
+
+/// Everything else drops itself, two for a double slab and one for a door, unless a file under mod/data says more.
+const DROPS_NOTHING: str = " aa_gun alarm_siren ballast bank_till buyer_counter cell_door cell_intercom charging_dock charging_station conveyor_belt cracked_vault_wall crossing_signal data_safe dealer_table departure_board display_circuit_breaker display_condenser display_core_barrel display_stator display_transformer display_turbine_rotor display_wind_blade display_wind_turbine_set drone_pad drug_cabinet fence_desk for_sale_sign freight_desk garage_door_glass garage_door_red garage_door_steel garage_door_white garage_door_wood jewel_case lab_fridge ledger_door ledger_locker lit_window lit_window_pane part_bin pharma_desk pharma_till pharmacy_counter plaque_rack police_barrier pumpjack radar_dish realty_desk robot_arm sam_launcher secured_crate security_camera sentry_50 sentry_bofors sentry_cram sentry_heavy sentry_light sentry_rifle ship_project_board shore_battery stash_crate street_dealer street_lamp street_light ticket_desk transfer_pad vault_door vault_shelf wanted_board "
+
+/// Registers every block, item, entity, creative tab, state property, shape, sound and key of the mod.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    let bt: ic_core.Table = ic_core.Table.parse(blocks_tsv())
+    let it: ic_core.Table = ic_core.Table.parse(items_tsv())
+    let et: ic_core.Table = ic_core.Table.parse(entities_tsv())
+    let tt: ic_core.Table = ic_core.Table.parse(tabs_tsv())
+    let lt: ic_core.Table = ic_core.Table.parse(looks_tsv())
+    let st: ic_core.Table = ic_core.Table.parse(shape_states_tsv())
+    let sd: ic_core.Table = ic_core.Table.parse(shape_defs_tsv())
+    let sp: ic_core.Table = ic_core.Table.parse(state_props_tsv())
+    let bp: ic_core.Table = ic_core.Table.parse(block_props_tsv())
+    let sn: ic_core.Table = ic_core.Table.parse(sounds_tsv())
+    let full: content.BlockShapeBox = content.BlockShapeBox.full_cube()
+
+    let r: u64 = 0u64
+    while r < sp.len() {
+        let spec = content.StatePropSpec {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            values_off: 0u32
+            values_len: 0u32
+            kind: sp.int(r, sp.col("kind")).to_u8()
+            bit_width: sp.int(r, sp.col("bit_width")).to_u8()
+            value_count: sp.int(r, sp.col("value_count")).to_u16()
+            min_val: sp.int(r, sp.col("min_val")).to_i16()
+            default_val: sp.int(r, sp.col("default_val")).to_u16()
+        }
+        let pname = sp.text(r, sp.col("name"))
+        let pvals = sp.text(r, sp.col("values")).to_owned()
+        content.ContentPackBuilder.add_state_prop(mut pack, NS, pname, pvals, spec)
+        r += 1u64
+    }
+
+    let shape_pos: u64 = 0u64
+    r = 0u64
+    while r < bt.len() {
+        let id = bt.text(r, bt.col("id"))
+        let props = bt.text(r, bt.col("properties"))
+        let shape = bt.text(r, bt.col("shape"))
+        let coll = bt.text(r, bt.col("collision"))
+        let tool = bt.text(r, bt.col("tool"))
+        let needs: bool = bt.text(r, bt.col("needs_tool")) == "true"
+        let class = bt.text(r, bt.col("class"))
+        let base = base_of(bt, id, class)
+        let ours: bool = base is .None
+        let flags: u32 = 0u32
+        if bt.text(r, bt.col("occludes")) == "true" { flags |= content.BLK_OPAQUE }
+        if needs { flags |= content.BLK_REQUIRES_TOOL }
+        if shape != "full" || coll != "full" { flags |= content.BLK_SUB_BOX_SHAPE }
+        if props.contains("waterlogged") { flags |= content.BLK_WATERLOGGABLE }
+        if it.row(id) is .Some(_) && !DROPS_NOTHING.contains(" $id ") { flags |= content.BLK_DROPS_SELF }
+        let def = content.BlockDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            hardness: f32_of(bt, r, "hardness")
+            blast_res: f32_of(bt, r, "resistance")
+            light_level: bt.int(r, bt.col("light")).to_u8()
+            min_tool_tier: tool_tier(tool, needs)
+            tool_kind_mask: tool_mask(tool)
+            render_layer: render_layer_of(lt, id)
+            flags: flags
+            state_bits: if ours { state_bits_of(props) } else { 0u16 }
+            model_id: 0u32
+            loot_table_id: 0u32
+            map_color: 0u32
+        }
+        if ours { content.ContentPackBuilder.add_block_with_shape(mut pack, NS, id, def, full) }
+        else { content.ContentPackBuilder.add_block_with_base(mut pack, NS, id, def, base) }
+        let _: bool = content.ContentPackBuilder.set_block_sound(mut pack, NS, id, block_sound(bt.text(r, bt.col("sound"))))
+        let extras = content.block_extras_default()
+        let plain = extras.flags
+        if id == "conveyor_belt" { extras.flags |= content.MBLX_STEP_ON_EVENT }
+        if shape == "full" && coll == "full" && bt.text(r, bt.col("occludes")) != "true" {
+            // Drawn by us or see-through: the ground below stays as bright as beside it.
+            extras.flags |= content.MBLX_PROPAGATES_SKYLIGHT | content.MBLX_FULL_SHADE_BRIGHTNESS
+        }
+        if extras.flags != plain { let _: bool = content.ContentPackBuilder.set_block_extras(mut pack, NS, id, extras) }
+        let hashes: Vec<u64> = block_prop_hashes(bp, id)
+        if hashes.len() > 0u64 {
+            let _: bool = content.ContentPackBuilder.set_block_state_props(mut pack, NS, id, hashes.view_of())
+        }
+        let opens = match class { "DoorBlock" => "copper_door", "TrapDoorBlock" => "wooden_trapdoor", _ => "" }
+        if opens != "" { let _ = pack.set_block_open_sounds(NS, id, "minecraft:block.$opens.open", "minecraft:block.$opens.close") }
+        // Only the shapes Marrow does not find by itself.
+        while shape_pos < st.len() && st.text(shape_pos, st.col("id")) == id {
+            let key: u16 = st.int(shape_pos, st.col("index")).to_u16()
+            for (channel, col, past) in [(content.MSH2_CH_OUTLINE, "outline", OUTLINE_PAST), (content.MSH2_CH_COLLISION, "collision", COLLISION_PAST)] {
+                let at = st.int(shape_pos, st.col(col))
+                if at < 0 { continue }
+                let boxes = boxes_of(sd.text(at.to_u64(), sd.col("boxes")), past)
+                let _: bool = content.ContentPackBuilder.set_block_shape_msh2_channel(mut pack, NS, id, key, channel, boxes.view_of())
+            }
+            shape_pos += 1u64
+        }
+        r += 1u64
+    }
+
+    r = 0u64
+    while r < tt.len() {
+        let tab = content.CreativeTabDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            title_off: 0u32
+            title_len: 0u32
+            icon_item_id: 0u32
+            sort_order: tt.int(r, tt.col("sort_order")).to_u16()
+            flags: 0u16
+        }
+        let tid = tt.text(r, tt.col("id"))
+        let ttitle = tt.text(r, tt.col("title")).to_owned()
+        content.ContentPackBuilder.add_creative_tab_with_icon(mut pack, NS, tid, ttitle, tab, NS, tt.text(r, tt.col("icon_item")))
+        r += 1u64
+    }
+
+    r = 0u64
+    while r < it.len() {
+        let id = it.text(r, it.col("id"))
+        let cls = it.text(r, it.col("class"))
+        // The robot is made in a printer but placed like the other sentries.
+        let block = if id == "sentry_robot" { "sentry_post" } else { it.text(r, it.col("block")).to_owned() }
+        let food = it.text(r, it.col("food"))
+        let attrs = it.text(r, it.col("attributes"))
+        let has_block: bool = block.len() > 0u64
+        let nut: u16 = food_part(food, false).to_u16()
+        let sat_abs: f64 = food_part(food, true)
+        let sat_mod: f32 = if nut > 0u16 { (sat_abs / (2.0f64 * nut.to_f64())).to_f32() } else { 0.0f32 }
+        let block_id: u32 = if has_block && block != id { sorted_block_index(bt, block) } else { 0u32 }
+        let tab = it.text(r, it.col("tab"))
+        let armor: str = it.text(r, it.col("armor")).to_owned()
+        let slot: u8 = armor_slot_of(armor)
+        // The drill says itself how fast it is, by its charge.
+        let mining: f32 = if id == "cordless_drill" { 1.0f32 } else { f32_of(it, r, "tool_speed") }
+        let hit: f32 = attr_val(attrs, "generic.attack_damage")
+        let def = content.ItemDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            max_stack: it.int(r, it.col("stack")).to_u16()
+            durability: it.int(r, it.col("durability")).to_u32()
+            rarity: content.RARITY_COMMON
+            category: if has_block { content.ITEM_BLOCK_ITEM }
+                else if food.len() > 0u64 { content.ITEM_FOOD }
+                else if slot != content.ARMOR_NONE { content.ITEM_ARMOR }
+                else if cls == "SwordItem" { content.ITEM_WEAPON }
+                else if mining > 0.0f32 { content.ITEM_TOOL }
+                else { content.ITEM_PLAIN }
+            // Marrow takes off the 1 a bare hand does; the table has what the item adds to it.
+            attack_dmg: if hit > 0.0f32 { hit + 1.0f32 } else { 0.0f32 }
+            attack_speed: attr_val(attrs, "generic.attack_speed")
+            mining_speed: mining
+            harvest_tier: it.int(r, it.col("tool_tier")).to_u8()
+            enchantability: it.int(r, it.col("enchant")).to_u16()
+            armor_slot: slot
+            armor_pts: attr_val(attrs, "generic.armor")
+            toughness: attr_val(attrs, "generic.armor_toughness")
+            knockback_res: attr_val(attrs, "generic.knockback_resistance")
+            energy_cap: 0u64
+            nutrition: nut
+            saturation: sat_mod
+            flags: if it.text(r, it.col("fireproof")) == "true" { content.ITEM_FIREPROOF } else { 0u32 }
+            block_id: block_id
+            model_id: 0u32
+            tab_id: content.CREATIVE_TAB_HIDDEN
+        }
+        content.ContentPackBuilder.add_item(mut pack, NS, id, def)
+        if tab.len() > 0u64 { let _: bool = content.ContentPackBuilder.set_item_creative_tab(mut pack, NS, id, NS, tab) }
+        if id == "exo_chestplate" {
+            let _ = pack.set_item_bar(NS, id, "indcomplex:energy", "", 12000, content.BAR_VIS_NON_EMPTY, content.BAR_COLOR_FIXED_RGB, 0x3CE6FF, content.BAR_FLAG_ROUND_WIDTH)
+        }
+        // The fuller the greener, and a cell nobody drew from yet is full. Its full color is not quite 0x26FFFF: from red that is half
+        // way round, and the bar would turn purple instead of green.
+        let (holds, empty, full, more): (u64, u32, u32, u8) = if id == "power_cell" { (12000, 0xFF2626, 0x26FFFE, content.BAR_FLAG_MISSING_IS_FULL) }
+            else { (if id == "jackhammer" { 3000 } else if id == "cordless_drill" { 1500 } else { 0 }, 0xFFA319, 0x19FFBA, 0) }
+        if holds > 0 {
+            let _ = pack.set_item_bar_def(NS, id, content.ItemBarDef { value_key: "indcomplex:energy", max_key: "", color_key: "", default_max: holds, vis_mode: content.BAR_VIS_ALWAYS,
+                color_mode: content.BAR_COLOR_RAMP, fixed_rgb: empty, full_rgb: full, flags: content.BAR_FLAG_ROUND_WIDTH | more })
+        }
+        if cls == "defense.GunItem" {
+            let _ = pack.set_item_bar(NS, id, "indcomplex:rounds", "indcomplex:room", 1, content.BAR_VIS_ALWAYS, content.BAR_COLOR_FIXED_RGB, 0xE8C040, content.BAR_FLAG_ROUND_WIDTH)
+        }
+        if cls == "drones.DroneItem" {
+            let _ = pack.set_item_bar_def(NS, id, content.ItemBarDef { value_key: "indcomplex:drone_battery", max_key: "", color_key: "indcomplex:charge_color", default_max: 12000,
+                vis_mode: content.BAR_VIS_PARTIAL, color_mode: content.BAR_COLOR_FROM_CUSTOM_DATA, fixed_rgb: 0x55FF77, flags: content.BAR_FLAG_ROUND_WIDTH })
+        }
+        if id == "jerrycan" {
+            // Its litres are the plain number `stack_meta_write` puts on it; an empty can has none, and an empty bar.
+            let _ = pack.set_item_bar(NS, id, "indcomplex:stack", "", ic_move.JERRYCAN_CAP, content.BAR_VIS_ALWAYS, content.BAR_COLOR_FIXED_RGB, 0xE8A020, content.BAR_FLAG_ROUND_WIDTH)
+        }
+        let repair = it.text(r, it.col("repair"))
+        if repair.len() > 0u64 {
+            let extras: content.ItemExtras = content.item_extras_empty()
+            extras.repair_id = full_id(repair)
+            if slot != content.ARMOR_NONE {
+                let look = armor.split("|")
+                extras.equip_asset = full_id(look[1u64])
+                extras.equip_sound = "minecraft:${look[2u64]}"
+            }
+            // Its id does not say that it digs like a pickaxe.
+            if id == "jackhammer" || id == "cordless_drill" { extras.mineable_tag = "minecraft:mineable/pickaxe" }
+            let _: bool = content.ContentPackBuilder.set_item_extras(mut pack, NS, id, extras)
+        }
+        // Seconds of speed: these two are drunk, also on a full stomach.
+        let speed: i32 = if id == "coffee" { 45 } else if id == "soda_can" { 10 } else { 0 }
+        if speed > 0 {
+            let extras: content.ItemExtras = content.item_extras_empty()
+            extras.flags = content.MITX_FLAG_ALWAYS_EDIBLE
+            extras.use_anim = content.USE_ANIM_DRINK
+            extras.consume_effects.push(content.ItemExtraEffect { effect_id: "minecraft:speed", duration_ticks: speed * 20, amplifier: 0, chance_bps: 10000, flags: 0 })
+            let _: bool = content.ContentPackBuilder.set_item_extras(mut pack, NS, id, extras)
+        }
+        // It puts down a block of another name, and a registry finds that by name only.
+        if has_block && block != id {
+            let extras: content.ItemExtras = content.item_extras_empty()
+            extras.block_id = full_id(block)
+            let _: bool = content.ContentPackBuilder.set_item_extras(mut pack, NS, id, extras)
+        }
+        // The game would show a tab in the order of its numbers, which is no order at all.
+        let after = it.text(r, it.col("after"))
+        if after.len() > 0u64 {
+            let _: bool = content.ContentPackBuilder.add_item_tab_placement(mut pack, NS, id, NS, tab, full_id(after))
+        }
+        r += 1u64
+    }
+
+    let seats = ic_core.Table.parse(move_table("seat_offsets.tsv"))
+    let cars = ic_core.Table.parse(move_table("transport.tsv"))
+    let vehicles = ic_core.Table.parse(move_table("vehicles.tsv"))
+    r = 0u64
+    while r < et.len() {
+        let attrs = et.text(r, et.col("attributes"))
+        let eid = et.text(r, et.col("id"))
+        let ridden: bool = is_hull(cars, eid)
+        let size = type_size(et, r, vehicles)
+        let hp: f32 = attr_val(attrs, "generic.max_health")
+        let spd: f32 = attr_val(attrs, "generic.movement_speed")
+        let def = content.EntityDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            width: size.0
+            height: size.1
+            eye_height: f32_of(et, r, "eye")
+            max_hp: if hp > 0.0f32 { hp } else { 20.0f32 }
+            move_speed: if spd > 0.0f32 { spd } else { 0.25f32 }
+            attack_dmg: attr_val(attrs, "generic.attack_damage")
+            armor: attr_val(attrs, "generic.armor")
+            tracking_range: et.int(r, et.col("tracking")).to_u16()
+            update_interval: et.int(r, et.col("interval")).to_u8()
+            spawn_group: if et.text(r, et.col("category")) == "MONSTER" { content.SPAWN_MONSTER } else { content.SPAWN_MISC }
+            flags: if et.text(r, et.col("fire_immune")) == "true" { content.ENT_FIRE_IMMUNE } else { 0u32 } | (if ridden { HULL_FLAGS } else { 0u32 })
+            model_id: 0u32
+        }
+        content.ContentPackBuilder.add_entity(mut pack, NS, eid, def)
+        if ridden {
+            let _: bool = content.ContentPackBuilder.set_entity_seats(mut pack, NS, eid, seats_of(seats, cars, eid).view_of(), false)
+        }
+        r += 1u64
+    }
+
+    // What takes the clicks and hits along a long vehicle; vehicles share those of one size.
+    let parts = ic_core.Table.parse(move_table("parts.tsv"))
+    let made: Set<str> = Set.new()
+    for p in 0..parts.len() {
+        let id = parts.text(p, parts.col("part"))
+        if !made.insert(id.to_owned()) { continue }
+        content.ContentPackBuilder.add_entity(mut pack, NS, id, content.EntityDef { id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+            width: f32_of(parts, p, "width"), height: f32_of(parts, p, "height"), eye_height: f32_of(parts, p, "height") * 0.85f32, max_hp: 20.0f32, move_speed: 0.25f32,
+            attack_dmg: 0.0f32, armor: 0.0f32, tracking_range: 10u16, update_interval: 1u8, spawn_group: content.SPAWN_MISC, flags: content.ENT_FIRE_IMMUNE | HULL_FLAGS, model_id: 0u32 })
+    }
+
+    r = 0u64
+    while r < sn.len() {
+        let def = content.SoundDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            subtitle_off: 0u32
+            subtitle_len: 0u32
+            volume: 1.0f32
+            pitch: 1.0f32
+            range: 16.0f32
+            flags: if sn.text(r, sn.col("stream")) == "true" { 1u32 } else { 0u32 }
+        }
+        let sid = sn.text(r, sn.col("id"))
+        let ssub = sn.text(r, sn.col("subtitle")).to_owned()
+        content.ContentPackBuilder.add_sound(mut pack, NS, sid, ssub, def)
+        r += 1u64
+    }
+
+    for (id, key, screens) in KEYS {
+        pack.add_keybind(NS, id, if id.starts_with("suit_") { "$NS:suit" } else { "$NS:main" }, content.KeybindDef { id_hash: 0, name_off: 0, name_len: 0, category_off: 0, category_len: 0,
+            default_key: key, mod_mask: 0, context: if screens { content.KEYCTX_UNIVERSAL } else { content.KEYCTX_INGAME } })
+    }
+}

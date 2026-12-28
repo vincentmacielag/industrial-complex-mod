@@ -1,0 +1,1800 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Everybody who walks about: hired workers now, townsfolk as soon as a town is there to live in. The rules and the walking
+// are ic_people's; here they meet the blocks, the machines, the chests and the players.
+
+pub const KIND_WORKER: u32 = 0
+pub const KIND_RESIDENT: u32 = 1
+
+// Only those this near a player are real entities, and never more than this many.
+const SEEN_BLOCKS: f64 = 48.0
+const LOST_BLOCKS: f64 = 60.0
+const MAX_ACTORS: u64 = 48
+const REACH_SQR: f64 = 25.0
+const WORK_SPEED: f64 = 0.9
+const ALARM_BLOCKS: f64 = 16.0
+const RETURN_BLOCKS: f64 = 80.0
+const GREET_BLOCKS: f64 = 7.0
+const TURNS: f64 = 0.15915494309189535
+const UNSEEN: u8 = 255
+const WANTED_BLOCKS: f64 = 64.0
+const STATES: u64 = 131072
+
+/// Somebody of the crowd who is an entity in the world right now.
+@derive(Copy)
+struct Actor { id: u32, entity: u64, x: f64, y: f64, z: f64, yaw: f32, armor: f64 = 0.0, fit: u8 = 0 }
+
+/// What the game gives the body of somebody of the cast, and how many ticks pass until it has what they have.
+const BODY_HEALTH: f64 = 40.0
+const FITS: u8 = 4
+
+@derive(Copy, Eq)
+enum Tool { Contract(u8), Clipboard }
+
+const CONTRACT_ROLES: [str; 5] = ["machinist", "loader", "hauler", "salesperson", "guard"]
+
+/// What a clerk remembers of the day, and where they are instead of at their counter.
+@derive(Copy)
+struct Clerk { cache: ic_people.RoutineCache, away: Option<ic_people.Block> }
+
+pub struct Folk {
+    pub people: ic_people.People
+    pub crowd: ic_people.Crowd
+    pub now: i64
+    pub day: i64
+    /// The worker each player last clicked, for the Task Clipboard.
+    pub chosen: Map<u32, u32>
+    /// Whom each player talks with, and the vanilla items street buyers know.
+    talks: Map<u32, ic_people.Talk>
+    street: Map<u64, str>
+    /// People other areas want seen.
+    pub cast: ic_people.Cast
+    pub hauls: Vec<Haul>
+    /// Who has a prop on the scene.
+    on_scene: Vec<u32>
+    /// The country each of them was first seen in, which their clothes go by.
+    lands: Map<u32, str>
+    /// The colours of the nations, for the names of their soldiers.
+    inks: Map<str, u32>
+    pub names: Names
+    /// The squares of the map whose people are about.
+    squares: Vec<i64>
+    /// The staff has to be looked through again.
+    recast: bool
+    /// Where wanted players are; no dead guard is replaced near one.
+    wanted: Vec<(f64, f64)>
+    /// The last shift whistle that blew.
+    whistled: i64
+    /// Staff out at the gate since then: their row, where they go, and until when.
+    shift: Vec<(u32, ic_people.Block)>
+    shift_until: i64
+    /// Clerks and where they sleep, by their row.
+    clerks: Map<u32, Clerk>
+    model: u32
+    hands: Vec<ic_people.Hand>
+    actors: Vec<Actor>
+    tools: Map<u64, Tool>
+    watchers: Vec<ic_people.Watcher>
+    online: Vec<u64>
+    footing: Vec<u8>
+    states: Vec<u32>
+    kinds: Vec<u8>
+    /// What residents know of their town, and what each remembers of the day.
+    town: ic_people.RoutineWorld
+    habits: Vec<ic_people.RoutineCache>
+    brave: Vec<bool>
+    rng: ic_core.Rng
+}
+
+fn people_tables() -> ic_people.Tables { ic_people.Tables.load_text(people_table) }
+
+/// Every nation's colour as `Part.color` has it: red first, how solid it is last.
+fn nation_inks() -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    let nations = ic_core.Table.parse(market_table("factions/nations.tsv"))
+    let colors = ic_core.Table.parse(market_table("factions/nation_colors.tsv"))
+    for i in 0..nations.len() {
+        for k in 0..colors.len() {
+            if colors.text(k, 0) == nations.text(i, 4) { out.insert(nations.text(i, 0).to_owned(), ((colors.int(k, 1) & 0xFFFFFF) * 256 + 255).to_u32()) }
+        }
+    }
+    out
+}
+
+/// The colour of the names of a nation's soldiers.
+fn Folk.ink(f: Folk, nation: str) -> u32 { f.inks.lookup(nation) ?? 0xFFFFFFFFu32 }
+
+/// A name as everybody has one who only does a job somewhere: always the same for the same number.
+fn Folk.any_name(f: Folk, key: u64) -> str {
+    let rng = ic_core.Rng.new(key.to_i64())
+    ic_people.full_name(f.people.t, "", mut rng)
+}
+
+/// The same for a `Part` that is put together again and again: only newcomers need a name.
+fn Folk.new_name(f: Folk, area: u8, key: u64) -> str { if f.cast.id_of(area, key) is .Some(_) { "" } else { f.any_name(key) } }
+
+/// The line over somebody who works for a company.
+fn Folk.line_of(f: Folk, role: str, company: str) -> str { ic_people.staff_line(f.people.t, role, company) }
+
+pub fn Folk.new(move people: ic_people.People) -> Folk {
+    let tools: Map<u64, Tool> = Map.new()
+    for i in 0..CONTRACT_ROLES.len() { tools.insert(content.id_hash("indcomplex", "${CONTRACT_ROLES[i]}_contract"), .Contract(i.to_u8())) }
+    tools.insert(content.id_hash("indcomplex", "task_clipboard"), .Clipboard)
+    let brave = people.t.role_armed.clone()
+    let street: Map<u64, str> = Map.new()
+    for id in street_items() { for bits in item_bits("minecraft:${id}") { street.insert(bits, "minecraft:${id}") } }
+    let folk = Folk { people: people, crowd: ic_people.Crowd.new(), now: 0, day: 0, chosen: Map.new(), talks: Map.new(), street: street, cast: ic_people.Cast.new(), hauls: [], on_scene: Vec.with_capacity<u32>(1024), lands: Map.new(), inks: nation_inks(), names: Names.new(), squares: [], recast: false, wanted: [], whistled: -1, shift: [], shift_until: 0, model: ic_scene.model_key(ic_mesh.PERSON), hands: [], actors: [], tools: tools,
+        watchers: Vec.with_capacity<ic_people.Watcher>(1024), online: Vec.with_capacity<u64>(1024), clerks: Map.new(),
+        footing: Vec.filled<u8>(STATES, UNSEEN), states: Vec.filled<u32>(ic_people.SLAB_CELLS, 0), kinds: Vec.filled<u8>(ic_people.SLAB_CELLS, 0),
+        town: ic_people.RoutineWorld { day_time: 0, day: 0, has_town_center: false, town_center: ic_people.place(0, 0, 0), bars: [], nearby: [] },
+        habits: [], brave: brave, rng: ic_core.Rng.new(7) }
+    folk.wake()
+    folk
+}
+
+/// Puts everybody of a loaded save back where they live or were hired.
+fn Folk.wake(mut f: Folk) {
+    // the map's people come back with the first player near; the dead stay on the books until they are due
+    let i = f.people.len()
+    while i > 0 {
+        i -= 1
+        if f.people.rows[i] != ic_people.NO_ROW && (f.people.alive[i] || !f.is_row(i)) { f.people.move_away(i) }
+    }
+    for i in 0..f.people.len() { if f.people.alive[i] { f.move_in(i) } }
+    for slot in 0..f.people.workers.workers.len() {
+        for i in 0..f.people.workers.workers[slot].len() {
+            let id = f.people.next_id.to_u32()
+            f.people.next_id += 1
+            f.people.workers.workers[slot][i].post.id = id
+            f.start(id, f.people.workers.workers[slot][i].post.hired_at)
+        }
+    }
+    f.meet_neighbours()
+}
+
+fn Folk.start(mut f: Folk, id: u32, at: ic_people.Block) {
+    f.crowd.add(id, at, 0.0, ic_people.Order { role: ic_people.STEADY, place: at, goal: .Stand, speed: ic_people.walk_speed(0.24, WORK_SPEED) })
+}
+
+fn Folk.move_in(mut f: Folk, i: u64) {
+    let home = ic_people.block(0, f.people.home_x[i].to_i32(), f.people.home_y[i].to_i32(), f.people.home_z[i].to_i32())
+    f.crowd.add(f.people.ids[i].to_u32(), home, 0.0, ic_people.Order { role: f.people.role_ids[i], place: home, goal: .Stand, speed: ic_people.walk_speed(0.25, 0.7) })
+    while f.habits.len() < f.people.len() { f.habits.push(ic_people.routine_cache()) }
+}
+
+fn Folk.meet_neighbours(mut f: Folk) {
+    let all: Vec<ic_people.NearbyNpc> = []
+    for i in 0..f.people.len() {
+        if !f.people.alive[i] { continue }
+        all.push(ic_people.NearbyNpc { id: f.people.ids[i], role: f.people.role_of(i), group: f.people.groups[i].clone(),
+            home: ic_people.place(f.people.home_x[i], f.people.home_y[i], f.people.home_z[i]) })
+    }
+    f.town.nearby = all
+    f.town.bars = f.people.t.towns.bars.clone()
+}
+
+/// Settles somebody a town's plan asks for.
+pub fn Folk.settle(mut f: Folk, spec: ic_people.SpawnSpec) -> u32 {
+    let i = f.people.add_resident(spec)
+    f.move_in(i)
+    f.meet_neighbours()
+    f.people.ids[i].to_u32()
+}
+
+// ---- the map's people ----
+
+/// Whether a saved resident is still who the table says.
+fn Folk.is_row(f: Folk, i: u64) -> bool {
+    let row = f.people.rows[i].to_u64()
+    if row >= f.people.t.towns.rows.len() { return false }
+    let man = f.people.t.towns.rows[row]
+    man.resident && man.name == f.people.names[i] && man.home.x.to_i64() == f.people.home_x[i] && man.home.z.to_i64() == f.people.home_z[i]
+}
+
+/// Once a second: whoever lives near a player is about, whoever is far from all of them is not.
+fn towns_step(mut f: Folk) {
+    let changed = f.recast
+    f.recast = false
+    let k = f.squares.len()
+    while k > 0 {
+        k -= 1
+        if !ic_people.square_left(f.squares[k], f.watchers) { continue }
+        f.square_leaves(f.squares[k])
+        let _ = f.squares.try_remove(k)
+        changed = true
+    }
+    let before = f.squares.len()
+    if f.people.t.towns.come_near(mut f.squares, f.watchers) > 0 {
+        changed = true
+        for at in before..f.squares.len() { for row in f.people.t.towns.square(f.squares[at]) { f.townsman_comes(row) } }
+    }
+    let staff = f.staff_died()
+    if changed { f.meet_neighbours() }
+    if changed || staff { f.show_staff() }
+}
+
+fn Folk.townsman_comes(mut f: Folk, row: u32) {
+    let man = f.people.t.towns.rows[row.to_u64()].clone()
+    // the dead come back by themselves
+    if !man.resident || f.people.rows.contains(row) { return }
+    let home = man.home
+    let i = f.people.add_resident(ic_people.SpawnSpec { x: man.at.x.to_i64(), y: man.at.y.to_i64(), z: man.at.z.to_i64(), role: man.role, group: man.group, nation: man.nation, custom_name: man.name, custom_skin: man.skin,
+        has_home: true, home_x: home.x.to_i64(), home_y: home.y.to_i64(), home_z: home.z.to_i64(), plot: false })
+    f.people.rows[i] = row
+    f.people.ids[i] = (ic_people.MAP_IDS + row).to_i64()
+    f.move_in(i)
+}
+
+fn Folk.square_leaves(mut f: Folk, key: i64) {
+    let i = f.people.len()
+    while i > 0 {
+        i -= 1
+        let row = f.people.rows[i]
+        if row == ic_people.NO_ROW || !f.people.alive[i] { continue }
+        let home = f.people.t.towns.rows[row.to_u64()].home
+        if ic_people.square_of(home.x, home.z) != key { continue }
+        f.crowd.remove(f.people.ids[i].to_u32())
+        f.people.move_away(i)
+        let _ = f.habits.try_remove(i)
+    }
+}
+
+/// For whoever puts people of the map's list there themselves, so that nobody stands twice: `places` are all places of `who`
+/// ("regions", "hideouts"), each a box and a role ("" for everybody in it). Call it again whenever they change, not every tick;
+/// it outlasts a load. Says how many it takes over.
+pub fn Folk.leave_out(mut f: Folk, who: str, places: Vec<ic_people.Placed>) -> u64 {
+    // whoever is about comes back with the next look round, as far as they are still the list's
+    for key in f.squares.clone() { f.square_leaves(key) }
+    f.squares.clear()
+    f.recast = true
+    f.people.t.towns.leave_out(who, places)
+}
+
+/// Begins the map's list anew, and gives it as it was. Everybody of it goes by their row, so all of them leave the stage first and
+/// come back with the next look round; whoever fills the new list says `list_stands` then.
+fn Folk.list_ends(mut f: Folk) -> ic_people.TownList {
+    let _ = f.staff_died()
+    let nobody: Vec<ic_people.Part> = []
+    f.show(.People, nobody)
+    let i = f.people.len()
+    while i > 0 {
+        i -= 1
+        if f.people.rows[i] == ic_people.NO_ROW || !f.people.alive[i] { continue }
+        f.crowd.remove(f.people.ids[i].to_u32())
+        f.people.move_away(i)
+        let _ = f.habits.try_remove(i)
+    }
+    f.squares.clear()
+    f.shift.clear()
+    f.clerks = Map.new()
+    // a resident's number is their row too: talks end, and names are told again
+    f.talks = Map.new()
+    f.names.told = []
+    f.recast = true
+    std.mem.replace(mut f.people.t.towns, ic_people.TownList.new())
+}
+
+/// The new list is whole: whoever was dead in `had` stays dead under their new row, or is forgotten with their place.
+fn Folk.list_stands(mut f: Folk, had: ic_people.TownList) {
+    for (row, due) in std.mem.replace(mut f.people.lost, []) {
+        if f.new_row(had, row) is .Some(now) { f.people.lost.push((now, due)) }
+    }
+    let i = f.people.len()
+    while i > 0 {
+        i -= 1
+        if f.people.rows[i] == ic_people.NO_ROW { continue }
+        if f.new_row(had, f.people.rows[i]) is .Some(now) {
+            f.people.rows[i] = now
+            f.people.ids[i] = (ic_people.MAP_IDS + now).to_i64()
+        } else {
+            f.people.move_away(i)
+            let _ = f.habits.try_remove(i)
+        }
+    }
+}
+
+fn Folk.new_row(f: Folk, had: ic_people.TownList, row: u32) -> Option<u32> {
+    if row.to_u64() >= had.rows.len() { return .None }
+    f.people.t.towns.row_of(had.rows[row.to_u64()])
+}
+
+/// Somebody put a block down or broke one: nobody walks through what was built.
+pub fn Folk.block_changed(mut f: Folk, dim: i32, x: i32, y: i32, z: i32) {
+    if f.crowd.bodies.len() > 0 { f.crowd.block_changed(ic_people.block(dim, x, y, z), f.now) }
+}
+
+/// Notes staff who died, and says whether somebody has to go or is due back.
+fn Folk.staff_died(mut f: Folk) -> bool {
+    let news = false
+    let k = f.cast.fallen.len()
+    while k > 0 {
+        k -= 1
+        if f.cast.fallen[k].area != Area.People.number() { continue }
+        let row = f.cast.fallen[k].key.to_u32()
+        let wait = f.people.t.towns.rows[row.to_u64()].back_after()
+        f.people.lost.push((row, if wait == ic_people.NEVER { wait } else { f.now + wait }))
+        let _ = f.cast.fallen.try_remove(k)
+        news = true
+    }
+    k = f.people.lost.len()
+    while k > 0 {
+        k -= 1
+        let (row, due) = f.people.lost[k]
+        if f.now < due { continue }
+        let known = row.to_u64() < f.people.t.towns.rows.len()
+        if known {
+            let at = f.people.t.towns.rows[row.to_u64()].at
+            if f.wanted.any({ w => (w.0 - at.x.to_f64()) * (w.0 - at.x.to_f64()) + (w.1 - at.z.to_f64()) * (w.1 - at.z.to_f64()) <= WANTED_BLOCKS * WANTED_BLOCKS }) { continue }
+        }
+        let _ = f.people.lost.try_remove(k)
+        news = true
+    }
+    news
+}
+
+/// What dresses somebody from the map: what the original picked for them, else their role.
+fn town_look(man: ic_people.Townsman) -> str { if man.skin.contains("+") { man.skin.clone() } else if man.role == "" { "civilian" } else { man.role.clone() } }
+
+fn Folk.show_staff(mut f: Folk) {
+    let wanted: Vec<ic_people.Part> = []
+    for key in f.squares {
+        for row in f.people.t.towns.square(key) {
+            let man = f.people.t.towns.rows[row.to_u64()]
+            if man.resident || f.people.lost.any({ l => l.0 == row }) { continue }
+            let guard = man.role == "guard" || man.role == "soldier"
+            let order = ic_people.Order { role: ic_people.STEADY, place: man.at, goal: if guard { .Guard } else { .Stand }, speed: ic_people.walk_speed(if man.guard { 0.28 } else { 0.24 }, WORK_SPEED) }
+            if f.clerks.lookup(row) is .Some(clerk) && clerk.away is .Some(bed) {
+                order.place = bed
+                order.speed = ic_people.walk_speed(0.24, 0.7)
+            }
+            for s in f.shift { if s.0 == row {
+                order.place = s.1
+                order.speed = ic_people.walk_speed(0.24, 0.8)
+            } }
+            wanted.push(ic_people.Part { key: row.to_u64(), name: if man.guard && man.name == "" { "Ironclad Guard" } else { man.name.clone() }, color: if man.trader { f.ink(man.nation) } else { 0xFFFFFFFFu32 },
+                look: town_look(man), held: if man.guard { held_look("guard_rifle") } else { "" }, law: man.trader, from: man.at, safe: man.safe(), guard: guard,
+                health: if !man.trader { 40.0 } else if man.role == "officer" { 50.0 } else { 30.0 }, armor: if man.trader { 6.0 } else { 0.0 }, order: order })
+        }
+    }
+    f.show(.People, wanted)
+    for m in f.cast.members {
+        if m.area != Area.People.number() { continue }
+        if f.crowd.find(m.id) is .Some(at) { if f.crowd.bodies[at].act == .Doing { f.crowd.bodies[at].yaw = f.people.t.towns.rows[m.key].yaw } }
+    }
+}
+
+fn towns_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    g.folk.wanted.clear()
+    if g.folk.people.lost.len() > 0 {
+        for i in 0..c.count {
+            let key = g.trade.account(c.ids[i])
+            let sought = g.lands.realm.stars(key) > 0 || g.combat.fixtures.security.alert_until(key) > g.clock.to_i64()
+            if c.dims[i] == 0 && sought { g.folk.wanted.push((c.xs[i].to_f64(), c.zs[i].to_f64())) }
+        }
+    }
+    // the original knows one town centre, that of the town everybody starts in
+    g.folk.town.has_town_center = false
+    if g.town_middle() is .Some(at) {
+        g.folk.town.has_town_center = true
+        g.folk.town.town_center = ic_people.place(at.0, at.1, at.2)
+    }
+    airports_look(mut g)
+    towns_step(mut g.folk)
+    shift_change(mut g, c)
+    if clerks_go(mut g.folk) { g.folk.show_staff() }
+}
+
+/// Clerks stand at an airport while it is open. Only those near a player are asked for.
+fn airports_look(mut g: Game) {
+    for k in 0..g.folk.people.t.towns.airports.len() {
+        if !g.folk.people.t.towns.airports[k].near(g.folk.watchers) { continue }
+        let id = g.folk.people.t.towns.airports[k].id
+        let open = g.airport_open(id.replace("_alone", "")) && g.realty.fields.has_part(id)
+        if g.folk.people.t.towns.airport_is(k, open) { g.folk.recast = true }
+    }
+}
+
+/// Clerks and salespeople lock up in the evening and spend the night at the nearest home, each by their own clock. A fifth of
+/// them looks every second. True when somebody sets out.
+fn clerks_go(mut f: Folk) -> bool {
+    let news = false
+    let world = ic_people.IndustrialWorld { game_time: f.now, day_time: f.town.day_time, day: f.day, nearby: std.mem.take(mut f.town.nearby) }
+    for m in 0..f.cast.members.len() {
+        let row = f.cast.members[m].key
+        if f.cast.members[m].area != Area.People.number() || (f.now / 20 + row.to_i64()) % 5 != 0 { continue }
+        let role = f.people.t.towns.rows[row].role
+        if role != "clerk" && role != "salesperson" { continue }
+        let .Some(b) = f.crowd.find(f.cast.members[m].id) else { continue }
+        let here = ic_people.body_block(f.crowd.bodies[b])
+        let at = f.people.t.towns.rows[row].at
+        let home = ic_people.place(at.x.to_i64(), at.y.to_i64(), at.z.to_i64())
+        let clerk = f.clerks.lookup(row.to_u32()) ?? Clerk { cache: ic_people.routine_cache(), away: .None }
+        let had = clerk.away
+        let npc = ic_people.IndustrialNpc { id: row.to_i64(), role: role.clone(), pos: ic_people.place(here.x.to_i64(), here.y.to_i64(), here.z.to_i64()), home: home,
+            has_home: true, hired: false, shift_end: 0, gate: home, nav_done: true }
+        let out = ic_people.routine_industrial(npc, world, mut clerk.cache)
+        // handled and not moved: they sleep where they are
+        if out.moved {
+            let to = ic_people.block(at.dim, std.f64.floor(out.target_x).to_i32(), std.f64.floor(out.target_y).to_i32(), std.f64.floor(out.target_z).to_i32())
+            clerk.away = if ic_people.same_block(to, at) { .None } else { .Some(to) }
+        } else if !out.handled { clerk.away = .None }
+        f.clerks.insert(row.to_u32(), clerk)
+        if (had is .Some(_)) != (clerk.away is .Some(_)) { news = true }
+    }
+    f.town.nearby = std.mem.take(mut world.nearby)
+    news
+}
+
+const HEARD_BLOCKS: f64 = 200.0
+
+/// At 6:00, 14:00 and 22:00 the whistle of every mill and works near a player blows, and its staff meet at the gate.
+fn shift_change(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.folk.shift.len() > 0 && g.folk.now >= g.folk.shift_until {
+        g.folk.shift.clear()
+        g.folk.show_staff()
+    }
+    let time = ic_people.shift_whistle_tick(g.folk.town.day_time, g.folk.whistled)
+    if !time.blow { return }
+    g.folk.whistled = time.key
+    let near: Vec<ic_people.WhistleSpot> = []
+    let ears: Vec<i32> = []
+    for place in g.lands.realm.regions.places {
+        for i in 0..c.count {
+            let dx = c.xs[i].to_f64() - place.x.to_f64()
+            let dz = c.zs[i].to_f64() - place.z.to_f64()
+            if c.dims[i] != 0 || dx * dx + dz * dz > HEARD_BLOCKS * HEARD_BLOCKS { continue }
+            near.push(ic_people.WhistleSpot { x: place.x, z: place.z, name: "${ic_realm.region_name(g.lands.t, place.id)} (${ic_realm.region_kind(g.lands.t, place.id)})" })
+            ears.push(c.ys[i].to_i32())
+            break
+        }
+    }
+    let spots = ic_people.whistle_select_spots(near)
+    if spots.len() == 0 { return }
+    g.folk.shift.clear()
+    g.folk.shift_until = g.folk.now + 500
+    for s in spots {
+        // over the roofs, or over the listener's head where the land is not loaded
+        let floor = ears[0]
+        for k in 0..near.len() { if near[k].x == s.x && near[k].z == s.z { floor = ears[k] } }
+        let y = (ic_host.top_free(0, s.x.to_i32(), s.z.to_i32()) ?? floor) + 12
+        ic_host.noise("indcomplex:shift_whistle", 0, s.x.to_f64() + 0.5, y.to_f64(), s.z.to_f64() + 0.5, 4.0, 1.0, .Ambient)
+        g.folk.to_the_gate(s.x, y.to_i64(), s.z)
+    }
+    g.folk.show_staff()
+}
+
+fn Folk.to_the_gate(mut f: Folk, x: i64, y: i64, z: i64) {
+    for m in f.cast.members {
+        if m.area != Area.People.number() { continue }
+        let man = f.people.t.towns.rows[m.key]
+        // counters stay served and posts guarded
+        if man.guard || man.trader || man.role == "clerk" || man.role == "guard" || man.role == "salesperson" { continue }
+        let go = ic_people.shift_change_assign(x, y, z, man.at.x.to_i64(), man.at.y.to_i64(), man.at.z.to_i64(), false, f.now, mut f.rng)
+        if go.applies { f.shift.push((m.key.to_u32(), ic_people.block(0, go.gate_x.to_i32(), go.gate_y.to_i32(), go.gate_z.to_i32()))) }
+    }
+}
+
+// ---- time ----
+
+fn people_tick(mut g: Game, c: Crowd) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.clock % ic_work.STAFF_ROUND.to_u64() == 57 { bed_staff(mut g) }
+    // Also where nobody of ours is about, and in a world without towns.
+    if g.clock % 10 == 0 { tip_notes(g, c) }
+    let .Some(corner) = people_turn(mut g, c) else { return }
+    let there = copy_blocks(mut g, corner)
+    take_blocks(mut g, there)
+}
+
+/// Everything but the copy of blocks out of the world: `.Some` is the corner of the one slab the walkers want next. However many
+/// people there are, a tick never copies more than that.
+fn people_turn(mut g: Game, c: Crowd) -> Option<ic_people.Block> needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if !g.has_towns() && g.folk.crowd.bodies.len() == 0 && g.folk.on_scene.len() == 0 && g.folk.actors.len() == 0 && g.folk.hauls.len() == 0 { return .None }
+    people_clock(mut g)
+    let now = g.folk.now
+    g.folk.watchers.clear()
+    for i in 0..c.count { g.folk.watchers.push(ic_people.Watcher { dim: c.dims[i], x: c.xs[i].to_f64(), y: c.ys[i].to_f64(), z: c.zs[i].to_f64() }) }
+    if now % 20 == 0 && g.has_towns() { towns_tick(mut g, c) }
+    g.folk.crowd.tick(now, g.folk.watchers, [])
+    let wanted = g.folk.crowd.routes(now)
+    if now % 20 == 0 {
+        see_who_is_here(mut g)
+        lead_workers(mut g)
+        haul_step(mut g)
+    }
+    for slot in 0..g.folk.people.workers.workers.len() {
+        // from the end, for those who leave
+        let i = g.folk.people.workers.workers[slot].len()
+        while i > 0 {
+            i -= 1
+            // by their number, or the first of every owner would have the same tick
+            if (now + g.folk.people.workers.workers[slot][i].post.id.to_i64()) % 20 == 0 { worker_step(mut g, slot, i) }
+        }
+    }
+    let i = (now % 60).to_u64()
+    while i < g.folk.people.len() {
+        if g.folk.people.alive[i] { resident_step(mut g, i) } else { come_back(mut g, i) }
+        i += 60
+    }
+    show_actors(mut g)
+    show_people(mut g)
+    tell_names(mut g, c)
+    wanted
+}
+
+fn people_clock(mut g: Game) needs { marrow.WorldRead } {
+    let .Some((game, day)) = ic_host.world_time(0) else {
+        g.folk.now += 1
+        return
+    }
+    g.folk.now = game
+    g.folk.day = g.folk.people.days.at(day, game)
+    g.folk.town.day_time = day
+    g.folk.town.day = g.folk.day
+}
+
+/// Whom an area wants seen near its places, see `ic_people.Cast.show`.
+pub fn Folk.show(mut f: Folk, area: Area, wanted: Vec<ic_people.Part>) { f.cast.show(mut f.crowd, area.number(), wanted, f.now) }
+
+const BED_CAST: u8 = 102
+/// So many roles are seen here; the launch crew, who come after these, are seen at their pad.
+const STAFF_SEEN: u64 = 4
+
+/// Hired staff stand beside the bed of whoever hired them: to be seen only, never saved, hurt or clicked.
+fn bed_staff(mut g: Game) needs { marrow.WorldRead } {
+    let parts: Vec<ic_people.Part> = []
+    for i in 0..g.work.office.crews.len() {
+        if g.work.office.crews[i].staff.is_empty() { continue }
+        let boss = g.trade.boss(g.work.office.crews[i].account)
+        if boss == 0 { continue }
+        let bed: Option<(i32, i32, i32, i32)> = .None
+        for player in g.trade.accounts.keys_view() { if g.trade.accounts.lookup(player) == .Some(boss) { bed = ic_host.bed_of(player) } }
+        let .Some((dim, bx, by, bz)) = bed else { continue }
+        if dim != 0 { continue }
+        for who in g.work.office.crews[i].staff {
+            if who.role.to_u64() >= STAFF_SEEN { continue }
+            let (x, z): (i32, i32) = (bx + 2 + (who.id % 3).to_i32(), bz + 2 + (who.id / 3 % 3).to_i32())
+            let .Some(top) = ic_host.ground_top(0, x, z) else { continue }
+            let at = if (top + 1 - by).abs() > 4 { ic_people.block(0, bx, by + 1, bz) } else { ic_people.block(0, x, top + 1, z) }
+            parts.push(ic_people.crew_part(who.id.to_u64(), "${who.name}, ${ic_work.seat_of(who.role).0}", "civilian", at, .Stand))
+        }
+    }
+    if parts.is_empty() && !g.folk.cast.members.any({ m => m.area == BED_CAST }) { return }
+    people_clock(mut g)
+    g.folk.cast.show(mut g.folk.crowd, BED_CAST, parts, g.folk.now)
+}
+
+/// Foremen look after the workers round them.
+fn lead_workers(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    g.folk.hands.clear()
+    let foremen = false
+    for workers in g.folk.people.workers.workers {
+        for w in workers {
+            let .Some(at) = g.folk.crowd.find(w.post.id) else { continue }
+            let b = g.folk.crowd.bodies[at]
+            if w.training.foreman { foremen = true }
+            g.folk.hands.push(ic_people.Hand { id: w.post.id, owner: w.owner, dim: b.dim, x: b.x, y: b.y, z: b.z, trainable: ic_people.trainable(w.role), training: w.training })
+        }
+    }
+    if !foremen { return }
+    ic_people.lead_sections(g.folk.people.t.staff_rules, mut g.folk.hands, g.folk.now)
+    for h in g.folk.hands {
+        if g.folk.people.workers.find(h.id) is .Some((slot, i)) { g.folk.people.workers.workers[slot][i].training = h.training }
+    }
+    if g.folk.now % 1200 < 20 { fill_inserts(mut g) }
+}
+
+/// Once a minute the machines of everybody whom a foreman leads get an insert where there is none.
+fn fill_inserts(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let led: Vec<(u64, ic_people.Block)> = []
+    for workers in g.folk.people.workers.workers {
+        for w in workers { if w.has_machine && !w.training.foreman && w.training.led(g.folk.now) { led.push((w.owner, ic_people.machine_block(w, w.post.hired_at.dim))) } }
+    }
+    for (owner, at) in led {
+        let .Some(m) = machine_of(g, at) else { continue }
+        if !g.work.wants_insert(m) { continue }
+        for p in g.work.insert_chests(m) { open_chest(mut g, at.dim, p) }
+        g.work.lend()
+        let _ = g.work.fill_insert(owner, m)
+        chests_back(mut g)
+    }
+}
+
+fn see_who_is_here(mut g: Game) needs { marrow.WorldRead } {
+    let ids: [u32; 1024] = [0; 1024]
+    let n = ic_host.player_list(mut ids).to_u64()
+    g.folk.online.clear()
+    for id in ids[0..n] { g.folk.online.push(ic_host.account_key(id)) }
+}
+
+fn tell_owner(owner: u64, line: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let ids: [u32; 1024] = [0; 1024]
+    let n = ic_host.player_list(mut ids).to_u64()
+    for id in ids[0..n] { if ic_host.account_key(id) == owner { let _ = ic_host.tell(id, line) } }
+}
+
+/// Copies the next layers of blocks the walkers asked for; false when they are not loaded.
+fn copy_blocks(mut g: Game, corner: ic_people.Block) -> bool needs { marrow.WorldRead } {
+    ic_host.get_blocks(corner.dim, corner.x, corner.y, corner.z, ic_people.WINDOW.to_u32(), ic_people.SLAB_HEIGHT.to_u32(), mut g.folk.states.view_of_mut())
+}
+
+/// Makes ground, walls and water of what was copied, for the search.
+fn take_blocks(mut g: Game, there: bool) needs { marrow.WorldRead } {
+    let last: u32 = 0
+    let kind = ic_people.CELL_OPEN
+    for i in 0..g.folk.states.len() {
+        let state = g.folk.states[i]
+        if state != last {
+            kind = foot_kind(mut g, state)
+            last = state
+        }
+        g.folk.kinds[i] = if there { kind } else { ic_people.CELL_SOLID }
+    }
+    g.folk.crowd.walk.load(g.folk.kinds, g.folk.now)
+}
+
+fn foot_kind(mut g: Game, state: u32) -> u8 needs { marrow.WorldRead } {
+    // the mod's own blocks may come with their mark, bit 30
+    let marked = (state >> 30) == 1
+    let small = marked || state < 65536
+    let at = (state & 65535).to_u64() + if marked { STATES / 2 } else { 0 }
+    if small && g.folk.footing[at] != UNSEEN { return g.folk.footing[at] }
+    let kind = match ic_host.footing(state) {
+        .Open => ic_people.CELL_OPEN,
+        .Solid => ic_people.CELL_SOLID,
+        .Tall => ic_people.CELL_TALL,
+        .Avoid => ic_people.CELL_AVOID,
+    }
+    if small { g.folk.footing[at] = kind }
+    kind
+}
+
+fn can_stand(mut g: Game, at: ic_people.Block) -> bool needs { marrow.WorldRead } {
+    let here = foot_kind(mut g, ic_host.get_block(at.dim, at.x, at.y, at.z))
+    let head = foot_kind(mut g, ic_host.get_block(at.dim, at.x, at.y + 1, at.z))
+    let floor = foot_kind(mut g, ic_host.get_block(at.dim, at.x, at.y - 1, at.z))
+    here == ic_people.CELL_OPEN && head == ic_people.CELL_OPEN && floor == ic_people.CELL_SOLID
+}
+
+// ---- how they are seen ----
+
+/// Everybody near a player as a prop: who walks every second tick, as the stage sends no faster, the others every fifth.
+/// Who is gone goes within 5 ticks.
+fn show_people(mut g: Game) needs { marrow.Data, marrow.WorldRead } {
+    let i = g.folk.on_scene.len()
+    while i > 0 {
+        i -= 1
+        if (g.folk.now + i.to_i64()) % 5 != 0 { continue }
+        let id = g.folk.on_scene[i]
+        if g.folk.crowd.find(id) is .Some(at) {
+            if g.folk.crowd.bodies[at].near { continue }
+            g.folk.crowd.bodies[at].look = ic_people.UNDRESSED
+        }
+        g.scene.remove(ic_scene.prop_id(Area.People.number(), id.to_u64()))
+        let _ = g.folk.lands.remove(id)
+        let _ = g.folk.on_scene.swap_remove(i) ?? return
+    }
+    for at in 0..g.folk.crowd.bodies.len() {
+        let b = g.folk.crowd.bodies[at]
+        if !b.near || (g.folk.now + b.id.to_i64()) % (if b.act == .Walking || b.fixed { 2 } else { 5 }) != 0 { continue }
+        if b.look == ic_people.UNDRESSED {
+            if !g.folk.lands.contains(b.id) {
+                let land = clothes_land(mut g, b)
+                g.folk.lands.insert(b.id, land)
+            }
+            b.look = look_of_person(g.folk, b.id)
+            g.folk.crowd.bodies[at].look = b.look
+            if !g.folk.on_scene.contains(b.id) { g.folk.on_scene.push(b.id) }
+        }
+        if b.act == .Walking {
+            // the legs go on from where they were, however often the stage is told
+            b.stride += b.order.speed * 2.0 / ic_mesh.PERSON_STRIDE
+            g.folk.crowd.bodies[at].stride = b.stride
+        }
+        g.scene.put(ic_scene.prop_id(Area.People.number(), b.id.to_u64()), person_prop(g.folk, b, b.look))
+    }
+}
+
+/// Whose clothes are worn where somebody is: those of the country, or of the desert folk in a desert that is nobody's.
+fn clothes_land(mut g: Game, b: ic_people.Body) -> str needs { marrow.Data, marrow.WorldRead } {
+    let at = ic_people.body_block(b)
+    let nation = nation_at(mut g, at.dim, at.x.to_i64(), at.z.to_i64())
+    if nation == "" && at.dim == 0 && ic_host.biome_name(0, at.x, at.y, at.z) == "minecraft:desert" { "dust" } else { nation }
+}
+
+/// The original's choice of a body and clothes by who they are, their nation and their job.
+fn look_by(f: Folk, who: i64, nation: str, job: str) -> u32 {
+    let t = f.people.t
+    let (set, number, outfit) = ic_people.look_pick(t, who, 0, ic_people.region_of_nation(t, nation), job)
+    ic_mesh.person_look("${set}_$number", outfit, "", "")
+}
+
+/// What a hired worker has in their hands. People of the cast have what their area gives them.
+fn with_arms(look: u32, job: str) -> u32 {
+    if job == "guard" { ic_mesh.person_gear(look, "carbine", "") } else { look }
+}
+
+fn look_of_person(f: Folk, id: u32) -> u32 {
+    let t = f.people.t
+    if f.cast.find(id) is .Some(m) {
+        let look = cast_look(f, id, m)
+        let held = f.cast.members[m].held
+        let worn = f.cast.members[m].worn
+        if held.len() == 0 && worn.len() == 0 { return look }
+        let armed = ic_mesh.person_gear(look, held, worn)
+        // a taser goes with a baton in the other hand
+        return if held == "police_taser" { ic_mesh.person_left(armed, "police_baton") } else { armed }
+    }
+    if f.people.workers.find(id) is .Some((slot, i)) {
+        let w = f.people.workers.workers[slot][i]
+        // by the name, which they keep over a reload
+        let job = ic_people.job_of_role(t, w.role)
+        return with_arms(look_by(f, ic_people.java_string_hash(w.name), f.lands.lookup(id) ?? "", job), job)
+    }
+    for i in 0..f.people.len() {
+        if f.people.ids[i] == id.to_i64() {
+            let look = look_by(f, id.to_i64(), f.people.nations[i], ic_people.job_of_role(t, f.people.role_of(i)))
+            return if ic_people.role_armed(t, f.people.role_of(i)) { ic_mesh.person_gear(look, "service_pistol", "") } else { look }
+        }
+    }
+    0
+}
+
+/// The look an area gave one of its people: a role or job, which the country they were first seen in dresses, or clothes picked already.
+fn cast_look(f: Folk, id: u32, m: u64) -> u32 {
+    let name = f.cast.members[m].look
+    // both, as the original picked them: ostrand_04+trader_v2
+    let at = name.find("+") ?? name.len()
+    if at < name.len() { return ic_mesh.person_look(name[0..at], name[at + 1..], "", "") }
+    // by their place in the area, so that whoever comes back is the same person
+    let who = ((f.cast.members[m].area.to_u64() << 56) ^ f.cast.members[m].key).to_i64()
+    let land = f.lands.lookup(id) ?? ""
+    let clothes = ic_mesh.person_look("", name, "", "")
+    if clothes > 0 { return clothes + look_by(f, who, land, "civilian") % 512 }
+    // insurgents, bandits and the syndicate have clothes of their own, which no role leads to
+    let job = if ic_people.job_variants(f.people.t, name) > 0 { name.clone() } else { ic_people.job_of_role(f.people.t, name) }
+    if job == "civilian" {
+        // the robots of a mine are the only ones with a body of their own
+        let body = ic_mesh.person_look(name, "", "", "")
+        if body > 0 { return body }
+    }
+    look_by(f, who, land, job)
+}
+
+/// Body and clothes as the original picks them, by who they are, the country they are in and their job: a look for `Part`.
+fn clothed(f: Folk, who: u64, nation: str, job: str) -> str {
+    let t = f.people.t
+    let (set, number, outfit) = ic_people.look_pick(t, who.to_i64(), 0, ic_people.region_of_nation(t, nation), job)
+    "${set}_$number+$outfit"
+}
+
+fn person_prop(f: Folk, b: ic_people.Body, look: u32) -> ic_scene.Prop {
+    let walks = b.act == .Walking
+    let there = b.act == .Doing
+    let does = if walks { if b.order.goal == .Carry { ic_mesh.DO_CARRY } else { ic_mesh.DO_STAND } } else if !there { ic_mesh.DO_STAND } else {
+        match b.order.goal { .Work => ic_mesh.DO_WORK, .Sit => ic_mesh.DO_SIT, .Drive => ic_mesh.DO_DRIVE, .Sleep => ic_mesh.DO_LIE, _ => ic_mesh.DO_STAND }
+    }
+    if f.cast.find(b.id) is .Some(m) && f.cast.members[m].aims { does = ic_mesh.DO_AIM }
+    let p = ic_scene.Prop { model: f.model, look: look, flags: does, dim: b.dim, x: b.x, y: b.y, z: b.z, yaw: b.yaw.to_f64() / 360.0,
+        phase: b.stride, spin: if walks { b.order.speed * 20.0 / ic_mesh.PERSON_STRIDE } else { 0.0 }, far: ic_people.NEAR_BLOCKS }
+    if there && does != ic_mesh.DO_WORK && does != ic_mesh.DO_LIE { look_around(f, b, mut p) }
+    p
+}
+
+/// Whoever stands or sits looks at the player who comes close.
+fn look_around(f: Folk, b: ic_people.Body, mut p: ic_scene.Prop) {
+    for w in f.watchers {
+        let dx = w.x + 0.5 - b.x
+        let dy = w.y - b.y
+        let dz = w.z + 0.5 - b.z
+        let flat = std.f64.sqrt(dx * dx + dz * dz)
+        if w.dim != b.dim || flat > GREET_BLOCKS || flat < 0.4 { continue }
+        let turn = std.f64.atan2(-dx, dz) * TURNS - p.yaw
+        turn -= std.f64.floor(turn + 0.5)
+        if turn < -0.22 || turn > 0.22 { continue }
+        p.aim_yaw = turn
+        p.aim_pitch = -std.f64.atan2(dy, flat) * TURNS
+        return
+    }
+}
+
+// ---- entities ----
+
+fn seen_sqr(f: Folk, body: ic_people.Body) -> f64 {
+    let best: f64 = 1.0e18
+    for w in f.watchers {
+        if w.dim != body.dim { continue }
+        let dx = w.x - body.x
+        let dy = w.y - body.y
+        let dz = w.z - body.z
+        best = std.num.min(best, dx * dx + dy * dy + dz * dz)
+    }
+    best
+}
+
+fn show_actors(mut g: Game) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let struck = std.mem.replace(mut g.combat.struck, false)
+    let i = g.folk.actors.len()
+    while i > 0 {
+        i -= 1
+        let a = g.folk.actors[i]
+        let stays = false
+        if g.folk.crowd.find(a.id) is .Some(at) {
+            let b = g.folk.crowd.bodies[at]
+            stays = seen_sqr(g.folk, b) < LOST_BLOCKS * LOST_BLOCKS
+            if stays && (b.x != a.x || b.y != a.y || b.z != a.z || b.yaw != a.yaw) {
+                g.folk.actors[i] = Actor { x: b.x, y: b.y, z: b.z, yaw: b.yaw, ..a }
+                // whoever the game lost comes back as a new entity
+                stays = ic_host.pose_person(a.entity, b.x, b.y, b.z, b.yaw)
+            }
+        }
+        let m = g.folk.cast.find(a.id)
+        // a blow of our own tick kills without the game telling us; asking everybody every tick would cost most of all here
+        if !stays || struck || (g.folk.now + a.id.to_i64()) % 5 == 0 {
+            let left = ic_host.person_health(a.entity) ?? 1.0
+            if left <= 0.0 {
+                let _ = g.folk.actors.swap_remove(i) ?? return
+                person_fell(mut g, a.id)
+                continue
+            }
+        }
+        if stays && m is .Some(k) {
+            let armor = g.folk.cast.members[k].armor
+            if armor != g.folk.actors[i].armor && ic_host.armor_person(a.entity, armor) { g.folk.actors[i].armor = armor }
+            if a.fit < FITS { g.folk.actors[i].fit = fit_body(a, g.folk.cast.members[k].health, g.folk.cast.members[k].full, has_voice(g.folk, k)) }
+        }
+        if !stays {
+            // whoever comes back into sight is as wounded as before
+            if m is .Some(k) && a.fit == FITS && ic_host.person_health(a.entity) is .Some(left) && left > 0.0 { g.folk.cast.members[k].health = left }
+            ic_host.remove_person(a.entity)
+            let _ = g.folk.actors.swap_remove(i) ?? return
+        }
+    }
+    if g.folk.now % 10 != 0 { return }
+    for at in 0..g.folk.crowd.bodies.len() {
+        if g.folk.actors.len() >= MAX_ACTORS { return }
+        let b = g.folk.crowd.bodies[at]
+        if !b.near || seen_sqr(g.folk, b) > SEEN_BLOCKS * SEEN_BLOCKS || is_actor(g.folk, b.id) { continue }
+        let worker = b.id >= ic_people.CAST_IDS || g.folk.people.workers.find(b.id) is .Some(_)
+        let kind = content.id_hash("indcomplex", if worker { "industrial_npc" } else { "town_npc" })
+        // what their kind has: residents and workers keep it, the cast is fitted below
+        let entity = ic_host.spawn_person(kind, b.dim, b.x, b.y, b.z, if worker { BODY_HEALTH.to_f32() } else { 20.0 })
+        if entity != 0 { g.folk.actors.push(Actor { id: b.id, entity: entity, x: b.x, y: b.y, z: b.z, yaw: b.yaw, fit: if b.id >= ic_people.CAST_IDS { 0u8 } else { FITS } }) }
+    }
+}
+
+/// A new body has the health of its kind, whatever the spawn asked for, and takes no other before it is in the world. First
+/// it may have no more than they have `left`, which takes a tick to sink in, then as much as they came with. Says how far
+/// that is. Their `voice` can be given as soon as the body is there.
+fn fit_body(a: Actor, left: f64, full: f64, voice: bool) -> u8 needs { marrow.WorldWrite } {
+    if a.fit == 0 {
+        if !ic_host.limit_person(a.entity, left - BODY_HEALTH) { return 0 }
+        if left > BODY_HEALTH { ic_host.heal_person(a.entity, left - BODY_HEALTH) }
+        if voice { let _ = ic_host.voice_person(a.entity) }
+    }
+    if a.fit + 1 == FITS && !ic_host.limit_person(a.entity, full - BODY_HEALTH) { return a.fit }
+    a.fit + 1
+}
+
+/// What somebody of the cast has left: their body knows it while there is one.
+fn cast_health(f: Folk, m: u64) -> f64 needs { marrow.WorldRead } {
+    for a in f.actors { if a.id == f.cast.members[m].id && a.fit == FITS { return ic_host.person_health(a.entity) ?? f.cast.members[m].health } }
+    f.cast.members[m].health
+}
+
+fn is_actor(f: Folk, id: u32) -> bool {
+    for a in f.actors { if a.id == id { return true } }
+    false
+}
+
+/// Whoever stands nearest to where the game says one of our entities is.
+fn who_at(f: Folk, dim: i32, x: f64, y: f64, z: f64) -> Option<u32> {
+    let best: f64 = 2.25
+    let who: Option<u32> = .None
+    for a in f.actors {
+        let .Some(at) = f.crowd.find(a.id) else { continue }
+        let d = (a.x - x) * (a.x - x) + (a.y - y) * (a.y - y) + (a.z - z) * (a.z - z)
+        if d < best && f.crowd.bodies[at].dim == dim {
+            best = d
+            who = .Some(a.id)
+        }
+    }
+    who
+}
+
+/// The nation and role of the trader (merchant) or quartermaster (officer) an entity stands for, for whoever answers a hit or a
+/// death in the nation's name. In `area_gone` it has to be asked before `people_died`, which takes the dead off the list.
+pub fn nation_person(g: Game, h: ic_host.Hurt) -> Option<(str, str)> {
+    let id = who_at(g.folk, h.dim, h.x, h.y, h.z)?
+    let m = g.folk.cast.members[g.folk.cast.find(id)?]
+    if m.area != Area.People.number() { return .None }
+    let man = g.folk.people.t.towns.rows[m.key]
+    if man.trader { .Some((man.nation.clone(), man.role.clone())) } else { .None }
+}
+
+/// Somebody was hit: everybody near who is not armed runs. True when the hit does no harm, which is so for hired workers.
+fn people_hurt(mut g: Game, h: ic_host.Hurt) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = ic_people.block(h.dim, std.f64.floor(h.x).to_i32(), std.f64.floor(h.y).to_i32(), std.f64.floor(h.z).to_i32())
+    let _ = g.folk.crowd.alarm(at, ALARM_BLOCKS, g.folk.brave, g.folk.now)
+    let .Some(id) = who_at(g.folk, h.dim, h.x, h.y, h.z) else { return false }
+    let (safe, calls) = match g.folk.cast.find(id) {
+        .Some(m) => {
+            fighter_struck(mut g, m, h.player, false)
+            (g.folk.cast.members[m].safe, casino_role(g, m) != "")
+        },
+        .None => {
+            let hired = g.folk.people.workers.find(id) is .Some(_)
+            (hired, !hired)
+        },
+    }
+    // a resident or somebody of the casino: the guards near hear it, and so do the police
+    if calls && h.player != 0 { raise_alarm(mut g, ic_fight.Spot { dim: h.dim, x: at.x, y: at.y, z: at.z }, h.player, 30, false, 1, "you hit a civilian") }
+    safe
+}
+
+fn people_died(mut g: Game, h: ic_host.Hurt) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(id) = who_at(g.folk, h.dim, h.x, h.y, h.z) else { return }
+    if g.folk.cast.find(id) is .Some(m) {
+        staff_robbed(mut g, m, h.player)
+        fighter_struck(mut g, m, h.player, true)
+    }
+    person_fell(mut g, id)
+}
+
+/// Guards by trade and insurgents cry out like players, all others like any creature.
+fn has_voice(f: Folk, m: u64) -> bool {
+    let guard = if f.cast.members[m].area == Area.People.number() { f.people.t.towns.rows[f.cast.members[m].key].guard } else { f.cast.members[m].guard }
+    guard || is_insurgent(f, m)
+}
+
+/// Somebody is dead: their area reads it from `fallen`, a resident comes back some time later.
+fn person_fell(mut g: Game, id: u32) {
+    if id >= ic_people.CAST_IDS {
+        g.folk.cast.died(mut g.folk.crowd, id)
+        return
+    }
+    for i in 0..g.folk.people.len() {
+        if g.folk.people.ids[i] == id.to_i64() {
+            g.folk.people.record_death(i, g.folk.now)
+            g.folk.crowd.remove(id)
+            g.folk.meet_neighbours()
+            return
+        }
+    }
+}
+
+// ---- residents ----
+
+/// Whoever died is back home five minutes later, once a player is about.
+fn come_back(mut g: Game, i: u64) needs { marrow.WorldRead } {
+    let home = ic_people.block(0, g.folk.people.home_x[i].to_i32(), g.folk.people.home_y[i].to_i32(), g.folk.people.home_z[i].to_i32())
+    let near = false
+    for w in g.folk.watchers {
+        let dx = w.x - home.x.to_f64()
+        let dy = w.y - home.y.to_f64()
+        let dz = w.z - home.z.to_f64()
+        if w.dim == 0 && dx * dx + dy * dy + dz * dz < RETURN_BLOCKS * RETURN_BLOCKS { near = true }
+    }
+    if !ic_people.respawn_ready(g.folk.people.dead_at[i], g.folk.now, ic_people.RespawnNeeds { player_near: near, chunk_loaded: ic_host.is_loaded(0, home.x, home.z) }) { return }
+    let nation = g.folk.people.nations[i].clone()
+    g.folk.people.respawn(i, nation)
+    g.folk.move_in(i)
+    g.folk.meet_neighbours()
+}
+
+fn resident_step(mut g: Game, i: u64) {
+    let id = g.folk.people.ids[i].to_u32()
+    let .Some(at) = g.folk.crowd.find(id) else { return }
+    let body = g.folk.crowd.bodies[at]
+    let here = ic_people.body_block(body)
+    let home = ic_people.place(g.folk.people.home_x[i], g.folk.people.home_y[i], g.folk.people.home_z[i])
+    let npc = ic_people.RoutineNpc { id: id.to_i64(), role: g.folk.people.role_of(i), group: g.folk.people.groups[i].clone(),
+        pos: ic_people.place(here.x.to_i64(), here.y.to_i64(), here.z.to_i64()), home: home,
+        passenger: false, has_target: false, nav_done: body.act == .Doing || body.act == .Stuck }
+    let out = ic_people.resident_schedule(g.folk.people.t, npc, g.folk.town, mut g.folk.habits[i], mut g.folk.rng)
+    if !out.moved { return }
+    let to = ic_people.block(body.dim, std.f64.floor(out.target_x).to_i32(), std.f64.floor(out.target_y).to_i32(), std.f64.floor(out.target_z).to_i32())
+    let sleeps = to.x.to_i64() == home.x && to.z.to_i64() == home.z && ic_people.is_night(g.folk.town.day_time, false)
+    let goal: ic_people.Goal = if sleeps { .Sleep } else { .Stroll }
+    let _ = g.folk.crowd.give(id, ic_people.Order { role: body.order.role, place: to, goal: goal, speed: ic_people.walk_speed(0.25, out.speed) }, g.folk.now)
+}
+
+// ---- hired workers ----
+
+fn block_of(at: ic_work.Pos, dim: i32) -> ic_people.Block { ic_people.block(dim, at.x.to_i32(), at.y.to_i32(), at.z.to_i32()) }
+
+/// The machine a block belongs to.
+fn machine_of(g: Game, at: ic_people.Block) -> Option<u64> {
+    match g.work.cell_at(at.dim, ic_work.Pos.new(at.x.to_i64(), at.y.to_i64(), at.z.to_i64())) {
+        .Some(c) => if c.role == .Machine { .Some(c.idx) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Where one of its people stands: a machinist in front of the middle, the others beside them.
+fn work_spot(g: Game, i: u64, role: str) -> ic_people.Block {
+    let face = g.work.machines[i].face
+    let def = g.work.t.machines[g.work.machines[i].kind.to_u64()]
+    let mid = ic_work.cell_pos(def, g.work.machines[i].pos, face, match crew_part(role) { ic_work.WELDER => 0, ic_work.TECH => def.w.to_u64() - 1, _ => def.w.to_u64() / 2 }, 0, 0)
+    let front = ic_work.dir_vec(face)
+    block_of(ic_work.Pos.new(mid.x + front.x, mid.y, mid.z + front.z), g.work.machines[i].dim)
+}
+
+const SIDES: [(i32, i32); 4] = [(0, 1), (-1, 0), (0, -1), (1, 0)]
+
+/// A free place beside a chest, another one with each failed try.
+fn beside(mut g: Game, at: ic_people.Block, near: ic_people.Block, tries: u8) -> ic_people.Block needs { marrow.WorldRead } {
+    let found: Vec<ic_people.Block> = []
+    for (dx, dz) in SIDES {
+        for down in 0..2i32 {
+            let spot = ic_people.block(at.dim, at.x + dx, at.y - down, at.z + dz)
+            if can_stand(mut g, spot) {
+                found.push(spot)
+                break
+            }
+        }
+    }
+    if found.len() == 0 { return ic_people.block(at.dim, at.x, at.y + 1, at.z) }
+    if tries > 0 { return found[tries.to_u64() % found.len()] }
+    let best = found[0]
+    for spot in found { if ic_people.block_dist_sqr(spot, near) < ic_people.block_dist_sqr(best, near) { best = spot } }
+    best
+}
+
+/// Once a second for every hired worker: the days they worked, where to go, and their work once they are there.
+fn worker_step(mut g: Game, slot: u64, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.folk.now
+    let w = g.folk.people.workers.workers[slot][i].clone()
+    let .Some(at) = g.folk.crowd.find(w.post.id) else { return }
+    let body = g.folk.crowd.bodies[at]
+    let wage = ic_people.worker_wage(g.folk.people.t, w.role) * ic_people.wage_mult(w.training)
+    let on = ic_people.body_block(body)
+    // days pass for them only where the world is loaded
+    if ic_host.is_loaded(on.dim, on.x, on.z) {
+        let pay = ic_people.worker_pay(mut w, mut g.trade.market, g.folk.day, wage, g.folk.online.contains(w.owner))
+        if pay.quit {
+            dismiss(mut g, slot, i)
+            tell_owner(w.owner, pay.message)
+            return
+        }
+    }
+    if w.training.course_over(now) { g.trade.market.tell_bar(w.owner, ic_people.course_message(g.folk.people.t, w.name, w.training)) }
+    let machine: Option<u64> = if w.has_machine { machine_of(g, ic_people.machine_block(w, body.dim)) } else { .None }
+    if w.has_machine && machine is .None {
+        dismiss(mut g, slot, i)
+        tell_owner(w.owner, "${w.name} quit: the machine is gone.")
+        return
+    }
+    if w.role == "sorter" {
+        if sorter_step(mut g, mut w, body) { g.folk.people.workers.workers[slot][i] = w } else { dismiss(mut g, slot, i) }
+        return
+    }
+    let here = g.folk.online.contains(w.owner)
+    if w.carries_for_orders() {
+        order_carry(mut g, mut w, body, here)
+        if !here { w.order_status = "Waiting: works while you are online." }
+        g.folk.people.workers.workers[slot][i] = w
+        return
+    }
+    let ready = here && go_to_work(mut g, mut w, body, machine)
+    if machine is .Some(m) {
+        tend(mut g, mut w, m, ready)
+    } else if w.role == "salesperson" {
+        sell(mut g, mut w, ready)
+    } else {
+        carry(mut g, mut w, body, ready)
+    }
+    if !here { w.order_status = "Waiting: works while you are online." }
+    g.folk.people.workers.workers[slot][i] = w
+}
+
+/// Sends a worker to their place. True when they are there and can work.
+fn go_to_work(mut g: Game, mut w: ic_people.Worker, body: ic_people.Body, machine: Option<u64>) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.folk.now
+    let .Some(to) = w.walks_to(now) else { return false }
+    if w.no_way(body.act == .Stuck || body.act == .Asking) {
+        let line = w.give_up(to, ic_host.block_words(to.dim, to.x, to.y, to.z), now)
+        g.folk.crowd.remove(w.post.id)
+        g.folk.start(w.post.id, w.post.hired_at)
+        tell_owner(w.owner, line)
+        return false
+    }
+    let stand = if machine is .Some(m) { work_spot(g, m, w.role) }
+        else if body.tries == 0 && ic_people.block_dist_sqr(body.order.place, to) < 3.0 { body.order.place }
+        else { beside(mut g, to, ic_people.body_block(body), body.tries) }
+    let quick = if w.role == "hauler" { 1.0 + ic_people.hauler_bonus(w.training.acting(g.folk.people.t, now)) } else { 1.0 }
+    let goal: ic_people.Goal = if w.role == "hauler" { .Carry } else { .Work }
+    let _ = g.folk.crowd.give(w.post.id, ic_people.Order { role: ic_people.STEADY, place: stand, goal: goal, speed: ic_people.walk_speed(0.24 * quick, WORK_SPEED) }, now)
+    body.act == .Doing && ic_people.same_block(body.order.place, stand) && ic_people.block_dist_sqr(ic_people.body_block(body), stand) <= REACH_SQR
+}
+
+/// A machinist: parts out, stock in, a new insert, and the machine kept running.
+fn tend(mut g: Game, mut w: ic_people.Worker, m: u64, ready: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.folk.now
+    let made = g.work.machines[m].parts_made
+    if ready && w.post.seen_parts >= 0 && made > w.post.seen_parts { learn(mut g, mut w, made - w.post.seen_parts) }
+    w.post.seen_parts = made
+    let part = crew_part(w.role)
+    g.work.helped(m, part, if ready { ic_people.machine_bonus(w.training.acting(g.folk.people.t, now)) } else { -1.0 })
+    let ordered = order_run(mut g, mut w, m, ready)
+    if ready && part == ic_work.MACHINIST && now / 20 % 2 == 0 && !g.work.is_held(m) {
+        if g.work.hand_of(w.post.id) is .Some(k) { g.work.hand_tends(k, m) }
+        feed(mut g, m)
+    }
+    let job = g.work.machines[m].job_of(g.work.t)
+    let status = g.work.machines[m].status
+    let problem = if job == u32.MAX { "no job is chosen on the machine" }
+        else if !ready { "still on the way" }
+        else if status == ic_work.ST_NO_INPUT { "no stock in a chest beside the machine" }
+        else if status == ic_work.ST_NO_INSERT || status == ic_work.ST_INSERT_WEAK { "no cutting insert that is good enough" }
+        else if status == ic_work.ST_OUTPUT_FULL { "no room for the finished parts" }
+        else { "" }
+    let view = ic_people.WorkerMachine { found: true, type_name: g.work.t.machines[g.work.machines[m].kind.to_u64()].display.clone(), job: "", problem: problem }
+    if job != u32.MAX { view.job = g.work.t.items.name(g.work.t.jobs[job.to_u64()].output) }
+    w.order_status = if ready { ordered } else { "" }
+    w.order_status = ic_people.worker_status(w, ic_people.WorkerStatusInput { machine: view, job_text: "" })
+}
+
+const NEXT_TO: [(i64, i64, i64); 6] = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0)]
+
+fn feed(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    feed_chests(mut g, i)
+    if g.work.machines[i].job_of(g.work.t) == u32.MAX || g.work.machines[i].off_orders { return }
+    g.work.machines[i].repeat = true
+    if !g.work.machines[i].running { g.work.machines[i].toggle_running(g.work.t) }
+}
+
+/// Finished parts into the game's own chests beside a machine, stock and an insert out of them.
+fn feed_chests(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let def = g.work.t.machines[g.work.machines[i].kind.to_u64()].clone()
+    let dim = g.work.machines[i].dim
+    let origin = g.work.machines[i].pos
+    let face = g.work.machines[i].face
+    let done: Vec<ic_work.Pos> = []
+    for cell in ic_work.cells(def, origin, face) {
+        for (dx, dy, dz) in NEXT_TO {
+            let at = ic_work.Pos.new(cell.x + dx, cell.y + dy, cell.z + dz)
+            if done.contains(at) || g.work.cell_at(dim, at) is .Some(_) { continue }
+            if !holds_goods(g, block_of(at, dim)) { continue }
+            done.push(at)
+            feed_from(mut g, i, block_of(at, dim))
+        }
+    }
+}
+
+fn feed_from(mut g: Game, i: u64, chest: ic_people.Block) needs { marrow.WorldRead, marrow.WorldWrite } {
+    crew_trues_up(mut g, i, chest)
+    for s in 10..16 {
+        let st = g.work.machines[i].slots[s]
+        if st.is_empty() { continue }
+        let went = chest_put(mut g, chest, held_of(g, st), false)
+        g.work.set_slot(ic_work.Cell { role: .Machine, idx: i }, s, st.with_count(st.count - std.num.min(went, st.count)))
+    }
+    let job = g.work.machines[i].job_of(g.work.t).to_u64()
+    if job >= g.work.t.jobs.len() { return }
+    // one full set of everything first, then up to eight
+    for sets in [1u32, 8u32] {
+        for n in 0..g.work.t.jobs[job].inputs.len() { feed_input(mut g, i, chest, job, n, sets) }
+    }
+    let level = g.work.t.jobs[job].insert_level
+    if !g.work.machines[i].wants_better(g.work.t) { return }
+    let old = g.work.machines[i].slots[6]
+    for s in 0..chest_slots(g, chest) {
+        let h = chest_get(g, chest, s)
+        let st = stack_of(g, h)
+        if st.is_empty() || !g.work.t.items.is_insert[st.id.to_u64()] || g.work.t.items.ins_lvl[st.id.to_u64()] < level { continue }
+        if chest_take(mut g, chest, s, some_of(h, 1)) != 1 { return }
+        // no room for the old one: nothing changes
+        if !old.is_empty() && chest_put(mut g, chest, held_of(g, old), false) == 0 {
+            let _ = chest_put(mut g, chest, some_of(h, 1), false)
+            return
+        }
+        g.work.set_slot(ic_work.Cell { role: .Machine, idx: i }, 6, st.with_count(1))
+        return
+    }
+}
+
+fn feed_input(mut g: Game, i: u64, chest: ic_people.Block, job: u64, n: u64, sets: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let inp = g.work.t.jobs[job].inputs[n].clone()
+    for s in 0..chest_slots(g, chest) {
+        let have = ic_work.count_input(g.work.t, g.work.machines[i], inp)
+        if have >= inp.count * sets { return }
+        let h = chest_get(g, chest, s)
+        let st = stack_of(g, h)
+        if st.is_empty() || !ic_work.matches_input(g.work.t, inp, st) { continue }
+        let n = ic_work.room_for(g.work.t, g.work.machines[i], st.with_count(std.num.min(inp.count * sets - have, st.count)))
+        if n == 0 { continue }
+        let got = chest_take(mut g, chest, s, some_of(h, n))
+        if got > 0 { ic_work.machine_feed(g.work.t, mut g.work.machines[i], st.with_count(got)) }
+    }
+}
+
+/// The stack by its item's full name, as a click gives it.
+fn known(g: Game, h: ic_host.StackInfo) -> ic_host.StackInfo {
+    match g.item_of.lookup(h.bits) {
+        .Some(id) => ic_host.StackInfo { bits: g.work.t.items.hashes[id.to_u64()], ..h },
+        .None => h,
+    }
+}
+
+// ---- both ends of a route ----
+
+const STORAGE_SLOTS: u16 = 54
+const OUT_SLOT: u64 = 10
+
+fn end_state(g: Game, end: Option<ic_people.Block>) -> ic_people.EndState needs { marrow.WorldRead } {
+    let .Some(at) = end else { return .Gone }
+    if !ic_host.is_loaded(at.dim, at.x, at.z) { return .NotLoaded }
+    if machine_of(g, at) is .Some(_) || holds_goods(g, at) { .Fine } else { .Gone }
+}
+
+fn end_slots(g: Game, at: ic_people.Block) -> u16 { if machine_of(g, at) is .Some(_) { 6 } else { chest_slots(g, at) } }
+
+fn end_get(g: Game, at: ic_people.Block, s: u16) -> ic_host.StackInfo needs { marrow.WorldRead, marrow.WorldWrite } {
+    match machine_of(g, at) {
+        .Some(m) => held_of(g, g.work.machines[m].slots[OUT_SLOT + s.to_u64()]),
+        .None => chest_get(g, at, s),
+    }
+}
+
+fn end_take(mut g: Game, at: ic_people.Block, s: u16, h: ic_host.StackInfo) -> u32 needs { marrow.WorldWrite } {
+    let .Some(m) = machine_of(g, at) else { return chest_take(mut g, at, s, h) }
+    let st = g.work.machines[m].slots[OUT_SLOT + s.to_u64()]
+    let n = std.num.min(h.count, st.count)
+    g.work.set_slot(ic_work.Cell { role: .Machine, idx: m }, OUT_SLOT + s.to_u64(), st.with_count(st.count - n))
+    n
+}
+
+/// How much of `h` goes in, or would.
+fn end_put(mut g: Game, at: ic_people.Block, h: ic_host.StackInfo, simulate: bool) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(m) = machine_of(g, at) else { return chest_put(mut g, at, h, simulate) }
+    let st = stack_of(g, h)
+    if st.is_empty() { return 0 }
+    if !simulate { return h.count - g.work.machines[m].add_stock(g.work.t, st) }
+    let trial = g.work.machines[m].clone()
+    h.count - trial.add_stock(g.work.t, st)
+}
+
+/// The first stack at `from` that `to` takes some of, with how much of it.
+fn first_fit(mut g: Game, from: ic_people.Block, to: ic_people.Block, most: u32) -> Option<(u16, ic_host.StackInfo)> needs { marrow.WorldRead, marrow.WorldWrite } {
+    for s in 0..end_slots(g, from) {
+        let h = end_get(g, from, s)
+        if h.count == 0 { continue }
+        let fit = end_put(mut g, to, some_of(h, std.num.min(h.count, most)), true)
+        if fit > 0 { return .Some((s, some_of(h, fit))) }
+    }
+    .None
+}
+
+fn anything_at(g: Game, at: ic_people.Block) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    for s in 0..end_slots(g, at) { if end_get(g, at, s).count > 0 { return true } }
+    false
+}
+
+fn place_text(at: Option<ic_people.Block>) -> str needs { marrow.WorldRead } {
+    let .Some(b) = at else { return "" }
+    "the ${ic_host.block_words(b.dim, b.x, b.y, b.z)} at ${b.x} ${b.y} ${b.z}"
+}
+
+fn in_hand(c: ic_people.Carried) -> ic_host.StackInfo { ic_host.StackInfo { bits: c.item, count: c.count, meta: c.meta } }
+
+/// A loader or hauler with a route: moves what the other end takes, and says why when nothing moves.
+fn carry(mut g: Game, mut w: ic_people.Worker, body: ic_people.Body, ready: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let view = ic_people.RouteView { source: end_state(g, w.post.source), target: end_state(g, w.post.target),
+        source_text: place_text(w.post.source), target_text: place_text(w.post.target), anything: false, fits: false, hand_text: "", distance: 0.0 }
+    if w.post.source is .Some(from) && w.post.target is .Some(to) && view.target == .Fine {
+        if w.post.hand is .Some(hand) {
+            view.fits = end_put(mut g, to, in_hand(hand), true) > 0
+            if ready && view.fits {
+                let left = hand.count - end_put(mut g, to, in_hand(hand), false)
+                w.post.hand = if left == 0 { .None } else { .Some(ic_people.Carried { count: left, ..hand }) }
+                if left == 0 { learn(mut g, mut w, 1) }
+            }
+        } else if view.source == .Fine {
+            view.anything = anything_at(g, from)
+            view.fits = view.anything && move_stock(mut g, mut w, body, from, to, ready)
+        }
+    }
+    if w.post.hand is .Some(hand) {
+        let name = match g.item_of.lookup(hand.item) { .Some(id) => g.work.t.items.name(id), .None => "items" }
+        view.hand_text = "${hand.count}x $name"
+    }
+    if w.walks_to(g.folk.now) is .Some(to) { view.distance = std.f64.sqrt(ic_people.block_dist_sqr(ic_people.body_block(body), to)) }
+    w.order_status = w.job_text(view, g.folk.now)
+}
+
+/// What a thing without a list price goes for: by its parts when a machine makes it, else by its name.
+fn rough_price(t: ic_work.Tables, item: u32) -> f64 {
+    for job in t.jobs {
+        if job.output != item { continue }
+        let parts: u32 = 0
+        for i in job.inputs { parts += i.count }
+        return std.num.max(8.0, (parts.to_f64() * 14.4 + 6.0) / std.num.max(1, job.out_count).to_f64())
+    }
+    for (word, price) in [("ingot", 14.0f64), ("plate", 22.0), ("nugget", 2.0), ("raw", 7.0), ("block", 90.0)] {
+        if t.items.ids[item.to_u64()].contains(word) { return price }
+    }
+    3.0
+}
+
+/// A salesperson sells whatever is in their chest at list price, and keeps a tenth.
+fn sell(mut g: Game, mut w: ic_people.Worker, ready: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let view = ic_people.RouteView { source: end_state(g, w.post.source), target: .Fine,
+        source_text: place_text(w.post.source), target_text: "", anything: false, fits: false, hand_text: "", distance: 0.0 }
+    let day = g.trade.market.now / 24000
+    let left = ic_people.round_items(w.training.acting(g.folk.people.t, g.folk.now)).to_u32()
+    let total: i64 = 0
+    let sold: i64 = 0
+    if w.post.source is .Some(from) && view.source == .Fine {
+        for s in 0..end_slots(g, from) {
+            let h = end_get(g, from, s)
+            if h.count == 0 || left == 0 { continue }
+            view.anything = true
+            if !ready || g.folk.now / 20 % 5 != 0 { break }
+            let count = std.num.min(h.count, left)
+            // first the goods, then the money
+            let got = end_take(mut g, from, s, some_of(h, count))
+            if got == 0 { continue }
+            let item = g.trade.name_of(h.bits)
+            total += ic_people.after_cut(if g.trade.market.priced(item) { g.trade.market.sell_listed(item, day, g.trade.piece_of(ic_host.marks_read(h.meta).0), got.to_i64()) }
+                else { got.to_f64() * match g.item_of.lookup(h.bits) { .Some(id) => rough_price(g.work.t, id), .None => 3.0 } })
+            sold += got.to_i64()
+            left -= got
+        }
+    }
+    if total > 0 {
+        g.trade.market.deposit(w.owner, total, "Sales by ${w.name}", day, "")
+        let ids: [u32; 1024] = [0; 1024]
+        let n = ic_host.player_list(mut ids).to_u64()
+        for id in ids[0..n] {
+            if ic_host.account_key(id) == w.owner { ic_host.say_bar(id, "${w.name} sold $sold items for ${ic_core.money(total)} (after the ${ic_people.SALES_CUT}% cut).") }
+        }
+    }
+    if sold > 0 { learn(mut g, mut w, 1) }
+    w.order_status = w.job_text(view, g.folk.now)
+}
+
+/// A hauler takes one stack into the hand, a loader passes a round of items on. False when the other end takes nothing.
+fn move_stock(mut g: Game, mut w: ic_people.Worker, body: ic_people.Body, from: ic_people.Block, to: ic_people.Block, ready: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if w.role == "hauler" {
+        let .Some((s, h)) = first_fit(mut g, from, to, 64) else { return false }
+        let got = if ready { end_take(mut g, from, s, h) } else { 0 }
+        if got > 0 { w.post.hand = .Some(ic_people.Carried { item: h.bits, count: got, meta: h.meta, from: from }) }
+        return true
+    }
+    let left = ic_people.trip_items(w.training.acting(g.folk.people.t, g.folk.now)).to_u32()
+    let fits = false
+    let moved = false
+    while left > 0 {
+        let .Some((s, h)) = first_fit(mut g, from, to, left) else { break }
+        fits = true
+        if !ready || g.folk.now / 20 % 2 != 0 { break }
+        let got = end_take(mut g, from, s, h)
+        if got == 0 { break }
+        let went = end_put(mut g, to, some_of(h, got), false)
+        give_back(mut g, from, body, some_of(h, got - went))
+        if went == 0 { break }
+        moved = true
+        left -= std.num.min(went, left)
+    }
+    if moved { learn(mut g, mut w, 1) }
+    fits
+}
+
+fn learn(mut g: Game, mut w: ic_people.Worker, units: i64) {
+    if w.training.work(g.folk.people.t, units, g.folk.now) { g.trade.market.tell_bar(w.owner, ic_people.work_message(g.folk.people.t, w.name, w.training)) }
+}
+
+/// Back where it was taken, and what does not fit there on the floor at the worker.
+fn give_back(mut g: Game, from: ic_people.Block, body: ic_people.Body, move h: ic_host.StackInfo) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if h.count == 0 { return }
+    // our own stores hold their goods themselves
+    if g.work.cell_at(from.dim, work_pos(from)) is .Some(c) && c.role == .Store && !stack_of(g, h).is_empty() { h = held_of(g, g.work.give(c, stack_of(g, h), 0.0)) }
+    if h.count == 0 { return }
+    let went = if machine_of(g, from) is .None && end_state(g, .Some(from)) == .Fine { end_put(mut g, from, h, false) } else { 0 }
+    let at = ic_people.body_block(body)
+    let rest = some_of(h, h.count - went)
+    match g.item_of.lookup(h.bits) {
+        .Some(id) => ic_host.drop_lasting(at.dim, at.x, at.y, at.z, ic_market.item_key(g.work.t.items.ids[id.to_u64()]), rest),
+        .None => drop_held(at.dim, at.x, at.y, at.z, rest),
+    }
+}
+
+fn work_pos(at: ic_people.Block) -> ic_work.Pos { ic_work.Pos.new(at.x.to_i64(), at.y.to_i64(), at.z.to_i64()) }
+
+/// An operator on the open orders of whoever hired them; what they say about it.
+fn order_run(mut g: Game, mut w: ic_people.Worker, m: u64, ready: bool) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (dim, at, face) = (g.work.machines[m].dim, g.work.machines[m].pos, g.work.machines[m].face)
+    let turn = ready && g.folk.now / 20 % 2 == 0
+    let busy = g.work.order_open(w.owner) || w.post.before is .Some(_)
+    let goods: Vec<ic_work.Stack> = []
+    if turn && busy {
+        for p in ic_work.neighbors(g.work.t.machines[g.work.machines[m].kind.to_u64()], at, face) { open_chest(mut g, dim, p) }
+        for c in g.work.chests { for st in c.items { if !st.is_empty() { goods.push(st) } } }
+    } else if g.work.hand_of(w.post.id) is .Some(k) { goods = g.work.hands[k].goods.clone() }
+    // on the way they keep what they have; paused, away or without a way there they give it back
+    let off = w.paused || !g.folk.online.contains(w.owner) || g.folk.now < w.post.retry_at
+    let k = g.work.hand_here(ic_work.OrderHand { id: w.post.id, owner: w.owner, dim: dim, at: at, machine: .Some(at), paused: off, goods: goods, before: w.post.before, ran: w.post.ran })
+    if turn && busy {
+        g.work.lend()
+        g.work.hand_operates(k, m)
+        g.work.take_back()
+        close_chests(mut g)
+    }
+    w.post.before = g.work.hands[k].before
+    w.post.ran = g.work.hands[k].ran
+    if busy { g.work.hands[k].status.clone() } else { "" }
+}
+
+/// A loader or hauler without a route: one stack at a time, for the open orders.
+fn order_carry(mut g: Game, mut w: ic_people.Worker, body: ic_people.Body, here: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.folk.now
+    let held = if w.post.hand is .Some(c) { stack_of(g, in_hand(c)) } else { ic_work.Stack.empty() }
+    let off = w.paused || !here
+    if w.post.hand is .Some(c) && (off || held.is_empty()) {
+        give_back(mut g, c.from, body, in_hand(c))
+        w.post.hand = .None
+        held = ic_work.Stack.empty()
+    }
+    let goods: Vec<ic_work.Stack> = if held.is_empty() { [] } else { [held] }
+    let from: Option<ic_work.Pos> = if w.post.hand is .Some(c) { .Some(work_pos(c.from)) } else { .None }
+    let k = g.work.hand_here(ic_work.OrderHand { id: w.post.id, owner: w.owner, dim: body.dim, at: work_pos(ic_people.body_block(body)), paused: off, goods: goods, from: from })
+    if !off && (w.role != "loader" || now / 20 % 2 == 0) {
+        let was: Option<ic_work.Pos> = match g.work.hands[k].doing { .Some(e) => .Some(e.at), .None => .None }
+        let load: u32 = if w.role == "loader" { 16 } else { 64 }
+        // they carry out of and into the game's own chests too
+        let lent = !held.is_empty() || g.work.order_open(w.owner)
+        if lent { lend_chests(mut g, true) }
+        if g.work.hand_plans(k, load) is .Some(e) {
+            let to = block_of(e.at, body.dim)
+            let same = was == .Some(e.at)
+            if w.no_way(same && (body.act == .Stuck || body.act == .Asking)) {
+                w.post.still = 0
+                g.work.hand_cannot(k, e.at, ic_host.block_words(to.dim, to.x, to.y, to.z))
+            } else {
+                let stand = if machine_of(g, to) is .Some(m) { work_spot(g, m, "machinist") }
+                    else if same && body.tries == 0 && ic_people.block_dist_sqr(body.order.place, to) < 3.0 { body.order.place }
+                    else { beside(mut g, to, ic_people.body_block(body), if same { body.tries } else { 0 }) }
+                let _ = g.folk.crowd.give(w.post.id, ic_people.Order { role: ic_people.STEADY, place: stand, goal: .Carry, speed: ic_people.walk_speed(0.24, WORK_SPEED) }, now)
+                if body.act == .Doing && ic_people.same_block(body.order.place, stand) && ic_people.block_dist_sqr(ic_people.body_block(body), stand) <= REACH_SQR {
+                    let left = g.work.hand_does(k)
+                    let at = match g.work.hands[k].from { .Some(p) => block_of(p, body.dim), .None => to }
+                    let h = held_of(g, left)
+                    w.post.hand = if left.is_empty() { .None } else { .Some(ic_people.Carried { item: h.bits, count: h.count, meta: h.meta, from: at }) }
+                }
+            }
+        }
+        if lent { chests_back(mut g) }
+    }
+    let name = match w.post.hand { .Some(c) => "${c.count}x ${match g.item_of.lookup(c.item) { .Some(id) => g.work.t.items.name(id), .None => "items" }}", .None => "" }
+    w.order_status = w.order_text(g.work.hands[k].status, name)
+}
+
+/// They get something else to do: the task goes back, and so does what they carry.
+fn leave_orders(mut g: Game, mut w: ic_people.Worker) needs { marrow.WorldRead, marrow.WorldWrite } {
+    g.work.hand_gone(w.post.id)
+    w.post.before = .None
+    w.post.ran = 0
+    let .Some(at) = g.folk.crowd.find(w.post.id) else { return }
+    if w.post.hand is .Some(hand) {
+        let body = g.folk.crowd.bodies[at]
+        give_back(mut g, hand.from, body, in_hand(hand))
+        w.post.hand = .None
+    }
+}
+
+/// Lets a worker go: what they carry goes back, and their machine runs at its own speed again.
+fn dismiss(mut g: Game, slot: u64, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let w = g.folk.people.workers.workers[slot][i].clone()
+    leave_orders(mut g, mut w)
+    leave_machine(mut g, w)
+    g.folk.crowd.remove(w.post.id)
+    let _ = g.folk.people.workers.workers[slot].try_remove(i)
+}
+
+fn leave_machine(mut g: Game, w: ic_people.Worker) {
+    if w.has_machine && machine_of(g, ic_people.machine_block(w, w.post.hired_at.dim)) is .Some(m) { g.work.helped(m, crew_part(w.role), -1.0) }
+}
+
+fn crew_part(role: str) -> u64 {
+    for i in 0..ic_work.CREW_ROLES.len() { if ic_work.CREW_ROLES[i] == role { return i } }
+    ic_work.MACHINIST
+}
+
+// ---- what players do ----
+
+/// A contract or the clipboard used on a block. True when that was all the click was for.
+fn people_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if ev.entity != 0 {
+        let (x, y, z) = ic_host.entity_place(ev.entity, ev.x, ev.y, ev.z)
+        let .Some(id) = who_at(g.folk, ev.dim, x, y, z) else { return false }
+        if (ev.flags & ic_host.FLAG_OFFHAND) == 0 && guard_click(mut g, ev, id) { return true }
+        // the game asks for both hands, one answer is enough
+        if (ev.flags & ic_host.FLAG_OFFHAND) == 0 && people_click(mut g, ev.player_id, ev.item_hash, id) is .Some(v) { let _ = g.open(ev.player_id, v) }
+        return true
+    }
+    let .Some(tool) = g.folk.tools.lookup(ev.item_hash) else { return false }
+    if ev.face == ic_host.FACE_AIR { return false }
+    let at = ic_people.block(ev.dim, ev.x, ev.y, ev.z)
+    match tool {
+        .Contract(role) => {
+            let line = hire(mut g, ev, CONTRACT_ROLES[role.to_u64()], at)
+            let _ = ic_host.tell(ev.player_id, line)
+        },
+        .Clipboard => {
+            // without sneaking the click still opens chests and machines
+            if (ev.flags & ic_host.FLAG_SNEAKING) == 0 { return false }
+            let line = assign(mut g, ev.player_id, at)
+            let _ = ic_host.tell(ev.player_id, line)
+        },
+    }
+    true
+}
+
+fn beyond_face(at: ic_people.Block, face: u8) -> ic_people.Block {
+    let (dx, dy, dz) = match face {
+        0 => (0i32, -1i32, 0i32),
+        1 => (0i32, 1i32, 0i32),
+        2 => (0i32, 0i32, -1i32),
+        3 => (0i32, 0i32, 1i32),
+        4 => (-1i32, 0i32, 0i32),
+        _ => (1i32, 0i32, 0i32),
+    }
+    ic_people.block(at.dim, at.x + dx, at.y + dy, at.z + dz)
+}
+
+fn tended_by(g: Game, at: ic_people.Block, role: str) -> bool {
+    for workers in g.folk.people.workers.workers {
+        for w in workers { if w.has_machine && w.role == role && ic_people.same_block(ic_people.machine_block(w, w.post.hired_at.dim), at) { return true } }
+    }
+    false
+}
+
+fn hire(mut g: Game, ev: ic_host.Event, role: str, clicked: ic_people.Block) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let spot = beyond_face(clicked, ev.face)
+    let machine: Option<u64> = if role == "machinist" { machine_of(g, clicked) } else { .None }
+    if role == "machinist" {
+        let .Some(m) = machine else { return "Use the contract on a production machine." }
+        if tended_by(g, block_of(g.work.machines[m].pos, clicked.dim), role) { return "This machine already has a machinist." }
+        spot = work_spot(g, m, role)
+    }
+    if (ev.flags & ic_host.FLAG_CREATIVE) == 0 && !use_up(g, ev) { return "Hold the contract in your main hand." }
+    tablet_used(mut g, ev.player_id, ev.item_hash)
+    if role == "guard" {
+        // one of Ironclad's: armed, and paid with the contract
+        post_guard(mut g, ic_host.account_key(ev.player_id), floor_under(spot) ?? spot)
+        return "Guard hired. They stay near here and hold their fire until provoked."
+    }
+    people_clock(mut g)
+    let name = new_name(mut g, ev.player_id)
+    let steps = take_on(mut g, ev.player_id, role, name, spot, machine)
+    let wage = ic_core.money(ic_people.worker_wage(g.folk.people.t, role))
+    if role == "machinist" { return "$name hired for $wage per day. Put stock and a chest next to the machine." }
+    "$name hired as $role ($wage/day). $name is waiting: $steps"
+}
+
+/// The name of whoever `player` hires next, none that a worker of theirs has already.
+fn new_name(mut g: Game, player: u32) -> str needs { marrow.WorldRead } {
+    // seeds next to each other begin alike, so they are spread out first
+    g.folk.rng = ic_core.Rng.new(((g.folk.now * 31 + g.folk.people.next_id.to_i64()) & 0x7FFFFFFF) * 2654435761)
+    let owner = ic_host.account_key(player)
+    let name = ic_people.full_name(g.folk.people.t, "", mut g.folk.rng)
+    for _again in 0..8 {
+        if !g.folk.people.workers.workers.any({ all => all.any({ w => w.owner == owner && w.name == name }) }) { break }
+        name = ic_people.full_name(g.folk.people.t, "", mut g.folk.rng)
+    }
+    name
+}
+
+/// Puts a new worker on the player's list and into the world. Gives how to set their route, if they need one.
+fn take_on(mut g: Game, player: u32, role: str, name: str, spot: ic_people.Block, machine: Option<u64>) -> str needs { marrow.WorldRead } {
+    let id = g.folk.people.next_id.to_u32()
+    g.folk.people.next_id += 1
+    let owner = ic_host.account_key(player)
+    let w = ic_people.worker_new(owner, role, name)
+    w.last_pay_day = g.folk.day
+    w.post = ic_people.Post.new(id, spot)
+    if machine is .Some(m) {
+        let pos = g.work.machines[m].pos
+        w.has_machine = true
+        w.machine = ic_people.place(pos.x, pos.y, pos.z)
+    }
+    let steps = w.route_steps()
+    g.folk.people.workers.add(owner, mut w)
+    g.folk.start(id, spot)
+    g.folk.chosen.insert(player, id)
+    if !g.folk.online.contains(owner) { g.folk.online.push(owner) }
+    steps
+}
+
+/// Hires a welder or technician for a machine from its own page, with the fee of a day.
+fn hire_crew(mut g: Game, player: u32, m: u64, part: u64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let role = ic_work.CREW_ROLES[part]
+    let at = block_of(g.work.machines[m].pos, g.work.machines[m].dim)
+    let def = g.work.t.machines[g.work.machines[m].kind.to_u64()].display.clone()
+    let key = g.trade.account(player)
+    people_clock(mut g)
+    let name = new_name(mut g, player)
+    let ask = ic_people.HireRequest { role: role.clone(), rec_state: if crew_stops(g, key, m) == "" { "ok" } else { "unowned" }, existing: if tended_by(g, at, role) { role.clone() } else { "" }, machine_display: def, npc_name: name.clone() }
+    let out = ic_people.hire_worker(g.folk.people.t, mut g.trade.market, key, ask, g.folk.day)
+    if !out.hired { return out.text }
+    let _ = take_on(mut g, player, role, name, work_spot(g, m, role), .Some(m))
+    out.text
+}
+
+fn crew_stops(g: Game, key: u64, m: u64) -> str {
+    if g.work.same_side(key, g.work.placer(g.work.machines[m].dim, g.work.machines[m].pos)) { "" } else { "Only the owner of this machine can hire for it" }
+}
+
+fn crew_page(mut g: Game, player: u32, m: u64, mut p: ic_ui.Page) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = block_of(g.work.machines[m].pos, g.work.machines[m].dim)
+    let t = g.folk.people.t
+    ic_work.crew_rows(g.work.t.machines[g.work.machines[m].kind.to_u64()], mut p, [tended_by(g, at, "machinist"), tended_by(g, at, "welder"), tended_by(g, at, "aircraft_tech")], crew_stops(g, g.trade.account(player), m),
+        [0, ic_people.worker_wage(t, "welder"), ic_people.worker_wage(t, "aircraft_tech")])
+}
+
+/// Takes one of what the player used out of their hand.
+fn use_up(g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let hand = ic_host.selected_slot(ev.player_id)
+    let h = ic_host.player_stack_get(ev.player_id, hand)
+    if h.count == 0 || known(g, h).bits != ev.item_hash { return false }
+    let rest = some_of(h, h.count - 1)
+    ic_host.set_player_stack_meta(ev.player_id, hand, rest.bits, rest.count, rest.meta)
+}
+
+fn assign(mut g: Game, player: u32, at: ic_people.Block) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let none = "Right-click one of your hired workers first."
+    let .Some(id) = g.folk.chosen.lookup(player) else { return none }
+    let .Some((slot, i)) = g.folk.people.workers.find(id) else { return none }
+    let w = g.folk.people.workers.workers[slot][i].clone()
+    if w.owner != ic_host.account_key(player) { return none }
+    let machine: Option<ic_people.Block> = match machine_of(g, at) { .Some(m) => .Some(block_of(g.work.machines[m].pos, at.dim)), .None => .None }
+    if machine is .Some(m) { if w.role == "machinist" && tended_by(g, m, w.role) { return "This machine already has a machinist." } }
+    if w.carries_for_orders() || w.has_machine { leave_orders(mut g, mut w) }
+    leave_machine(mut g, w)
+    let line = w.assign(ic_people.Clicked { at: at, machine: machine, holds_items: end_state(g, .Some(at)) == .Fine,
+        name: ic_host.block_words(at.dim, at.x, at.y, at.z) })
+    w.post.seen_parts = -1
+    g.folk.people.workers.workers[slot][i] = w
+    line
+}
+
+/// Whether somebody is a worker without a player as their boss. Nobody can hurt those, but for the builders and the dealers;
+/// the staff of oil sites is of another kind.
+fn has_tips(g: Game, m: u64) -> bool {
+    let one = g.folk.cast.members[m]
+    if one.area == Area.People.number() {
+        let man = g.folk.people.t.towns.rows[one.key]
+        return !man.guard && !man.trader
+    }
+    one.area == Area.Build.number() || one.area == CRIME_CAST && one.key < CROOK_KEYS || one.safe && !(one.area == Area.Energy.number() && one.key >= OIL_KEYS)
+}
+
+/// Somebody was clicked: their page, or a word about whose worker they are.
+fn people_click(mut g: Game, player: u32, item: u64, id: u32) -> Option<View> needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if ledger_click(mut g, player, id) is .Some(theirs) { return theirs }
+    if g.folk.cast.find(id) is .Some(m) {
+        if g.folk.cast.members[m].area == BED_CAST { return .None }
+        if g.folk.cast.members[m].area == Area.War.number() && war_click(mut g, player, g.folk.cast.members[m].key) is .Some(v) { return .Some(v) }
+        if g.folk.cast.members[m].area == AUDIT_CAST {
+            ic_host.say_bar(player, "Auditor: I am going through your records. Give me a minute.")
+            return .None
+        }
+        // whoever works for none of the players has a tip for those who ask quietly, before any counter opens
+        if ic_host.is_sneaking(player) && has_tips(g, m) {
+            let said = tip_from(mut g, player, g.folk.cast.members[m].name)
+            if said != "" { let _ = ic_host.tell(player, said) }
+            return .None
+        }
+        if g.folk.cast.members[m].area == Area.Sea.number() && clerk_click(mut g, player, g.folk.cast.members[m].key) { return .None }
+        if g.folk.cast.members[m].area == Area.Regions.number() { return regions_click(mut g, player, m) }
+        if energy_click(g, m) is .Some(v) { return .Some(v) }
+        if officer_click(g, m) is .Some(v) { return .Some(v) }
+        if crook_click(mut g, m, player) || sales_click(mut g, m, player) { return .None }
+        if g.folk.cast.members[m].area == Area.People.number() {
+            return staff_click(mut g, player, g.folk.cast.members[m].key)
+        }
+        let key = g.trade.account(player)
+        let said = oil_says(mut g, m, key) ?? "${g.folk.cast.members[m].name}: ${crew_says(g, m)}"
+        let _ = ic_host.tell(player, said)
+        return .None
+    }
+    if g.folk.people.workers.find(id) is .Some((slot, i)) {
+        let w = g.folk.people.workers.workers[slot][i].clone()
+        if w.owner != ic_host.account_key(player) {
+            let _ = ic_host.tell(player, "${w.name} works for someone else.")
+            return .None
+        }
+        g.folk.chosen.insert(player, id)
+        if g.folk.tools.lookup(item) is .Some(.Clipboard) {
+            // while they wait for a route the click only selects them
+            let line = if w.needs_route() { "${w.name} selected. ${w.route_steps()}" } else { people_do(mut g, id, ic_people.DO_PAUSE) }
+            let _ = ic_host.tell(player, line)
+            return .None
+        }
+        return .Some(View { area: .People, kind: KIND_WORKER, id: id.to_i64(), anchored: false })
+    }
+    talk_to(mut g, player, id)
+}
+
+fn people_do(mut g: Game, id: u32, verb: u32) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((slot, i)) = g.folk.people.workers.find(id) else { return "" }
+    let w = g.folk.people.workers.workers[slot][i].clone()
+    if verb == ic_people.DO_PAUSE {
+        let done = ic_people.worker_action(mut w, w.owner, "pause")
+        g.folk.people.workers.workers[slot][i] = w
+        return done.result
+    }
+    if verb == ic_people.DO_FIRE {
+        dismiss(mut g, slot, i)
+        return "${w.name} has been let go."
+    }
+    if verb == ic_people.DO_COURSE || verb == ic_people.DO_FOREMAN {
+        if !ic_people.trainable(w.role) { return "" }
+        let line = if verb == ic_people.DO_COURSE {
+            ic_people.buy_course(g.folk.people.t, mut w.training, w.name, mut g.trade.market, w.owner, g.folk.now, g.folk.day)
+        } else {
+            ic_people.promote(g.folk.people.t, mut w.training, w.name, ic_people.worker_wage(g.folk.people.t, w.role), mut g.trade.market, w.owner, g.folk.day)
+        }
+        g.folk.people.workers.workers[slot][i] = w
+        return line
+    }
+    if verb != ic_people.DO_ROUTE { return "" }
+    if w.role == "machinist" { "Hold the Task Clipboard and sneak + right-click another machine." } else { w.route_steps() }
+}
+
+fn people_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == KIND_HALL && act.verb == ic_people.DO_SIGN { return hall_act(mut g, player, g.trade.account(player), act.a) }
+    if v.kind == KIND_LICENCE && act.verb == ic_people.DO_LICENCE { return licence_act(mut g, g.trade.account(player), v) }
+    if v.kind == KIND_RESIDENT { return talk_act(mut g, player, v, act) }
+    let id = v.id.to_u32()
+    let .Some((slot, i)) = g.folk.people.workers.find(id) else { return "" }
+    if v.kind != KIND_WORKER || g.folk.people.workers.workers[slot][i].owner != ic_host.account_key(player) { return "" }
+    let line = people_do(mut g, id, act.verb)
+    // the page of somebody who left closes, so the player reads it in the chat
+    if act.verb == ic_people.DO_FIRE { let _ = ic_host.tell(player, line) }
+    line
+}
+
+fn people_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == KIND_HALL { return .Some(ic_people.page_hall(g.folk.people.t)) }
+    if v.kind == KIND_LICENCE { return .Some(licence_page(mut g, g.trade.account(player), v)) }
+    if v.kind == KIND_WORKER {
+        let .Some((slot, i)) = g.folk.people.workers.find(v.id.to_u32()) else { return .None }
+        let w = g.folk.people.workers.workers[slot][i]
+        let leads: u64 = 0
+        for h in g.folk.hands { if h.training.leader == w.post.id && h.training.led(g.folk.now) { leads += 1 } }
+        return .Some(ic_people.page_worker(g.folk.people.t, w, w.order_status, leads, g.folk.now))
+    }
+    talk_page(mut g, player, v)
+}
+
+// ---- save ----
+
+fn people_save(g: Game) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(ic_people.SAVE_VERSION).finish()
+    // room for everybody at once, or it is all copied each time it grows
+    out.reserve(20_000 + g.folk.people.len() * 100)
+    g.folk.people.save(mut out)
+    bind.Pack.pack(g.folk.hauls.map({ h => Haul { tries: 0, ..h } }), mut out.items)
+    out
+}
+
+fn people_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let saved = ic_core.SaveReader.new(move data, ic_people.SAVE_VERSION)?
+    let raw = saved.rest()
+    let bytes: [u8] = raw
+    let people = ic_people.People.new(people_tables())
+    let hauls: Vec<Haul> = []
+    try {
+        let r = bind.reader(bytes)?
+        people.load(bytes, mut r)?
+        hauls = bind.Pack.unpack(bytes, mut r)?
+        bind.finished(bytes, r)?
+    } catch {
+        _ => fail .Short
+    }
+    // with what other areas place themselves
+    people.t.towns = g.folk.people.t.towns.clone()
+    g.folk = Folk.new(move people)
+    g.folk.hauls = hauls
+}

@@ -1,0 +1,230 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(bind.Pack)
+pub struct Hist { pub p: u64, pub line: str }
+
+@derive(bind.Pack)
+pub struct Known { pub p: u64, pub co: str }
+
+@derive(bind.Pack)
+pub struct Inbox {
+    pub p: u64
+    pub msg: str
+    /// Words to click after the message, the command they run, and what stands behind them.
+    pub link: str = ""
+    pub run: str = ""
+    pub after: str = ""
+}
+
+pub struct Accounts {
+    pub p_ids: Vec<u64>, pub p_idx: Map<u64, u64>, pub p_names: Vec<str>, pub p_bal: Vec<i64>, pub p_rep: Vec<i64>,
+    pub hist: Vec<Hist>, pub known: Vec<Known>, pub inbox: Vec<Inbox>,
+}
+
+pub fn Accounts.new() -> Accounts {
+    Accounts { p_ids: [], p_idx: Map.new(), p_names: [], p_bal: [], p_rep: [], hist: [], known: [], inbox: [] }
+}
+
+priv fn slot(mut market: Market, player: u64, name: str) -> u64 {
+    if market.acct.p_idx.lookup(player) is .Some(index) {
+        if name != "" { market.acct.p_names[index] = name.clone() }
+        return index
+    }
+    let index = market.acct.p_ids.len()
+    market.acct.p_ids.push(player)
+    market.acct.p_idx.insert(player, index)
+    market.acct.p_names.push(name.clone())
+    market.acct.p_bal.push(0)
+    market.acct.p_rep.push(0)
+    index
+}
+
+pub fn Market.has_player(market: Market, player: u64) -> bool { market.acct.p_idx.lookup(player).is_some() }
+
+pub fn Market.meet(mut market: Market, player: u64, company: str) {
+    for entry in market.acct.known {
+        if entry.p == player && entry.co == company { return }
+    }
+    market.acct.known.push(Known { p: player, co: company.clone() })
+}
+
+pub fn Market.ensure_account(mut market: Market, player: u64, name: str, day: i64) -> u64 {
+    if market.acct.p_idx.lookup(player) is .Some(index) {
+        if name != "" { market.acct.p_names[index] = name.clone() }
+        return index
+    }
+    let index = slot(mut market, player, name)
+    let start = rule_int(market, "start_balance")
+    market.acct.p_bal[index] = start
+    market.log_personal(player, start, rule_string(market, "welcome_reason"), day)
+    index
+}
+
+pub fn Market.log_personal(mut market: Market, player: u64, delta: i64, reason: str, day: i64) {
+    let sign = if delta < 0 { "-" } else { "+" }
+    let magnitude = if delta < 0 { -delta } else { delta }
+    market.acct.hist.push(Hist { p: player, line: "D$day  $sign${ic_core.money(magnitude)}  $reason" })
+    let limit = rule_int(market, "hist_max")
+    let total = market.acct.hist.filter { holding => holding.p == player }.len().to_i64()
+    let drop_count = total - limit
+    if drop_count <= 0 { return }
+    let fresh: Vec<Hist> = []
+    let seen_count: i64 = 0
+    for holding in market.acct.hist {
+        if holding.p == player && seen_count < drop_count {
+            seen_count += 1
+            continue
+        }
+        fresh.push(holding.clone())
+    }
+    market.acct.hist = fresh
+}
+
+pub fn Market.personal_balance(market: Market, player: u64) -> i64 {
+    if market.acct.p_idx.lookup(player) is .Some(index) { market.acct.p_bal[index] } else { 0 }
+}
+
+pub fn Market.rep(market: Market, player: u64) -> i64 {
+    if market.acct.p_idx.lookup(player) is .Some(index) { market.acct.p_rep[index] } else { 0 }
+}
+
+pub fn Market.player_name(market: Market, player: u64) -> str {
+    if market.acct.p_idx.lookup(player) is .Some(index) { market.acct.p_names[index].clone() } else { "" }
+}
+
+pub fn Market.add_personal(mut market: Market, player: u64, amount: i64, reason: str, day: i64) {
+    let index = slot(mut market, player, "")
+    market.acct.p_bal[index] += amount
+    market.log_personal(player, amount, reason, day)
+}
+
+pub fn personal_reason(market: Market, reason: str) -> bool {
+    for prefix in parts(rule_string(market, "personal_prefixes")) { if reason.starts_with(prefix) { return true } }
+    false
+}
+
+/// Pays from the company the player pays as, else from loan credit and their own money. False = nothing was taken.
+pub fn Market.charge(mut market: Market, player: u64, amount: i64, reason: str, day: i64) -> bool {
+    if amount < 0 { return false }
+    if market.payer(player) is .Some(at) {
+        if !personal_reason(market, reason) {
+            let refused = market.biz_spend(at, player, amount, reason, day)
+            if refused == "" { return true }
+            market.tell(player,
+                "[Business] $refused Switch back to your own money in the Tablet > Company bank.")
+            return false
+        }
+    }
+    let credit = if market.payer(player) is .None { loan_credit(mut market, player, amount, reason) } else { 0 }
+    let own = amount - credit
+    if market.personal_balance(player) < own { return false }
+    if own > 0 { market.add_personal(player, -own, reason, day) }
+    true
+}
+
+/// Income of a player: a loan takes its part, then it goes to the company they pay as, or to themselves.
+pub fn Market.deposit(mut market: Market, player: u64, amount: i64, reason: str, day: i64, name: str) {
+    if amount <= 0 { return }
+    let _ = slot(mut market, player, name)
+    let to_company = if market.payer(player) is .Some(at) { market.biz.list[at].income } else { false }
+    let at = market.payer(player) ?? 0
+    // pay that goes to a company you only belong to is its money, not yours; your own company's counts
+    let yours = !to_company || market.biz.list[at].role(player) == OWNER
+    let left = if yours { loan_income(mut market, player, amount, reason) } else { amount }
+    if left <= 0 { return }
+    if to_company && !personal_reason(market, reason) {
+        market.biz_income(at, player, left, reason, day)
+    } else {
+        market.add_personal(player, left, reason, day)
+    }
+}
+
+/// Pays somebody who may be offline: always their own account.
+pub fn Market.pay(mut market: Market, player: u64, amount: i64, reason: str, day: i64) {
+    let left = loan_income(mut market, player, amount, reason)
+    if left != 0 { market.add_personal(player, left, reason, day) }
+}
+
+/// What the player can spend now: the company's money while they pay as it.
+pub fn Market.balance(market: Market, player: u64) -> i64 {
+    if market.payer(player) is .Some(at) { market.biz.list[at].balance } else { market.personal_balance(player) }
+}
+pub fn Market.knows(market: Market, player: u64, company: str) -> bool {
+    let company_index = market.co_index(company)
+    if company_index >= 0 && market.p.co_online[company_index.to_u64()] { return true }
+    for entry in market.acct.known { if entry.p == player && entry.co == company { return true } }
+    false
+}
+
+pub fn Market.tell(mut market: Market, player: u64, msg: str) {
+    market.acct.inbox.push(Inbox {
+            p: player, msg: msg.clone()
+        })
+}
+
+/// A message that ends in words to click.
+pub fn Market.tell_link(mut market: Market, player: u64, msg: str, link: str, run: str, after: str) {
+    market.acct.inbox.push(Inbox { p: player, msg: msg.clone(), link: link.clone(), run: run.clone(), after: after.clone() })
+}
+
+/// Rings a till for a player, or for `win` the jingle of something won. Nobody hears it while they are away.
+pub fn Market.chime(mut market: Market, player: u64, win: bool) {
+    for c in market.chimes { if c.player == player && c.win == win { return } }
+    market.chimes.push(Chime { player: player, win: win })
+}
+
+/// A line above the hotbar, one every five seconds; up to eight wait. Nobody hears it while they are away.
+pub fn Market.tell_bar(mut market: Market, player: u64, text: str) {
+    if !market.here.contains(player) { return }
+    let at = market.now + 1
+    let waiting: i64 = 0
+    for b in market.bars {
+        if b.player != player { continue }
+        at = std.num.max(at, b.at + BAR_TICKS)
+        if b.at > market.now { waiting += 1 }
+    }
+    if waiting < 8 { market.bars.push(BarLine { player: player, text: text.clone(), at: at }) }
+}
+
+/// Good news: the line comes with the jingle.
+priv fn cheer(mut market: Market, player: u64, msg: str) {
+    market.tell(player, msg)
+    market.chime(player, true)
+}
+
+pub fn Market.add_rep(mut market: Market, player: u64, delta: i64) {
+    let index = slot(mut market, player, "")
+    market.acct.p_rep[index] += delta
+    if market.acct.p_rep[index] < 0 { market.acct.p_rep[index] = 0 }
+}
+
+pub fn Market.set_rep(mut market: Market, player: u64, value: i64) {
+    let index = slot(mut market, player, "")
+    market.acct.p_rep[index] = if value < 0 { 0 } else { value }
+}
+
+pub fn Market.find_hold(market: Market, player: u64, company: str) -> i64 {
+    for holding in market.stocks.held { if holding.p == player && holding.co == company { return holding.n } }
+    0
+}
+
+pub fn Market.add_hold(mut market: Market, player: u64, company: str, delta: i64) {
+    for holding in mut market.stocks.held {
+        if holding.p == player && holding.co == company {
+            holding.n += delta
+            return
+        }
+    }
+    if delta > 0 { market.stocks.held.push(HeldShare { p: player, co: company.clone(), n: delta }) }
+}
+
+pub fn Market.hire_guard(mut market: Market, player: u64, day: i64) -> str {
+    if market.tier_of(market.rep(player)).to_i64() < rule_int(market,
+        "guard_rep_tier") { return "Ironclad needs Job Shop reputation to take you on." }
+    let fee = rule_int(market, "guard_fee")
+    if !market.charge(player, fee, "Ironclad guard contract", day) {
+        return "A guard contract costs ${ic_core.money(fee)}."
+    }
+    market.chime(player, false)
+    "A guard now protects you and your property. Contract $1,500."
+}

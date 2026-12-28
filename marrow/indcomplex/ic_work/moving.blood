@@ -1,0 +1,148 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Machines, stores, belts, arms and robots set down somewhere else with all that is in them.
+
+/// What movers do with a thing: take it, leave it as part of the site, or not even mention it.
+pub enum Carried { Machine, Small, Built, Scenery }
+
+pub fn Role.carried(r: Role) -> Carried {
+    match r {
+        .Machine => .Machine, .Smelter => .Machine, .Generator => .Machine, .Refinery => .Machine,
+        .Store => .Small, .Cnc => .Small, .Belt => .Small, .Arm => .Small,
+        .Tank => .Built, .Pump => .Built, .Battery => .Built, .Node => .Built,
+        .Light => .Scenery, .Switch => .Scenery, .Panel => .Scenery,
+    }
+}
+
+fn count_all(stacks: Vec<Stack>) -> i64 {
+    let n: i64 = 0
+    for s in stacks { if !s.is_empty() { n += s.count.to_i64() } }
+    n
+}
+
+/// How many items are in it.
+pub fn Work.items_in(w: Work, c: Cell) -> i64 {
+    match c.role {
+        .Machine => count_all(w.machines[c.idx].slots),
+        .Smelter => count_all(w.smelters[c.idx].slots),
+        .Store => count_all(w.containers[c.idx].items),
+        .Cnc => count_all(w.cncs[c.idx].slots),
+        .Belt => count_all([t.stack for t in w.belts[c.idx].items]),
+        _ => 0,
+    }
+}
+
+/// Who put it down, 0 when nobody is known.
+pub fn Work.placed_by(w: Work, c: Cell) -> u64 {
+    let at = w.place_of(c)
+    w.placed.lookup(cell_key(at.dim, at.pos)) ?? 0
+}
+
+/// The places an arm takes from and gives to.
+pub fn Work.works_with(w: Work, c: Cell) -> Vec<Pos> {
+    let out: Vec<Pos> = []
+    if c.role == .Arm { for end in [w.arms[c.idx].src, w.arms[c.idx].tgt] { if end is .Some(p) { out.push(p) } } }
+    out
+}
+
+fn Work.stand_at(mut w: Work, c: Cell, to: Place) {
+    match c.role {
+        .Machine => {
+            w.machines[c.idx].pos = to.pos
+            w.machines[c.idx].face = to.face
+            w.machines[c.idx].dim = to.dim
+            w.machines[c.idx].crew = 1.0
+            // What was trued up is off again after a move.
+            w.machines[c.idx].true_level = 0
+        },
+        .Smelter => {
+            w.smelters[c.idx].pos = to.pos
+            w.smelters[c.idx].face = to.face
+            w.smelters[c.idx].dim = to.dim
+        },
+        .Generator => {
+            w.gens[c.idx].pos = to.pos
+            w.gens[c.idx].face = to.face
+            w.gens[c.idx].dim = to.dim
+        },
+        .Refinery => w.refineries[c.idx].at = to,
+        .Store => w.containers[c.idx].at = to,
+        .Cnc => w.cncs[c.idx].at = to,
+        .Belt => w.belts[c.idx].at = to,
+        .Arm => w.arms[c.idx].at = to,
+        _ => {},
+    }
+}
+
+fn change_keys<T: Copy>(mut m: Map<CellKey, T>, keys: Vec<(CellKey, CellKey)>) {
+    let held: Vec<(CellKey, T)> = []
+    for (old, new) in keys { if m.remove(old) is .Some(v) { held.push((new, v)) } }
+    loop {
+        let (new, v) = held.pop() ?? break
+        m.insert(new, v)
+    }
+}
+
+/// Moves all of these at once, for one may come to stand where another stood. `boxes` are the chests that go with them, by their
+/// dimension, old and new place.
+pub fn Work.carry_off(mut w: Work, going: Vec<(Cell, Place)>, boxes: Vec<(i32, Pos, Pos)>) {
+    let went: Map<CellKey, Pos> = Map.new()
+    let keys: Vec<(CellKey, CellKey)> = []
+    for (dim, old, new) in boxes { went.insert(cell_key(dim, old), new) }
+    for (c, to) in going {
+        let from = w.place_of(c)
+        let def = w.t.machines[from.kind.to_u64()]
+        let (old, new) = (cells(def, from.pos, from.face), cells(def, to.pos, to.face))
+        for k in 0..old.len() {
+            went.insert(cell_key(from.dim, old[k]), new[k])
+            w.stale.push((to.dim, new[k]))
+        }
+        keys.push((cell_key(from.dim, from.pos), cell_key(to.dim, to.pos)))
+    }
+    for (c, to) in going {
+        if c.role == .Arm {
+            let a = w.arms[c.idx]
+            if a.src is .Some(p) { w.arms[c.idx].src = went.lookup(cell_key(a.at.dim, p)) }
+            if a.tgt is .Some(p) { w.arms[c.idx].tgt = went.lookup(cell_key(a.at.dim, p)) }
+        }
+        w.stand_at(c, to)
+    }
+    change_keys(mut w.placed, keys)
+    change_keys(mut w.pad_drones, keys)
+    change_keys(mut w.docks, keys)
+    w.beside = Map.new()
+    w.index_cells()
+    w.power_dirty = true
+    w.power_ver += 1
+}
+
+/// A robot lets go of what it is doing, before the things it works with are moved.
+pub fn Work.rest_bot(mut w: Work, i: u64) {
+    w.bot_drop(i)
+    w.bot_halt(i)
+}
+
+/// Puts a robot at `at`; `went` says where something it works with is now.
+pub fn Work.bring_bot(mut w: Work, i: u64, dim: i32, at: Pos, went: (Pos) -> Option<Pos>) {
+    let b = w.bots[i].clone()
+    w.bots[i].dim = dim
+    w.bots[i].x = at.x.to_f64() + 0.5
+    w.bots[i].y = at.y.to_f64()
+    w.bots[i].z = at.z.to_f64() + 0.5
+    w.bots[i].home = at
+    w.bots[i].a = if b.a is .Some(p) { went(p) } else { .None }
+    w.bots[i].b = if b.b is .Some(p) { went(p) } else { .None }
+    w.bots[i].dock = if b.dock is .Some(p) { went(p) } else { .None }
+    w.bots[i].berth = .None
+    w.bots[i].auto_at = if b.auto_at is .Some(_) { .Some(at) } else { .None }
+    let machines: Vec<Pos> = []
+    for m in b.machines { if went(m) is .Some(p) { machines.push(p) } }
+    w.bots[i].machines = machines
+}
+
+/// What a robot points at.
+pub fn Bot.works_with(b: Bot) -> Vec<Pos> {
+    let out = b.machines.clone()
+    for end in [b.a, b.b, b.dock] { if end is .Some(p) { out.push(p) } }
+    out
+}

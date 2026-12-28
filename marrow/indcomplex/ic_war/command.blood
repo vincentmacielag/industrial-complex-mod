@@ -1,0 +1,599 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The Command Console: what goes on at a site, and its lockdown. The caller gathers a Status and carries out what a
+// Turn says about doors, sirens and lights. Sentries and guns are only looked at.
+
+/// How far a console reaches to other land of the same owner.
+const SITE_REACH: i64 = 192
+const MAX_LINKS: u64 = 64
+const MAX_LOG: u64 = 30
+const MAX_NAME: u64 = 32
+/// A door that somebody opens in a lockdown shuts again after this.
+const OPEN_TICKS: i64 = 100
+const MAP_CELLS: i64 = 64
+const MAX_DOTS: u64 = 250
+const MAX_KINDS: u64 = 60
+
+/// The place of "Stock" among the tabs.
+pub const TAB_STOCK: u32 = 3
+pub const TABS: [str; 10] = ["Overview", "Map", "Power", "Stock", "Machines", "Robots", "Orders", "Security", "Doors", "Log"]
+const NO_LAND: str = "The console has to stand on your own land."
+const LINKS_LOCKED: str = "Lift the lockdown before changing links."
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Wire { Door, Siren }
+
+@derive(bind.Pack)
+pub struct Link {
+    pub at: Spot, pub wire: Wire, pub name: str
+    /// Since when a lockdown has seen it open, or -1.
+    opened: i64 = -1
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Lock {
+    Free
+    Whole
+    /// Started by a partner: only the lot shared with them.
+    Lot { x0: i64, z0: i64, x1: i64, z1: i64 }
+}
+
+/// A guard called in by a lockdown, and what they did before.
+@derive(bind.Pack)
+pub struct Called { pub guard: u64, task: Task, post: Spot, route: Vec<Spot> }
+
+@derive(bind.Pack)
+pub struct Console {
+    /// `at` is the half of the desk that counts, `side` the other one.
+    pub id: u64, pub at: Spot, pub side: Spot, pub owner: u64
+    pub lock: Lock
+    /// Who held the land when things were linked or locked. When that changes, both end.
+    holding: str
+    pub links: Vec<Link>
+    pub log: Vec<str>
+    /// Lights a lockdown switched on.
+    lights: Vec<Spot>
+    pub called: Vec<Called>
+}
+
+/// A lockdown switch, and the console it is set to, 0 for none.
+@derive(Copy, bind.Pack)
+pub struct Button { pub at: Spot, pub console: u64 }
+
+/// The land a console looks after, for one player.
+pub struct Grounds {
+    /// Who holds it, "" for land nobody owns.
+    pub holding: str
+    pub label: str
+    pub areas: Vec<ic_site.Area>
+    /// Only the lot that is shared with the player.
+    pub narrow: bool
+    /// Has the buyer's rights, or at least a share.
+    pub owner: bool, pub member: bool
+    /// The buyer, and everybody whose guards belong here.
+    pub holder: u64
+    pub crew: Vec<u64>
+}
+
+@derive(Copy, Eq)
+pub enum DoorIs { Away, Gone, Open, Shut }
+
+@derive(Copy, Eq)
+pub enum Dot { Console, Machine, Generator, Robot, Guard, Gun, Door, Siren }
+
+pub struct Fact { pub text: str, pub tone: ic_ui.Tone }
+
+/// How a site is doing, as the caller sees it.
+pub struct Status {
+    /// The console has power, from the town or from the generator named in `feed`.
+    pub on: bool = false, pub town: bool = false, pub feed: str = ""
+    pub running: i64 = 0, pub generators: Vec<Fact> = []
+    pub busy: i64 = 0, pub machines: Vec<Fact> = []
+    pub robots: Vec<Fact> = []
+    pub orders: Vec<Fact> = []
+    pub boxes: i64 = 0, pub stock: Vec<(str, i64)> = []
+    pub alerts: Vec<str> = []
+    pub guns: Vec<Gun> = []
+    /// One for each link of the console.
+    pub doors: Vec<DoorIs> = []
+    /// Links whose door cannot shut now, and why.
+    pub stuck: Vec<(u64, str)> = []
+    pub dots: Vec<(Spot, Dot)> = []
+    /// Lights there that are switched off.
+    pub dark: Vec<Spot> = []
+}
+
+fn Status.why_stuck(s: Status, link: u64) -> str {
+    for q in s.stuck { if q.0 == link { return q.1.clone() } }
+    ""
+}
+
+// ---- the land ----
+
+fn holding_of(d: ic_site.Deed) -> str { if d.company != "" { "c:${d.company}" } else { "p:${d.owner.key}" } }
+
+fn holding_at(land: ic_site.Land, at: Spot) -> str {
+    match land.at(at.x, at.z) { .Owned { deed } => holding_of(land.deeds[deed]), _ => "" }
+}
+
+/// The land under a console and the same holder's land near it. With nobody asking it is all of it.
+pub fn grounds(land: ic_site.Land, at: Spot, who: Option<ic_site.Who>) -> Grounds {
+    let g = Grounds { holding: "", label: "Open ground at ${at.x}, ${at.z}", areas: [], narrow: false, owner: false, member: false, holder: 0, crew: [] }
+    let .Owned { deed } = land.at(at.x, at.z) else { return g }
+    let d = land.deeds[deed].clone()
+    g.holding = holding_of(d)
+    g.label = "${land.owner_label(d)} at ${at.x}, ${at.z}"
+    g.holder = d.owner.key
+    g.crew = [d.owner.key]
+    g.areas = [d.area]
+    if who is .Some(w) {
+        g.owner = w.admin || (if d.company != "" { w.companies.contains(d.company) } else { d.owner.key == w.key })
+        g.member = g.owner || d.partners.any({ p => p.key == w.key })
+        g.narrow = !g.owner
+        if d.company != "" && g.owner {
+            g.crew.push(w.key)
+            for m in w.mates { g.crew.push(m) }
+        }
+        if g.narrow { return g }
+    }
+    for i in 0..land.deeds.len() {
+        let o = land.deeds[i].area
+        let dx = std.num.max(0, std.num.max(o.x0 - at.x, at.x - o.x1))
+        let dz = std.num.max(0, std.num.max(o.z0 - at.z, at.z - o.z1))
+        if i != deed && holding_of(land.deeds[i]) == g.holding && dx * dx + dz * dz <= SITE_REACH * SITE_REACH { g.areas.push(o) }
+    }
+    g
+}
+
+pub fn Grounds.has(g: Grounds, s: Spot) -> bool { g.areas.any { a => a.has(s.x, s.z) } }
+
+// ---- consoles, keys and switches ----
+
+pub fn War.console_at(w: War, at: Spot) -> Option<u64> {
+    for i in 0..w.book.consoles.len() { if w.book.consoles[i].at == at { return .Some(i) } }
+    .None
+}
+
+pub fn War.console(w: War, id: u64) -> Option<u64> {
+    for i in 0..w.book.consoles.len() { if w.book.consoles[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn War.add_console(mut w: War, at: Spot, side: Spot, owner: u64) {
+    if w.console_at(at) is .Some(_) { return }
+    w.book.consoles.push(Console { id: w.book.next, at: at, side: side, owner: owner, lock: .Free, holding: "", links: [], log: [], lights: [], called: [] })
+    w.book.next += 1
+}
+
+/// Whether the player may use the console: with a share in the land, or their own on nobody's land.
+pub fn Console.open_to(c: Console, g: Grounds, key: u64) -> bool { g.member || (g.holding == "" && c.owner == key) }
+
+/// The console was taken away: what it held is free again.
+pub fn War.console_gone(mut w: War, at: Spot, mut turn: Turn) {
+    let .Some(c) = w.console_at(at) else { return }
+    w.release(c, "The console was taken away", mut turn)
+    let _ = w.book.consoles.remove(c) ?? return
+}
+
+/// The Network Key on a door, gate or siren: links it, or takes the link away. `name` is what the key is called, or "".
+pub fn War.key_link(mut w: War, c: u64, g: Grounds, at: Spot, wire: Wire, name: str) -> str {
+    if !g.owner { return "Only the owner of that console can link things to it." }
+    let locked = w.book.consoles[c].lock != .Free
+    if w.book.consoles[c].links.find_index({ l => l.at == at }) is .Some(i) {
+        if locked { return LINKS_LOCKED }
+        let old = w.book.consoles[c].links.remove(i) ?? return ""
+        return "${old.name} unlinked."
+    }
+    if !g.has(at) { return "That is not on the console's site." }
+    if w.book.consoles[c].links.len() >= MAX_LINKS { return "This console has no room for more links." }
+    let n: i64 = 1
+    for l in w.book.consoles[c].links { if l.wire == wire { n += 1 } }
+    let called = if name != "" { name[0..name.floor_char_boundary(std.num.min(MAX_NAME, name.len()))].clone() } else if wire == .Siren { "Siren $n" } else { "Door $n" }
+    w.book.consoles[c].links.push(Link { at: at, wire: wire, name: called.clone() })
+    w.book.consoles[c].holding = g.holding.clone()
+    "$called linked to the console."
+}
+
+pub fn War.button(mut w: War, at: Spot) -> u64 {
+    if w.book.buttons.find_index({ b => b.at == at }) is .Some(i) { return i }
+    w.book.buttons.push(Button { at: at, console: 0 })
+    w.book.buttons.len() - 1
+}
+
+/// The Network Key on a lockdown switch: sets it to the key's console, or clears it.
+pub fn War.key_button(mut w: War, c: u64, g: Grounds, at: Spot) -> str {
+    if !g.owner { return "Only the owner of that console can set this up." }
+    let b = w.button(at)
+    let id = w.book.consoles[c].id
+    if w.book.buttons[b].console == id {
+        w.book.buttons[b].console = 0
+        return "Switch cleared."
+    }
+    if !g.has(at) { return "That switch is not on the console's site." }
+    w.book.buttons[b].console = id
+    "Switch set to the console."
+}
+
+/// Somebody pressed a lockdown switch that is set to this console.
+pub fn War.press(mut w: War, c: u64, g: Grounds, s: Status, name: str, mut turn: Turn) -> str {
+    if g.holding == "" { return NO_LAND }
+    if !g.member { return "This switch belongs to someone else." }
+    if w.book.consoles[c].lock != .Free { return w.lift(c, g, name, mut turn) }
+    if !s.on { return "The console has no power." }
+    w.lock(c, g, s, name, mut turn)
+}
+
+// ---- lockdown ----
+
+fn Console.note(mut c: Console, now: i64, what: str) {
+    let t = now + 6000
+    let minutes = t % 1000 * 60 / 1000
+    let log: Vec<str> = ["Day ${t / 24000 + 1}, ${two(t / 1000 % 24)}:${two(minutes)}  $what"]
+    for line in c.log { if log.len() < MAX_LOG { log.push(line.clone()) } }
+    c.log = log
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn Lock.covers(l: Lock, s: Spot) -> bool {
+    match l {
+        .Free => false,
+        .Whole => true,
+        .Lot { x0, z0, x1, z1 } => s.x >= x0 && s.x <= x1 && s.z >= z0 && s.z <= z1,
+    }
+}
+
+fn War.lock(mut w: War, c: u64, g: Grounds, s: Status, name: str, mut turn: Turn) -> str {
+    // the owner's lockdown widens one that a partner started
+    let was = w.book.consoles[c].lock
+    if was == .Whole || (was != .Free && g.narrow) { return "Lockdown started." }
+    let a = g.areas[0]
+    let lock: Lock = if g.narrow { .Lot { x0: a.x0, z0: a.z0, x1: a.x1, z1: a.z1 } } else { .Whole }
+    w.book.consoles[c].lock = lock
+    w.book.consoles[c].holding = g.holding.clone()
+    w.book.consoles[c].note(turn.clock.now, "Lockdown started by $name")
+    // the first shut is at once; only doors opened afterwards get some time
+    for i in 0..w.book.consoles[c].links.len() {
+        let l = w.book.consoles[c].links[i].clone()
+        if !lock.covers(l.at) || !g.has(l.at) { continue }
+        w.book.consoles[c].links[i].opened = -1
+        if l.wire == .Siren { turn.sirens.push(l.at) }
+        else if s.why_stuck(i) != "" { w.book.consoles[c].note(turn.clock.now, "${l.name} could not shut: ${s.why_stuck(i)}") }
+        else if s.doors[i] == .Open { turn.doors.push((l.at, false)) }
+    }
+    w.call_in(c, g, turn.clock.now)
+    for l in s.dark {
+        if !g.has(l) { continue }
+        turn.lights.push((l, true))
+        w.book.consoles[c].lights.push(l)
+    }
+    turn.says.push(Say { to: g.holder, voice: .Chat, text: "Lockdown: ${g.label}" })
+    "Lockdown started."
+}
+
+/// Sends the guards of the site to the nearest barracks of their boss. Whoever another console called stays there.
+fn War.call_in(mut w: War, c: u64, g: Grounds, now: i64) {
+    let n: i64 = 0
+    for i in 0..w.book.guards.len() {
+        let guard = w.book.guards[i].clone()
+        if guard.tier == RUNNER || !(guard.duty is .Here) || !g.crew.contains(guard.owner) || !g.has(w.guard_at(i)) { continue }
+        if w.book.consoles.any({ o => o.called.any({ q => q.guard == guard.id }) }) { continue }
+        let home: Option<Spot> = .None
+        for s in w.book.barracks {
+            if !g.has(s) { continue }
+            if home is .Some(h) && far(h, guard.post) <= far(s, guard.post) { continue }
+            home = .Some(s)
+        }
+        let .Some(to) = home else { continue }
+        w.book.consoles[c].called.push(Called { guard: guard.id, task: guard.task, post: guard.post, route: guard.route.clone() })
+        w.book.guards[i].task = .Post
+        w.book.guards[i].post = to
+        n += 1
+    }
+    if n > 0 { w.book.consoles[c].note(now, "$n guards sent to barracks") }
+}
+
+/// Where a guard is about: at the post, or with their boss.
+fn War.guard_at(w: War, i: u64) -> Spot {
+    let g = w.book.guards[i]
+    if g.task == .Follow && w.boss(g.owner) is .Some(b) && w.bosses[b].here { return w.bosses[b].spot() }
+    if g.task == .Patrol || g.task is .Crew { .. } { w.goes(i) } else { g.post }
+}
+
+fn Boss.spot(b: Boss) -> Spot { Spot { x: std.f64.floor(b.x).to_i64(), y: std.f64.floor(b.y).to_i64(), z: std.f64.floor(b.z).to_i64() } }
+
+fn War.lift(mut w: War, c: u64, g: Grounds, name: str, mut turn: Turn) -> str {
+    if w.book.consoles[c].lock == .Free { return "" }
+    w.release(c, "Lockdown lifted by $name", mut turn)
+    turn.says.push(Say { to: g.holder, voice: .Chat, text: "Lockdown lifted: ${g.label}" })
+    "Lockdown lifted. Doors stay shut."
+}
+
+/// Doors are free again, guards get their old orders and lights go back. Needs no power and nobody.
+fn War.release(mut w: War, c: u64, why: str, mut turn: Turn) {
+    if w.book.consoles[c].lock == .Free { return }
+    w.book.consoles[c].lock = .Free
+    w.book.consoles[c].note(turn.clock.now, why)
+    for q in std.mem.replace(mut w.book.consoles[c].called, []) {
+        let .Some(i) = w.guard(q.guard) else { continue }
+        w.book.guards[i].task = q.task
+        w.book.guards[i].post = q.post
+        w.book.guards[i].route = q.route.clone()
+        w.book.guards[i].leg = 0
+    }
+    for l in std.mem.replace(mut w.book.consoles[c].lights, []) { turn.lights.push((l, false)) }
+}
+
+/// Once a second: linked doors stay shut and sirens sound. A lockdown ends when the land changes hands.
+pub fn War.keep(mut w: War, land: ic_site.Land, door: (Spot) -> DoorIs, mut turn: Turn) {
+    for c in 0..w.book.consoles.len() {
+        if w.book.consoles[c].holding == "" { continue }
+        if holding_at(land, w.book.consoles[c].at) != w.book.consoles[c].holding {
+            w.release(c, "The land changed hands: lockdown ended", mut turn)
+            w.book.consoles[c].links = []
+            w.book.consoles[c].holding = ""
+            continue
+        }
+        let lock = w.book.consoles[c].lock
+        if lock == .Free { continue }
+        let g = grounds(land, w.book.consoles[c].at, .None)
+        for i in 0..w.book.consoles[c].links.len() {
+            let at = w.book.consoles[c].links[i].at
+            if !lock.covers(at) || !g.has(at) { continue }
+            if w.book.consoles[c].links[i].wire == .Siren {
+                turn.sirens.push(at)
+                continue
+            }
+            if door(at) != .Open {
+                w.book.consoles[c].links[i].opened = -1
+                continue
+            }
+            if w.book.consoles[c].links[i].opened < 0 { w.book.consoles[c].links[i].opened = turn.clock.now }
+            if turn.clock.now - w.book.consoles[c].links[i].opened < OPEN_TICKS { continue }
+            // with something in the way it is tried again every second
+            turn.doors.push((at, false))
+        }
+    }
+}
+
+/// The console whose lockdown keeps this door shut.
+pub fn War.holds(w: War, land: ic_site.Land, at: Spot) -> Option<u64> {
+    for i in 0..w.book.consoles.len() {
+        let c = w.book.consoles[i]
+        if !c.lock.covers(at) || !c.links.any({ l => l.at == at && l.wire == .Door }) { continue }
+        if holding_at(land, c.at) == c.holding && holding_at(land, at) == c.holding { return .Some(i) }
+    }
+    .None
+}
+
+// ---- the screen ----
+
+/// Whatever the player presses on it. `name` is theirs, for the log.
+pub fn War.click_console(mut w: War, c: u64, g: Grounds, s: Status, act: ic_ui.Action, name: str, mut turn: Turn) -> str {
+    if g.holding == "" { return NO_LAND }
+    if act.verb == DO_LIFT { return w.lift(c, g, name, mut turn) }
+    if !s.on { return "The console has no power." }
+    if act.verb == DO_LOCK { return w.lock(c, g, s, name, mut turn) }
+    let i = std.num.max(0, act.a).to_u64()
+    if i >= w.book.consoles[c].links.len() || !g.has(w.book.consoles[c].links[i].at) { return "" }
+    let l = w.book.consoles[c].links[i].clone()
+    let locked = w.book.consoles[c].lock != .Free
+    if act.verb == DO_UNLINK {
+        if !g.owner { return "Only the owner can unlink." }
+        if locked { return LINKS_LOCKED }
+        let _ = w.book.consoles[c].links.remove(i) ?? return ""
+        return "${l.name} unlinked."
+    }
+    if act.verb != DO_DOOR || l.wire != .Door { return "" }
+    let open = act.b == 1
+    if s.doors[i] == .Away { return "${l.name} is not loaded." }
+    if s.doors[i] == .Gone { return "${l.name}: That door is gone." }
+    if open && locked { return "Lockdown: the doors stay shut." }
+    if !open && s.why_stuck(i) != "" { return "${l.name}: ${s.why_stuck(i)}" }
+    turn.doors.push((l.at, open))
+    w.book.consoles[c].note(turn.clock.now, "$name ${if open { "opened" } else { "closed" }} ${l.name}")
+    "${l.name} is ${if open { "opening" } else { "closing" }}."
+}
+
+pub fn War.page_console(w: War, c: u64, g: Grounds, s: Status, tab: u32) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Command Console")
+    let locked = w.book.consoles[c].lock != .Free
+    p.text(g.label, .Muted)
+    if g.holding == "" {
+        p.text(NO_LAND, .Bad)
+        p.text("Off your own property it shows nothing and locks nothing.", .Muted)
+        return p
+    }
+    if !s.on {
+        p.text("No power.", .Bad)
+        p.text("Run a generator close enough to the console, or subscribe this property to town power.", .Muted)
+        if locked {
+            p.text("LOCKDOWN. It can be lifted without power.", .Bad)
+            p.button(DO_LIFT, 0, 0, "Lift lockdown")
+        }
+        return p
+    }
+    p.tabs = TABS.to_vec()
+    p.tab = std.num.min(tab, 9)
+    match p.tab {
+        0 => w.show_overview(mut p, g, s, locked),
+        1 => w.show_map(mut p, c, g, s),
+        2 => show_power(mut p, s),
+        3 => w.show_stock(mut p, g, s),
+        4 => show_facts(mut p, count(s.machines.len().to_i64(), "machine", "machines"), s.machines, "No machines of yours on this site."),
+        5 => show_facts(mut p, "${count(s.robots.len().to_i64(), "robot", "robots")} on the site", s.robots, "None of your robots is on this site."),
+        6 => show_facts(mut p, "${count(s.orders.len().to_i64(), "open order", "open orders")} of yours", s.orders, "No open orders."),
+        7 => w.show_security(mut p, g, s),
+        8 => w.show_doors(mut p, c, g, s, locked),
+        _ => {
+            p.heading("Latest events")
+            if w.book.consoles[c].log.len() == 0 { p.text("Nothing yet.", .Muted) }
+            for line in w.book.consoles[c].log { p.text(line, .Plain) }
+        },
+    }
+    p
+}
+
+fn show_facts(mut p: ic_ui.Page, head: str, facts: [Fact], none: str) {
+    p.heading(head)
+    for f in facts { p.text(f.text, f.tone) }
+    if facts.len() == 0 { p.text(none, .Muted) }
+}
+
+/// The holder's hired people who are on the site.
+fn War.crew_here(w: War, g: Grounds) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..w.book.guards.len() {
+        let guard = w.book.guards[i]
+        if guard.owner == g.holder && guard.duty is .Here && g.has(w.guard_at(i)) { out.push(i) }
+    }
+    out
+}
+
+fn War.show_overview(w: War, mut p: ic_ui.Page, g: Grounds, s: Status, locked: bool) {
+    let alerts = s.alerts.clone()
+    for gun in s.guns {
+        if !gun.works { alerts.push("${gun.name} at ${gun.at.text()} is offline") }
+        else if gun.fill < 0.1 { alerts.push("${gun.name} at ${gun.at.text()} is out of ammunition") }
+    }
+    if locked { p.text("LOCKDOWN", .Bad) }
+    p.heading("Site")
+    p.row("Land", "${count(g.areas.len().to_i64(), "area", "areas")}${if g.narrow { " (the lot shared with you)" } else { "" }}", .Plain)
+    let gens = count(s.generators.len().to_i64(), "generator", "generators")
+    p.row("Power", "${if s.town { "town power on; " } else { "" }}${s.running} of $gens running", if s.town || s.running > 0 { .Good } else { .Warn })
+    p.row("Machines", "${s.busy} of ${s.machines.len()} working", .Plain)
+    p.row("Robots here", "${s.robots.len()}", .Plain)
+    p.row("Open orders", "${s.orders.len()}", .Plain)
+    p.row("Guards here", "${w.crew_here(g).len()}", .Plain)
+    p.row("Defences", "${s.guns.len()}", .Plain)
+    p.heading(if alerts.len() == 0 { "Nothing needs attention" } else { "Needs attention (${alerts.len()})" })
+    for a in alerts { p.text(a, .Warn) }
+}
+
+fn show_power(mut p: ic_ui.Page, s: Status) {
+    p.heading("Console")
+    p.text(if s.feed != "" { "Powered by the generator at ${s.feed}" } else { "Powered by town power" }, .Good)
+    p.heading("Town power")
+    p.text(if s.town { "On at the console" } else { "Not supplied at the console" }, if s.town { .Good } else { .Muted })
+    p.heading(count(s.generators.len().to_i64(), "generator", "generators"))
+    for f in s.generators { p.text(f.text, f.tone) }
+}
+
+fn War.show_stock(w: War, mut p: ic_ui.Page, g: Grounds, s: Status) {
+    p.heading("In ${count(s.boxes, "container", "containers")}")
+    let lines: Vec<ic_ui.Line> = []
+    for i in 0..std.num.min(s.stock.len(), MAX_KINDS) { lines.push(ic_ui.Line { a: 0, cells: [s.stock[i].0.clone(), "${s.stock[i].1}"] }) }
+    if lines.len() > 0 { p.widgets.push(.List { verb: 0, heads: ["Item", "Stored"], widths: [6, 2], lines: lines, show: 9 }) }
+    if s.stock.len() > MAX_KINDS { p.text("and ${s.stock.len() - MAX_KINDS} more kinds", .Muted) }
+    if s.stock.len() == 0 { p.text("Nothing stored.", .Muted) }
+    let first = true
+    for d in w.book.dumps {
+        if !g.has(d.at) || !g.crew.contains(d.owner) { continue }
+        if first { p.heading("Ammunition dumps") }
+        first = false
+        p.text("Dump at ${d.at.text()}: ${d.total()} rounds and shells", if d.total() > 0 { .Plain } else { .Warn })
+    }
+}
+
+fn War.show_security(w: War, mut p: ic_ui.Page, g: Grounds, s: Status) {
+    let here = w.crew_here(g)
+    p.heading("Hired people here: ${here.len()}")
+    for i in here { p.row(w.title(w.book.guards[i]), w.busy_with(w.book.guards[i]), .Plain) }
+    if here.len() == 0 { p.text("None on this site.", .Muted) }
+    p.heading("Sentries and guns: ${s.guns.len()} (status only)")
+    for q in s.guns {
+        let state = "${if q.works { "ready" } else { "offline" }}, ${round(q.fill * 100.0)}% ammunition"
+        p.text("${q.name} at ${q.at.text()}: $state", if !q.works { .Bad } else if q.fill < 0.1 { .Warn } else { .Plain })
+    }
+    if s.guns.len() == 0 { p.text("None on this site.", .Muted) }
+}
+
+/// What a guard is doing, in a few words.
+fn War.busy_with(_w: War, g: Guard) -> str {
+    if g.tier == RUNNER { return if g.errand is .Idle { "waiting, moved ${g.moved}" } else { "carrying ammo, moved ${g.moved}" } }
+    match g.task { .Post => "on guard", .Follow => "following their boss", .Patrol => "patrol (${g.route.len()} points)", .Crew { gun } => if gun is .Some(_) { "manning a gun" } else { "looking for a gun" } }
+}
+
+fn War.show_doors(w: War, mut p: ic_ui.Page, c: u64, g: Grounds, s: Status, locked: bool) {
+    p.heading("Lockdown")
+    if locked {
+        p.text("LOCKDOWN. Linked doors stay shut, sirens sound, guards are called to barracks.", .Bad)
+        p.button(DO_LIFT, 0, 0, "Lift lockdown")
+    } else {
+        p.text("No lockdown.", .Good)
+        p.button(DO_LOCK, 0, 0, "Lock down")
+    }
+    let links = w.book.consoles[c].links.clone()
+    p.heading(if links.len() == 1 { "1 linked door or siren" } else { "${links.len()} linked doors and sirens" })
+    if links.len() == 0 { p.text("Right-click this console with a Network Key, then the door, gate or siren.", .Muted) }
+    for i in 0..links.len() {
+        let l = links[i].clone()
+        if !g.has(l.at) { continue }
+        let is_open = l.wire == .Door && s.doors[i] == .Open
+        let state = match s.doors[i] {
+            .Away => "not loaded",
+            .Gone => "gone",
+            .Open => if l.wire == .Door { "open" } else if locked { "sounding" } else { "ready" },
+            .Shut => if l.wire == .Door { "shut" } else if locked { "sounding" } else { "ready" },
+        }
+        p.row(l.name, "$state (${l.at.text()})", match s.doors[i] { .Gone => .Bad, .Away => .Muted, _ => if is_open { .Warn } else { .Plain } })
+        if locked { continue }
+        if l.wire == .Door && (s.doors[i] == .Open || s.doors[i] == .Shut) {
+            p.button(DO_DOOR, i.to_i64(), if is_open { 0 } else { 1 }, "${if is_open { "Close" } else { "Open" }} ${l.name}")
+        }
+        if g.owner { p.button(DO_UNLINK, i.to_i64(), 0, "Unlink ${l.name}") }
+    }
+}
+
+/// All of its land in one rectangle.
+fn Grounds.whole(g: Grounds) -> ic_site.Area {
+    let box = g.areas[0]
+    for a in g.areas { box = ic_site.Area { x0: std.num.min(box.x0, a.x0), z0: std.num.min(box.z0, a.z0), x1: std.num.max(box.x1, a.x1), z1: std.num.max(box.z1, a.z1) } }
+    box
+}
+
+/// The holder's own things on a site and where they are.
+fn War.site_dots(w: War, c: u64, g: Grounds, s: Status) -> Vec<(Spot, Dot)> {
+    let dots: Vec<(Spot, Dot)> = [(w.book.consoles[c].at, .Console)]
+    for d in s.dots { dots.push(d) }
+    for i in w.crew_here(g) { dots.push((w.guard_at(i), .Guard)) }
+    for q in s.guns { dots.push((q.at, .Gun)) }
+    for l in w.book.consoles[c].links { if g.has(l.at) { dots.push((l.at, if l.wire == .Siren { .Siren } else { .Door })) } }
+    dots
+}
+
+/// The site from above, with the holder's own things on it.
+fn War.show_map(w: War, mut p: ic_ui.Page, c: u64, g: Grounds, s: Status) {
+    let box = g.whole()
+    let step = (std.num.max(box.width(), box.depth()) + MAP_CELLS - 1) / MAP_CELLS
+    let across = (box.width() + step - 1) / step
+    let down = (box.depth() + step - 1) / step
+    let cells: Vec<u8> = []
+    for z in 0..down { for x in 0..across {
+        let on = g.areas.any({ a => a.has(box.x0 + x * step, box.z0 + z * step) })
+        cells.push(if on { 1 } else { 0 })
+    } }
+    let markers: Vec<ic_ui.Marker> = []
+    for d in w.site_dots(c, g, s) {
+        if markers.len() >= MAX_DOTS { break }
+        let (label, tone) = d.1.shown()
+        markers.push(ic_ui.Marker { x: ((d.0.x - box.x0).to_f64() / step.to_f64()).to_f32(), y: ((d.0.z - box.z0).to_f64() / step.to_f64()).to_f32(), label: label, tone: tone, a: 0 })
+    }
+    p.widgets.push(.Map { verb: 0, across: across.to_u16(), cells: cells, palette: [0x14181EFF, 0x2C3A44FF], markers: markers })
+    p.text("North is up. Only your own things on this site are shown.", .Muted)
+}
+
+fn Dot.shown(d: Dot) -> (str, ic_ui.Tone) {
+    match d {
+        .Console => ("Console", .Plain),
+        .Machine => ("Machine", .Accent),
+        .Generator => ("Generator", .Warn),
+        .Robot => ("Robot", .Good),
+        .Guard => ("Guard", .Good),
+        .Gun => ("Sentry or gun", .Bad),
+        .Door => ("Door", .Muted),
+        .Siren => ("Siren", .Bad),
+    }
+}
+
+pub fn Spot.text(s: Spot) -> str { "${s.x}, ${s.y}, ${s.z}" }

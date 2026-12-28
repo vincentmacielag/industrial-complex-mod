@@ -1,0 +1,467 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Forts: what stands on a piece of land, what may be added, what a level of defence would put there, and the order that a
+// crew works off. How a piece looks block by block is in fort_plan. Texts and rules are the original's (FortOrders, FortLevels).
+
+/// A crew spends this long on a piece, and changes at most so many blocks a tick.
+pub const PIECE_TICKS: i64 = 60
+const MOST_A_TICK: i64 = 400
+const MOST_PICKS: u64 = 600
+
+@derive(Copy, Eq, bind.Pack)
+pub enum FortWall { Fence, Twall, Hesco }
+
+pub const FORT_WALLS: [FortWall; 3] = [.Fence, .Twall, .Hesco]
+
+/// Its name in the builders' price list.
+pub fn FortWall.id(w: FortWall) -> str { match w { .Fence => "fence", .Twall => "twall", .Hesco => "hesco" } }
+
+/// A piece of land with who owns it and who shares it.
+pub struct Lot { pub area: ic_site.Area, pub owner: u64, pub shared: Vec<u64> }
+
+pub fn Lot.open_to(l: Lot, who: u64) -> bool { l.owner == who || l.shared.contains(who) }
+
+/// What somebody wants on a cell.
+@derive(Copy, Eq)
+pub struct Pick { pub piece: FortPiece, pub cell: Cell, pub wall: FortWall, pub tier: i64 }
+
+/// What Bastion Works asks by tier: a wall by the block, everything else whole.
+pub struct FortPrices { pub walls: [[f64; 3]; 3], pub gate: [i64; 3], pub tower: [i64; 3], pub gun: [i64; 3], pub bunker: [i64; 3], pub command: [i64; 3], pub dump: [i64; 3], pub barracks: [i64; 3] }
+
+/// Out of war/fort_prices.tsv: a wall a row, then the gate and the other pieces, by tier.
+pub fn FortPrices.read(t: ic_core.Table) -> FortPrices {
+    let p = FortPrices { walls: [[0.0; 3]; 3], gate: [0; 3], tower: [0; 3], gun: [0; 3], bunker: [0; 3], command: [0; 3], dump: [0; 3], barracks: [0; 3] }
+    for r in 0..t.len() {
+        for i in 0..3u64 {
+            let n = t.num(r, i + 1)
+            let whole = n.to_i64()
+            match t.text(r, 0).to_owned() {
+                "fence" => p.walls[0][i] = n,
+                "twall" => p.walls[1][i] = n,
+                "hesco" => p.walls[2][i] = n,
+                "gate" => p.gate[i] = whole,
+                "watchtower" => p.tower[i] = whole,
+                // sandbags at first, then concrete
+                "pit_sandbag" => if i == 0 { p.gun[i] = whole },
+                "pit_concrete" => if i > 0 { p.gun[i] = whole },
+                "bunker" => p.bunker[i] = whole,
+                "command_post" => p.command[i] = whole,
+                "ammo_dump" => p.dump[i] = whole,
+                "barracks" => p.barracks[i] = whole,
+                _ => {},
+            }
+        }
+    }
+    p
+}
+
+/// The price of a piece; one on the wall has the wall under it in its price.
+pub fn FortPrices.of(p: FortPrices, k: Pick, on_wall: bool) -> i64 {
+    let t = k.tier.to_u64()
+    let row: u64 = match k.wall { .Fence => 0, .Twall => 1, .Hesco => 2 }
+    let wall = if on_wall { std.f64.floor(p.walls[row][t] * 8.0 / 10.0 + 0.5).to_i64() * 10 } else { 0 }
+    match k.piece {
+        .Nothing => 0,
+        .Wall => wall,
+        .VehicleGate => wall + p.gate[t],
+        .Checkpoint => wall + p.gate[t] + 2600,
+        .CornerTower | .Watchtower => wall + p.tower[t],
+        .Gun => wall + p.gun[t],
+        .Floodlight => wall + 250,
+        .Camera => wall + 400,
+        .Bunker => p.bunker[t],
+        .CommandPost => p.command[t],
+        .AmmoDump => p.dump[t],
+        .Barracks => p.barracks[t],
+    }
+}
+
+// ---- orders ----
+
+@derive(Copy, Eq, bind.Pack)
+pub enum FortState { Building, Done, Cancelled }
+
+/// One piece of an order.
+@derive(bind.Pack)
+pub struct FortWork {
+    /// Its number on the wall, 0 inside; on the wall also the sides of its neighbours, inside where its front looks.
+    pub number: i64, pub cell: Cell, pub from: i64, pub to: i64
+    pub floor: i64
+    pub piece: FortPiece, pub wall: FortWall, pub tier: i64
+    pub price: i64
+    /// The blocks in the order they are put down, each with its place in the order's palette, and how many are there.
+    pub spots: Vec<Spot>, pub states: Vec<u16>, pub placed: u64 = 0
+    pub built: bool = false
+    /// The leaves of its gate, and where a gun or a guard goes.
+    pub gate: Vec<Spot>, pub marks: Vec<(str, Spot)>
+    /// The leaves are out of the way.
+    pub open: bool = false
+}
+
+@derive(bind.Pack)
+pub struct FortOrder {
+    pub id: u64, pub owner: u64, pub depth: i64
+    /// The company that paid, or "": what comes back goes there.
+    pub payer: str = ""
+    pub state: FortState = .Building
+    pub price: i64, pub refunded: i64 = 0
+    /// The piece they are at and the ticks spent on it.
+    pub next: u64 = 0, pub elapsed: i64 = 0
+    pub items: Vec<FortWork>
+    pub palette: Vec<str>
+}
+
+/// What a cancel pays back for it: nothing once it stands, else the price without the share that was put down.
+pub fn FortWork.unbuilt(i: FortWork) -> i64 {
+    if i.built { return 0 }
+    let n = i.spots.len().to_i64()
+    if n == 0 { return i.price }
+    i.price - (i.price * std.num.min(i.placed.to_i64(), n) + n - 1) / n
+}
+
+pub fn FortOrder.unbuilt(o: FortOrder) -> i64 {
+    if o.state != .Building { return 0 }
+    let sum: i64 = 0
+    for i in o.items { sum += i.unbuilt() }
+    std.num.min(o.price, sum)
+}
+
+/// Stops an order that still runs and gives the money to pay back.
+pub fn FortOrder.cancel(mut o: FortOrder) -> i64 {
+    let sum = o.unbuilt()
+    if o.state != .Building { return 0 }
+    o.state = .Cancelled
+    o.refunded = sum
+    sum
+}
+
+/// How many blocks of the piece at hand are due this tick.
+pub fn FortOrder.due(o: FortOrder) -> u64 {
+    let i = o.items[o.next]
+    let left = (i.spots.len() - i.placed).to_i64()
+    let time = std.num.max(1, PIECE_TICKS - o.elapsed)
+    std.num.min(MOST_A_TICK, (left + time - 1) / time).to_u64()
+}
+
+/// The end of a tick of work. True when the piece at hand has just been finished.
+pub fn FortOrder.ticked(mut o: FortOrder) -> bool {
+    o.elapsed += 1
+    let at = o.next
+    if o.items[at].placed < o.items[at].spots.len() || o.elapsed < PIECE_TICKS { return false }
+    o.items[at].built = true
+    o.next += 1
+    o.elapsed = 0
+    if o.next >= o.items.len() { o.state = .Done }
+    true
+}
+
+/// The state of a leaf of a gate while it is shut.
+pub fn FortOrder.leaf(o: FortOrder, i: u64, at: Spot) -> str {
+    for n in 0..o.items[i].spots.len() { if o.items[i].spots[n] == at { return o.palette[o.items[i].states[n].to_u64()].clone() } }
+    FORT_AIR.clone()
+}
+
+/// How far a piece reaches out of its cell at most.
+const PIECE_REACH: i64 = 16
+
+/// Every solid block of forts on some land and close to it: place, order, number in its palette.
+pub fn War.fort_recorded(w: War, lots: Vec<Lot>) -> Vec<(Spot, u64, u16)> {
+    let out: Vec<(Spot, u64, u16)> = []
+    for o in 0..w.book.forts.len() {
+        for i in w.book.forts[o].items {
+            if !lots.any({ l => l.area.grow(PIECE_REACH).has(i.cell.x * CELL + MID, i.cell.z * CELL + MID) }) { continue }
+            for k in 0..i.placed { if w.book.forts[o].palette[i.states[k].to_u64()] != FORT_AIR { out.push((i.spots[k], o, i.states[k])) } }
+        }
+    }
+    out
+}
+
+pub fn War.fort_running(w: War, owner: u64) -> Option<u64> {
+    for i in 0..w.book.forts.len() { if w.book.forts[i].owner == owner && w.book.forts[i].state == .Building { return .Some(i) } }
+    .None
+}
+
+// ---- the land ----
+
+/// What stands on a cell now, and by which piece of which order.
+@derive(Copy)
+struct Stands { cell: Cell, piece: FortPiece, wall: FortWall, tier: i64, floor: i64, face: i64, built: bool, order: u64, item: u64, mine: bool, stranded: bool }
+
+pub struct FortLand {
+    lots: Vec<Lot>
+    depth: i64
+    /// Every block of a fort on it: by place, the order and the number in its palette.
+    recorded: Map<i64, (u64, u16)>
+    pub yard: Yard
+    pub rings: Vec<Vec<Stretch>>
+    pub survey: Survey
+    /// Every cell of the rings, and the floors of these cells in the same order.
+    wall: Vec<Cell>
+    floors: Vec<i64>
+    ring: Vec<Stands>
+    inside: Vec<Stands>
+    /// Cells behind the wall that something takes.
+    used: Vec<Cell>
+}
+
+fn stands_at(all: Vec<Stands>, c: Cell) -> Option<Stands> { all.find { s => s.cell == c } }
+
+fn taken_by(at: Cell, p: FortPiece) -> Vec<Cell> {
+    let (w, d) = p.size()
+    let out: Vec<Cell> = []
+    for z in 0..d { for x in 0..w { out.push(Cell { x: at.x + x, z: at.z + z }) } }
+    out
+}
+
+/// The land of `lots` with what stands there, as `viewer` may change it.
+pub fn War.fort_land(w: War, lots: Vec<Lot>, depth: i64, viewer: u64, survey: Survey) -> FortLand {
+    let areas: Vec<(i64, i64, i64, i64)> = []
+    for l in lots { areas.push((l.area.x0, l.area.z0, l.area.x1, l.area.z1)) }
+    let yard = Yard.new(areas)
+    let rings = yard.rings(depth)
+    let land = FortLand { lots: lots.clone(), depth: depth, recorded: Map.new(), yard: yard, rings: rings, survey: survey.clone(), wall: [], floors: [], ring: [], inside: [], used: [] }
+    for r in land.rings { for s in r { land.wall.push(s.cell) } }
+    for o in 0..w.book.forts.len() {
+        for n in 0..w.book.forts[o].items.len() {
+            let i = w.book.forts[o].items[n]
+            if i.piece == .Nothing || (!i.built && i.placed == 0 && w.book.forts[o].state != .Building) || !land.yard.has(i.cell) { continue }
+            for k in 0..i.placed { if w.book.forts[o].palette[i.states[k].to_u64()] != FORT_AIR { land.recorded.insert(spot_key(i.spots[k]), (o, i.states[k])) } }
+            let mine = w.book.forts[o].owner == viewer || lots.any({ l => l.owner == viewer && l.area.has(i.cell.x * CELL + MID, i.cell.z * CELL + MID) })
+            let on_wall = i.number > 0 && land.wall.contains(i.cell)
+            let s = Stands { cell: i.cell, piece: i.piece, wall: i.wall, tier: i.tier, floor: i.floor, face: i.from, built: i.built, order: o, item: n, mine: mine, stranded: i.number > 0 && !on_wall }
+            if on_wall {
+                land.ring.retain({ q => q.cell != s.cell })
+                land.ring.push(s)
+            } else {
+                land.inside.retain({ q => q.cell != s.cell })
+                land.inside.push(s)
+            }
+        }
+    }
+    for s in land.inside { for c in taken_by(s.cell, s.piece) { land.used.push(c) } }
+    for r in land.rings { for s in r {
+        land.floors.push(match stands_at(land.ring, s.cell) { .Some(q) => q.floor, .None => land.survey.floor(s) })
+        if stands_at(land.ring, s.cell) is .Some(q) { if q.piece.needs_behind() { land.used.push(s.behind()) } }
+    } }
+    land
+}
+
+/// The stretch of a cell with the floors before and after it.
+fn FortLand.stretch(l: FortLand, c: Cell) -> Option<(Stretch, i64, i64)> {
+    let first: u64 = 0
+    for r in l.rings {
+        for i in 0..r.len() {
+            if r[i].cell == c { return .Some((r[i], l.floors[first + (i + r.len() - 1) % r.len()], l.floors[first + (i + 1) % r.len()])) }
+        }
+        first += r.len()
+    }
+    .None
+}
+
+/// Why this cannot be built, "" when it can. `used` are the cells behind the wall that are taken.
+fn FortLand.refuse(l: FortLand, k: Pick, used: Vec<Cell>) -> str {
+    let on = l.stretch(k.cell)
+    let old = if on is .Some(_) { stands_at(l.ring, k.cell) } else { stands_at(l.inside, k.cell) }
+    if old is .Some(o) {
+        if !o.mine { return "Only whoever ordered it, or the landowner, can change this." }
+        if on is .None && o.stranded && k.piece != .Nothing { return "Left from the old wall line. Take it down first." }
+    }
+    if k.piece == .Nothing { return if old is .None { "Nothing of yours stands there." } else { "" } }
+    if old is .Some(o) { if o.built && o.piece == k.piece && o.wall == k.wall && o.tier == k.tier { return "That is already there." } }
+    if on is .Some((s, before, after)) {
+        let why = l.survey.refused(s, k.piece, l.yard, l.wall, before, after)
+        if why == "" && old is .None && used.contains(s.cell) { why = "Another piece stands there." }
+        if why == "" && k.piece.needs_behind() && used.contains(s.behind()) { why = "The cell behind is already taken." }
+        return why
+    }
+    if !IN_YARD.any({ p => p == k.piece }) { return "That goes on the wall, not inside it." }
+    if taken_by(k.cell, k.piece).any({ c => used.contains(c) }) { return "Another piece stands there." }
+    let (w, d) = k.piece.size()
+    l.survey.yard_refused(k.cell, w, d, l.yard, l.wall)
+}
+
+/// The numbers of the wall where nothing stands, once something does.
+pub fn FortLand.gaps(l: FortLand) -> str {
+    if l.ring.is_empty() { return "" }
+    let open: Vec<i64> = []
+    for r in l.rings { for s in r { if stands_at(l.ring, s.cell) is .None { open.push(s.number) } } }
+    open_text(open)
+}
+
+/// The picks that can be built together, and a line for each that cannot.
+pub fn FortLand.sift(l: FortLand, picks: Vec<Pick>) -> (Vec<Pick>, Vec<str>) {
+    let last: Vec<Pick> = []
+    for k in picks {
+        // the last word on a cell counts
+        if index_of_cell(last, k.cell) is .Some(i) { last[i] = k } else { last.push(k) }
+    }
+    let used = l.used.clone()
+    for k in last {
+        // what is replaced frees its cells
+        if l.stretch(k.cell) is .Some((s, _, _)) {
+            if stands_at(l.ring, k.cell) is .Some(old) { if old.piece.needs_behind() { used.retain({ c => c != s.behind() }) } }
+        } else if stands_at(l.inside, k.cell) is .Some(old) {
+            let gone = taken_by(k.cell, old.piece)
+            used.retain({ c => !gone.contains(c) })
+        }
+    }
+    let good: Vec<Pick> = []
+    let notes: Vec<str> = []
+    for k in last {
+        let why = l.refuse(k, used)
+        let on = l.stretch(k.cell)
+        if why != "" {
+            notes.push("${match on { .Some((s, _, _)) => "Spot ${s.number}", .None => k.piece.label() }}: $why")
+            continue
+        }
+        good.push(k)
+        if on is .Some((s, _, _)) { if k.piece.needs_behind() { used.push(s.behind()) } }
+        else { for c in taken_by(k.cell, k.piece) { used.push(c) } }
+    }
+    (good, notes)
+}
+
+fn index_of_cell(all: Vec<Pick>, c: Cell) -> Option<u64> {
+    for i in 0..all.len() { if all[i].cell == c { return .Some(i) } }
+    .None
+}
+
+// ---- levels ----
+
+/// Square distance from the middle of a cell to a block.
+fn Cell.far(c: Cell, x: f64, z: f64) -> f64 {
+    let (dx, dz) = ((c.x * CELL + MID).to_f64() - x, (c.z * CELL + MID).to_f64() - z)
+    dx * dx + dz * dz
+}
+
+/// What fits a level of defence on the land, 0 to 2, for somebody who stands at (x, z): the wall with a gate near them, from
+/// level 1 corner towers, guns, a command post and ammo dumps, at level 2 a back gate, floodlights and cameras.
+pub fn FortLand.level(l: FortLand, level: i64, x: f64, z: f64) -> Vec<Pick> {
+    let lv = std.num.clamp(level, 0, 2)
+    let wall = FORT_WALLS[lv.to_u64()]
+    let all: Vec<Stretch> = []
+    for r in l.rings { for s in r { all.push(s) } }
+    let on: Vec<FortPiece> = Vec.filled<FortPiece>(all.len(), .Wall)
+    let set = Vec.filled<bool>(all.len(), false)
+    let behind: Vec<Cell> = []
+    let inner = l.yard.cells().filter { c => !l.wall.contains(c) }
+
+    let gate: FortPiece = if lv == 0 { .VehicleGate } else { .Checkpoint }
+    let gates = l.green(all, gate, wall, lv)
+    if gates.is_empty() {
+        gate = .VehicleGate
+        gates = l.green(all, gate, wall, lv)
+    }
+    if nearest(all, gates, set, x, z, false) is .Some(i) {
+        on[i] = gate
+        set[i] = true
+        // The original forgets this cell, and a corner tower beside the gate then costs the gate its place.
+        if gate == .Checkpoint { behind.push(cell_behind(inner, all[i].cell)) }
+    }
+    if lv == 2 && nearest(all, l.green(all, .VehicleGate, wall, lv), set, x, z, true) is .Some(i) {
+        on[i] = .VehicleGate
+        set[i] = true
+    }
+    if lv > 0 {
+        let towers: i64 = 0
+        for i in l.green(all, .CornerTower, wall, lv) {
+            let back = cell_behind(inner, all[i].cell)
+            if towers >= 4 || set[i] || behind.contains(back) { continue }
+            behind.push(back)
+            on[i] = .CornerTower
+            set[i] = true
+            towers += 1
+        }
+        l.spread(all, mut on, mut set, mut behind, inner, .Gun, if lv == 1 { 4 } else { 8 }, wall, lv)
+    }
+    if lv == 2 {
+        l.spread(all, mut on, mut set, mut behind, inner, .Floodlight, 4, wall, lv)
+        l.spread(all, mut on, mut set, mut behind, inner, .Camera, 4, wall, lv)
+    }
+    let out: Vec<Pick> = []
+    let (sum_x, sum_z) = (0.0f64, 0.0f64)
+    for i in 0..all.len() {
+        let k = Pick { piece: on[i], cell: all[i].cell, wall: wall, tier: lv }
+        sum_x += (all[i].cell.x * CELL + MID).to_f64()
+        sum_z += (all[i].cell.z * CELL + MID).to_f64()
+        if stands_at(l.ring, k.cell) is .None && l.refuse(k, l.used) == "" { out.push(k) }
+    }
+    if lv > 0 && all.len() > 0 {
+        let n = all.len().to_f64()
+        for (p, want) in [(FortPiece.CommandPost, 1i64), (FortPiece.AmmoDump, lv)] {
+            l.fill(inner, mut out, mut behind, Pick { piece: p, cell: Cell { x: 0, z: 0 }, wall: wall, tier: lv }, want, sum_x / n - 8.0, sum_z / n - 8.0)
+        }
+    }
+    out
+}
+
+/// The stretches with nothing on them where this piece can go.
+fn FortLand.green(l: FortLand, all: Vec<Stretch>, p: FortPiece, wall: FortWall, tier: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..all.len() {
+        if stands_at(l.ring, all[i].cell) is .None && l.refuse(Pick { piece: p, cell: all[i].cell, wall: wall, tier: tier }, l.used) == "" { out.push(i) }
+    }
+    out
+}
+
+/// Of some stretches the one nearest to a block, or the farthest, that has nothing yet.
+fn nearest(all: Vec<Stretch>, some: Vec<u64>, set: Vec<bool>, x: f64, z: f64, farthest: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let away: f64 = 0.0
+    for i in some {
+        if set[i] { continue }
+        let d = all[i].cell.far(x, z)
+        if best is .None || (if farthest { d > away } else { d < away }) {
+            best = .Some(i)
+            away = d
+        }
+    }
+    best
+}
+
+/// The cell inside the wall that is nearest to one of it.
+fn cell_behind(inner: Vec<Cell>, c: Cell) -> Cell {
+    let best = c
+    let away: f64 = 1.0e18
+    for q in inner {
+        let d = q.far((c.x * CELL + MID).to_f64(), (c.z * CELL + MID).to_f64())
+        if d < away {
+            away = d
+            best = q
+        }
+    }
+    best
+}
+
+/// Puts up to `want` of a piece on straight stretches, evenly round the wall.
+fn FortLand.spread(l: FortLand, all: Vec<Stretch>, mut on: Vec<FortPiece>, mut set: Vec<bool>, mut behind: Vec<Cell>, inner: Vec<Cell>, p: FortPiece, want: u64, wall: FortWall, tier: i64) {
+    let free = l.green(all, p, wall, tier).filter { i => !set[i] && all[i].bend() == .Straight }
+    if free.is_empty() { return }
+    for n in 0..want {
+        let i = free[(2 * n + 1) * free.len() / (2 * want) % free.len()]
+        if set[i] { continue }
+        if p == .Gun {
+            let back = cell_behind(inner, all[i].cell)
+            if behind.contains(back) { continue }
+            behind.push(back)
+        }
+        on[i] = p
+        set[i] = true
+    }
+}
+
+/// Puts `want` of a piece inside the wall, as near to a block as they fit.
+fn FortLand.fill(l: FortLand, inner: Vec<Cell>, mut out: Vec<Pick>, mut behind: Vec<Cell>, like: Pick, want: i64, x: f64, z: f64) {
+    let free = inner.filter { c => stands_at(l.inside, c) is .None && l.refuse(Pick { cell: c, ..like }, l.used) == "" }
+    let left = want
+    while left > 0 && free.len() > 0 {
+        let best: u64 = 0
+        for i in 1..free.len() { if free[i].far(x, z) < free[best].far(x, z) { best = i } }
+        let c = free.remove(best) ?? return
+        let cells = taken_by(c, like.piece)
+        if cells.any({ q => behind.contains(q) }) { continue }
+        for q in cells { behind.push(q) }
+        out.push(Pick { cell: c, ..like })
+        left -= 1
+    }
+}

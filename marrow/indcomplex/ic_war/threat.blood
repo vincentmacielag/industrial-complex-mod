@@ -1,0 +1,458 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Attacks on sites that are worth one: a warning, then a fight if somebody is there, else strength against strength.
+// Its clock is the time a player plays, so nothing happens to those who are away.
+
+const HOLD_TICKS: i64 = 3 * HOUR
+const MOST_LOST: i64 = 50000
+/// The least that is left of a warning after coming back.
+const GRACE: i64 = 2 * MINUTE
+const FIRST_HOURS: i64 = 5 * HOUR
+const SETTLED: i64 = 15 * MINUTE
+const HOST_WAR_DAYS: i64 = 5
+
+/// Ticks of play until the next attack.
+fn gap_ticks(worth: i64, worst: i64, spread: f64) -> i64 {
+    let hours = if worth < 1000000 { 4 } else if worth <= 5000000 { 3 } else { 2 }
+    let g = (hours * HOUR).to_f64()
+    if worst <= -50 { g *= 0.7 } else if worst >= 0 { g *= 1.5 }
+    std.num.max(90 * MINUTE, round(g * spread))
+}
+
+fn loss_budget(worth: i64) -> i64 { std.num.clamp(worth / 50, 0, MOST_LOST) }
+fn repair_price(machine: i64) -> i64 { std.num.max(1, round(machine.to_f64() * 0.02)) }
+fn buy_back(each: i64, n: i64) -> i64 { if each <= 0 { 0 } else { std.num.max(1, round(each.to_f64() * n.to_f64() * 0.2)) } }
+
+/// One second of play of the boss with this number.
+pub fn War.step(mut w: War, b: u64, mut realm: ic_realm.Realm, rt: ic_realm.Tables, mut market: ic_market.Market, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    let f = w.front(key)
+    w.book.fronts[f].played += STEP
+    let played = w.book.fronts[f].played
+    if w.bosses[b].since < 0 {
+        w.bosses[b].since = played
+        // leaving the game does not call it off
+        if w.book.fronts[f].threat is .Some(t) && t.march is .Coming(left) { w.set_march(f, .Coming(std.num.max(left, GRACE))) }
+    }
+    w.mend(key, mut turn)
+    w.give_back(b, false, mut turn)
+
+    let raiding = w.raid(key) is .Some(_)
+    if w.t.rules.threat_strength == 0 || !w.t.rules.raids {
+        w.book.fronts[f].threat = .None
+        w.book.fronts[f].next = -1
+        return
+    }
+    if raiding { return }
+    let stayed = played - w.bosses[b].since
+    let at_war = w.book.fronts[f].campaign != .Peace
+    let threat = w.book.fronts[f].threat.clone()
+    if threat is .Some(t) {
+        let place = w.bosses[b].owned(t.place)
+        if place is .None || w.book.fronts[f].truce_with(t.source, turn.clock.now) {
+            w.call_off(f)
+            return
+        }
+        if place is .Some(p) {
+            match t.march {
+                .Deserted => { if stayed >= MINUTE / 2 { w.by_numbers(b, t, p, mut realm, rt, mut turn) } },
+                .Waiting => { if !at_war && stayed >= SETTLED && played % 100 == 0 { w.warn(b, t.source, p, w.t.rules.threat_warning, t.drill, mut realm, rt, mut turn) } },
+                .Coming(before) => {
+                    let left = before - STEP
+                    w.set_march(f, .Coming(left))
+                    if left <= 0 { w.arrive(b, t, p, mut realm, rt, mut turn) } else { w.remind(t.source, p, key, left / 20, realm, rt, mut turn) }
+                },
+            }
+        }
+        return
+    }
+    if played % MINUTE != 0 || at_war { return }
+    let next = w.book.fronts[f].next
+    if next >= 0 && played < next { return }
+    if stayed < SETTLED || w.bosses[b].spared || played < FIRST_HOURS { return }
+    let mine = w.bosses[b].places.filter { p => p.owner == key && p.tempts(w.t.rules) }
+    if mine.len() == 0 { return }
+    if next < 0 {
+        let worth: i64 = 0
+        for p in mine { worth = std.num.max(worth, p.worth) }
+        let worst: i64 = 0
+        for s in sources(rt) { worst = std.num.min(worst, stand(realm, rt, key, s)) }
+        w.book.fronts[f].next = played + gap_ticks(worth, worst, 0.8 + w.rng.next_f64() * 0.4)
+        return
+    }
+    let first = w.rng.next_int(mine.len())
+    for i in 0..mine.len() {
+        let p = mine[(first + i) % mine.len()].clone()
+        let able = w.attackers(f, p, realm, rt, turn.clock.now)
+        if able.len() == 0 { continue }
+        let source = able[w.rng.next_int(able.len())].clone()
+        w.warn(b, source, p, w.t.rules.threat_warning, false, mut realm, rt, mut turn)
+        return
+    }
+    w.book.fronts[f].next = played + 30 * MINUTE
+}
+
+/// An attack on a site, in one sentence; `site` is the number of the place and `area` the ground it lies on.
+@derive(Eq)
+pub struct Warning { pub site: u64, pub area: ic_site.Area, pub words: str }
+
+/// Every attack on the way to a site the player owns or shares, or under way there.
+pub fn War.warnings(w: War, player: u64, rt: ic_realm.Tables) -> Vec<Warning> {
+    let out: Vec<Warning> = []
+    for b in w.bosses {
+        let mine = b.who.key == player
+        for r in w.raids { if r.owner == b.who.key && r.place is .Some(p) && (mine || w.team(p).contains(player)) { out.push(Warning { site: p.key, area: p.box(), words: "${name_of(rt, r.source)} is attacking (your ${p.words()})." }) } }
+        for f in w.book.fronts {
+            if f.player != b.who.key { continue }
+            let .Some(t) = f.threat else { continue }
+            let .Some(p) = b.owned(t.place) else { continue }
+            if t.march is .Coming(left) && (mine || w.team(p).contains(player)) {
+                out.push(Warning { site: p.key, area: p.box(), words: "${name_of(rt, t.source)} reaches it in ${if left >= MINUTE { "about ${(left + MINUTE - 1) / MINUTE} min" } else { "under a minute" }} (your ${p.words()})." })
+            }
+        }
+    }
+    out
+}
+
+fn War.set_march(mut w: War, f: u64, m: March) {
+    if w.book.fronts[f].threat is .Some(t) { w.book.fronts[f].threat = .Some(Threat { source: t.source.clone(), place: t.place, march: m, drill: t.drill }) }
+}
+
+/// No attack is coming any more; the next one is a full gap away.
+fn War.call_off(mut w: War, f: u64) {
+    w.book.fronts[f].threat = .None
+    w.book.fronts[f].next = -1
+}
+
+fn War.attackers(w: War, f: u64, p: Place, realm: ic_realm.Realm, rt: ic_realm.Tables, now: i64) -> Vec<str> {
+    let front = w.book.fronts[f]
+    let enemy = if p.nation == "" { "" } else { realm.enemy_of(p.nation) }
+    let out: Vec<str> = []
+    for s in sources(rt) {
+        if front.truce_with(s, now) || (front.cooldown.lookup(s) ?? 0) > now { continue }
+        let st = stand(realm, rt, front.player, s)
+        let may = if is_crime(rt, s) { st <= -20 || p.worth >= 1000000 } else { st < 40 && !realm.is_citizen(front.player, s) && (st <= -40 || s == enemy || w.raids_them(realm, rt, front.player, s)) }
+        if may { out.push(s.clone()) }
+    }
+    out
+}
+
+/// How many soldiers the country around the place sends against this attacker: 0, 3 or 4.
+fn host_help(realm: ic_realm.Realm, rt: ic_realm.Tables, p: Place, source: str) -> i64 {
+    if p.nation == "" || p.nation == source || !ic_realm.nation_exists(rt, p.nation) { return 0 }
+    let st = realm.standing(rt, p.owner, p.nation)
+    if st <= -40 { 0 } else if st >= 40 { 4 } else { 3 }
+}
+
+fn guard_points(tier: i64) -> i64 { if tier <= 0 { 2 } else if tier == 1 { 3 } else { 5 } }
+
+/// What a place has against an attacker.
+pub fn War.defence(w: War, p: Place, realm: ic_realm.Realm, rt: ic_realm.Tables, source: str) -> i64 {
+    let d = p.ring ?? Defence {}
+    d.guns = p.guns
+    for g in w.book.guards { if g.duty is .Here && g.tier != RUNNER && p.has(g.post.x, g.post.z) { d.guards += guard_points(g.tier) } }
+    d.value() + (if host_help(realm, rt, p, source) > 0 { 4 } else { 0 })
+}
+
+/// Starts the clock of an attack and tells everyone it concerns.
+pub fn War.warn(mut w: War, b: u64, source: str, p: Place, seconds: i64, drill: bool, mut realm: ic_realm.Realm, rt: ic_realm.Tables, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    let f = w.front(key)
+    w.book.fronts[f].threat = .Some(Threat { source: source.clone(), place: p.key, march: .Coming(seconds * 20), drill: drill })
+    let name = name_of(rt, source)
+    let def = w.defence(p, realm, rt, source)
+    let str_ = attack_strength(w.t.rules, p.worth, p.wild)
+    let odds = match outcome(def, str_) {
+        .Held => "your defences should hold even if you are away.",
+        .Half => "you will lose a little unless you go there or pay them off.",
+        .Lost => "you will lose unless you go there or pay them off.",
+    }
+    let (x, z) = p.box().middle()
+    let way = compass(w.bosses[b].x.to_i64(), w.bosses[b].z.to_i64(), x, z)
+    let when = if seconds >= 60 { "${seconds / 60} min" } else { "$seconds s" }
+    let text = "$name is coming for your ${p.words()} ($way of you) in $when. Your defence $def against their $str_: $odds"
+    turn.horn(key, "ATTACK WARNING", text)
+    offer(key, source, realm, rt, mut turn)
+    for m in w.team(p) { turn.horn(m, "ATTACK WARNING", "at a site you share. $text") }
+    if !drill && w.host_war(source, p, mut realm, rt, turn.clock.day) {
+        let host = ic_realm.nation_name(rt, p.nation)
+        turn.say(key, "An attack on land in $host starts a war: $name against $host.")
+    }
+}
+
+/// A click pays the attackers off.
+fn offer(key: u64, source: str, realm: ic_realm.Realm, rt: ic_realm.Tables, mut turn: Turn) {
+    turn.link(key, "[Pay them off: ${ic_core.money(peace_cost(stand(realm, rt, key, source)))}]", "/indcthreat pay", " or go there and fight.")
+}
+
+/// What is damaged or held right now, each with a button that settles it.
+pub fn War.bills(mut w: War, b: u64, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    let broken = w.broken(b)
+    let fix: i64 = 0
+    for i in broken { fix += w.book.harm[i].price }
+    if broken.len() > 0 { turn.link(key, "[Repair the machines: ${ic_core.money(fix)}]", "/indcthreat repair", "") }
+    let f = w.front(key)
+    let back: i64 = 0
+    for h in w.book.fronts[f].held { back += h.price }
+    if w.book.fronts[f].held.len() > 0 { turn.link(key, "[Buy the goods back: ${ic_core.money(back)}]", "/indcthreat buy", "") }
+}
+
+fn War.remind(w: War, source: str, p: Place, key: u64, seconds: i64, realm: ic_realm.Realm, rt: ic_realm.Tables, mut turn: Turn) {
+    let name = name_of(rt, source)
+    if seconds == 300 || seconds == 60 {
+        turn.horn(key, "ATTACK WARNING", "$name reaches your ${p.words()} in ${clock(seconds)}.")
+        offer(key, source, realm, rt, mut turn)
+        for m in w.team(p) { turn.say(m, "$name reaches the ${p.words()} you share in ${clock(seconds)}.") }
+    } else {
+        turn.bar(key, "$name reaches your ${p.kind.words()} in ${clock(seconds)}")
+    }
+}
+
+/// A nation that attacks land in another country is at war with it; at most one war every five days comes from this.
+fn War.host_war(mut w: War, source: str, p: Place, mut realm: ic_realm.Realm, rt: ic_realm.Tables, day: i64) -> bool {
+    if !w.t.rules.wars || is_crime(rt, source) || p.nation == "" || p.nation == source || !ic_realm.nation_exists(rt, p.nation) { return false }
+    if day - w.book.host_war < HOST_WAR_DAYS && day >= w.book.host_war { return false }
+    if realm.truce_active(source, p.nation, day) || realm.war_between(source, p.nation) { return false }
+    if realm.at_war() { let _ = realm.add_relation(source, p.nation, -30) } else { ic_realm.start_war(mut realm, rt, day, source, p.nation, mut w.rng) }
+    w.book.host_war = day
+    true
+}
+
+// ---- zero hour ----
+
+fn War.arrive(mut w: War, b: u64, t: Threat, p: Place, mut realm: ic_realm.Realm, rt: ic_realm.Tables, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    let f = w.front(key)
+    // one attack on a site at a time in the whole world
+    if w.raids.any({ r => r.place is .Some(_) }) {
+        w.set_march(f, .Coming(600))
+        return
+    }
+    if w.book.fronts[f].campaign != .Peace {
+        w.set_march(f, .Waiting)
+        return
+    }
+    let there = false
+    for who in w.bosses { if who.here && (who.who.key == key || who.in_on(p)) && p.away(who.x, who.z) <= NEAR { there = true } }
+    w.set_march(f, .Waiting)
+    if there { w.storm(b, t, p, realm, rt, mut turn) } else { w.by_numbers(b, t, p, mut realm, rt, mut turn) }
+}
+
+/// Nobody was there: strength against strength.
+fn War.by_numbers(mut w: War, b: u64, t: Threat, p: Place, mut realm: ic_realm.Realm, rt: ic_realm.Tables, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    let f = w.front(key)
+    let name = name_of(rt, t.source)
+    let def = w.defence(p, realm, rt, t.source)
+    let str_ = attack_strength(w.t.rules, p.worth, p.wild)
+    let out = outcome(def, str_)
+    w.cool(f, t.source, t.drill, turn.clock.now)
+    let what = p.kind.words()
+    if out == .Held {
+        w.book.fronts[f].won += 1
+        w.book.fronts[f].note("Held: $name at your $what")
+        turn.say(key, "$name reached your $what and was beaten off (your defence $def against $str_). Nothing lost.")
+        w.beaten(b, t.source, mut turn)
+    } else {
+        w.book.fronts[f].lost += 1
+        w.book.fronts[f].note("Lost: $name at your $what")
+        w.lose_goods(p, t.source, out == .Lost, "$name broke into your $what while you were away (your defence $def against $str_).", mut turn)
+    }
+    for m in w.team(p) { turn.say(m, if out == .Held { "$name was beaten off at the $what you share." } else { "$name raided the $what you share." }) }
+    w.call_off(f)
+}
+
+fn War.cool(mut w: War, f: u64, source: str, drill: bool, now: i64) {
+    w.book.fronts[f].raided.insert(source.clone(), now)
+    if !drill { w.book.fronts[f].cooldown.insert(source.clone(), now + w.t.rules.cooldown_days * DAY) }
+}
+
+/// They were beaten off: what they still hold comes back now.
+fn War.beaten(mut w: War, b: u64, source: str, mut turn: Turn) {
+    let f = w.front(w.bosses[b].who.key)
+    for h in mut w.book.fronts[f].held { if h.source == source { h.left = 0 } }
+    w.give_back(b, true, mut turn)
+    w.call_off(f)
+}
+
+// ---- losses: nothing is ever destroyed, no money is taken ----
+
+/// Puts machines out of order and has the storage searched.
+fn War.lose_goods(mut w: War, p: Place, source: str, full: bool, lead: str, mut turn: Turn) {
+    let left = loss_budget(p.worth)
+    let most: i64 = if full { 3 } else { 1 }
+    let hurt: i64 = 0
+    let n = p.machines.len()
+    let first = if n > 0 { w.rng.next_int(n) } else { 0 }
+    for i in 0..n {
+        if hurt >= most || left <= 0 { break }
+        let m = p.machines[(first + i) % n].clone()
+        if w.harm_at(m.at) is .Some(_) { continue }
+        let price = std.num.min(left, repair_price(m.worth))
+        w.book.harm.push(Harm { owner: p.owner, at: m.at, name: m.name, price: price, left: HOUR })
+        left -= price
+        hurt += 1
+    }
+    let (x, z) = p.box().middle()
+    let near: Vec<Spot> = []
+    for m in p.machines { near.push(m.at) }
+    let broken = if hurt == 0 { "" } else { " ${count(hurt, "machine is", "machines are")} damaged (repair it, or it mends itself after 60 minutes of play)." }
+    turn.losses.push(Loss { owner: p.owner, source: source.clone(), lead: "$lead$broken", land: p.land.clone(), around: Spot { x: x, y: 0, z: z }, near: near,
+        stacks: if full { 3 } else { 1 }, money: left, share: true })
+}
+
+/// One stack in a chest: which chest it is and where in it, and what one of them is worth.
+pub struct Find { pub chest: u64, pub slot: u64, pub item: str, pub count: i64, pub piece: ic_market.Piece, pub each: i64 }
+
+/// The order in which raiders come to so many chests, Java's Collections.shuffle.
+pub fn War.mixed(mut w: War, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..count { out.push(i) }
+    let i = count
+    while i > 1 {
+        i -= 1
+        let j = w.rng.next_int(i + 1)
+        let a = out[i]
+        out[i] = out[j]
+        out[j] = a
+    }
+    out
+}
+
+/// Chooses what they carry off and tells the player. `items` is everything that lies in the chests, also what nobody can price.
+/// The caller takes the picks, given as places in `finds` with a count, out of the chests.
+pub fn War.loot(mut w: War, l: Loss, finds: Vec<Find>, items: i64, mut turn: Turn) -> Vec<(u64, i64)> {
+    let most = if !l.share { 48 } else if items == 0 { 0 } else { std.num.max(1, items / 20) }
+    let (picks, taken) = take(finds, l.stacks, most, l.money)
+    let f = w.front(l.owner)
+    for p in picks {
+        let d = finds[p.0]
+        w.book.fronts[f].held.push(Held { source: l.source.clone(), item: d.item.clone(), count: p.1, damage: d.piece.damage, grade: d.piece.grade, inspected: d.piece.inspected,
+            paid: d.piece.paid, price: buy_back(d.each, p.1), left: HOLD_TICKS })
+    }
+    let goods = if taken > 0 { " They carried off ${count(taken, "item", "items")}: buy them back, or the police return them after 3 hours of play." }
+        else if l.share && !l.lead.ends_with("of play).") { " They found nothing to damage or take." } else { "" }
+    turn.horn(l.owner, "Site raided", "${l.lead}$goods${if l.share { "" } else { " See the War Room." }}")
+    if l.share && w.boss(l.owner) is .Some(b) { w.bills(b, mut turn) }
+    picks
+}
+
+/// Up to `stacks` stacks of at most 16, at most `most` items together, as far as buying them back fits into `money`.
+fn take(finds: Vec<Find>, stacks: u64, most: i64, money: i64) -> (Vec<(u64, i64)>, i64) {
+    let out: Vec<(u64, i64)> = []
+    let taken: i64 = 0
+    let spent: i64 = 0
+    for i in 0..finds.len() {
+        if out.len() >= stacks || taken >= most { break }
+        let n = std.num.min(std.num.min(16, finds[i].count), most - taken)
+        if money >= 0 { while n > 0 && spent + buy_back(finds[i].each, n) > money { n -= 1 } }
+        if n <= 0 { continue }
+        out.push((i, n))
+        spent += buy_back(finds[i].each, n)
+        taken += n
+    }
+    (out, taken)
+}
+
+// ---- getting it back ----
+
+pub fn War.harm_at(w: War, at: Spot) -> Option<u64> {
+    for i in 0..w.book.harm.len() { if w.book.harm[i].at == at { return .Some(i) } }
+    .None
+}
+
+fn War.mend(mut w: War, key: u64, mut turn: Turn) {
+    let any = false
+    for h in mut w.book.harm {
+        if h.owner != key { continue }
+        h.left -= STEP
+        if h.left <= 0 {
+            any = true
+            turn.say(key, "Your ${h.name} is mended and running again.")
+        }
+    }
+    if any { w.book.harm = w.book.harm.filter { h => h.left > 0 } }
+}
+
+/// The police bring back what is due, as far as there is room; with `now` nothing counts down.
+fn War.give_back(mut w: War, b: u64, now: bool, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    let f = w.front(key)
+    if w.book.fronts[f].held.len() == 0 || !w.bosses[b].here { return }
+    let back: i64 = 0
+    let kept: Vec<Held> = []
+    for h in w.book.fronts[f].held {
+        let left = if now { h.left } else { std.num.max(0, h.left - STEP) }
+        if left > 0 || w.bosses[b].room < 1 {
+            kept.push(Held { left: left, ..h.clone() })
+            continue
+        }
+        w.bosses[b].room -= 1
+        turn.gifts.push((key, h.gift()))
+        back += h.count
+    }
+    w.book.fronts[f].held = kept
+    if back > 0 { turn.say(key, "The police returned $back stolen ${if back == 1 { "item" } else { "items" }} to you.") }
+}
+
+fn Held.gift(h: Held) -> ic_market.Gift {
+    ic_market.Gift { item: h.item.clone(), count: h.count, piece: ic_market.Piece { damage: h.damage, grade: h.grade, inspected: h.inspected, paid: h.paid } }
+}
+
+fn War.buy_goods(mut w: War, b: u64, mut market: ic_market.Market, mut turn: Turn) -> str {
+    let key = w.bosses[b].who.key
+    let f = w.front(key)
+    if w.book.fronts[f].held.len() == 0 { return "Nobody is holding any of your goods." }
+    let got: i64 = 0
+    let paid: i64 = 0
+    let kept: Vec<Held> = []
+    for h in w.book.fronts[f].held {
+        if w.bosses[b].room < 1 || (h.price > 0 && !market.charge(key, h.price, "Goods bought back", turn.clock.day)) {
+            kept.push(h.clone())
+            continue
+        }
+        w.bosses[b].room -= 1
+        turn.gifts.push((key, h.gift()))
+        got += h.count
+        paid += h.price
+    }
+    let more = if kept.len() > 0 { " ${kept.len()} stacks are still held: make room or bring more money." } else { "" }
+    w.book.fronts[f].held = kept
+    "Bought back ${count(got, "item", "items")} for ${ic_core.money(paid)}.$more"
+}
+
+/// Damaged machines the player may repair: their own, and those on land they share.
+pub fn War.broken(w: War, b: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let boss = w.bosses[b]
+    for i in 0..w.book.harm.len() {
+        let h = w.book.harm[i]
+        if h.owner == boss.who.key || boss.places.any({ p => p.has(h.at.x, h.at.z) }) { out.push(i) }
+    }
+    out
+}
+
+/// Repairs the damaged machine at `at`, or all of them.
+fn War.repair(mut w: War, b: u64, at: Option<Spot>, mut market: ic_market.Market, day: i64) -> str {
+    let key = w.bosses[b].who.key
+    let todo: Vec<Spot> = []
+    for i in w.broken(b) { if at is .None || at == .Some(w.book.harm[i].at) { todo.push(w.book.harm[i].at) } }
+    if todo.len() == 0 { return if at is .None { "No machine is damaged." } else { "Nothing to repair there." } }
+    let n: i64 = 0
+    let paid: i64 = 0
+    let why = ""
+    for spot in todo {
+        let .Some(i) = w.harm_at(spot) else { continue }
+        let price = w.book.harm[i].price
+        if market.charge(key, price, "Repair: ${w.book.harm[i].name}", day) {
+            let _ = w.book.harm.remove(i) ?? continue
+            n += 1
+            paid += price
+        } else {
+            why = " The repair costs ${ic_core.money(price)}. You can't afford it."
+        }
+    }
+    if n == 0 { return why.trim() }
+    "Repaired ${count(n, "machine", "machines")} for ${ic_core.money(paid)}.$why"
+}

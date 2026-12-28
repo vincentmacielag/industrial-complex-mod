@@ -1,0 +1,98 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Moving stacks on a screen. Slots 0.. belong to the screen's area, OWN.. are the player's own, and
+// what is on the cursor is the game's own carried stack, so it survives a crash or a lost connection.
+
+const CARRIED: u64 = 41
+const OWN_SLOTS: u64 = 36
+/// More than the biggest rack holds.
+const OWN: u64 = 1000
+
+fn some_of(h: ic_host.StackInfo, count: u32) -> ic_host.StackInfo { if count == 0 { ic_host.StackInfo {} } else { ic_host.StackInfo { count: count, ..h } } }
+
+fn same_item(a: ic_host.StackInfo, b: ic_host.StackInfo) -> bool { a.bits == b.bits && a.meta == b.meta }
+
+fn drop_held(dim: i32, x: i32, y: i32, z: i32, h: ic_host.StackInfo) needs { marrow.WorldWrite } {
+    if h.count > 0 { ic_host.drop_item_meta(dim, x, y, z, h.bits, h.count, h.meta) }
+}
+
+fn get_slot(g: Game, player: u32, v: View, slot: u64) -> ic_host.StackInfo needs { marrow.WorldRead, marrow.WorldWrite } {
+    if slot < OWN { area_get(g, player, v, slot) } else { ic_host.player_stack_get(player, (slot - OWN).to_u16()) }
+}
+
+/// False when the game refused; then nothing was moved.
+fn set_slot(mut g: Game, player: u32, v: View, slot: u64, h: ic_host.StackInfo) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if slot < OWN {
+        area_set(mut g, player, v, slot, h)
+        return true
+    }
+    ic_host.set_player_stack_meta(player, (slot - OWN).to_u16(), h.bits, h.count, h.meta)
+}
+
+fn room_in(g: Game, player: u32, v: View, slot: u64, h: ic_host.StackInfo) -> u32 needs { marrow.WorldRead } {
+    if slot < OWN { return area_room(g, player, v, slot, h) }
+    match g.item_of.lookup(h.bits) {
+        .Some(id) => g.work.t.items.max_stack[id.to_u64()],
+        .None => ic_host.max_stack(player, CARRIED.to_u16(), h),
+    }
+}
+
+/// Moves what fits of `h` onto `slot`, which holds nothing or the same, and gives how many went.
+fn pour(mut g: Game, player: u32, v: View, slot: u64, h: ic_host.StackInfo, most: u32) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let there = get_slot(g, player, v, slot)
+    if there.count > 0 && !same_item(there, h) { return 0 }
+    let room = room_in(g, player, v, slot, h)
+    if room <= there.count { return 0 }
+    let n = std.num.min(std.num.min(room - there.count, h.count), most)
+    if n > 0 && set_slot(mut g, player, v, slot, ic_host.StackInfo { count: there.count + n, ..h }) { n } else { 0 }
+}
+
+/// Pours into the `count` slots from `from`, starting at `first`: onto equal stacks, then into empty ones. Gives what is left.
+fn pour_all(mut g: Game, player: u32, v: View, from: u64, count: u64, first: u64, h: ic_host.StackInfo) -> ic_host.StackInfo needs { marrow.WorldRead, marrow.WorldWrite } {
+    let left = h
+    for onto in [true, false] {
+        for k in 0..count {
+            let slot = from + (first + k) % count
+            if left.count > 0 && (get_slot(g, player, v, slot).count > 0) == onto {
+                left = some_of(left, left.count - pour(mut g, player, v, slot, left, left.count))
+            }
+        }
+    }
+    left
+}
+
+/// Gives the stack on the cursor back to the player, or drops it at their feet.
+fn put_away(mut g: Game, player: u32, v: View) needs { marrow.WorldRead, marrow.WorldWrite } {
+    craft_leave(mut g, player, v)
+    let h = ic_host.player_stack_get(player, CARRIED.to_u16())
+    if h.count == 0 || !ic_host.set_carried(player, ic_host.StackInfo {}) { return }
+    let left = pour_all(mut g, player, v, OWN, OWN_SLOTS, 0, h)
+    if left.count > 0 && ic_host.server_player_pose(player) is .Some(p) {
+        drop_held(p.0, std.f64.floor(p.1).to_i32(), std.f64.floor(p.2).to_i32(), std.f64.floor(p.3).to_i32(), left)
+    }
+}
+
+fn click_slot(mut g: Game, player: u32, v: View, code: i64, how: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if code < 0 { return }
+    let slot = code.to_u64()
+    if craft_click(mut g, player, v, slot, how) { return }
+    if slot >= area_slots(g, v) + extra_slots(g, v) && (slot < OWN || slot >= OWN + OWN_SLOTS) { return }
+    let there = get_slot(g, player, v, slot)
+    if how == ic_host.CLICK_MOVE.to_i64() {
+        if there.count == 0 { return }
+        let left = if slot < OWN { pour_all(mut g, player, v, OWN, OWN_SLOTS, 0, there) } else { pour_all(mut g, player, v, 0, area_slots(g, v), area_first(g, v, there), there) }
+        if left.count != there.count { let _ = set_slot(mut g, player, v, slot, left) }
+        return
+    }
+    let half = how == ic_host.CLICK_HALF.to_i64()
+    let h = ic_host.player_stack_get(player, CARRIED.to_u16())
+    if h.count == 0 {
+        let n = if half { (there.count + 1) / 2 } else { there.count }
+        if n > 0 && ic_host.set_carried(player, some_of(there, n)) { let _ = set_slot(mut g, player, v, slot, some_of(there, there.count - n)) }
+    } else if there.count == 0 || same_item(there, h) {
+        let n = pour(mut g, player, v, slot, h, if half { 1 } else { h.count })
+        if n > 0 { let _ = ic_host.set_carried(player, some_of(h, h.count - n)) }
+    } else if room_in(g, player, v, slot, h) >= h.count && set_slot(mut g, player, v, slot, h) {
+        let _ = ic_host.set_carried(player, there)
+    }
+}

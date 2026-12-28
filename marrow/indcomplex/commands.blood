@@ -1,0 +1,189 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What can be typed: /spawn, /back, /guide, /bug, /mycar, /ship, /haul, /cargo, /cargoport, /hideouts, /indcthreat, /robots, /pharmalab, /companies, /oilplots, /datacenter and /moontrip for everybody, /indc for operators.
+
+const OPERATOR: u8 = 2
+const INDC_USAGE: str = "/indc money get|give|set PLAYER [AMOUNT], /indc rep PLAYER POINTS, /indc level PLAYER LEVEL, /indc open APP, /indc drone [info|spawn quad|fpv|uav [stray]|battery PERCENT], /indc rail, /indc traffic, /indc supply, /indc convoy, /indc war SOURCE [PLAYER], /indc naval, /indc drydock, /indc ferry, /indc army VEHICLE NATION X Y Z [FOE], /indc crime [ambush|checkpoint|robbery|shakedown|smuggle|stop|go], /indc crime jewelry|pawn|electronics (a shop's front is here), /indc wanted LEVEL, /indc standing NATION VALUE, /indc news [post|breaking KIND TEXT], /indc mend [now], /indc hideout X Z, /indc camp X Z, /indc front X Z, /indc den X Z, /indc visit front|above|back, /indc ledger POINTS, /indc lab X Z, /indc estate build, /indc movers, /indc machine MACHINE JOB X Y Z SECONDS, /indc air list|open|close|build|tp [ID], /indc econ_bidall|econ_close|econ_fallback|econ_fillx, /indc set"
+
+/// Runs a command if it is one of ours and gives the answer, "" when a screen is the answer. `.None` leaves it to the
+/// game. `player` is 0 for the console, `perm` the level the game gives the sender.
+pub fn Game.command(mut g: Game, player: u32, line: str, perm: u8) -> Option<str> needs { marrow.Core, marrow.Data, marrow.Files, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let text = line.trim()
+    let words = text.split(" ").filter { w => w.len() > 0 }
+    if words.len() == 0 { return .None }
+    let name = words[0].clone()
+    let rest = text[name.len()..text.len()].trim()
+    if name == "indc" { return if perm >= OPERATOR { .Some(g.operate(player, words)) } else { .None } }
+    if name == "webcast" && player != 0 && g.trade.account(player) != 0 { return .Some(g.webcast(player, rest == "replay")) }
+    if player != 0 && (name == "spawn" || name == "back") { return .Some(travel_ask(mut g, player, name == "back")) }
+    if player == 0 || g.trade.account(player) == 0 { return .None }
+    if name == "cargoport" { return .Some(port_command(mut g, player, rest)) }
+    if name == "cargo" {
+        let _ = g.open(player, company_view())
+        return .Some("")
+    }
+    if name == "ship" { return .Some(shipping_view(mut g, player, false)) }
+    if name == "haul" { return .Some(haul_command(mut g, player, rest)) }
+    if name == "companies" {
+        open_companies(mut g, player, if rest == "parent" { ic_market.V_GROUP } else { ic_market.V_ACCOUNT })
+        return .Some("")
+    }
+    if name == "oilplots" { return .Some(oil_command(mut g, player, words)) }
+    if name == "moontrip" {
+        if rest != "home" { return .Some("/moontrip home brings you back to the ground.") }
+        if world_of(g, match ic_host.server_player_pose(player) { .Some(p) => p.0, .None => 0 }) == .Earth { return .Some("You are already on the ground.") }
+        g.cosmos.space.send_home(g.trade.account(player), "Rescue: you are back on the ground.")
+        return .Some("")
+    }
+    if name == "mycar" { return .Some(g.my_car(player, words)) }
+    if name == "robots" || name == "robot" { return .Some(robots_command(mut g, player, words)) }
+    if name == "datacenter" {
+        let here = stand_of(player)
+        return .Some(g.work.deal_word(g.trade.account(player), if here.dim == 0 { .Some((here.x, here.z)) } else { .None }, if words.len() > 1 { words[1].clone() } else { "contracts" }, if words.len() > 2 { words[2].clone() } else { "" }))
+    }
+    if name == "hideouts" { return .Some(g.lands.realm.hideouts_text(g.trade.account(player))) }
+    if name == "indcthreat" {
+        war_threat(mut g, player, rest)
+        return .Some("")
+    }
+    if name == "pharmalab" { return .Some(pharmalab(mut g, player, rest)) }
+    if name != "guide" && name != "bug" { return .None }
+    if name == "guide" {
+        let book = rest != "" && rest != "steps"
+        if book {
+            let l = g.tablet.look(g.trade.account(player))
+            g.tablet.looks[l].ask(g.tablet.book, rest)
+        }
+        let _ = g.open(player, View { tab: if book { ic_guide.TAB_BOOK } else { ic_guide.TAB_STEPS }, ..tablet_app(GUIDE) })
+        return .Some("")
+    }
+    if rest == "" { return .Some("Type what went wrong after /bug, for example: /bug the lathe stopped") }
+    if rest == "list" && perm >= OPERATOR {
+        let _ = g.open(player, tablet_app(REPORTS))
+        return .Some("")
+    }
+    .Some(file_report(mut g, player, rest))
+}
+
+/// Opens the page to send goods, or the one to haul for firms.
+fn shipping_view(mut g: Game, player: u32, hauling: bool) -> str needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let i = g.trade.stall(player)
+    g.trade.stalls[i].look.hauling = hauling
+    let _ = g.open(player, View { area: .Market, kind: ic_market.APP_MARKET, tab: ic_market.TAB_SHIPPING, anchored: false })
+    ""
+}
+
+/// What the words to click in the chat run, for who sits in a truck.
+fn haul_command(mut g: Game, player: u32, what: str) -> str needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let key = g.trade.account(player)
+    let here = stand_of(player)
+    match what {
+        "" => shipping_view(mut g, player, true),
+        "load" | "unload" => {
+            let spot = spot_at(g, key, here.dim, here.x, here.z)
+            g.trade.market.haul_work(key, spot, what == "unload")
+        }
+        "reclaim" => g.trade.market.haul_drop(key, true),
+        "abandon" => "Abandoning loses the deposit. Type /haul abandon confirm to do it.",
+        "abandon confirm" => g.trade.market.haul_drop(key, false),
+        _ => "/haul, /haul load, /haul unload, /haul reclaim, /haul abandon",
+    }
+}
+
+/// The player called `name`; @s and @p are the sender, or the first player here for the console.
+fn player_called(name: str, sender: u32) -> u32 needs { marrow.WorldRead } {
+    let me = name == "@s" || name == "@p"
+    if me && sender != 0 { return sender }
+    let ids: [u32; 1024] = [0; 1024]
+    let n = ic_host.player_list(mut ids).to_u64()
+    for id in ids[0..n] { if name == "@p" || ic_host.player_name(id) == name { return id } }
+    0
+}
+
+fn Game.operate(mut g: Game, player: u32, words: Vec<str>) -> str needs { marrow.Core, marrow.Data, marrow.Files, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if words.len() > 1 && words[1] == "set" { return settings_command(mut g, words) }
+    if words.len() > 1 && words[1].starts_with("econ_") { return orders_command(mut g, player, words[1]) }
+    if words.len() > 1 && words[1] == "rail" { return rail_command(mut g, player, words) }
+    if words.len() > 1 && words[1] == "estate" { return estate_command(mut g, player, words) }
+    if words.len() > 1 && words[1] == "machine" { return machine_command(mut g, words) }
+    if words.len() > 1 && words[1] == "movers" { return movers_command(mut g, words) }
+    if words.len() > 1 && (words[1] == "traffic" || words[1] == "supply" || words[1] == "convoy") { return traffic_command(mut g, player, words) }
+    if words.len() > 1 && (words[1] == "naval" || words[1] == "drydock" || words[1] == "ferry") { return sea_command(mut g, player, words) }
+    if words.len() > 1 && words[1] == "crime" {
+        let ids: [u32; 1024] = [0; 1024]
+        let n = ic_host.player_list(mut ids).to_u64()
+        return event_command(mut g, player, ids[0..n], if words.len() > 2 { words[2].clone() } else { "" })
+    }
+    if words.len() > 1 && (words[1] == "wanted" || words[1] == "standing" || words[1] == "news" || words[1] == "mend") { return law_command(mut g, player, words) }
+    if words.len() > 1 && words[1] == "drone" { return drone_command(mut g, player, words) }
+    if words.len() > 1 && words[1] == "air" { return air_command(mut g, player, words) }
+    if words.len() < 3 { return INDC_USAGE }
+    if words[1] == "open" {
+        // From the console it opens for the first player here.
+        let who = player_called("@p", player)
+        let key = if who == 0 { 0 } else { g.trade.account(who) }
+        if key == 0 { return "Nobody is here to open it for." }
+        let wanted = words[2].clone()
+        for w in words.slice(3, words.len()) { wanted.push(" $w") }
+        for a in all_apps(g, key) {
+            if ic_guide.lower(a.label) == ic_guide.lower(wanted) {
+                let _ = g.open(who, a.view)
+                return ""
+            }
+        }
+        return "There is no app called $wanted."
+    }
+    if words[1] == "war" { return war_try(mut g, if words.len() > 3 { player_called(words[3], player) } else { player }, words[2]) }
+    if words[1] == "ledger" {
+        // What the Black Ledger thinks of whoever asks.
+        let who = player_called("@p", player)
+        let key = if who == 0 { 0 } else { g.trade.account(who) }
+        if key == 0 { return "Nobody is here for it to think of." }
+        g.lands.realm.set_ledger_rep(key, std.num.parse_i64(words[2]) ?? 0)
+        return "The Black Ledger thinks ${g.lands.realm.ledger_rep(key)} of 100 of you."
+    }
+    if words[1] == "visit" { return g.visit(player_called("@p", player), words[2]) }
+    if words[1] == "hideout" || words[1] == "camp" || words[1] == "lab" || words[1] == "front" || words[1] == "den" {
+        if words.len() < 4 { return INDC_USAGE }
+        // One without a number is beyond the map, where the answer is no.
+        let what = if words[1] == "front" { "ledger_front" } else if words[1] == "den" { "ledger_hideout" } else { words[1].clone() }
+        g.builders.asked.push((player, what, std.num.parse_i64(words[2]) ?? 1_000_000, std.num.parse_i64(words[3]) ?? 1_000_000))
+        return ""
+    }
+    if words[1] == "army" {
+        if words.len() < 7 { return INDC_USAGE }
+        let (x, y, z) = (std.num.parse_f64(words[4]) ?? 0.0, std.num.parse_f64(words[5]) ?? 64.0, std.num.parse_f64(words[6]) ?? 0.0)
+        let dim = match ic_host.server_player_pose(player_called("@p", player)) { .Some(p) => p.0, .None => 0 }
+        let uid = g.garage.enlist(words[2], words[3], dim, x, y, z, 0.0)
+        if uid == 0 { return "There is no vehicle called ${words[2]}." }
+        if words.len() > 7 { g.garage.order(uid, x, z, [words[7].clone()]) }
+        return "${words[3]} has a ${words[2]} there now."
+    }
+    let rep = words[1] == "rep"
+    let level = words[1] == "level"
+    let at: u64 = if rep || level { 2 } else { 3 }
+    if (!rep && !level && words[1] != "money") || words.len() <= at { return INDC_USAGE }
+    let who = player_called(words[at], player)
+    let key = if who == 0 { 0 } else { g.trade.account(who) }
+    if key == 0 { return "There is no player called ${words[at]} here." }
+    let name = g.trade.market.player_name(key)
+    let day = g.trade.market.now / DAY
+    if !rep && !level && words[2] == "get" { return "$name has ${ic_core.money(g.trade.market.personal_balance(key))}" }
+    if words.len() <= at + 1 { return INDC_USAGE }
+    let n = std.num.parse_i64(words[at + 1]) ?? -1
+    if level { return g.trade.market.deliver_up_to(key, n) }
+    if n < 0 || n > 1_000_000_000_000 { return "Between 0 and ${ic_core.money(1_000_000_000_000)}, please." }
+    if rep {
+        g.trade.market.set_rep(key, n)
+        return "$name now has a reputation of ${g.trade.market.rep(key)}"
+    }
+    if words[2] == "give" {
+        g.trade.market.deposit(key, n, "Admin grant", day, name)
+        return "Gave ${ic_core.money(n)} to $name"
+    }
+    if words[2] == "set" {
+        g.trade.market.add_personal(key, n - g.trade.market.personal_balance(key), "Admin set", day)
+        return "Set $name to ${ic_core.money(n)}"
+    }
+    INDC_USAGE
+}

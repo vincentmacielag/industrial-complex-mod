@@ -1,0 +1,138 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The medicine side of the lab: lot records, /pharmalab, and taking medicine.
+
+/// Somebody who holds the use button with a medicine in hand. The game tells of the button again every few ticks; when it
+/// falls silent for longer than this, they let go.
+const LET_GO: i64 = 8
+
+pub struct Taking { player: u32, slot: u16, item: u64, med: ic_lab.Med, since: i64, heard: i64, free: bool }
+
+const DAY_TICKS: i64 = 24000
+
+/// Writes down what the lab machines packed and tested since the last tick.
+fn keep_lots(mut g: Game) {
+    if g.work.lab_runs.len() == 0 { return }
+    let day = g.work.time / DAY_TICKS
+    for i in 0..g.work.lab_runs.len() {
+        let r = g.work.lab_runs[i]
+        let owner = g.work.owner_at(r.dim, r.pos)
+        let product = g.work.t.jobs[r.job.to_u64()].lot.clone()
+        if r.grade < 0 { g.labs.lab.lots.packed(product, r.count, owner, day) } else { g.labs.lab.lots.checked(product, r.count, r.grade, owner, day) }
+    }
+    g.work.lab_runs.clear() // keeps its room, so a full hall costs no memory
+}
+
+const PHARMALAB_USAGE: str = "/pharmalab records shows your last 20 lots, /pharmalab audit checks your lab machines"
+
+fn pharmalab(mut g: Game, player: u32, what: str) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let who = g.trade.account(player)
+    if what == "records" {
+        let items = g.work.t.items
+        let lines = g.labs.lab.lots.records(who, { id => match items.map.lookup(id) { .Some(i) => items.names[i.to_u64()].clone(), .None => id.clone() } })
+        if lines.len() == 0 { return "No lots yet. Pack a medicine on the Packaging Line to make the first one." }
+        let _ = ic_host.tell(player, "Your last lots (newest first):")
+        for line in lines { let _ = ic_host.tell(player, line) }
+        return ""
+    }
+    if what != "audit" { return PHARMALAB_USAGE }
+    let unit = state_of(mut g, AIR_UNIT) ?? ic_host.UNLOADED - 1
+    let any = false
+    for m in g.work.machines {
+        let def = g.work.t.machines[m.kind.to_u64()]
+        let owner = if def.kind == "PHARMALAB" { g.work.owner_at(m.dim, m.pos) } else { 0 }
+        if owner == 0 || !g.work.same_side(who, owner) { continue }
+        any = true
+        let found = if !m.near { "not checked: too far away" } else if !def.clean { "PASS (needs no clean zone)" } else {
+            let dirt = clean_problem(m.dim, m.pos, ic_work.far_cell(def, m.pos, m.face), unit)
+            if dirt == "" { "PASS" } else { "FAIL: $dirt" }
+        }
+        let _ = ic_host.tell(player, "${def.display} at ${m.pos.x}, ${m.pos.y}, ${m.pos.z}: $found")
+    }
+    if any { "" } else { "You have no pharma lab machines on your shop floor." }
+}
+
+/// The medicine in the player's hand is used: begins to take it, or goes on.
+fn med_used(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.work.time
+    for i in 0..g.labs.taking.len() {
+        if g.labs.taking[i].player == ev.player_id && g.labs.taking[i].item == ev.item_hash {
+            g.labs.taking[i].heard = now
+            return true
+        }
+    }
+    let held = held_by(g, ev.player_id)
+    if held.is_empty() { return false }
+    let .Some(med) = ic_lab.med(g.work.t.meds_t, g.work.t.items.ids[held.id.to_u64()]) else { return false }
+    if ic_host.cooldown(ev.player_id, g.work.t.items.hashes[held.id.to_u64()]) > 0.0f32 { return true }
+    g.labs.taking.push(Taking { player: ev.player_id, slot: ic_host.selected_slot(ev.player_id), item: ev.item_hash, med: move med, since: now, heard: now,
+        free: ev.flags & ic_host.FLAG_CREATIVE != 0 })
+    true
+}
+
+fn take_doses(player: u32, doses: Vec<ic_lab.Dose>) needs { marrow.WorldWrite } {
+    for d in doses {
+        match d {
+            .Give { effect, ticks, level } => ic_host.effect_of(player, effect, ticks, level, true),
+            .Clear { effect } => ic_host.effect_of(player, effect, 0, 0, true),
+            .Heal { amount } => ic_host.heal(player, amount),
+            // More than anybody has; the game stops at full health.
+            .HealAll => ic_host.heal(player, 1000.0),
+        }
+    }
+}
+
+fn med_noise(player: u32, name: str, volume: f64, pitch: f64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ic_host.server_player_pose(player) is .Some((dim, x, y, z, _yaw)) { ic_host.noise(name, dim, x, y, z, volume, pitch, .Players) }
+}
+
+/// A bite or a sip; how loud and how high it is changes each time. What is chewed throws crumbs.
+fn med_bite(mut rng: ic_core.Rng, player: u32, med: ic_lab.Med, item: u64, crumbs: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (volume, pitch) = med.bite(mut rng)
+    med_noise(player, if med.eaten { "minecraft:entity.generic.eat" } else { "minecraft:entity.generic.drink" }, volume, pitch)
+    if !med.eaten { return }
+    let .Some(a) = ic_host.aim(player) else { return }
+    for _i in 0..crumbs {
+        let (at, fly) = ic_lab.crumb(mut rng, a.yaw.to_f64(), a.pitch.to_f64())
+        ic_host.item_puff(item, a.dim, (a.eye[0] + at.0, a.eye[1] + at.1, a.eye[2] + at.2), fly)
+    }
+}
+
+fn meds_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.work.time
+    let i: u64 = 0
+    while i < g.labs.taking.len() {
+        let t = g.labs.taking[i]
+        let slot = ic_host.selected_slot(t.player)
+        let h = ic_host.player_stack_get(t.player, slot)
+        if slot != t.slot || h.count == 0 || known(g, h).bits != t.item || now - t.heard > LET_GO {
+            let _ = g.labs.taking.swap_remove(i) ?? return
+            continue
+        }
+        if now - t.since < t.med.ticks {
+            // The clock has gone on already in the tick after the click, which is the game's tick 0 of using it.
+            if t.med.heard(now - t.since - 1) { med_bite(mut g.labs.rng, t.player, t.med, t.item, 5) }
+            i += 1
+            continue
+        }
+        take_doses(t.player, t.med.doses)
+        // The last bite, then the sound of the original's own.
+        if t.med.swallowed { med_bite(mut g.labs.rng, t.player, t.med, t.item, 16) }
+        med_noise(t.player, if t.med.needle { "minecraft:item.bottle.fill" } else { "minecraft:entity.generic.drink" }, 0.8, if t.med.needle { 1.4 } else { 1.0 })
+        ic_host.set_cooldown(t.player, t.item, t.med.cooldown.to_i32())
+        if t.med.street { ic_host.say_bar(t.player, "It hits hard. You will pay for it later.") }
+        if t.med.crash_after > 0 { g.labs.lab.will_crash(g.trade.account(t.player), now + t.med.crash_after, t.med.id) }
+        if !t.free {
+            let rest = some_of(h, h.count - 1)
+            ic_host.set_player_stack_meta(t.player, slot, rest.bits, rest.count, rest.meta)
+        }
+        let _ = g.labs.taking.swap_remove(i) ?? return
+    }
+    if g.labs.lab.crashes.len() == 0 || now % 20 != 7 { return }
+    for k in 0..c.count {
+        let .Some(id) = g.labs.lab.crash_due(g.trade.account(c.ids[k]), now) else { continue }
+        let .Some(med) = ic_lab.med(g.work.t.meds_t, id) else { continue }
+        take_doses(c.ids[k], med.crash)
+        ic_host.say_bar(c.ids[k], "The crash hits you.")
+    }
+}

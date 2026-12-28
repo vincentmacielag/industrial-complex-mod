@@ -1,0 +1,896 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// Where an export dock stands.
+@derive(Copy, Eq, bind.Pack)
+pub struct DockAt { pub dim: i32 = -1, pub x: i32 = 0, pub y: i32 = 0, pub z: i32 = 0 }
+
+/// How far from the port's own dock a cargo ship still takes goods along.
+const SHIP_TAKES: i64 = 64
+
+priv fn DockAt.served_from(a: DockAt, port: DockAt) -> bool {
+    let (x, y, z) = (a.x.to_i64() - port.x.to_i64(), a.y.to_i64() - port.y.to_i64(), a.z.to_i64() - port.z.to_i64())
+    a.dim == port.dim && x * x + y * y + z * z <= SHIP_TAKES * SHIP_TAKES
+}
+
+@derive(bind.Pack)
+pub struct Contract {
+    pub id: u64 = 0
+    pub kind: u64 = 0
+    pub state: u64 = 0
+    pub qty: i64 = 0
+    pub min_grade: i64 = 0
+    pub tier: i64 = 0
+    pub item: str = ""
+    pub issuer: str = ""
+    pub budget: i64 = 0
+    pub close_at: i64 = 0
+    pub deliver_by: i64 = 0
+    pub ended_at: i64 = 0
+    /// The dock it was loaded at; it counts even when that dock is gone.
+    pub dock: DockAt = DockAt {}
+    pub delivered: i64 = 0
+    pub rush: bool = false
+    pub launch_only: bool = false
+    pub winner: u64 = 0
+    pub winner_name: str = ""
+    pub win_bid: i64 = 0
+    /// Units handed over that were made with the seller's own chips.
+    pub own: i64 = 0
+    /// The mark a certified order asks for, empty on an ordinary one.
+    pub mark: str = ""
+    /// An order of a customer, see clients.blood.
+    pub client: bool = false
+}
+
+@derive(bind.Pack)
+pub struct CBid {
+    pub contract: u64
+    pub u: u64
+    pub amount: i64
+    pub name: str
+    /// The company they bid for, which is then paid for the order; "" for themselves.
+    pub firm: str = ""
+}
+
+@derive(bind.Pack)
+pub struct Board {
+    pub contracts: Vec<Contract>
+    pub bids: Vec<CBid>
+    pub next_id: u64
+    pub last_day: i64
+    pub filling: bool
+    pub ship_waits: Vec<i64>
+    pub air_waits: Vec<i64>
+    pub fab_waits: Vec<i64>
+    pub drug_waits: Vec<i64>
+}
+
+pub fn Board.new() -> Board {
+    Board {
+        contracts: [], bids: [], next_id: 1, last_day: -1, filling: true, ship_waits: [], air_waits: [],
+        fab_waits: [], drug_waits: [],
+    }
+}
+
+pub fn Market.contract_at(market: Market, contract_id: u64) -> i64 {
+    for index in 0..market.board.contracts.len() {
+        if market.board.contracts[index].id == contract_id {
+            return index.to_i64()
+        }
+    }
+    -1
+}
+
+pub fn Market.bid_amount(market: Market, contract_id: u64, player: u64) -> i64 {
+    for bid in market.board.bids {
+        if bid.contract == contract_id && bid.u == player { return bid.amount }
+    }
+    0
+}
+
+/// The company this player bid for, "" for themselves.
+pub fn Market.bid_firm(market: Market, contract_id: u64, player: u64) -> str {
+    for bid in market.board.bids { if bid.contract == contract_id && bid.u == player { return bid.firm.clone() } }
+    ""
+}
+
+/// Their bid is for this account, "p:7" or "b:b3".
+pub fn Market.bid_for(mut market: Market, contract_id: u64, player: u64, account: str) {
+    let firm = if account.starts_with("b:") { account[2..account.len()].clone() } else { "" }
+    for bid in mut market.board.bids { if bid.contract == contract_id && bid.u == player { bid.firm = firm.clone() } }
+}
+
+/// The company that gets the pay for an order whatever its switch for contract money says: that of the order, or the account the
+/// goods were sent for, or the company its winner bid for. .None when nobody took it for a company they are in.
+priv fn paid_firm(market: Market, contract_id: u64, winner: u64, payee: str) -> Option<u64> {
+    if client_firm(market, contract_id) is .Some(own) { return .Some(own) }
+    let firm = if payee == "" { market.bid_firm(contract_id, winner) } else if payee.starts_with("b:") { payee[2..payee.len()].clone() } else { "" }
+    let .Some(at) = market.biz_find(firm) else { return .None }
+    if market.biz.list[at].role(winner) < 0 { .None } else { .Some(at) }
+}
+
+priv fn bid_put(mut market: Market, contract_id: u64, player: u64, amount: i64, name: str) {
+    for bid in mut market.board.bids {
+        if bid.contract == contract_id && bid.u == player {
+            bid.amount = amount
+            bid.name = name.clone()
+            return
+        }
+    }
+    market.board.bids.push(CBid { contract: contract_id, u: player, amount: amount, name: name.clone() })
+}
+
+/// Buyable chips and boards whose orders keep the full fee: those orders take parts from a chip fab only.
+const FULL_FEE: str = "processor_chip|ai_chip|accelerator_card"
+
+/// The fee grows with the size of the order, 70 to 130%, and is 40% for what a shop sells.
+priv fn order_fee(mut market: Market, item: str, full: i64, qty: i64, lo: i64, hi: i64, day: i64) -> i64 {
+    let size: f64 = if hi > lo { 0.7 + 0.6 * (qty - lo).to_f64() / (hi - lo).to_f64() } else { 1.0 }
+    if !parts(FULL_FEE).contains(item) {
+        for index in 0..market.p.suppliers.len() {
+            let supplier = market.p.co_id[market.p.suppliers[index]].clone()
+            if supplier != "rustys_salvage" && market.sells(supplier, item, day) {
+                size *= 0.4
+                break
+            }
+        }
+    }
+    jround(full.to_f64() * size)
+}
+
+priv fn tier_fee(tier: i64, export: bool) -> i64 {
+    if tier >= 4 { 100000 } else if tier == 3 { 32000 } else if tier == 2 { 15000 }
+    else if tier == 1 { if export { 9000 } else { 5000 } }
+    else { if export { 5000 } else { 2000 } }
+}
+priv fn issuer_for(market: Market, item: str) -> str {
+    for pool_row in market.p.pools {
+        if pool_row.pool == 0u8 && pool_row.item == item {
+            return pool_row.issuer.clone()
+        }
+    }
+    "meridian_motors"
+}
+
+/// What an order pays: its goods with a `share` on top, a fee, and the bonus for the machine it takes.
+priv fn bid_price(mut market: Market, pool_row: PoolRow, qty: i64, share: f64, quick: bool, day: i64) -> i64 {
+    let at = market.p.at.get(pool_row.item) ?? 0
+    let base = market.p.goods[at].base.to_f64()
+    let factor = market.p.goods[at].pay_factor
+    let full = if quick { 800 } else { tier_fee(pool_row.tier, false) }
+    if !quick && (pool_row.tier == 2 || pool_row.tier == 3) && market.p.goods[at].basic {
+        full = std.num.min(full, jround(full.to_f64() / 4.0 + 8.0 * (base * factor * qty.to_f64())))
+    }
+    let fee = order_fee(mut market, pool_row.item, full, qty, pool_row.lo, pool_row.hi, day).to_f64()
+    let raw = std.num.max(base * factor * qty.to_f64() * share + fee,
+        base * qty.to_f64() * share + fee + market.p.goods[at].bonus.to_f64())
+    let step = if raw > 5000.0 { 100 } else if raw > 500.0 { 10 } else { 5 }
+    std.num.max(step, jround(raw / step.to_f64()) * step)
+}
+
+priv fn make_contract(mut market: Market, pool_row: PoolRow, kind: u64, now: i64, mut rng: ic_core.Rng) -> Contract {
+    let day = now / 24000
+    let quick = kind == 1
+    let item = pool_row.item.clone()
+    let at = market.p.at.get(item) ?? 0
+    let satellite = market.p.goods[at].satellite
+    let kept = parts(rule_string(market, "keep_as_is")).contains(item)
+    let qty = pool_row.lo + rng.next_int((pool_row.hi - pool_row.lo + 1).to_u64()).to_i64()
+    let share = if quick { 1.3 + 0.1 * rng.next_f64() } else { 1.35 + 0.55 * rng.next_f64() }
+    let budget = bid_price(mut market, pool_row, qty, share, quick, day)
+    let orbital = pool_row.tier == 4 && (satellite || kept)
+    let min_grade = if quick { -1 } else { pool_row.min_grade }
+    if market.p.goods[at].section == "electronics" {
+        budget = market.boosted(budget, item, qty, min_grade >= 0 && market.p.goods[at].fab, day)
+    }
+    if orbital && satellite { budget = 400000 }
+    if event_active(market, day, 3) && market.p.defense.contains(pool_row.issuer) {
+        budget = jround(budget.to_f64() * 1.25 / 5.0) * 5
+    }
+    let rush = quick && event_active(market, day, 1)
+    if rush { budget *= 2 }
+    let close_at = now + (if rush { 8000 } else { 24000 })
+    let floor = market.p.goods[at].ship_floor * qty
+    if floor > 0 {
+        budget = std.num.max(budget, ceil_i(floor.to_f64() * (1.1 + 0.1 * rng.next_f64()) / 100.0) * 100)
+    }
+    let id = market.board.next_id
+    market.board.next_id += 1
+    Contract {
+        id: id, kind: if orbital { 2 } else { kind }, qty: qty, min_grade: min_grade,
+        tier: if quick { 0 } else { pool_row.tier }, item: item, issuer: pool_row.issuer.clone(), budget: budget,
+        close_at: close_at, deliver_by: close_at + 72000, rush: rush, launch_only: market.p.goods[at].ship,
+    }
+}
+
+/// The least one costs to make from shop parts without a chip fab, -1 when it cannot be done without one.
+pub fn Market.shop_cost(mut market: Market, item: str, day: i64) -> f64 {
+    let path: Vec<str> = []
+    shop_cost_in(mut market, item, day, mut path)
+}
+
+priv fn shop_cost_in(mut market: Market, item: str, day: i64, mut path: Vec<str>) -> f64 {
+    let shop = market.cheapest(item, day).to_f64()
+    if market.good(item) is .Some(at) {
+        if market.p.goods[at].fab { return if shop > 0.0 { shop } else { -1.0 } }
+    }
+    let entered = path.len() < 12 && !path.contains(item)
+    if entered { path.push(item.clone()) }
+    let job: Option<u64> = if entered { market.t.makes.row(item) } else { .None }
+    if job is .Some(row) {
+        let sum: f64 = 0.0
+        let inputs = parts(market.t.makes.text(row, 2).to_owned())
+        for input in inputs {
+            let split = input.find("*") ?? 0
+            let part = owned(input[split + 1..])
+            let cost = if part == "null" { -1.0 } else { shop_cost_in(mut market, part, day, mut path) }
+            if cost < 0.0 {
+                sum = -1.0
+                break
+            }
+            sum += cost * parse_i(owned(input[0..split])).to_f64()
+        }
+        leave(mut path, item)
+        let made = if sum < 0.0 { -1.0 } else { sum / market.t.makes.int(row, 1).to_f64() }
+        return if shop > 0.0 && (made < 0.0 || shop < made) { shop } else { made }
+    }
+    if shop > 0.0 { return shop }
+    leave(mut path, item)
+    std.num.max(1, market.base(item)).to_f64()
+}
+
+priv fn leave(mut path: Vec<str>, item: str) { path = path.filter { entry => entry != item } }
+
+/// Half as much again for electronics, but never enough to live off shop parts: under the shop price, or the parts plus
+/// $250,000 an hour of machine time.
+pub fn Market.boosted(mut market: Market, budget: i64, item: str, qty: i64, fab_only: bool, day: i64) -> i64 {
+    let want = budget.to_f64() * 1.5
+    if !fab_only {
+        let shop = market.cheapest(item, day)
+        if shop > 0 { want = std.num.min(want, 0.85 * shop.to_f64() * qty.to_f64()) }
+        else if market.good(item) is .Some(at) {
+            let seconds = market.p.goods[at].seconds
+            let cost = if seconds > 0.0 { market.shop_cost(item, day) } else { -1.0 }
+            if cost >= 0.0 { want = std.num.min(want, (cost + 250000.0 * seconds / 3600.0) * qty.to_f64()) }
+        }
+    }
+    std.num.max(budget, jround(want / 10.0) * 10)
+}
+priv fn make_export(mut market: Market, pool_row: PoolRow, now: i64, day: i64, mut rng: ic_core.Rng) -> Contract {
+    let contract = make_contract(mut market, pool_row, 3, now, mut rng)
+    let item = pool_row.item
+    if pool_row.lo >= 16 { contract.qty = contract.qty / 16 * 16 }
+    let share = 1.3 + 0.3 * rng.next_f64()
+    let fee = order_fee(mut market, item, 2 * tier_fee(pool_row.tier, true), contract.qty, pool_row.lo, pool_row.hi,
+        now / 24000)
+    let raw = (market.base(item) * contract.qty).to_f64() * share + fee.to_f64() + market.order_bonus(item).to_f64()
+    contract.budget = std.num.max(100, jround(raw / 50.0) * 50)
+    if market.good(item) is .Some(at) {
+        if market.p.goods[at].section == "electronics" {
+            contract.budget = market.boosted(contract.budget, item, contract.qty, false, day)
+        }
+    }
+    contract.close_at = now + 48000
+    contract
+}
+const HOLD: i64 = 144000
+
+/// How many of these places wait: a won ship, aircraft, chip or drug order keeps its place empty for two hours.
+priv fn open_waits(mut waits: Vec<i64>, now: i64) -> i64 {
+    let over = false
+    for until in mut waits {
+        if until > now + HOLD { until = now + HOLD }
+        if until <= now { over = true }
+    }
+    if over { waits = waits.filter { until => until > now } }
+    waits.len().to_i64()
+}
+
+priv fn slot_waiting(mut board: Board, waits: Waits, now: i64) -> i64 {
+    match waits {
+        .No => 0,
+        .Ship => open_waits(mut board.ship_waits, now),
+        .Air => open_waits(mut board.air_waits, now),
+        .Fab => open_waits(mut board.fab_waits, now),
+        .Drug => open_waits(mut board.drug_waits, now),
+    }
+}
+
+priv fn slot_hold(mut market: Market, item: str, now: i64) {
+    let group = market.order_group(item)
+    if group == "SHIPS" { market.board.ship_waits.push(now + HOLD) }
+    else if group == "AIRCRAFT" { market.board.air_waits.push(now + HOLD) }
+    else if group == "FAB" { market.board.fab_waits.push(now + HOLD) }
+    else if group == "PHARMA_PRODUCT" { market.board.drug_waits.push(now + HOLD) }
+}
+
+priv fn fill_slots(mut market: Market, mut rng: ic_core.Rng, now: i64, made_in: i64, max: i64, slot: u64) -> i64 {
+    let pool = market.tally.slots[slot].pool.clone()
+    let group = market.tally.slots[slot].group.clone()
+    let total_want = market.tally.slots[slot].want
+    let pool_size = pool.len()
+    let remaining = pool_size
+    while remaining > 1 {
+        remaining -= 1
+        let item = rng.next_int(remaining + 1)
+        let temp_row = pool[remaining]
+        pool[remaining] = pool[item]
+        pool[item] = temp_row
+    }
+    let open_counts: Map<str, i64> = Map.new()
+    let have: i64 = 0
+    for contract in market.board.contracts {
+        if board_order(contract) && market.order_group(contract.item) == group {
+            let owned_count = open_counts.get(contract.item) ?? 0
+            open_counts.insert(contract.item.clone(), owned_count + 1)
+            have += 1
+        }
+    }
+    let want = total_want - slot_waiting(mut market.board, market.tally.slots[slot].waits, now)
+    let per_pool_cap = if pool_size == 0 { 0 } else { (total_want + pool_size.to_i64() - 1) / pool_size.to_i64() }
+    let made = made_in
+    while have < want && made < max {
+        let best_pool: u64 = 0
+        let found = false
+        let best_count: i64 = 2147483647
+        let best_tier: i64 = 2147483647
+        for pool_index in 0..pool_size {
+            let pool_row = market.p.pools[pool[pool_index]]
+            let candidate_count = open_counts.get(pool_row.item) ?? 0
+            if candidate_count < per_pool_cap && (!found || candidate_count < best_count
+                || (candidate_count == best_count
+                && group == "MEDICINE" && pool_row.tier == 0 && best_tier != 0)) {
+                found = true
+                best_pool = pool[pool_index]
+                best_count = candidate_count
+                best_tier = pool_row.tier
+            }
+        }
+        if !found { break }
+        let pool_row = market.p.pools[best_pool].clone()
+        let contract = make_contract(mut market, pool_row, 0, now, mut rng)
+        market.open_order(move contract)
+        open_counts.insert(market.p.pools[best_pool].item.clone(), best_count + 1)
+        have += 1
+        made += 1
+    }
+    made
+}
+
+pub fn Market.fill_board_at(mut market: Market, seed: i64, day: i64, now: i64, max: i64) -> i64 {
+    let rng = ic_core.Rng.new(seed * 31 + day * 977 + market.board.next_id.to_i64())
+    let made = 0
+    let guard = 0
+    let quick_want = rule_int(market, "contract_quick_want")
+    let per_day = rule_int(market, "contract_quick_per_day")
+    while market.tally.quick < quick_want && quick_today(mut market, day) < per_day && made < max
+    && guard < rule_int(market, "contract_scan_limit") {
+        guard += 1
+        let quick_indices: Vec<u64> = []
+        for i in 0..market.p.pools.len() { if market.p.pools[i].pool == 1u8 { quick_indices.push(i) } }
+        if quick_indices.len() == 0 { break }
+        let item = market.p.pools[quick_indices[rng.next_int(quick_indices.len())]].item.clone()
+        if !market.priced(item) { continue }
+        let dup = false
+        for contract in market.board.contracts {
+            if (contract.state == 0 || guard < 120) && contract.kind == 1 && contract.item == item { dup = true }
+        }
+        if dup { continue }
+        let base = market.base(item)
+        let is_cartridge = item.ends_with("cartridge_case")
+        let min_qty: i64 = if is_cartridge { rule_int(market, "contract_quick_cartridge_min") } else {
+            rule_int(market,
+                "contract_quick_min_qty")
+        }
+        let max_qty: i64 = if is_cartridge {
+            rule_int(market, "contract_quick_cap_cartridge")
+        } else if base <= rule_int(market,
+            "contract_quick_cap_low") {
+            rule_int(market, "contract_quick_qty_low")
+        } else if base <= rule_int(market, "contract_quick_cap_mid") {
+            rule_int(market, "contract_quick_qty_mid")
+        } else if base <= rule_int(market, "contract_quick_cap_high") {
+            rule_int(market, "contract_quick_qty_high")
+        } else {
+            rule_int(market, "contract_quick_qty_huge")
+        }
+        let pool_row = PoolRow {
+            pool: 1u8, item: item.clone(), lo: min_qty, hi: max_qty, issuer: issuer_for(market, item), tier: 0,
+            min_grade: -1,
+        }
+        let contract = make_contract(mut market, pool_row, 1, now, mut rng)
+        market.open_order(move contract)
+        made += 1
+    }
+    for slot in 0..market.tally.slots.len() { made = fill_slots(mut market, mut rng, now, made, max, slot) }
+    let bids_spec = parts(rule_string(market, "contract_open_bids"))
+    for tier in 0..market.p.tier_rep.len() {
+        let cap = if tier < bids_spec.len() { std.num.parse_i64(bids_spec[tier]) ?? 0 } else { 0 }
+        let have: i64 = 0
+        for contract in market.board.contracts {
+            if board_order(contract)
+            && market.order_group(contract.item) == ""
+            && contract.tier.to_u64() == tier { have += 1 }
+        }
+        let pool_indices: Vec<u64> = []
+        for i in 0..market.p.pools.len() {
+            let pool_row = market.p.pools[i]
+            if pool_row.pool == 0u8 && pool_row.tier.to_u64() == tier && market.priced(pool_row.item)
+            && market.order_group(pool_row.item) == "" && (!market.order_special(pool_row.item) || market.can_make.contains(pool_row.item)) { pool_indices.push(i) }
+        }
+        let remaining = pool_indices.len()
+        while remaining > 1 {
+            remaining -= 1
+            let swap_index = rng.next_int(remaining + 1)
+            let temp_row = pool_indices[remaining]
+            pool_indices[remaining] = pool_indices[swap_index]
+            pool_indices[swap_index] = temp_row
+        }
+        for pass_number in 0..2 {
+            for choice_index in 0..pool_indices.len() {
+                if have >= cap || made >= max { break }
+                let pool_row = market.p.pools[pool_indices[choice_index]]
+                let dup = false
+                for contract in market.board.contracts {
+                    if (pass_number == 0 || contract.state == 0) && contract.mark == "" && !contract.client && contract.kind != 1 && contract.kind != 3
+                    && contract.item == pool_row.item { dup = true }
+                }
+                if dup { continue }
+                let contract = make_contract(mut market, pool_row.clone(), 0, now, mut rng)
+                market.open_order(move contract)
+                have += 1
+                made += 1
+            }
+        }
+    }
+    let attempts: i64 = 0
+    let want_exp = rule_int(market, "contract_export_want")
+    while market.tally.exports < want_exp && made < max && attempts < 300 {
+        attempts += 1
+        let export_indices: Vec<u64> = []
+        for i in 0..market.p.pools.len() { if market.p.pools[i].pool == 2u8 { export_indices.push(i) } }
+        if export_indices.len() == 0 { break }
+        let pool_row = market.p.pools[export_indices[rng.next_int(export_indices.len())]].clone()
+        if !market.priced(pool_row.item) { continue }
+        let dup = false
+        for contract in market.board.contracts {
+            if contract.state == 0 && contract.kind == 3 && contract.item == pool_row.item {
+                dup = true
+            }
+        }
+        if dup { continue }
+        let pool_row = PoolRow {
+            pool: 2u8, item: pool_row.item.clone(), lo: pool_row.lo, hi: pool_row.hi, issuer: "bluewater_shipping",
+            tier: pool_row.tier, min_grade: -1,
+        }
+        let export = make_export(mut market, pool_row, now, day, mut rng)
+        market.open_order(move export)
+        made += 1
+    }
+    made
+}
+
+pub fn Market.fill_board(mut market: Market, seed: i64, now: i64, max: i64) -> i64 {
+    market.fill_board_at(seed, now / 24000, now, max)
+}
+
+pub fn Market.contract_bid(mut market: Market, player: u64, contract_id: u64, amount: i64, now: i64) -> str {
+    let contract_index = market.contract_at(contract_id)
+    if contract_index < 0 { return "That contract is gone." }
+    let contract = market.board.contracts[contract_index.to_u64()]
+    if contract.kind == 1 { return "Quick jobs are delivered, not bid." }
+    if contract.state != 0 || now >= contract.close_at { return "Bidding is closed." }
+    if market.tier_of(market.rep(player)).to_i64() < contract.tier { return "Needs more reputation." }
+    let marked = mark_refusal(market, player, contract, now)
+    if marked != "" { return "$marked." }
+    if amount < 1 { return "Enter your bid in dollars." }
+    if amount > contract.budget { return "Bid can't exceed the budget." }
+    bid_put(mut market, contract_id, player, amount, market.player_name(player))
+    if market.payer(player) is .Some(at) && market.bid_firm(contract_id, player) == "" {
+        let account = "b:${market.biz.list[at].id}"
+        market.bid_for(contract_id, player, account)
+    }
+    "Sealed bid of ${ic_core.money(amount)} placed. Lowest bid wins at close."
+}
+
+/// How many rival shops bid on this order.
+pub fn Market.rival_count(market: Market, contract: Contract) -> u64 {
+    let rivals: u64 = 0
+    for kind in market.p.co_kind { if kind == "RIVAL" { rivals += 1 } }
+    let rng = ic_core.Rng.new(contract.id.to_i64() * 7717 + contract.budget)
+    let left = rivals
+    while left > 1 {
+        left -= 1
+        let _ = rng.next_int(left + 1)
+    }
+    std.num.min(2 + rng.next_int(3), rivals)
+}
+
+/// Two to four rivals' sealed bids, 72 to 100% of the budget, and whose they are.
+priv fn rival_bids(market: Market, contract: Contract) -> Vec<(u64, i64)> {
+    let rivals: Vec<u64> = []
+    for company in 0..market.p.co_id.len() { if market.p.co_kind[company] == "RIVAL" { rivals.push(company) } }
+    let rng = ic_core.Rng.new(contract.id.to_i64() * 7717 + contract.budget)
+    let left = rivals.len()
+    while left > 1 {
+        left -= 1
+        let pick = rng.next_int(left + 1)
+        let held = rivals[left]
+        rivals[left] = rivals[pick]
+        rivals[pick] = held
+    }
+    let count = std.num.min(2 + rng.next_int(3), rivals.len())
+    let floor = std.num.max(1, std.num.min(contract.budget, market.ship_floor(contract.item, contract.qty)))
+    let out: Vec<(u64, i64)> = []
+    for index in 0..count { out.push((rivals[index], std.num.max(floor, jround(contract.budget.to_f64() * (0.72 + 0.28 * rng.next_f64()))))) }
+    seat_rivals(market, contract, mut out)
+    out
+}
+
+priv fn close_contract(mut market: Market, contract_position: u64, now: i64) {
+    let original_contract = market.board.contracts[contract_position].clone()
+    let contract_id = original_contract.id
+    let item_label = market.item_name(original_contract.item)
+    let sealed = rival_bids(market, original_contract)
+    let rival_value: i64 = std.i64.MAX
+    let rival: u64 = 0
+    for bid in sealed {
+        if bid.1 < rival_value {
+            rival = bid.0
+            rival_value = bid.1
+        }
+    }
+    let rival_named = company_name(market, rival)
+    let best_player: u64 = 0
+    let best_bid: i64 = 2147483647
+    let winner_name = ""
+    for bid in market.board.bids {
+        if bid.contract != contract_id || (original_contract.mark != "" && !may_win(market, bid.u, now)) { continue }
+        if bid.amount < best_bid || (bid.amount == best_bid && best_player != 0
+            && market.rep(bid.u) > market.rep(best_player)) {
+            best_player = bid.u
+            best_bid = bid.amount
+            winner_name = bid.name.clone()
+        }
+    }
+    let ours = best_player != 0 && best_bid <= rival_value
+    if market.board.bids.any({ b => b.contract == contract_id }) {
+        rivals_score(mut market, sealed, if ours { best_player } else { 0 }, rival)
+        market.closed.push((contract_id, "${original_contract.qty}x $item_label", ours))
+    }
+    if ours {
+        let days = if original_contract.mark != "" { 6 } else if original_contract.kind == 3 {
+            rule_int(market, "contract_export_deliver_days")
+        } else {
+            rule_int(market,
+                "contract_deliver_days")
+        }
+        market.set_state(contract_position, 1)
+        market.board.contracts[contract_position].winner = best_player
+        market.board.contracts[contract_position].winner_name = winner_name.clone()
+        market.board.contracts[contract_position].win_bid = best_bid
+        market.board.contracts[contract_position].deliver_by = now + days * 24000
+        let given = if original_contract.client { client_time(market, seller_of(market, best_player), original_contract.item, original_contract.qty) } else { 0 }
+        if given > 0 { market.board.contracts[contract_position].deliver_by = now + given }
+        else if original_contract.mark != "" { mark_won(mut market, best_player, original_contract.mark, now) }
+        else if original_contract.kind == 0 { slot_hold(mut market, original_contract.item, now) }
+        market.award_add(original_contract.issuer, 1 + original_contract.tier)
+        let tail = if original_contract.kind == 3 {
+            let item = " Load it into an Export Dock within 5 days"
+            item.push(" (buy the dock on the Market from Bayside Shipyard, place it anywhere).")
+            item
+        } else if original_contract.launch_only {
+            " Deliver within 3 days: build her at your shipyard and launch her there (not at the market desk)."
+        } else if original_contract.mark != "" {
+            " Deliver inspected parts by hand within 6 days."
+        } else if given > 0 {
+            " Deliver within ${given / 1200} minutes!"
+        } else {
+            " Deliver within 3 days!"
+        }
+        let win_money = ic_core.money(best_bid)
+        let win_text = "[Orders] You WON contract #$contract_id: ${original_contract.qty}x $item_label for $win_money.$tail"
+        cheer(mut market, best_player, win_text)
+        for bid in market.board.bids {
+            if bid.contract == contract_id
+            && bid.u != best_player {
+                market.tell(bid.u,
+                    "[Orders] Lost contract #$contract_id ($item_label) to $winner_name at ${ic_core.money(best_bid)}.")
+            }
+        }
+    } else {
+        market.set_state(contract_position, 2)
+        market.board.contracts[contract_position].win_bid = rival_value
+        market.board.contracts[contract_position].winner_name = rival_named.clone()
+        let money_rival = ic_core.money(rival_value)
+        for bid in market.board.bids {
+            if bid.contract == contract_id {
+                let money_bid = ic_core.money(bid.amount)
+                market.tell(bid.u,
+                    "[Orders] Lost contract #$contract_id ($item_label) to $rival_named at $money_rival (you bid $money_bid).")
+            }
+        }
+    }
+    market.news_contract_closed(contract_position, market.p.co_name[rival].clone(), now)
+}
+
+/// Pays an order, or with `limited` only gives the sum: pay for an order into orbit waits under the hourly limit of space pay.
+/// `payee` is the account its goods were sent for, "" when nobody said.
+priv fn complete_contract(mut market: Market, contract_position: u64, player: u64, base: i64, now: i64, limited: bool, payee: str) -> i64 {
+    let original_contract = market.board.contracts[contract_position].clone()
+    original_contract.winner = player
+    let regular = regular_extra(mut market, original_contract, now)
+    let payout = base + client_extra(mut market, original_contract, now) + regular
+    market.set_state(contract_position, 3)
+    market.board.contracts[contract_position].ended_at = now
+    market.board.contracts[contract_position].winner = player
+    market.board.contracts[contract_position].win_bid = payout
+    market.board.contracts[contract_position].winner_name = market.player_name(player)
+    let gain = market.rep_gain(original_contract.kind, original_contract.tier)
+    let why = "Contract #${original_contract.id} ${market.item_name(original_contract.item)}"
+    if !limited {
+        if paid_firm(market, original_contract.id, player, payee) is .Some(at) { market.biz_income(at, player, payout, why, now / 24000) }
+        else { market.deposit(player, payout, why, now / 24000, "") }
+    }
+    let before = market.tier_of(market.rep(player))
+    market.add_rep(player, gain)
+    let tier = market.tier_of(market.rep(player))
+    market.fact_share(player, "orders", 1)
+    if !limited { market.fact_share(player, "money", payout) }
+    let how = if limited { " (counts toward the hourly satellite pay limit)" } else { "" }
+    let bonus = if regular > 0 && !limited { " (${ic_core.money(regular)} regular customer bonus)" } else { "" }
+    let raised = if tier > before { " Promoted to ${market.p.tier_names[tier]}!" } else { "" }
+    cheer(mut market, player, "[Market] Contract #${original_contract.id} complete: +${ic_core.money(payout)}$how$bonus, +$gain rep.$raised")
+    if market.t.arms.row(original_contract.issuer) is .Some(row) {
+        // A bonus counts only up to a fair price for the goods.
+        let fair = jround((market.base(original_contract.item) * original_contract.qty).to_f64() * 1.6)
+        market.arms_sold.push(ArmsSale { player: player, nation: market.t.arms.text(row, 3).to_owned(), company: market.t.arms.text(row, 1).to_owned(), value: std.num.min(payout, fair) })
+    }
+    order_done(mut market, original_contract, now)
+    market.award_add(original_contract.issuer, 1 + original_contract.tier)
+    market.news_contract_delivered(contract_position, now)
+    payout
+}
+
+/// Why this player may not hand in the order now with so many fitting goods, or "".
+pub fn Market.deliver_refusal(market: Market, player: u64, contract_id: u64, available: i64, used_only: bool) -> str {
+    let at = market.contract_at(contract_id)
+    if at < 0 { return "That contract is gone." }
+    let contract = market.board.contracts[at.to_u64()]
+    let quick = contract.kind == 1 && contract.state == 0
+    if !(quick || (contract.state == 1 && contract.winner == player)) { return "That contract is not yours to deliver." }
+    if market.on_the_way(contract_id) { return "Its goods are already on the way." }
+    if contract.kind == 3 { return "Place an Export Dock (Market: Bayside Shipyard) and right-click it with the goods." }
+    if contract.kind == 2 { return "Orbital contract: launch the satellite on a rocket to complete it." }
+    if quick && market.tier_of(market.rep(player)).to_i64() < contract.tier { return "Needs more reputation." }
+    if contract.launch_only { return "Build her at your shipyard and launch her there: that delivers the order." }
+    if used_only { return "Orders take new vehicles only, this one has been used." }
+    if available < contract.qty { return "You need ${contract.qty} x ${market.item_name(contract.item)} in your inventory." }
+    ""
+}
+
+pub fn Market.contract_deliver(mut market: Market, player: u64, contract_id: u64, available: i64, used_only: bool,
+    now: i64) -> str {
+    let refused = market.deliver_refusal(player, contract_id, available, used_only)
+    if refused != "" { return refused }
+    let at = market.contract_at(contract_id).to_u64()
+    let quick = market.board.contracts[at].kind == 1
+    let payout = if quick { market.board.contracts[at].budget } else { market.board.contracts[at].win_bid }
+    let _ = complete_contract(mut market, at, player, payout, now, false, "")
+    "Delivered! Paid ${ic_core.money(market.board.contracts[at].win_bid)}."
+}
+
+pub fn Market.contract_load(mut market: Market, player: u64, contract_id: u64, amount: i64, dock: DockAt,
+    now: i64) -> str {
+    let contract_index = market.contract_at(contract_id)
+    if contract_index < 0 { return "That contract is gone." }
+    let contract = market.board.contracts[contract_index.to_u64()].clone()
+    if contract.kind != 3 || contract.state != 1 || contract.winner != player {
+        return "That export contract is not yours."
+    }
+    let needed = contract.qty - contract.delivered
+    let added = if amount > needed { needed } else { amount }
+    if added <= 0 { return "Fully loaded already." }
+    market.board.contracts[contract_index.to_u64()].dock = dock
+    market.board.contracts[contract_index.to_u64()].delivered += added
+    let delivered = market.board.contracts[contract_index.to_u64()].delivered
+    if delivered >= contract.qty {
+        market.set_state(contract_index.to_u64(), 6)
+        market.board.contracts[contract_index.to_u64()].close_at = now + rule_int(market, "contract_close_ticks")
+        return "Export #$contract_id fully loaded! Paid when the next cargo ship leaves (fallback in ${whole_minutes(rule_int(market, "contract_close_ticks"))})."
+    }
+    "Export #$contract_id: $delivered / ${contract.qty} ${market.item_name(contract.item)}  (+$added)  |  deadline ${whole_minutes(contract.deliver_by - now)}"
+}
+
+priv fn pay_export(mut market: Market, contract_position: u64, now: i64, why: str) {
+    if market.board.contracts[contract_position].state == 3 { return }
+    let original_contract = market.board.contracts[contract_position].clone()
+    market.set_state(contract_position, 3)
+    market.board.contracts[contract_position].ended_at = now
+    if original_contract.winner != 0 {
+        original_contract.win_bid += client_extra(mut market, original_contract, now) + regular_extra(mut market, original_contract, now)
+        let what = "Export #${original_contract.id} ${market.item_name(original_contract.item)}"
+        let firm = market.bid_firm(original_contract.id, original_contract.winner)
+        if market.biz_find(firm) is .Some(at) { market.biz_income(at, 0, original_contract.win_bid, what, now / 24000) }
+        else { market.pay(original_contract.winner, original_contract.win_bid, what, now / 24000) }
+        let gain = market.rep_gain(3, original_contract.tier)
+        market.add_rep(original_contract.winner, gain)
+        market.fact_share(original_contract.winner, "orders", 1)
+        market.fact_share(original_contract.winner, "money", original_contract.win_bid)
+        market.award_add(original_contract.issuer, 2 + original_contract.tier)
+        let contract_id = original_contract.id
+        let money = ic_core.money(original_contract.win_bid)
+        cheer(mut market, original_contract.winner, "[Orders] Export #$contract_id shipped ($why): +$money, +$gain rep.")
+        order_done(mut market, original_contract, now)
+    }
+}
+
+/// A cargo ship leaves the port with this dock: every loaded export near it is paid.
+pub fn Market.contract_ship_departed(mut market: Market, dock: DockAt, now: i64) {
+    for contract_position in 0..market.board.contracts.len() {
+        let contract = market.board.contracts[contract_position]
+        if contract.state == 6 && contract.dock.served_from(dock) {
+            pay_export(mut market, contract_position, now, "cargo ship departed")
+        }
+    }
+}
+
+/// Fills the order this satellite was for: why it filled none, and the pay that waits with the space pay.
+pub fn Market.contract_orbited(mut market: Market, player: u64, payload: str, now: i64) -> (str, i64) {
+    for contract_position in 0..market.board.contracts.len() {
+        let contract = market.board.contracts[contract_position]
+        if contract.kind == 2 && contract.state == 1 && contract.winner == player && contract.item == payload {
+            let pay = complete_contract(mut market, contract_position, player, contract.win_bid, now, true, "")
+            market.fact_share(player, "orbit", 1)
+            return ("", pay)
+        }
+    }
+    ("[Market] ${market.item_name(payload)} reached orbit, but you have no matching orbital contract.", 0)
+}
+
+priv fn same_payer(market: Market, first: u64, second: u64) -> bool {
+    if first == second { return true }
+    if market.payer(first) is .Some(at) { (market.payer(second) ?? std.u64.MAX) == at } else { false }
+}
+
+/// The ship order a launch of this ship by `owner` fills: the one due first.
+pub fn Market.ship_order(market: Market, owner: u64, ship_id: str) -> Option<u64> {
+    let item = item_id(ship_id)
+    let best_index: i64 = -1
+    let best_deliver_by: i64 = 9223372036854775807
+    for contract_position in 0..market.board.contracts.len() {
+        let contract = market.board.contracts[contract_position]
+        if contract.state == 1 && contract.item == item && contract.qty == 1 && same_payer(market, owner,
+            contract.winner) && (best_index < 0
+            || contract.deliver_by < best_deliver_by) {
+            best_index = contract_position.to_i64()
+            best_deliver_by = contract.deliver_by
+        }
+    }
+    if best_index < 0 { .None } else { .Some(best_index.to_u64()) }
+}
+
+pub fn Market.launch_delivers(mut market: Market, owner: u64, ship_id: str, now: i64) -> bool {
+    let item = item_id(ship_id)
+    let .Some(contract_position) = market.ship_order(owner, ship_id) else { return false }
+    let original_contract = market.board.contracts[contract_position].clone()
+    let hull = market.t.hulls.row(item)
+    let payout = if hull is .Some(row) { market.t.hulls.int(row, 6) } else { 0 }
+    let _ = complete_contract(mut market, contract_position, original_contract.winner, original_contract.win_bid, now, false, "")
+    let label = if hull is .Some(row) { market.t.hulls.text(row, 1).to_owned() } else { item.clone() }
+    if payout - original_contract.win_bid > 0 {
+        market.pay(original_contract.winner, payout - original_contract.win_bid,
+            "Ship sale: $label (harbour master, on top of order #${original_contract.id})", now / 24000)
+    }
+    if original_contract.winner != owner {
+        market.tell(owner,
+            "The $label was delivered on company order #${original_contract.id}.")
+    }
+    true
+}
+
+/// Looks after the orders whose time has come. Between such times, and while nobody touches the board, it only
+/// compares a few numbers, see tally.blood.
+pub fn Market.board_tick(mut market: Market, now: i64) {
+    let day = now / 24000
+    if now >= market.tally.due { board_due(mut market, now) }
+    let old_day = market.board.last_day
+    if old_day != day || market.tally.bids < market.tally.rules.bids || market.tally.exports < market.tally.rules.exports
+    || (market.tally.quick < market.tally.rules.quick && quick_today(mut market, day) < market.tally.rules.quick_a_day)
+    || slots_short(mut market, now) {
+        market.board.last_day = day
+        market.board.filling = true
+    }
+    market.stock_tick(day)
+    if old_day != day { market.news_market_day(day, now) }
+    if market.tally.sync {
+        market.tally.sync = false
+        client_settle(mut market, now)
+        regular_settle(mut market, now)
+    }
+    regular_pass(mut market, now)
+    mark_pass(mut market, now)
+    research_pass(mut market)
+}
+
+priv fn board_due(mut market: Market, now: i64) {
+    let cleanup = market.tally.rules.cleanup
+    let stale = false
+    let due: i64 = 9223372036854775807
+    for i in 0..market.board.contracts.len() {
+        let state = market.board.contracts[i].state
+        let closed = now >= market.board.contracts[i].close_at
+        if state == 0 && closed && market.board.contracts[i].kind == 1 {
+            market.set_state(i, 5)
+            market.board.contracts[i].ended_at = now
+        } else if state == 0 && closed {
+            close_contract(mut market, i, now)
+        } else if state == 6 && closed {
+            pay_export(mut market, i, now, "no ship came, the dock paid out on the fallback timer")
+        } else if state == 1 && now > market.board.contracts[i].deliver_by && !market.on_the_way(market.board.contracts[i].id) {
+            market.set_state(i, 4)
+            market.board.contracts[i].ended_at = now
+            let winner = market.board.contracts[i].winner
+            // A quick job whose truck was robbed costs no reputation.
+            if winner != 0 && market.board.contracts[i].kind != 1 {
+                let penalty = rule_int(market, "penalty_base") + market.board.contracts[i].tier
+                market.set_rep(winner, std.num.max(0, market.rep(winner) - penalty))
+                market.fact_add(winner, "fails", 1)
+                let late = market.board.contracts[i].clone()
+                order_failed(mut market, late)
+                market.tell(winner,
+                    "[Orders] Contract #${market.board.contracts[i].id} was NOT delivered in time: cancelled, -$penalty reputation.")
+            }
+        }
+        let next = next_due(market.board.contracts[i], cleanup)
+        if next <= now { stale = true } else { due = std.num.min(due, next) }
+    }
+    if stale {
+        market.board.contracts = market.board.contracts.filter { c => c.ended_at <= 0 || now - c.ended_at <= cleanup }
+        let kept: Vec<u64> = []
+        for c in market.board.contracts { kept.push(c.id) }
+        market.board.bids = market.board.bids.filter { b => kept.contains(b.contract) }
+        market.tally.sync = true
+        market.tally.changes += 1
+    }
+    market.tally.due = due
+}
+
+/// Puts up to `max` new orders on a board that is short of some. When none can be found it does not look again
+/// until the day, the board or what players can make has changed: the same board has the same answer.
+pub fn Market.fill(mut market: Market, seed: i64, now: i64, max: i64) -> i64 {
+    if !market.board.filling { return 0 }
+    let asked = [now / 24000, market.tally.changes, market.can_make.len().to_i64(), places_held(mut market.board, now)]
+    let made: i64 = 0
+    if asked != market.tally.fruitless {
+        made = market.fill_board(seed, now, max)
+        if made == 0 { market.tally.fruitless = asked }
+    }
+    market.board.filling = made >= max
+    made
+}
+
+priv fn places_held(mut board: Board, now: i64) -> i64 {
+    open_waits(mut board.ship_waits, now) + open_waits(mut board.air_waits, now) + open_waits(mut board.fab_waits, now)
+        + open_waits(mut board.drug_waits, now)
+}
+
+// How many new orders and how many goods of the day's catalog one tick works out.
+const ORDERS_A_TICK: i64 = 2
+const GOODS_A_TICK: u64 = 24
+
+/// One tick of the game. The board and the catalog of a new day come together bit by bit, so no tick is a long one.
+pub fn Market.tick(mut market: Market, now: i64) {
+    let bits = market.sched.due(now)
+    if (bits & 1) != 0 { market.board_tick(now) } else if market.fill(market.seed, now, ORDERS_A_TICK) == 0 && market.client_fill(now) == 0 {
+        market.sellers_grow(now / 24000, GOODS_A_TICK)
+    }
+    market.ship_on(now)
+    if now % 20 == 3 && (market.haul.haulers.len() > 0 || market.haul.active.len() > 0) { haul_second(mut market, now) }
+    // Cash, land, licences and companies tell nobody when they change: looked at every ten seconds.
+    if now % PROGRESS_TICKS == 57 { for i in 0..market.here.len() { market.progress(market.here[i]) } }
+    if now % 40 == 23 && market.rivals.bought.len() > 0 { rivals_pay(mut market, now) }
+    if now % 40 == 31 && market.bigs.len() > 0 { bigs_pay(mut market, now) }
+    if now % PROGRESS_TICKS == 157 { mark_fill(mut market, now) }
+    if (bits & 4) != 0 { market.weekly_biz(now / 24000) }
+}

@@ -1,0 +1,1081 @@
+namespace ic_move
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Group 1 vehicle rules: seats, cargo, fuel/charging, ownership/keys, damage and repair.
+// Per-profile storage/seat data lives in move/transport.tsv and move/seat_offsets.tsv;
+// every rule below matches TransportOracle rows written by the original server.
+
+pub const IN_FIRE: u32 = 1u32
+pub const IN_MISSILE: u32 = 2u32
+pub const IN_HORN: u32 = 4u32
+pub const IN_UP: u32 = 8u32
+pub const IN_DOWN: u32 = 16u32
+pub const IN_ACTION: u32 = 32u32
+pub const IN_BOOST: u32 = 64u32
+pub const IN_BRAKE: u32 = 128u32
+
+pub const HOTWIRE_TICKS: u32 = 80u32
+pub const ESCAPE_STEP_TICKS: u32 = 20u32
+pub const ESCAPE_TARGET_TICKS: u32 = 3600u32
+pub const BREAK_IN_TICKS: u32 = 80u32
+pub const BREAK_ALARM_TICKS: i64 = 160i64
+pub const BREAK_ALARM_RADIUS: i64 = 48i64
+
+pub const WRENCH_STEP: i32 = 4
+pub const WRENCH_HULL_NEED: i32 = 48
+pub const WRENCH_PART_NEED: i32 = 64
+pub const WRENCH_IDLE_GAP: i64 = 9
+pub const PLATE_HULL_FRACTION: f32 = 0.25f32
+pub const PLATE_TANK_FRACTION: f32 = 0.4f32
+pub const PLATE_SHIP_FRACTION: f32 = 0.25f32
+pub const WRECK_STACK_FRACTION: f32 = 0.25f32
+
+pub const FUEL_PUMP_INTERVAL: i64 = 3
+pub const FUEL_PUMP_FILL_INTERVAL: i64 = 6
+pub const FUEL_PUMP_SESSION_GAP: i64 = 40
+pub const FUEL_PUMP_FULL_EPS: f32 = 0.5f32
+pub const FUEL_PUMP_PRICE_MIN: f64 = 0.1
+pub const FUEL_PUMP_DEFAULT_PRICE: f64 = 1.0
+pub const FUEL_PUMP_AVIATION_PRICE: f64 = 1.8
+pub const JERRYCAN_CAP: u32 = 20u32
+pub const FUEL_BARREL_POOL: u32 = 200u32
+pub const KART_CHARGE_DIVISOR: f32 = 60.0f32
+
+pub const FORK_STEP: f32 = 0.012f32
+pub const FORK_AI_STEP: f32 = 0.01f32
+pub const FORK_MAX_TRAVEL: f32 = 2.6f32
+pub const FORK_CELL_Y: f32 = 0.52f32
+pub const FORK_CELL_Z: f32 = 2.0f32
+
+pub fn transport_profile_text(tables: Tables, profile: u32, column: str) -> str {
+    let profile_id = tables.ids[profile.to_u64()]
+    for row in 0..tables.transport.len() {
+        if tables.transport.text(row, 0) == profile_id {
+            return tables.transport.text(row, tables.transport.col(column)).to_owned()
+        }
+    }
+    ""
+}
+
+pub fn transport_storage_slots(tables: Tables, profile: u32) -> u64 {
+    let text = transport_profile_text(tables, profile, "storage_slots")
+    (std.num.parse_i64(text) ?? 0).to_u64()
+}
+
+pub fn transport_storage_kind(tables: Tables, profile: u32) -> str {
+    transport_profile_text(tables, profile, "storage_kind")
+}
+
+pub fn transport_seat_lift(tables: Tables, profile: u32) -> f64 {
+    let text = transport_profile_text(tables, profile, "seat_lift")
+    std.num.parse_f64(text) ?? 0.0
+}
+
+pub fn transport_seat_cushion(tables: Tables, profile: u32) -> bool {
+    let text = transport_profile_text(tables, profile, "cushion")
+    text == "1" || text == "true"
+}
+
+pub fn transport_boardable(tables: Tables, profile: u32) -> bool {
+    let text = transport_profile_text(tables, profile, "boardable")
+    text == "1" || text == "true"
+}
+
+pub fn new_vehicle_extra(tables: Tables, profile: u32) -> VehicleExtra {
+    let slots = transport_storage_slots(tables, profile)
+    let cargo: Vec<CargoStack> = []
+    for _slot in 0..slots { cargo.push(CargoStack {}) }
+    VehicleExtra { cargo: move cargo }
+}
+
+fn abs32_value(value: f32) -> f32 {
+    if value < 0.0f32 { -value } else { value }
+}
+
+fn clamp32_value(value: f32, low: f32, high: f32) -> f32 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+pub fn vehicle_max_seats(moves: Move, index: u64) -> u32 {
+    moves.t.seats[moves.v[index].profile.to_u64()]
+}
+
+pub fn vehicle_passenger_seat(moves: Move, index: u64, player: u64) -> i64 {
+    let passengers = moves.v[index].extra.passengers
+    for seat in 0..passengers.len() {
+        if passengers[seat] == player { return seat.to_i64() }
+    }
+    -1i64
+}
+
+pub fn vehicle_can_add_passenger(moves: Move, index: u64) -> bool {
+    moves.v[index].extra.passengers.len() < vehicle_max_seats(moves, index).to_u64()
+}
+
+pub fn vehicle_boardable(moves: Move, index: u64) -> bool {
+    let extra = moves.v[index].extra
+    let profile = moves.v[index].profile
+    transport_boardable(moves.t, profile) && !extra.display
+}
+
+// Returns the assigned seat, or -1 when full/not boardable. Reboarding returns the old seat.
+pub fn vehicle_add_passenger(mut moves: Move, index: u64, player: u64) -> i64 {
+    if !vehicle_boardable(moves, index) { return -1 }
+    let existing = vehicle_passenger_seat(moves, index, player)
+    if existing >= 0 { return existing }
+    if !vehicle_can_add_passenger(moves, index) { return -1 }
+    let seat = moves.v[index].extra.passengers.len().to_i64()
+    moves.v[index].extra.passengers.push(player)
+    seat
+}
+
+pub fn vehicle_remove_passenger(mut moves: Move, index: u64, player: u64) -> bool {
+    let old = moves.v[index].extra.passengers
+    let fresh: Vec<u64> = Vec.with_capacity<u64>(old.len())
+    let found = false
+    for seat in 0..old.len() {
+        if old[seat] == player {
+            found = true
+        } else {
+            fresh.push(old[seat])
+        }
+    }
+    if !found { return false }
+    moves.v[index].extra.passengers = fresh
+    if moves.v[index].extra.passengers.len() == 0 {
+        moves.v[index].in_flags = 0
+        moves.v[index].flags = moves.v[index].flags & (255u8 - 32u8) & (255u8 - 16u8)
+    }
+    true
+}
+
+/// Where the feet of whoever has this seat are, from the middle of the vehicle.
+pub fn seat_local(tables: Tables, profile: u32, seat: u32) -> (f64, f64, f64) {
+    let table = tables.seat_offsets
+    for row in 0..table.len() {
+        if table.text(row, table.col("id")) == tables.ids[profile.to_u64()] && table.int(row, table.col("seat")).to_u32() == seat {
+            return (table.num(row, table.col("x")), table.num(row, table.col("y")), table.num(row, table.col("z")))
+        }
+    }
+    (0.0, if transport_seat_cushion(tables, profile) { transport_seat_lift(tables, profile) * tables.model_scale[profile.to_u64()] } else { 0.0 }, 0.0)
+}
+
+pub fn vehicle_cargo_used_slots(moves: Move, index: u64) -> u32 {
+    let cargo = moves.v[index].extra.cargo
+    let used: u32 = 0u32
+    for slot in 0..cargo.len() {
+        if cargo[slot].count > 0 { used += 1u32 }
+    }
+    used
+}
+
+pub fn vehicle_cargo_empty(moves: Move, index: u64) -> bool {
+    vehicle_cargo_used_slots(moves, index) == 0
+}
+
+// Forklift fork travel: driven branch uses inFlags UP/DOWN, AI branch uses aiPitch.
+pub fn forklift_tick_fork(mut moves: Move, index: u64, controlled: bool, ai_pitch: f64) {
+    let profile = moves.v[index].profile
+    let table = moves.t.transport
+    let profile_id = moves.t.ids[profile.to_u64()]
+    let is_forklift = false
+    for row in 0..table.len() {
+        if table.text(row, 0) == profile_id && table.text(row, table.col("storage_kind")) == "fork" {
+            is_forklift = true
+        }
+    }
+    if !is_forklift { return }
+    if controlled {
+        let value = moves.v[index].extra.fork.to_f32()
+        let in_flags = moves.v[index].in_flags
+        if (in_flags & IN_UP) != 0u32 { value = value + FORK_STEP }
+        if (in_flags & IN_DOWN) != 0u32 { value = value - FORK_STEP }
+        value = clamp32_value(value, 0.0f32, 1.0f32)
+        if value != moves.v[index].extra.fork.to_f32() {
+            moves.v[index].extra.fork = value.to_f64()
+        }
+    } else {
+        let pitch = ai_pitch.to_f32()
+        if pitch != 0.0f32 {
+            let current = moves.v[index].extra.fork.to_f32()
+            let direction: f32 = if pitch > current { 1.0f32 } else if pitch < current { -1.0f32 } else { 0.0f32 }
+            let next_value = clamp32_value(current + direction * FORK_AI_STEP, 0.0f32, 1.0f32)
+            moves.v[index].extra.fork = next_value.to_f64()
+        }
+    }
+}
+
+pub fn forklift_cargo_cell(moves: Move, index: u64) -> (i64, i64, i64) {
+    let profile = moves.v[index].profile
+    let scale = moves.t.model_scale[profile.to_u64()]
+    let yaw = moves.v[index].yaw.to_f32()
+    let angle = -yaw * moves.t.rules.deg_to_rad.to_f32()
+    let sin_angle = ic_core.MthTable.sin(moves.t.mth, angle).to_f64()
+    let cos_angle = ic_core.MthTable.cos(moves.t.mth, angle).to_f64()
+    let fork_value = moves.v[index].extra.fork.to_f32().to_f64()
+    let local_y = (fork_value * 2.6 + 0.52) * scale
+    let local_z = 2.0 * scale
+    let world_x = moves.v[index].x + local_z * sin_angle
+    let world_y = moves.v[index].y + local_y
+    let world_z = moves.v[index].z + local_z * cos_angle
+    (std.f64.floor(world_x).to_i64(), std.f64.floor(world_y).to_i64(),
+        std.f64.floor(world_z).to_i64())
+}
+
+pub fn forklift_allowed(block_is_air: bool, destroy_speed: f64, has_fluid: bool,
+    is_indcomplex_with_be: bool, can_build: bool) -> bool {
+    if block_is_air || destroy_speed < 0.0 || destroy_speed > 12.0 { return false }
+    if has_fluid { return false }
+    if is_indcomplex_with_be { return false }
+    can_build
+}
+
+pub fn forklift_pickup(mut moves: Move, index: u64, block_state: str, block_tag: str) {
+    moves.v[index].extra.fork_cargo = block_state.clone()
+    moves.v[index].extra.fork_tag = block_tag.clone()
+}
+
+pub fn forklift_has_cargo(moves: Move, index: u64) -> bool {
+    moves.v[index].extra.fork_cargo.len() > 0
+}
+
+// VehicleBase.setFuel: clamp to [0, cap] and only sync when changed by more than 0.001.
+pub fn vehicle_set_fuel(mut moves: Move, index: u64, value: f64) {
+    let profile = moves.v[index].profile
+    let cap = moves.t.fuel_cap[profile.to_u64()].to_f32()
+    let clamped = clamp32_value(value.to_f32(), 0.0f32, cap)
+    let current = moves.v[index].fuel.to_f32()
+    if abs32_value(clamped - current) > 0.001f32 {
+        moves.v[index].fuel = clamped.to_f64()
+    }
+}
+
+pub fn fuel_price(configured: f64) -> f64 {
+    if configured < FUEL_PUMP_PRICE_MIN { FUEL_PUMP_PRICE_MIN } else { configured }
+}
+
+pub fn fuel_pump_pump(mut pump: FuelPump, fuel: f64, cap: f64, now: i64, creative: bool,
+    own_fuel_nearby: bool, price: f64, charge_ok: bool, rel_x: f64, rel_z: f64,
+    vehicle_present: bool, aviation: bool) -> PumpOutcome {
+    if now - pump.last_pump < FUEL_PUMP_INTERVAL {
+        return PumpOutcome { ran: false, fuel_out: fuel, msg: "", red: false, free: false,
+            cost: 0i64, cost_applied: false, pumped: 0.0, sound_fill: false, sound_note: false }
+    }
+    if !vehicle_present {
+        let msg = if aviation { "Park an aircraft within a few blocks of the pump" }
+            else { "Park a vehicle within a few blocks of the pump" }
+        return PumpOutcome { ran: true, fuel_out: fuel, msg: msg, red: false, free: false,
+            cost: 0i64, cost_applied: false, pumped: 0.0, sound_fill: false, sound_note: false }
+    }
+    let need = cap.to_f32() - fuel.to_f32()
+    if need < FUEL_PUMP_FULL_EPS {
+        if now - pump.last_pump < FUEL_PUMP_SESSION_GAP { pump.last_pump = now - 39i64 }
+        let msg = "Tank full  ${fuel.to_i64()} L"
+        return PumpOutcome { ran: true, fuel_out: fuel, msg: msg, red: false, free: false,
+            cost: 0i64, cost_applied: false, pumped: 0.0, sound_fill: false, sound_note: false }
+    }
+    if now - pump.last_pump > FUEL_PUMP_SESSION_GAP {
+        pump.session = 0.0
+        pump.session_cost = 0.0
+    }
+    let raw_step = clamp32_value(cap.to_f32() / 50.0f32, 4.0f32, 40.0f32)
+    let step = if need < raw_step { need } else { raw_step }
+    let actual_price = fuel_price(price)
+    pump.price = actual_price.to_f32().to_f64()
+    let free = creative || own_fuel_nearby
+    let cost: i64 = 0
+    if !free {
+        let rounded = std.f64.floor(step.to_f64() * actual_price + 0.5)
+        cost = rounded.to_i64()
+        if cost < 1 { cost = 1 }
+    }
+    if cost > 0 && !charge_ok {
+        let msg = "Not enough money: ${cost} per fill step"
+        return PumpOutcome { ran: true, fuel_out: fuel, msg: msg, red: true, free: false,
+            cost: cost, cost_applied: false, pumped: 0.0, sound_fill: false, sound_note: false }
+    }
+    let new_fuel = (fuel.to_f32() + step).to_f64()
+    pump.session = (pump.session.to_f32() + step).to_f64()
+    pump.session_cost = (pump.session_cost.to_f32() + cost.to_f64().to_f32()).to_f64()
+    pump.last_pump = now
+    let yaw_scale = 180.0f32 / 3.141592653589793f64.to_f32()
+    let yaw = ic_core.atan2(-rel_x, rel_z) * yaw_scale.to_f64()
+    pump.aim_yaw = yaw.to_f32().to_f64()
+    let distance = std.f64.sqrt(rel_x * rel_x + rel_z * rel_z) - 1.0
+    let clamped_distance = if distance < 0.7 { 0.7 } else if distance > 2.6 { 2.6 } else { distance }
+    pump.aim_dist = clamped_distance.to_f32().to_f64()
+    let cost_label = if free { "free" } else { money_prefix(pump.session_cost.to_i64()) }
+    let msg = "Fuelling  ${new_fuel.to_i64()}/${cap.to_i64()} L   ${cost_label}"
+    let full = (cap.to_f32() - new_fuel.to_f32()) < FUEL_PUMP_FULL_EPS
+    PumpOutcome { ran: true, fuel_out: new_fuel, msg: msg, red: false, free: free,
+        cost: cost, cost_applied: cost > 0, pumped: step.to_f64(), sound_fill: true,
+        sound_note: full }
+}
+
+pub fn fuel_pump_fill_can(mut pump: FuelPump, can_litres: u32, now: i64, creative: bool,
+    own_fuel_nearby: bool, price: f64, charge_ok: bool, player_yaw: f64) -> (u32, PumpOutcome) {
+    if now - pump.last_pump < FUEL_PUMP_FILL_INTERVAL {
+        return (can_litres, PumpOutcome { ran: false, fuel_out: 0.0, msg: "", red: false,
+            free: false, cost: 0i64, cost_applied: false, pumped: 0.0, sound_fill: false,
+            sound_note: false })
+    }
+    let have = can_litres
+    let add = if have >= JERRYCAN_CAP { 0u32 } else { JERRYCAN_CAP - have }
+    if add == 0u32 {
+        return (have, PumpOutcome { ran: true, fuel_out: 0.0, msg: "Jerrycan is full", red: false,
+            free: false, cost: 0i64, cost_applied: false, pumped: 0.0, sound_fill: false,
+            sound_note: false })
+    }
+    let actual_price = fuel_price(price)
+    pump.price = actual_price.to_f32().to_f64()
+    let free = creative || own_fuel_nearby
+    let cost: i64 = 0
+    if !free {
+        let rounded = std.f64.floor(add.to_f64() * actual_price + 0.5)
+        cost = rounded.to_i64()
+        if cost < 1 { cost = 1 }
+    }
+    if cost > 0 && !charge_ok {
+        return (have, PumpOutcome { ran: true, fuel_out: 0.0,
+            msg: "Not enough money: ${cost}", red: true, free: false, cost: cost,
+            cost_applied: false, pumped: 0.0, sound_fill: false, sound_note: false })
+    }
+    if now - pump.last_pump > FUEL_PUMP_SESSION_GAP {
+        pump.session = 0.0
+        pump.session_cost = 0.0
+    }
+    pump.session = (pump.session.to_f32() + add.to_f32()).to_f64()
+    pump.session_cost = (pump.session_cost.to_f32() + cost.to_f64().to_f32()).to_f64()
+    pump.last_pump = now
+    pump.aim_yaw = (player_yaw + 180.0).to_f32().to_f64()
+    pump.aim_dist = 1.3
+    let cost_label = if free { "free" } else { money_prefix(cost) }
+    let msg = "Jerrycan filled: 20 L   ${cost_label}"
+    (JERRYCAN_CAP, PumpOutcome { ran: true, fuel_out: 20.0, msg: msg, red: false, free: free,
+        cost: cost, cost_applied: cost > 0, pumped: add.to_f64(), sound_fill: true,
+        sound_note: false })
+}
+
+@derive(Copy)
+pub struct FuelPump {
+    pub last_pump: i64,
+    pub session: f64,
+    pub session_cost: f64,
+    pub aim_yaw: f64,
+    pub aim_dist: f64,
+    pub placed_by_player: bool,
+    pub price: f64,
+}
+
+pub fn FuelPump.new() -> FuelPump {
+    FuelPump { last_pump: -1000i64, session: 0.0, session_cost: 0.0, aim_yaw: 0.0,
+        aim_dist: 1.5, placed_by_player: false, price: 1.0 }
+}
+
+pub struct PumpOutcome {
+    pub ran: bool,
+    pub fuel_out: f64,
+    pub msg: str,
+    pub red: bool,
+    pub free: bool,
+    pub cost: i64,
+    pub cost_applied: bool,
+    pub pumped: f64,
+    pub sound_fill: bool,
+    pub sound_note: bool,
+}
+
+pub struct JerrycanOutcome {
+    pub handled: bool,
+    pub fuel: f64,
+    pub can: u32,
+    pub msg: str,
+    pub red: bool,
+}
+
+pub fn jerrycan_pour(mut moves: Move, index: u64, can_litres: u32, creative: bool) -> JerrycanOutcome {
+    if can_litres == 0u32 || vehicle_is_locked(moves, index) || (moves.v[index].flags & 64u8) != 0u8 {
+        return JerrycanOutcome { handled: false, fuel: moves.v[index].fuel, can: can_litres, msg: "", red: false }
+    }
+    let profile = moves.v[index].profile
+    let cap = moves.t.fuel_cap[profile.to_u64()]
+    if cap <= 0.0 || !moves.t.takes_fuel[profile.to_u64()] {
+        return JerrycanOutcome { handled: false, fuel: moves.v[index].fuel, can: can_litres, msg: "", red: false }
+    }
+    let fuel = moves.v[index].fuel
+    let cap32 = cap.to_f32()
+    let fuel32 = fuel.to_f32()
+    if fuel32 >= cap32 - 0.5f32 {
+        return JerrycanOutcome { handled: true, fuel: fuel, can: can_litres, msg: "Tank is full", red: false }
+    }
+    let space = std.f64.floor((cap32 - fuel32).to_f64())
+    let pour = can_litres.to_i64()
+    if space.to_i64() < pour { pour = space.to_i64() }
+    if pour <= 0 { pour = can_litres.to_i64() }
+    let new_fuel = (fuel32 + pour.to_f32()).to_f64()
+    vehicle_set_fuel(mut moves, index, new_fuel)
+    let new_can = if creative { can_litres } else { (can_litres.to_i64() - pour).to_u32() }
+    let msg = "+${pour} L   (${moves.v[index].fuel.to_i64()}/${cap.to_i64()} L)"
+    JerrycanOutcome { handled: true, fuel: moves.v[index].fuel, can: new_can, msg: msg, red: false }
+}
+
+pub fn jerrycan_fill_from_barrel(can_litres: u32) -> (u32, str) {
+    if can_litres >= JERRYCAN_CAP {
+        (can_litres, "")
+    } else {
+        (JERRYCAN_CAP, "Jerrycan filled: 20 L")
+    }
+}
+
+pub fn jerrycan_decant_barrel(cans: Vec<u32>, pool: u32) -> (Vec<u32>, u32, u32) {
+    let out: Vec<u32> = Vec.with_capacity<u32>(cans.len())
+    let left = pool
+    let filled: u32 = 0u32
+    for i in 0..cans.len() {
+        let have = cans[i]
+        if left > 0u32 && have < JERRYCAN_CAP {
+            let add = if left < JERRYCAN_CAP - have { left } else { JERRYCAN_CAP - have }
+            out.push(have + add)
+            left -= add
+            filled += 1u32
+        } else {
+            out.push(have)
+        }
+    }
+    (out, left, filled)
+}
+
+// CivilianCar.hasKey, owner and lock state.
+pub fn car_kind_id(moves: Move, index: u64) -> str {
+    let profile_id = moves.t.ids[moves.v[index].profile.to_u64()]
+    if profile_id.starts_with("car_") { profile_id[4..profile_id.len()].clone() } else { "" }
+}
+
+pub fn car_kind_label(moves: Move, index: u64) -> str {
+    let kind_id = car_kind_id(moves, index)
+    let cars = moves.t.cars
+    for row in 0..cars.len() {
+        if cars.text(row, cars.col("id")) == kind_id {
+            return cars.text(row, cars.col("label")).to_owned()
+        }
+    }
+    ""
+}
+
+pub fn car_has_key(moves: Move, index: u64, player: u64, creative: bool,
+    partner_ok: bool) -> bool {
+    let extra = moves.v[index].extra
+    if extra.display { return false }
+    if creative { return true }
+    if extra.owner == 0u64 { return !extra.locked }
+    if extra.owner == player { return true }
+    let trusted = extra.trusted
+    for i in 0..trusted.len() {
+        if trusted[i] == player { return true }
+    }
+    if partner_ok { return true }
+    !extra.locked
+}
+
+pub fn car_set_owner(mut moves: Move, index: u64, player: u64) {
+    moves.v[index].extra.owner = player
+    moves.v[index].extra.owned = true
+    moves.v[index].extra.locked = false
+}
+
+pub fn car_toggle_lock(mut moves: Move, index: u64) -> bool {
+    moves.v[index].extra.locked = !moves.v[index].extra.locked
+    moves.v[index].extra.locked
+}
+
+pub fn vehicle_is_locked(moves: Move, index: u64) -> bool {
+    let extra = moves.v[index].extra
+    extra.faction.len() > 0 && !extra.stolen && !extra.owned
+}
+
+pub fn money_prefix(value: i64) -> str {
+    let out = "$"
+    out.push("${value}")
+    out
+}
+
+fn ascii_first_upper(text: str) -> str {
+    if text.starts_with("a") { "A${text[1..text.len()]}" }
+    else if text.starts_with("b") { "B${text[1..text.len()]}" }
+    else if text.starts_with("c") { "C${text[1..text.len()]}" }
+    else if text.starts_with("d") { "D${text[1..text.len()]}" }
+    else if text.starts_with("e") { "E${text[1..text.len()]}" }
+    else if text.starts_with("f") { "F${text[1..text.len()]}" }
+    else if text.starts_with("g") { "G${text[1..text.len()]}" }
+    else if text.starts_with("h") { "H${text[1..text.len()]}" }
+    else if text.starts_with("i") { "I${text[1..text.len()]}" }
+    else if text.starts_with("j") { "J${text[1..text.len()]}" }
+    else if text.starts_with("k") { "K${text[1..text.len()]}" }
+    else if text.starts_with("l") { "L${text[1..text.len()]}" }
+    else if text.starts_with("m") { "M${text[1..text.len()]}" }
+    else if text.starts_with("n") { "N${text[1..text.len()]}" }
+    else if text.starts_with("o") { "O${text[1..text.len()]}" }
+    else if text.starts_with("p") { "P${text[1..text.len()]}" }
+    else if text.starts_with("q") { "Q${text[1..text.len()]}" }
+    else if text.starts_with("r") { "R${text[1..text.len()]}" }
+    else if text.starts_with("s") { "S${text[1..text.len()]}" }
+    else if text.starts_with("t") { "T${text[1..text.len()]}" }
+    else if text.starts_with("u") { "U${text[1..text.len()]}" }
+    else if text.starts_with("v") { "V${text[1..text.len()]}" }
+    else if text.starts_with("w") { "W${text[1..text.len()]}" }
+    else if text.starts_with("x") { "X${text[1..text.len()]}" }
+    else if text.starts_with("y") { "Y${text[1..text.len()]}" }
+    else if text.starts_with("z") { "Z${text[1..text.len()]}" }
+    else { text.clone() }
+}
+
+pub fn vehicle_faction_name(moves: Move, index: u64) -> str {
+    let faction = moves.v[index].extra.faction
+    if faction.len() == 0 { return "" }
+    let out = ""
+    let first = true
+    for i in 0..faction.len() {
+        let piece = faction[i..i + 1].clone()
+        if piece == "_" {
+            out.push(" ")
+        } else if first {
+            out.push(ascii_first_upper(piece))
+            first = false
+        } else {
+            out.push(piece)
+        }
+    }
+    out
+}
+
+pub struct BoardOutcome {
+    pub code: u8, // 0 pass, 1 ride, 2 hotwire, 3 break-in
+    pub msg: str,
+}
+
+pub fn vehicle_board(mut moves: Move, index: u64, player: u64, creative: bool,
+    is_car: bool, px: f64, py: f64, pz: f64, player_health: f64, now: i64) -> BoardOutcome {
+    if !vehicle_boardable(moves, index) || (moves.v[index].flags & 64u8) != 0u8 {
+        return BoardOutcome { code: 0u8, msg: "" }
+    }
+    if is_car {
+        let extra = moves.v[index].extra
+        if extra.locked && !car_has_key(moves, index, player, creative, false) {
+            if extra.breaker == 0u64 {
+                if now < extra.alarm_until {
+                    return BoardOutcome { code: 0u8, msg: "The alarm is blaring. Wait for it to stop." }
+                }
+                moves.v[index].extra.breaker = player
+                moves.v[index].extra.break_ticks = 0u16
+                moves.v[index].extra.break_x = px
+                moves.v[index].extra.break_y = py
+                moves.v[index].extra.break_z = pz
+                moves.v[index].extra.break_hp = player_health
+                let msg = "Breaking into the ${car_kind_label(moves, index)}... stay next to it (4 s)"
+                return BoardOutcome { code: 3u8, msg: msg }
+            }
+            return BoardOutcome { code: 3u8, msg: "" }
+        }
+    } else if vehicle_is_locked(moves, index) {
+        if moves.v[index].extra.hotwirer == 0u64 {
+            moves.v[index].extra.hotwirer = player
+            moves.v[index].extra.hotwire_ticks = 0u16
+            moves.v[index].extra.hotwire_x = px
+            moves.v[index].extra.hotwire_y = py
+            moves.v[index].extra.hotwire_z = pz
+            moves.v[index].extra.hotwire_hp = player_health
+            let msg = "Hotwiring the ${vehicle_faction_name(moves, index)}... stay close"
+            return BoardOutcome { code: 2u8, msg: msg }
+        }
+        return BoardOutcome { code: 2u8, msg: "" }
+    }
+    let seat = vehicle_add_passenger(mut moves, index, player)
+    if seat < 0 { return BoardOutcome { code: 0u8, msg: "" } }
+    BoardOutcome { code: 1u8, msg: "" }
+}
+
+pub struct HotwireOutcome {
+    pub code: u8, // 0 no hotwire, 1 progress, 2 cancel, 3 done
+    pub msg: str,
+    pub red: bool,
+    pub progress: u16,
+}
+
+pub fn hotwire_tick(mut moves: Move, index: u64, player: u64, alive: bool, px: f64,
+    py: f64, pz: f64, player_health: f64) -> HotwireOutcome {
+    if moves.v[index].extra.hotwirer == 0u64 {
+        return HotwireOutcome { code: 0u8, msg: "", red: false, progress: 0u16 }
+    }
+    if moves.v[index].extra.hotwirer != player || !alive || !vehicle_is_locked(moves, index) {
+        moves.v[index].extra.hotwirer = 0u64
+        return HotwireOutcome { code: 2u8, msg: "", red: false, progress: 0u16 }
+    }
+    let dx = px - moves.v[index].extra.hotwire_x
+    let dy = py - moves.v[index].extra.hotwire_y
+    let dz = pz - moves.v[index].extra.hotwire_z
+    if dx * dx + dy * dy + dz * dz > 4.0 {
+        moves.v[index].extra.hotwirer = 0u64
+        moves.v[index].extra.hotwire_ticks = 0u16
+        return HotwireOutcome { code: 2u8, msg: "Hotwire interrupted (moved away)", red: false,
+            progress: 0u16 }
+    }
+    if player_health < moves.v[index].extra.hotwire_hp - 0.01 {
+        moves.v[index].extra.hotwirer = 0u64
+        moves.v[index].extra.hotwire_ticks = 0u16
+        return HotwireOutcome { code: 2u8, msg: "Hotwire interrupted (you were hit)", red: false,
+            progress: 0u16 }
+    }
+    moves.v[index].extra.hotwire_hp = player_health
+    let ticks = moves.v[index].extra.hotwire_ticks + 1u16
+    moves.v[index].extra.hotwire_ticks = ticks
+    let msg = ""
+    if ticks % 4u16 == 0u16 {
+        let bars = ticks.to_u32() * 12u32 / HOTWIRE_TICKS
+        let dashes = 12u32 - bars
+        let line = "Hotwiring  ["
+        let out = ""
+        out.push(line)
+        for _i in 0..bars { out.push("|") }
+        for _i in 0..dashes { out.push("-") }
+        out.push("]  ${ticks.to_u32() * 100u32 / HOTWIRE_TICKS}%")
+        msg = out
+    }
+    if ticks >= HOTWIRE_TICKS.to_u16() {
+        moves.v[index].extra.hotwirer = 0u64
+        moves.v[index].extra.thief = player
+        moves.v[index].extra.theft_x = moves.v[index].x
+        moves.v[index].extra.theft_y = moves.v[index].y
+        moves.v[index].extra.theft_z = moves.v[index].z
+        moves.v[index].extra.escape_ticks = 0u32
+        moves.v[index].extra.stolen = true
+        moves.v[index].extra.owned = false
+        let msg_done = "Hotwired! The ${vehicle_faction_name(moves, index)} Army will come for it."
+        if msg.len() > 0 { msg_done = "${msg}|${msg_done}" }
+        let _seat = vehicle_add_passenger(mut moves, index, player)
+        return HotwireOutcome { code: 3u8, msg: msg_done,
+            red: false, progress: HOTWIRE_TICKS.to_u16() }
+    }
+    HotwireOutcome { code: 1u8, msg: msg, red: false, progress: ticks }
+}
+
+pub struct EscapeOutcome {
+    pub owned: bool,
+    pub stolen: bool,
+    pub escape_ticks: u32,
+    pub msg: str,
+}
+
+pub fn stolen_escape_tick(mut moves: Move, index: u64, tick: u32, any_pursuer_near: bool) -> EscapeOutcome {
+    if !moves.v[index].extra.stolen || tick % ESCAPE_STEP_TICKS != 0u32 {
+        return EscapeOutcome { owned: moves.v[index].extra.owned, stolen: moves.v[index].extra.stolen,
+            escape_ticks: moves.v[index].extra.escape_ticks, msg: "" }
+    }
+    let dx = moves.v[index].x - moves.v[index].extra.theft_x
+    let dy = moves.v[index].y - moves.v[index].extra.theft_y
+    let dz = moves.v[index].z - moves.v[index].extra.theft_z
+    let far = dx * dx + dy * dy + dz * dz > 160000.0 && !any_pursuer_near
+    if far {
+        moves.v[index].extra.escape_ticks += ESCAPE_STEP_TICKS
+    } else {
+        moves.v[index].extra.escape_ticks = 0u32
+    }
+    let msg = ""
+    if moves.v[index].extra.escape_ticks >= ESCAPE_TARGET_TICKS {
+        moves.v[index].extra.stolen = false
+        moves.v[index].extra.owned = true
+        moves.v[index].extra.escape_ticks = 0u32
+        msg = "You got away with the vehicle"
+    }
+    EscapeOutcome { owned: moves.v[index].extra.owned, stolen: moves.v[index].extra.stolen,
+        escape_ticks: moves.v[index].extra.escape_ticks, msg: msg }
+}
+
+pub fn car_break_in_chance(police: i64) -> f64 {
+    let raw = 0.95 - police.to_f64() / 120.0
+    if raw < 0.12 { 0.12 } else if raw > 0.9 { 0.9 } else { raw }
+}
+
+pub struct BreakInOutcome {
+    pub ok: u8, // 0 none, 1 progress, 2 success, 3 fail, 4 cancel
+    pub msg: str,
+    pub red: bool,
+    pub progress: u16,
+}
+
+pub fn break_in_tick(mut moves: Move, index: u64, player: u64, alive: bool, px: f64,
+    py: f64, pz: f64, player_health: f64, creative: bool, rand_draw: f64,
+    police: i64, now: i64) -> BreakInOutcome {
+    let extra = moves.v[index].extra
+    if extra.breaker == 0u64 {
+        return BreakInOutcome { ok: 0u8, msg: "", red: false, progress: 0u16 }
+    }
+    if extra.breaker != player || !alive || !extra.locked {
+        moves.v[index].extra.breaker = 0u64
+        return BreakInOutcome { ok: 4u8, msg: "", red: false, progress: 0u16 }
+    }
+    let dx = px - extra.break_x
+    let dy = py - extra.break_y
+    let dz = pz - extra.break_z
+    if dx * dx + dy * dy + dz * dz > 4.0 {
+        moves.v[index].extra.breaker = 0u64
+        moves.v[index].extra.break_ticks = 0u16
+        return BreakInOutcome { ok: 4u8, msg: "Break-in stopped (moved away)", red: false, progress: 0u16 }
+    }
+    if player_health < extra.break_hp - 0.01 {
+        moves.v[index].extra.breaker = 0u64
+        moves.v[index].extra.break_ticks = 0u16
+        return BreakInOutcome { ok: 4u8, msg: "Break-in stopped (you were hit)", red: false, progress: 0u16 }
+    }
+    let ticks = extra.break_ticks + 1u16
+    moves.v[index].extra.break_ticks = ticks
+    let msg = ""
+    if ticks.to_u32() % 4u32 == 0u32 {
+        let bars = ticks.to_u32() * 12u32 / BREAK_IN_TICKS
+        let out = "Breaking in  ["
+        for _i in 0..bars { out.push("|") }
+        for _i in bars..12u32 { out.push("-") }
+        out.push("]  ${ticks.to_u32() * 100u32 / BREAK_IN_TICKS}%")
+        msg = out
+    }
+    if ticks >= BREAK_IN_TICKS.to_u16() {
+        moves.v[index].extra.breaker = 0u64
+        let success = creative || rand_draw < car_break_in_chance(police)
+        if success {
+            moves.v[index].extra.locked = false
+            moves.v[index].extra.hot = true
+            moves.v[index].extra.stolen = true
+            let _seat = vehicle_add_passenger(mut moves, index, player)
+            let done = "You're in. The car is stolen: police will notice it, a fence or chop shop will pay for it."
+            if msg.len() > 0 { msg = "${msg}|${done}" } else { msg = done }
+            return BreakInOutcome { ok: 2u8, msg: msg, red: false, progress: BREAK_IN_TICKS.to_u16() }
+        }
+        moves.v[index].extra.locked = true
+        moves.v[index].extra.alarm_until = now + BREAK_ALARM_TICKS
+        let done = "The lock held and the alarm went off! The police are coming."
+        if msg.len() > 0 { msg = "${msg}|${done}" } else { msg = done }
+        return BreakInOutcome { ok: 3u8, msg: msg, red: false, progress: BREAK_IN_TICKS.to_u16() }
+    }
+    BreakInOutcome { ok: 1u8, msg: msg, red: false, progress: ticks }
+}
+
+pub struct PackOutcome {
+    pub handled: bool,
+    pub removed: bool,
+    pub msg: str,
+}
+
+pub fn vehicle_pack_up(mut moves: Move, index: u64, has_item: bool) -> PackOutcome {
+    let extra = moves.v[index].extra
+    if extra.passengers.len() > 0 || !has_item {
+        return PackOutcome { handled: false, removed: false, msg: "" }
+    }
+    if extra.stolen {
+        // `indc_ship` is a tag, not theft; surfaced only by host callers.
+    }
+    if extra.faction.len() > 0 && !extra.owned {
+        let msg = if extra.stolen { "Shake them off first" } else { "Hotwire it first" }
+        return PackOutcome { handled: true, removed: false, msg: msg }
+    }
+    let profile = moves.v[index].profile
+    if transport_storage_kind(moves.t, profile) == "fork" && forklift_has_cargo(moves, index) {
+        return PackOutcome { handled: true, removed: false, msg: "Empty the storage first" }
+    }
+    if transport_storage_kind(moves.t, profile) == "trunk" {
+        return PackOutcome { handled: false, removed: false, msg: "" }
+    }
+    let storage_kind = transport_storage_kind(moves.t, profile)
+    if storage_kind == "vault" || storage_kind == "hold" {
+        return PackOutcome { handled: false, removed: false, msg: "" }
+    }
+    if !vehicle_cargo_empty(moves, index) {
+        return PackOutcome { handled: true, removed: false, msg: "Empty the storage first" }
+    }
+    moves.v[index].removed = 1u8
+    PackOutcome { handled: true, removed: true, msg: "" }
+}
+
+pub fn vehicle_strip_paint(mut moves: Move, index: u64) -> str {
+    let extra = moves.v[index].extra
+    if extra.faction.len() == 0 || !(extra.owned || extra.stolen) {
+        return ""
+    }
+    moves.v[index].extra.faction = ""
+    moves.v[index].flags |= 128
+    moves.v[index].extra.owned = true
+    moves.v[index].extra.stolen = false
+    "Markings stripped"
+}
+
+pub fn vehicle_plate_repair(mut moves: Move, index: u64, titanium: bool,
+    creative: bool) -> (bool, str, bool) {
+    let profile = moves.v[index].profile
+    let max_health = moves.t.max_health[profile.to_u64()].to_f32()
+    let health = moves.v[index].health.to_f32()
+    if health >= max_health {
+        return (false, "", false)
+    }
+    let is_tank = profile_id_is(moves, index, "tank")
+    if titanium && !is_tank {
+        return (false, "", false)
+    }
+    let fraction = if titanium && is_tank { PLATE_TANK_FRACTION } else { PLATE_HULL_FRACTION }
+    let new_health = clamp32_value(health + max_health * fraction, 0.0f32, max_health)
+    moves.v[index].health = new_health.to_f64()
+    let plate_used = !creative
+    let msg = "Repaired: ${new_health.to_i64()}/${max_health.to_i64()}"
+    (true, msg, plate_used)
+}
+
+fn profile_id_is(moves: Move, index: u64, expected: str) -> bool {
+    moves.t.ids[moves.v[index].profile.to_u64()] == expected
+}
+
+fn part_name(bit: i32) -> str {
+    if bit == 1 { "engine" }
+    else if bit == 2 { "engine (destroyed)" }
+    else if bit == 4 { "left track" }
+    else if bit == 8 { "right track" }
+    else if bit == 16 { "tail rotor" }
+    else if bit == 32 { "main rotor" }
+    else { "hull" }
+}
+
+fn next_broken(dmg: u8) -> i32 {
+    let order: [i32; 6] = [4, 8, 16, 32, 2, 1]
+    for i in 0..order.len() {
+        let bit = order[i]
+        if (bit != 1 || (dmg & 2u8) == 0u8) && (dmg & bit.to_u8()) != 0u8 {
+            return bit
+        }
+    }
+    0
+}
+
+pub struct WrenchOutcome {
+    pub handled: bool,
+    pub plate_used: bool,
+    pub msg: str,
+    pub red: bool,
+    pub repaired: bool,
+    pub sound: u8, // 0 none, 1 anvil place / trapdoor, 2 anvil use
+}
+
+pub fn vehicle_wrench(mut moves: Move, index: u64, now: i64, plate_available: bool,
+    creative: bool) -> WrenchOutcome {
+    if vehicle_is_locked(moves, index) || (moves.v[index].flags & 64u8) != 0u8 {
+        return WrenchOutcome { handled: false, plate_used: false, msg: "", red: false,
+            repaired: false, sound: 0u8 }
+    }
+    let profile = moves.v[index].profile
+    let max_health = moves.t.max_health[profile.to_u64()].to_f32()
+    let health = moves.v[index].health.to_f32()
+    let dmg = moves.v[index].dmg
+    let bit = next_broken(dmg)
+    let hull = bit == 0
+    if hull && health >= max_health - 0.5f32 {
+        return WrenchOutcome { handled: false, plate_used: false, msg: "", red: false,
+            repaired: false, sound: 0u8 }
+    }
+    let extra = moves.v[index].extra
+    if now - extra.wrench_last > WRENCH_IDLE_GAP || extra.wrench_bit != bit {
+        moves.v[index].extra.wrench_progress = 0
+    }
+    moves.v[index].extra.wrench_last = now
+    moves.v[index].extra.wrench_bit = bit
+    let need_plate = (bit != 1 && bit != 0) || (hull && health < max_health * 0.5f32)
+    if need_plate && !creative && !plate_available {
+        let msg = "Needs a steel plate for the ${if hull { "hull" } else { part_name(bit) }}"
+        return WrenchOutcome { handled: true, plate_used: false, msg: msg, red: true,
+            repaired: false, sound: 0u8 }
+    }
+    let progress = moves.v[index].extra.wrench_progress + WRENCH_STEP
+    moves.v[index].extra.wrench_progress = progress
+    let need = if hull { WRENCH_HULL_NEED } else { WRENCH_PART_NEED }
+    let sound = if progress % 8 == 0 { 1u8 } else { 0u8 }
+    let bars = if progress * 10 / need > 10 { 10 } else { progress * 10 / need }
+    let label = if hull { "hull" } else { part_name(bit) }
+    let out = ""
+    out.push("Repairing ${label}  [")
+    for _i in 0..bars.to_u32() { out.push("|") }
+    for _i in bars.to_u32()..10u32 { out.push("-") }
+    out.push("]")
+    let msg = out
+    let repaired = false
+    let plate_used = false
+    let red = false
+    if progress >= need {
+        moves.v[index].extra.wrench_progress = 0
+        if need_plate && !creative {
+            plate_used = true
+        }
+        if hull {
+            let new_health = clamp32_value(health + max_health * 0.15f32, 0.0f32, max_health)
+            moves.v[index].health = new_health.to_f64()
+            msg = "${msg}|Hull repaired: ${new_health.to_i64()}/${max_health.to_i64()}"
+        } else {
+            let new_dmg = dmg
+            if bit == 2 {
+                new_dmg = dmg & (255u8 - 2u8)
+            } else {
+                new_dmg = dmg & (255u8 - bit.to_u8())
+            }
+            moves.v[index].dmg = new_dmg
+            let lower = if health > max_health * 0.15f32 { health } else { max_health * 0.15f32 }
+            let new_health = clamp32_value(lower + max_health * 0.05f32, 0.0f32, max_health)
+            moves.v[index].health = new_health.to_f64()
+            let name = ascii_first_upper(part_name(bit))
+            msg = "${msg}|${name} repaired"
+        }
+        sound = 2u8
+        repaired = true
+    }
+    WrenchOutcome { handled: true, plate_used: plate_used, msg: msg, red: red,
+        repaired: repaired, sound: sound }
+}
+
+pub fn vehicle_wreck_stack_health(moves: Move, index: u64) -> f64 {
+    let profile = moves.v[index].profile
+    let max_health = moves.t.max_health[profile.to_u64()].to_f32()
+    (max_health * WRECK_STACK_FRACTION).to_f64()
+}
+
+pub struct HurtOutcome {
+    pub accepted: bool,
+    pub health: f64,
+    pub dmg: u8,
+    pub flags: u8,
+    pub removed: bool,
+    pub msg: str,
+    pub hit_part: i32,
+}
+
+pub fn vehicle_on_hit(mut moves: Move, index: u64, effective: f64, rel_x: f64,
+    rel_y: f64, rel_z: f64, has_source: bool, mut rng: ic_core.Rng) -> (i32, str) {
+    let profile = moves.v[index].profile
+    let max_health = moves.t.max_health[profile.to_u64()].to_f32()
+    let health = moves.v[index].health.to_f32()
+    let effective_f = effective.to_f32()
+    let chance = effective_f / (max_health * 0.08f32)
+    chance = clamp32_value(chance, 0.05f32, 0.65f32)
+    if health < max_health * 0.35f32 && chance < 0.35f32 {
+        chance = 0.35f32
+    }
+    let roll = rng.next_float()
+    if roll > chance {
+        return (0, "")
+    }
+    let profile_id = moves.t.ids[profile.to_u64()]
+    let is_tank = profile_id == "tank"
+    let is_heli = moves.t.domain_code[profile.to_u64()] == 1
+    let local_x = 0.0
+    let local_z = 0.0
+    let rel_y_value = 0.0
+    if has_source {
+        let rad = moves.v[index].yaw.to_f32() * 0.017453292f32
+        local_x = rel_x * ic_core.cos(rad.to_f64()) + rel_z * ic_core.sin(rad.to_f64())
+        local_z = -rel_x * ic_core.sin(rad.to_f64()) + rel_z * ic_core.cos(rad.to_f64())
+        rel_y_value = rel_y
+    } else {
+        local_x = if rng.next_bool() { 3.0 } else { -3.0 }
+        local_z = (rng.next_int(7).to_i64() - 3).to_f64()
+    }
+    let hit: i32 = 1
+    if is_tank {
+        let side = abs_f64(local_x) > abs_f64(local_z) * 0.45 + 1.0
+        if side {
+            hit = if local_x > 0.0 { 4 } else { 8 }
+        } else if local_z < -1.5 {
+            hit = 1
+        } else {
+            hit = if rng.next_float() < 0.3f32 {
+                if rng.next_bool() { 4 } else { 8 }
+            } else { 0 }
+        }
+    } else if is_heli {
+        if rel_y_value > 4.0 || rng.next_float() < 0.22f32 {
+            hit = 32
+        } else if local_z < -1.5 {
+            hit = if rng.next_float() < 0.7f32 { 16 } else { 1 }
+        } else {
+            hit = 1
+        }
+    }
+    let possible: i32 = 1 | (if is_tank { 12 } else { 0 }) | (if is_heli { 48 } else { 0 })
+    if hit == 0 || (possible & hit) == 0 {
+        return (0, "")
+    }
+    let dmg = moves.v[index].dmg.to_i32()
+    if hit == 1 {
+        if (dmg & 1) != 0 || moves.v[index].health.to_f32() < max_health * 0.3f32 {
+            hit = 2
+        }
+        dmg |= 1
+    }
+    let msg = ""
+    if (dmg & hit) != hit || hit == 2 {
+        dmg |= hit
+        moves.v[index].dmg = dmg.to_u8()
+        msg = if hit == 1 { "ENGINE HIT" }
+            else if hit == 2 { "ENGINE OUT" }
+            else if hit == 4 { "LEFT TRACK THROWN" }
+            else if hit == 8 { "RIGHT TRACK THROWN" }
+            else if hit == 16 { "TAIL ROTOR HIT" }
+            else { "MAIN ROTOR HIT" }
+        return (hit, msg)
+    }
+    (0, msg)
+}
+
+pub fn vehicle_hurt(mut moves: Move, index: u64, amount: f64, invulnerable: bool,
+    burning_before: bool, creative_attacker: bool, tank_bullet: bool, rel_x: f64,
+    rel_y: f64, rel_z: f64, has_source: bool, mut rng: ic_core.Rng) -> HurtOutcome {
+    let current_health = moves.v[index].health
+    let current_dmg = moves.v[index].dmg
+    let current_flags = moves.v[index].flags
+    if invulnerable {
+        return HurtOutcome { accepted: false, health: current_health, dmg: current_dmg,
+            flags: current_flags, removed: moves.v[index].removed != 0, msg: "", hit_part: 0 }
+    }
+    if burning_before && !creative_attacker {
+        return HurtOutcome { accepted: true, health: current_health, dmg: current_dmg,
+            flags: current_flags, removed: moves.v[index].removed != 0, msg: "", hit_part: 0 }
+    }
+    if creative_attacker {
+        moves.v[index].removed = 1u8
+        moves.v[index].extra.passengers = []
+        return HurtOutcome { accepted: true, health: current_health, dmg: current_dmg,
+            flags: current_flags, removed: true, msg: "", hit_part: 0 }
+    }
+    let profile = moves.v[index].profile
+    let max_health = moves.t.max_health[profile.to_u64()].to_f32()
+    let is_tank = moves.t.ids[profile.to_u64()] == "tank"
+    let armor = if is_tank && tank_bullet { 0.1f32 } else { 1.0f32 }
+    let effective = (amount.to_f32() * armor).to_f64()
+    let health = clamp32_value(moves.v[index].health.to_f32() - effective.to_f32(), 0.0f32, max_health)
+    moves.v[index].health = health.to_f64()
+    let (hit_part, msg) = vehicle_on_hit(mut moves, index, effective, rel_x, rel_y, rel_z,
+        has_source, mut rng)
+    let _sound_pitch_jitter = rng.next_float()
+    let flags = moves.v[index].flags
+    if health <= 0.0f32 {
+        moves.v[index].health = 0.0
+        moves.v[index].in_flags = 0
+        moves.v[index].extra.passengers = []
+        if is_tank {
+            moves.v[index].flags = flags & (255u8 - 1u8) & (255u8 - 32u8)
+            if moves.v[index].wrecked == 0u8 { moves.v[index].wreck_timer = 6000u32 }
+            moves.v[index].wrecked = 1u8
+        } else {
+            moves.v[index].flags = (flags | 64u8) & (255u8 - 1u8) & (255u8 - 32u8) & (255u8 - 16u8)
+            moves.v[index].burn_ticks = (80u64 + rng.next_int(40u64)).to_u32()
+        }
+    }
+    HurtOutcome { accepted: true, health: moves.v[index].health, dmg: moves.v[index].dmg,
+        flags: moves.v[index].flags, removed: moves.v[index].removed != 0, msg: msg, hit_part: hit_part }
+}
+
+/// One second at a charging station, of the `seconds` a full charge takes; says how full the battery is.
+pub fn charge_step(mut moves: Move, index: u64, seconds: f32) -> str {
+    let cap = moves.t.fuel_cap[moves.v[index].profile.to_u64()].to_f32()
+    vehicle_set_fuel(mut moves, index, (moves.v[index].fuel.to_f32() + cap / seconds).to_f64())
+    "Charging ${std.f64.floor((100.0 * moves.v[index].fuel / cap.to_f64()) + 0.5).to_i64()}%"
+}

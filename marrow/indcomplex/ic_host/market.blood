@@ -1,0 +1,134 @@
+namespace ic_host
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Who a player is over all sessions, and what a stack says about itself.
+
+/// The number a player's account is kept under, the same whenever they come back; 0 while the game does not know them.
+pub fn account_key(player_id: u32) -> u64 needs { marrow.WorldRead } {
+    let .Some((hi, lo)) = marrow.WorldRead.player_uuid(player_id) else { return 0 }
+    key_of(hi, lo)
+}
+
+/// Below 2^63, because screens and saves carry it as a signed number too.
+fn key_of(hi: u64, lo: u64) -> u64 { std.num.max(1, (hi ^ lo) & 0x7FFF_FFFF_FFFF_FFFF) }
+
+/// Is there an animal in the box whose owner `lets` says yes to? Owners go by the number of their account.
+pub fn pet_in(dim: i32, low: (f64, f64, f64), high: (f64, f64, f64), lets: (u64) -> bool) -> bool needs { marrow.WorldRead } {
+    let ids: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
+    let n = marrow.WorldRead.entity_query_box(dim, marrow.Vec3d { x: low.0, y: low.1, z: low.2 }, marrow.Vec3d { x: high.0, y: high.1, z: high.2 }, mut ids).to_u64()
+    for id in ids[0..std.num.min(n, 64)] {
+        let .Some(e) = marrow.WorldRead.entity_get(id) else { continue }
+        if e.flags & marrow.ENTITY_FLAG_LIVING == 0 || e.flags & marrow.ENTITY_FLAG_DEAD != 0 { continue }
+        let .Some(d) = marrow.WorldRead.entity_details(id) else { continue }
+        if d.flags & marrow.ED_FLAG_HAS_OWNER != 0 && lets(key_of(d.owner_uuid_hi, d.owner_uuid_lo)) { return true }
+    }
+    false
+}
+
+pub fn player_name(player_id: u32) -> str needs { marrow.WorldRead } { marrow.WorldRead.player_name(player_id) }
+
+pub fn selected_slot(player_id: u32) -> u16 needs { marrow.WorldRead } { marrow.WorldRead.player_selected_slot(player_id.to_u64()).to_u16() }
+
+/// How worn a stack of the game's own is.
+pub fn damage_of(player_id: u32, slot: u16) -> u32 needs { marrow.WorldRead } {
+    match marrow.WorldRead.player_item_details(player_id, slot) { .Some(d) => d.damage, .None => 0 }
+}
+
+/// What we wrote on a stack: its quality, and the price a machine was bought at and its brand, see `brand_mark`.
+@derive(Copy, Eq)
+pub struct Marks {
+    pub grade: i8 = -1
+    pub inspected: bool = false
+    pub wear: u16 = 0
+    pub paid: u32 = 0
+    pub brand: i32 = 0
+    /// The parts of a machine built by hand, as `ic_work.build_mark` writes them.
+    pub build: u32 = 0
+    /// A vehicle that was driven before: 1, one that belonged to an army: 2. A car: 3 and the number of its paint.
+    pub used: u8 = 0
+}
+
+const KEY_PAID: str = "indcomplex:list_paid"
+const KEY_BRAND: str = "indcomplex:brand"
+const KEY_BUILD: str = "indcomplex:build"
+const KEY_USED: str = "indcomplex:used"
+
+/// The number a brand is written on an item as, 0 for the ordinary machine. Made from its name, so it stays when brands are added.
+pub fn brand_mark(id: str) -> i32 { if id == "" { 0 } else { (std.hash.xxh64(id, 0) & 0x7FFF_FFFF).to_i32() } }
+
+fn number_on(meta: u32, key: str) -> i32 needs { marrow.WorldRead } {
+    let raw: [u8; 4] = [0; 4]
+    if marrow.WorldRead.component_read(meta, component.component_key_hash(key), mut raw) == 4 { component.decode_i32_payload(raw) ?? 0 } else { 0 }
+}
+
+/// `name` is the item's own name where the brand changes it, "" elsewhere.
+fn marks_patch(m: Marks, name: str) -> Vec<u8> {
+    let p = component.ComponentPatch.new()
+    let word = stack_word(m.grade, m.inspected, m.wear)
+    if word != 0 { p.set_key(KEY_STACK, component.encode_i32_payload(word.to_i32()).view_of()) }
+    if m.paid != 0 { p.set_key(KEY_PAID, component.encode_i32_payload(m.paid.to_i32()).view_of()) }
+    if m.build != 0 { p.set_key(KEY_BUILD, component.encode_i32_payload(m.build.to_i32()).view_of()) }
+    if m.brand != 0 { p.set_key(KEY_BRAND, component.encode_i32_payload(m.brand).view_of()) }
+    if m.used != 0 { p.set_key(KEY_USED, component.encode_i32_payload(m.used.to_i32()).view_of()) }
+    if name != "" { p.set_key(component.KEY_ITEM_NAME, name) }
+    component.encode_patch(p)
+}
+
+/// The brand on a stack, as `brand_mark` makes it.
+pub fn brand_on(meta: u32) -> i32 needs { marrow.WorldRead } { if meta == 0 { 0 } else { number_on(meta, KEY_BRAND) } }
+
+/// The item's own name where one is written on the stack, "" elsewhere.
+pub fn name_on(meta: u32) -> str needs { marrow.WorldRead } {
+    let raw: [u8; 96] = [0; 96]
+    let n = marrow.WorldRead.component_read(meta, component.component_key_hash(component.KEY_ITEM_NAME), mut raw)
+    if n < 1 || n > 96 { "" } else { std.text.from_utf8(raw[0..n.to_u64()].to_vec()) ?? "" }
+}
+
+/// The meta of a stack with these marks and nothing else, `.None` when the game refuses it.
+pub fn marks_write(m: Marks, name: str = "") -> Option<u32> needs { marrow.WorldWrite } {
+    if m == (Marks {}) { return .Some(0) }
+    let meta = marrow.WorldWrite.component_merge(0, marks_patch(m, name).view_of())
+    if meta == marrow.META_ID_INVALID || meta == 0 { .None } else { .Some(meta) }
+}
+
+/// The marks on a stack, and whether they are all there is on it.
+pub fn marks_read(meta: u32) -> (Marks, bool) needs { marrow.WorldRead } {
+    if meta == 0 { return (Marks {}, true) }
+    let m = Marks {}
+    if stack_meta_read(meta) is .Some((grade, inspected, wear)) { m = Marks { grade: grade, inspected: inspected, wear: wear } }
+    m.paid = number_on(meta, KEY_PAID).to_u32()
+    m.brand = number_on(meta, KEY_BRAND)
+    m.build = number_on(meta, KEY_BUILD).to_u32()
+    m.used = number_on(meta, KEY_USED).to_u8()
+    // Only a brand changes the name of an item of ours; another name is somebody else's mark.
+    let name = if m.brand == 0 { "" } else { name_on(meta) }
+    let all: [u8; 384] = [0; 384]
+    let long = marrow.WorldRead.component_read(meta, 0, mut all)
+    (m, long > 0 && long <= 384 && all[0..long.to_u64()] == marks_patch(m, name).view_of())
+}
+
+/// More than this on one stack is not kept, or a few of them would fill a save.
+const MAX_META: i64 = 65536
+
+/// All that is written on a stack, as a save can keep it, "" for nothing; .None when it is too much.
+pub fn meta_text(meta: u32) -> Option<str> needs { marrow.WorldRead } {
+    if meta == 0 { return .Some("") }
+    let none: [u8; 0] = []
+    let long = marrow.WorldRead.component_export(meta, mut none)
+    if long <= 0 || long > MAX_META { return .None }
+    let raw = Vec.filled<u8>(long.to_u64(), 0)
+    if marrow.WorldRead.component_export(meta, mut raw.view_of_mut()) != long { return .None }
+    .Some(prim.encode_hex_bytes(raw.view_of()))
+}
+
+/// The meta of a stack with what `meta_text` gave, `.None` when the game refuses it.
+pub fn meta_from(text: str) -> Option<u32> needs { marrow.WorldWrite } {
+    if text == "" { return .Some(0) }
+    let meta = marrow.WorldWrite.component_merge(0, prim.decode_hex_bytes(text)?.view_of())
+    if meta == marrow.META_ID_INVALID { .None } else { .Some(meta) }
+}
+
+const ITEM_OTHER_USES: u32 = marrow.EV_FLAG_ITEM_FINISH_USE | marrow.EV_FLAG_ITEM_USE_TICK
+    | marrow.EV_FLAG_ITEM_RELEASE_USE | marrow.EV_FLAG_ITEM_STACK_ON_ME | marrow.EV_FLAG_ITEM_STACK_ON_OTHER
+
+/// Is this item event a plain right click, with or without an item in the hand? On an entity when `entity` is not 0.
+pub fn Event.is_use(e: Event) -> bool { e.flags & ITEM_OTHER_USES == 0 }

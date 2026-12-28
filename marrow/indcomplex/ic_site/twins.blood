@@ -1,0 +1,327 @@
+namespace ic_site
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A place of the nation map that stands a second time in an ordinary world. Whole chunks of the map are moved by whole chunks and up
+// or down; the ground under the place is levelled, and the land round it rises or falls to it as in the original (core.Ground).
+
+/// How far the land round a place is changed.
+pub const RING: i64 = 48
+const RING_LEAST: f64 = 6.0
+const RING_MOST: f64 = 44.0
+const LAYER_0: i64 = -64
+/// The highest water of the nations world's sea, and how deep its harbours are dug.
+const MAP_SEA: i64 = 62
+const HARBOUR_DEEP: i64 = 4
+
+@derive(Eq, bind.Pack)
+pub struct Twin {
+    pub name: str
+    /// Quarter turns about the world's middle (`turned_column`), and the chunks it is moved by after that.
+    pub turn: i64 = 0
+    pub dx: i32
+    pub dz: i32
+    /// Blocks it stands higher than on the map, and the height of its ground here.
+    pub up: i64
+    pub ground: i64
+    /// The ground it covers here; all else of the map's chunks stays there.
+    pub boxes: Vec<Area>
+    /// Where its harbour lies: what is dug out there on the map is open here too, and full up to the height of the map's sea.
+    pub basin: Option<Area> = .None
+    /// Level ground here, whatever stands there on the map.
+    pub without: Vec<Area> = []
+    /// Found by itself, not a place of the plan.
+    pub wild: bool = false
+}
+
+/// The twin of a place whose ground on the map is `ground` high and lies in `boxes`, turned, with (`from`) near (`to`) and its ground at `y`.
+pub fn Twin.new(name: str, boxes: [Area], ground: i64, from: (i64, i64), to: (i64, i64), y: i64, turn: i64) -> Twin {
+    let spot = ic_core.turned_column(from, turn)
+    let t = Twin { name: name.clone(), turn: turn, dx: ((to.0 - spot.0 + 8) >> 4).to_i32(), dz: ((to.1 - spot.1 + 8) >> 4).to_i32(), up: y - ground, ground: y, boxes: [] }
+    for b in boxes { t.boxes.push(t.over(b)) }
+    t
+}
+
+/// Where a spot of the map is here.
+pub fn Twin.here(t: Twin, x: i64, y: i64, z: i64) -> (i64, i64, i64) {
+    let at = ic_core.turned_column((x, z), t.turn)
+    (at.0 + t.dx.to_i64() * 16, y + t.up, at.1 + t.dz.to_i64() * 16)
+}
+
+/// Which spot of the map stands here.
+pub fn Twin.there(t: Twin, x: i64, y: i64, z: i64) -> (i64, i64, i64) {
+    let at = ic_core.turned_column((x - t.dx.to_i64() * 16, z - t.dz.to_i64() * 16), -t.turn)
+    (at.0, y - t.up, at.1)
+}
+
+/// Where a piece of the map's land is here.
+pub fn Twin.over(t: Twin, a: Area) -> Area {
+    let (p, q) = (t.here(a.x0, 0, a.z0), t.here(a.x1, 0, a.z1))
+    Area { x0: std.num.min(p.0, q.0), z0: std.num.min(p.2, q.2), x1: std.num.max(p.0, q.0), z1: std.num.max(p.2, q.2) }
+}
+
+/// The chunk of the map that stands in this one.
+pub fn Twin.source(t: Twin, cx: i32, cz: i32) -> (i32, i32) {
+    let (x, z) = ic_core.turned_column(((cx - t.dx).to_i64(), (cz - t.dz).to_i64()), -t.turn)
+    (x.to_i32(), z.to_i32())
+}
+/// Whether what the map has in this column stands here.
+pub fn Twin.has(t: Twin, x: i64, z: i64) -> bool { t.boxes.any({ b => b.has(x, z) }) && !t.without.any({ b => b.has(x, z) }) }
+
+/// Whether something of the place, or of the land changed round it, lies in the chunk.
+pub fn Twin.touches(t: Twin, cx: i32, cz: i32) -> bool {
+    let (x, z) = (cx.to_i64() * 16, cz.to_i64() * 16)
+    t.boxes.any({ b => b.grow(RING).meets(Area { x0: x, z0: z, x1: x + 15, z1: z + 15 }) })
+}
+
+/// Which column of a chunk one of the map's chunk is here.
+fn Twin.column(t: Twin, c: u64) -> u64 {
+    let (x, z) = ic_core.turned_column(((c & 15).to_i64(), (c >> 4).to_i64()), t.turn)
+    ((z & 15) << 4 | (x & 15)).to_u64()
+}
+
+/// A column of the map's chunk that is not of the place.
+const OTHERS: u64 = 256
+
+/// Where a cell of the map's chunk is here, by where its columns are; none in a column of others, and over or under the world.
+fn Twin.lifted(t: Twin, cell: u64, columns: [u64]) -> Option<u64> {
+    let c = columns[cell & 255]
+    let layer = (cell >> 8).to_i64() + t.up
+    if c != OTHERS && layer >= 0 && layer < CHUNK_TALL.to_i64() { .Some(layer.to_u64() << 8 | c) } else { .None }
+}
+
+/// What the place has in this chunk, out of what the map has in the chunk it comes from, its blocks already turned.
+pub fn Twin.moved(t: Twin, b: Built, cx: i32, cz: i32) -> Option<Built> {
+    let columns: [u64; 256] = [OTHERS; 256]
+    for c in 0u64..256 {
+        let here = t.column(c)
+        if t.has(cx.to_i64() * 16 + (here & 15).to_i64(), cz.to_i64() * 16 + (here >> 4).to_i64()) { columns[c] = here }
+    }
+    let out = Built { cells: [], states: [], stands: Vec.filled<u8>(32, 0), signs: [] }
+    for c in 0u64..256 {
+        if !bit_at(b.stands, c) { continue }
+        let here = t.column(c)
+        out.stands[here >> 3] |= 1u8 << (here & 7).to_u8()
+    }
+    for i in 0..b.cells.len() {
+        let .Some(cell) = t.lifted(b.cells[i], columns) else { continue }
+        out.cells.push(cell)
+        out.states.push(b.states[i])
+    }
+    for s in b.signs { if t.lifted(s.cell, columns) is .Some(cell) { out.signs.push(MapSign { cell: cell, colour: s.colour, glows: s.glows, text: s.text.clone() }) } }
+    if out.cells.is_empty() { .None } else { .Some(out) }
+}
+
+/// What a block is to somebody who moves earth. `top` and `under` are what the ground is made of where this lies on it, if `soft`.
+@derive(Copy)
+pub struct Matter { pub stuff: Stuff, pub natural: bool, pub soft: bool, pub top: u32, pub under: u32 }
+
+/// The ground and what is under it where the land shows this block; none for one that makes no ground.
+pub fn soil_of(state: str) -> Option<(str, str)> {
+    let n = state_block(state)
+    if n == "mud" || n == "terracotta" || n.ends_with("_terracotta") { return .Some(("minecraft:$n", "minecraft:$n")) }
+    if ["grass_block", "podzol", "mycelium", "dirt", "coarse_dirt", "rooted_dirt", "snow_block", "sand", "red_sand"].to_vec().contains(n) { return .Some(blend_family(state)) }
+    if n == "dirt_path" { .Some(("minecraft:grass_block", "minecraft:dirt")) } else { .None }
+}
+
+/// The same for bare rock and dried ground, by the biome.
+pub fn wild_soil(biome: str) -> (str, str) {
+    if biome.contains("badlands") { return ("minecraft:red_sand", "minecraft:terracotta") }
+    if biome.contains("desert") || biome.contains("beach") { return ("minecraft:sand", "minecraft:sandstone") }
+    for cold in ["snow", "frozen", "ice", "grove", "jagged"] { if biome.contains(cold) { return ("minecraft:snow_block", "minecraft:dirt") } }
+    ("minecraft:grass_block", "minecraft:dirt")
+}
+
+/// A chunk as it is now.
+pub struct Plot {
+    /// Its blocks from this layer up.
+    pub first: u64 = 0
+    pub now: Vec<u32>
+    /// A bit for every column where all but what hangs is done, and for each that stays as it is.
+    pub done: Vec<u8>
+    pub kept: Vec<u8>
+    /// Just made by the game: whatever stands there is not a player's.
+    pub fresh: bool
+    /// The first layer over the sea.
+    pub sea: u64
+    /// Ground and what is under it, where the land's own does not do, and at the shore.
+    pub wild: (u32, u32)
+    pub shore: (u32, u32)
+    pub water: u32
+    pub stone: u32
+}
+
+/// How far the land may lie over and under all that changes for the layers of a first look.
+const LAND_ROOM: u64 = 64
+
+/// The layers to look at in a chunk among these places: the first, and how many. `Plot.holds` tells whether they do.
+pub fn layers(twins: [Twin], built: Option<Built>, sea: u64) -> (u64, u64) {
+    let (low, high) = (sea, sea)
+    for t in twins {
+        low = std.num.min(low, (t.ground - LAYER_0).to_u64())
+        high = std.num.max(high, (t.ground - LAYER_0).to_u64())
+    }
+    if built is .Some(b) {
+        low = std.num.min(low, b.cells[0] >> 8)
+        high = std.num.max(high, b.cells[b.cells.len() - 1] >> 8)
+    }
+    let first = std.num.max(low, LAND_ROOM) - LAND_ROOM
+    (first, std.num.min(high + LAND_ROOM, CHUNK_TALL) - first)
+}
+
+/// Whether all of the land that matters lies in these layers: solid somewhere in every column, and nothing in the highest.
+pub fn Plot.holds(p: Plot, what: (u32) -> Matter) -> bool {
+    let top = p.now.len() - 256
+    for c in 0u64..256 {
+        if p.now[top + c] != 0 { return false }
+        let at = 256 + c
+        while at < top && what(p.now[at]).stuff != .Solid { at += 256 }
+        if at >= top { return false }
+    }
+    true
+}
+
+/// How high the land is at `apart` blocks from a place, when it was `was` high and the place's ground is `ground`; none where it stays.
+fn ring_height(was: i64, ground: i64, apart: f64) -> Option<i64> {
+    let rise = ground - was
+    let wide = std.num.clamp(2.5 * rise.abs().to_f64(), RING_LEAST, RING_MOST)
+    if apart >= wide { return .None }
+    let s = apart / wide
+    let eased = 0.6 * s + 0.4 * (s * s * (3.0 - 2.0 * s))
+    .Some(was + jround(rise.to_f64() * (1.0 - eased)))
+}
+
+/// The layer of the highest solid block of each column.
+fn tops_of(now: [u32], what: (u32) -> Matter) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in 0u64..256 {
+        let y = now.len() >> 8
+        while y > 1 && (now[(y - 1) << 8 | c] == 0 || what(now[(y - 1) << 8 | c]).stuff != .Solid) { y -= 1 }
+        out.push(y - 1)
+    }
+    out
+}
+
+/// What is still to do in a chunk: the ground and all that stands by itself, then what hangs on it, both as (cell, state).
+pub struct Task { pub cells: Vec<(u64, u32)>, pub hung: Vec<(u64, u32)>, pub kept: Vec<u8> }
+
+fn bit_at(bits: [u8], c: u64) -> bool { bits[c >> 3] >> (c & 7).to_u8() & 1 == 1 }
+
+/// The place nearest to a column: how far that is, the layer of its ground, whether it has a harbour, and for a column of that harbour the
+/// layer of its water.
+@derive(Copy)
+struct Near { apart: f64, ground: i64, harbour: bool, water: Option<i64> }
+
+fn nearest(twins: [Twin], x: i64, z: i64, first: i64) -> Near {
+    let out = Near { apart: RING.to_f64(), ground: 0, harbour: false, water: .None }
+    for t in twins {
+        for b in t.boxes {
+            let apart = b.gap(x, z)
+            if apart >= out.apart { continue }
+            out = Near { apart: apart, ground: t.ground - LAYER_0 - first, harbour: t.basin is .Some(_), water: match t.basin { .Some(h) if h.has(x, z) => .Some(MAP_SEA + t.up - LAYER_0 - first), _ => .None } }
+        }
+    }
+    out
+}
+
+/// What the map did to a column: the layers of its lowest solid block, of the last one that lies on that without a gap, and of the
+/// highest; and of the lowest block it took away. 0 where there is none. All layers are counted from the first one looked at.
+@derive(Copy)
+struct Dug { low: i64, run: i64, high: i64, cut: i64 }
+
+fn dug_of(built: Option<Built>, first: i64, ids: [u32], what: (u32) -> Matter) -> Vec<Dug> {
+    let out = Vec.filled<Dug>(256, Dug { low: 0, run: 0, high: 0, cut: 0 })
+    let .Some(b) = built else { return out }
+    for i in 0..b.cells.len() {
+        let (c, layer) = (b.cells[i] & 255, (b.cells[i] >> 8).to_i64() - first)
+        let state = ids[b.states[i].to_u64()]
+        if state == NOTHING { continue }
+        if what(state).stuff == .Solid {
+            if out[c].low == 0 {
+                out[c].low = layer
+                out[c].run = layer
+            }
+            if layer == out[c].run + 1 { out[c].run = layer }
+            out[c].high = layer
+        } else if out[c].cut == 0 { out[c].cut = layer }
+    }
+    out
+}
+
+/// The layer the ground of a place's own column ends in: its level, or lower where the map has something dug out. `bed` is how low the
+/// harbour is beside it, for a column the map did not touch there, and for one with no more than a pier over the water.
+fn Dug.floor(d: Dug, near: Near, bed: Option<i64>) -> i64 {
+    let top = match near.water {
+        .Some(water) => if d.low == 0 || d.low > water { bed ?? (water - HARBOUR_DEEP) } else { d.run },
+        .None => if d.high > 0 { d.high } else if d.cut > 0 { d.cut - 1 } else { near.ground },
+    }
+    std.num.min(top, near.ground)
+}
+/// Whether the column stays as it is, because somebody built there.
+pub fn Task.keeps(t: Task, c: u64) -> bool { bit_at(t.kept, c) }
+
+/// What has to change in a chunk among these places. `built` is what stands there (`Twin.moved`).
+pub fn changes(twins: [Twin], cx: i32, cz: i32, p: Plot, built: Option<Built>, ids: [u32], late: [bool], what: (u32) -> Matter) -> Task {
+    let tall = p.now.len() >> 8
+    let base = p.first << 8
+    let sea = std.num.max(p.sea, p.first) - p.first
+    let want = p.now.clone()
+    let out = Task { cells: [], hung: [], kept: p.kept.clone() }
+    let tops = tops_of(p.now, { s => what(s) })
+    let dug = dug_of(built, p.first.to_i64(), ids, { s => what(s) })
+    let bed: Option<i64> = .None
+    for c in 0u64..256 {
+        let near = nearest(twins, cx.to_i64() * 16 + (c & 15).to_i64(), cz.to_i64() * 16 + (c >> 4).to_i64(), p.first.to_i64())
+        let inside = near.apart == 0.0
+        let floor = dug[c].floor(near, bed)
+        if near.water is .Some(_) && floor < near.ground { bed = .Some(floor) }
+        if bit_at(p.done, c) { continue }
+        let was = tops[c]
+        let old = what(p.now[was << 8 | c])
+        // A house, a road, somebody's wall: only what the game itself made goes, and only from where the place stands.
+        if !old.natural && !(inside && p.fresh) {
+            out.kept[c >> 3] |= 1u8 << (c & 7).to_u8()
+            continue
+        }
+        let wet = was + 1 < tall && what(p.now[(was + 1) << 8 | c]).stuff == .Fluid
+        // No land comes up out of the sea before a harbour.
+        if wet && !inside && near.harbour { continue }
+        let risen: Option<i64> = if inside { .Some(floor) } else { ring_height(was.to_i64(), near.ground, near.apart) }
+        let .Some(height) = risen else { continue }
+        let y = height.to_u64()
+        let (top, under) = if wet && y + 1 < sea { (p.now[was << 8 | c], p.now[(std.num.max(was, 1) - 1) << 8 | c]) }
+            else if !wet && old.soft { (old.top, old.under) }
+            else if wet && y < sea + 2 { p.shore }
+            else { p.wild }
+        for h in was + 1..std.num.max(y, was) + 1 { want[h << 8 | c] = under }
+        if y != was { want[y << 8 | c] = top }
+        if y < was { for h in std.num.max(y, 2) - 2..y { want[h << 8 | c] = under } }
+        let full = if !inside { if wet { sea } else { 0 } } else { ((near.water ?? -1) + 1).to_u64() }
+        for h in y + 1..tall { want[h << 8 | c] = if h < full { p.water } else { 0 } }
+    }
+    if built is .Some(b) {
+        let low: [u64; 256] = [0; 256]
+        for i in 0..b.cells.len() {
+            let at = b.cells[i] - base
+            let c = at & 255
+            let state = ids[b.states[i].to_u64()]
+            if state == NOTHING || bit_at(out.kept, c) { continue }
+            if late[b.states[i].to_u64()] {
+                if state != p.now[at] { out.hung.push((at + base, state)) }
+                want[at] = p.now[at]
+                continue
+            }
+            if bit_at(p.done, c) { continue }
+            want[at] = state
+            if low[c] == 0 && state != 0 { low[c] = at >> 8 }
+        }
+        for c in 0u64..256 {
+            if low[c] == 0 || !bit_at(b.stands, c) { continue }
+            for h in 1..std.num.min(FOOTING, low[c]) + 1 {
+                let at = (low[c] - h) << 8 | c
+                if what(want[at]).stuff == .Solid { break }
+                want[at] = p.stone
+            }
+        }
+    }
+    for i in 0..want.len() { if want[i] != p.now[i] { out.cells.push((i + base, want[i])) } }
+    out
+}

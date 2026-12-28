@@ -1,0 +1,583 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A fight on somebody's land: the waves of a war, or an attack on a site with somebody there. Who comes, from where and
+// what they hold is decided here; walking and shooting is not.
+
+/// How often `War.fight` is due.
+pub const FIGHT_STEP: i64 = 10
+const REGROUP: i64 = 1800
+const FULL_DROPS: i64 = 8
+
+@derive(Copy, Eq)
+pub enum Phase { Warn { until: i64 }, Break { until: i64 }, Wave { since: i64 } }
+
+pub struct Unit {
+    /// Never used twice while the game runs.
+    pub id: u64
+    pub name: str
+    /// The nation or crime group they fight for.
+    pub side: str = ""
+    /// Sent by the country around, against the others.
+    pub ally: bool
+    /// What they sit in, empty for somebody on foot, and how high above the ground it starts.
+    pub vehicle: str = ""
+    pub height: i64 = 0
+    /// Its number in the garage, and whether a player drives it now.
+    pub ride: u32 = 0
+    pub taken: bool = false
+    pub down: bool
+    pub from: Spot
+    /// Where they are sent, and where they are now; the caller keeps both true.
+    pub to: Spot
+    pub at: Spot
+    /// Where they were five seconds ago, and how often in a row they had not moved.
+    last: Option<Spot> = .None
+    pub stuck: i64 = 0
+    /// A wall stands between them and what they go for.
+    pub hidden: bool = false
+}
+
+pub struct Raid {
+    pub owner: u64
+    pub source: str
+    pub war: bool
+    drill: bool
+    pub stage: i64
+    pub wave: i64
+    pub phase: Phase
+    /// What they go for; `y` 0 until somebody has looked where the ground is.
+    pub goal: Spot
+    /// The site, unless this is a war.
+    pub place: Option<Place>
+    strength: i64
+    /// Ticks they have held it.
+    pub hold: i64
+    pub units: Vec<Unit>
+    kills: i64, sent: i64, dropped: i64, fails: i64
+    allied: bool
+    /// Some player is near enough for a fight. Without one nobody shoots, so the wave waits: its time limit stands still.
+    /// The clock on the objective goes on.
+    pub seen: bool = true
+    /// Ticks of this wave that nobody saw.
+    waited: i64 = 0
+    /// Ticks since its owner left the game.
+    gone: i64 = 0
+    /// Holes this wave has blown.
+    pub breaches: i64 = 0
+    /// Sentries and guns that a blast has put out of order until the raid is over.
+    pub knocked: Vec<Spot> = []
+}
+
+/// How near a player has to be for people to fight, as `fight` has it.
+const SEEN_BLOCKS: f64 = 48.0
+
+fn in_sight(a: Spot, b: Spot) -> bool {
+    ic_core.hypot(ic_core.hypot((a.x - b.x).to_f64(), (a.z - b.z).to_f64()), (a.y - b.y).to_f64()) <= SEEN_BLOCKS
+}
+
+/// Whether somebody there sees what they go for, or one of those who fight.
+pub fn Raid.seen_from(r: Raid, x: i64, y: i64, z: i64) -> bool {
+    let me = Spot { x: x, y: y, z: z }
+    let goal = Spot { x: r.goal.x, y: if r.goal.y == 0 { y } else { r.goal.y }, z: r.goal.z }
+    if in_sight(me, goal) { return true }
+    for u in r.units { if !u.down && in_sight(me, u.at) { return true } }
+    false
+}
+
+/// A wave nobody is there to fight.
+pub fn Raid.waits(r: Raid) -> bool { r.phase is .Wave { .. } && !r.seen }
+
+fn stages(rt: ic_realm.Tables, source: str) -> i64 { if is_crime(rt, source) { 2 } else { 4 } }
+
+pub fn Raid.left(r: Raid) -> i64 {
+    let n: i64 = 0
+    for u in r.units { if !u.ally && !u.down { n += 1 } }
+    n
+}
+
+// ---- starting ----
+
+/// What an enemy at war goes for on the player's own wild land: a command post, else their ammo dump, else a safe,
+/// else the deed nearest its middle.
+fn War.goal_of(w: War, b: Boss) -> Option<Spot> {
+    for s in w.book.posts { if b.places.any({ p => p.wild && p.has(s.x, s.z) }) { return .Some(s) } }
+    for d in w.book.dumps { if d.owner == b.who.key && b.places.any({ p => p.wild && p.has(d.at.x, d.at.z) }) { return .Some(d.at) } }
+    for s in w.book.safes { if b.places.any({ p => p.wild && p.has(s.x, s.z) }) { return .Some(s) } }
+    let land: Vec<ic_site.Area> = []
+    for p in b.places { if p.wild { for a in p.land { land.push(a) } } }
+    if land.len() == 0 { return .None }
+    let x: i64 = 0
+    let z: i64 = 0
+    for a in land {
+        x += a.middle().0
+        z += a.middle().1
+    }
+    x /= land.len().to_i64()
+    z /= land.len().to_i64()
+    let best = land[0].middle()
+    let near: i64 = 9223372036854775807
+    for a in land {
+        let (mx, mz) = a.middle()
+        let d = (mx - x) * (mx - x) + (mz - z) * (mz - z)
+        if d < near {
+            near = d
+            best = (mx, mz)
+        }
+    }
+    .Some(Spot { x: best.0, y: 0, z: best.1 })
+}
+
+fn War.goal_at(w: War, p: Place) -> Spot {
+    for s in w.book.posts { if p.has(s.x, s.z) { return s } }
+    p.heart
+}
+
+fn War.begin(mut w: War, b: u64, source: str, rt: ic_realm.Tables, mut turn: Turn) {
+    let f = w.front(w.bosses[b].who.key)
+    w.book.fronts[f].campaign = .Fighting { source: source.clone(), won: 0, step: 0, jets: false }
+    let _ = w.book.fronts[f].refuse(source)
+    w.start_war(b, rt, mut turn)
+}
+
+/// The next wave of the war the player is in, after the long warning.
+fn War.start_war(mut w: War, b: u64, rt: ic_realm.Tables, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    let f = w.front(key)
+    let .Fighting { source, step, .. } = w.book.fronts[f].campaign.clone() else { return }
+    let .Some(goal) = w.goal_of(w.bosses[b]) else { return }
+    let secs = w.t.rules.war_warning
+    w.raids.push(Raid { owner: key, source: source.clone(), war: true, drill: false, stage: 1 + step % stages(rt, source), wave: 0, phase: .Warn { until: turn.clock.now + secs * 20 }, goal: goal,
+        place: .None, strength: 0, hold: 0, units: [], kills: 0, sent: 0, dropped: 0, fails: 0, allied: false })
+    let name = name_of(rt, source)
+    let way = compass(w.bosses[b].x.to_i64(), w.bosses[b].z.to_i64(), goal.x, goal.z)
+    turn.horn(key, "WAR", "$name attacks in ${if secs >= 60 { "${secs / 60} min" } else { "$secs s" }}. They come for your compound at ${goal.x}, ${goal.z} ($way of you). Man your defences.")
+}
+
+/// The fight at a site, once the warning ran out with somebody there.
+fn War.storm(mut w: War, b: u64, t: Threat, p: Place, _realm: ic_realm.Realm, rt: ic_realm.Tables, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    w.raids.push(Raid { owner: key, source: t.source.clone(), war: false, drill: t.drill, stage: 1, wave: 0, phase: .Warn { until: turn.clock.now + 100 }, goal: w.goal_at(p),
+        place: .Some(p.clone()), strength: attack_strength(w.t.rules, p.worth, p.wild), hold: 0, units: [], kills: 0, sent: 0, dropped: 0, fails: 0, allied: false })
+    let name = name_of(rt, t.source)
+    turn.horn(key, "ATTACK", "$name is at your ${p.kind.words()}. Hold them off!")
+    for m in w.team(p) { turn.say(m, "$name is at the ${p.kind.words()} you share. Hold them off!") }
+}
+
+// ---- once in five seconds: what comes of enmity ----
+
+/// Wars go on after a break in play, requests run out, and once a day somebody may want war.
+pub fn War.idle(mut w: War, b: u64, realm: ic_realm.Realm, rt: ic_realm.Tables, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    let now = turn.clock.now
+    if w.raid(key) is .Some(_) { return }
+    let f = w.front(key)
+    if w.book.fronts[f].campaign != .Peace {
+        if w.t.rules.wars { w.start_war(b, rt, mut turn) }
+        return
+    }
+    w.book.fronts[f].asked = w.book.fronts[f].asked.filter { a => a.1 >= now }
+    let day = now / DAY
+    if w.book.fronts[f].roll_day == day { return }
+    let first = w.book.fronts[f].roll_day < 0
+    w.book.fronts[f].roll_day = day
+    if first || !w.t.rules.wars || !w.bosses[b].has_ground() || w.book.fronts[f].asked.len() > 0 { return }
+    let all = sources(rt)
+    let from = w.rng.next_int(all.len())
+    for i in 0..all.len() {
+        let s = all[(from + i) % all.len()].clone()
+        if w.book.fronts[f].truce_with(s, now) || (w.book.fronts[f].cooldown.lookup(s) ?? 0) > now { continue }
+        if stand(realm, rt, key, s) > -60 && !w.raids_them(realm, rt, key, s) { continue }
+        if w.rng.next_int(100).to_i64() >= w.t.rules.proposal_percent { continue }
+        w.book.fronts[f].asked.push((s.clone(), now + DAY))
+        turn.say(key, "${name_of(rt, s)} declares it wants war. Answer in the War Room app within a day.")
+        return
+    }
+}
+
+// ---- waves ----
+
+/// Twelve places a wave may come from, the better ones first. The caller takes the first that is dry, open and nobody's.
+pub fn War.ways_in(mut w: War, i: u64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    let turn_ = w.rng.next_f64() * 6.283185307179586
+    let goal = w.raids[i].goal
+    let place = w.raids[i].place.clone()
+    for _n in 0..12 {
+        if place is .Some(p) {
+            let a = w.rng.next_f64() * 6.283185307179586
+            let b = p.box()
+            let (x, z) = b.middle()
+            let along = (b.width().to_f64() / 2.0) / std.num.max(0.000001, ic_core.cos(a).abs())
+            let across = (b.depth().to_f64() / 2.0) / std.num.max(0.000001, ic_core.sin(a).abs())
+            let far = std.num.min(along, across) + 24.0 + w.rng.next_int(37).to_f64()
+            let at = (x + (ic_core.cos(a) * far).to_i64(), z + (ic_core.sin(a) * far).to_i64())
+            if p.away(at.0.to_f64(), at.1.to_f64()) >= 20.0 { out.push(at) }
+        } else {
+            let a = turn_ + (w.rng.next_f64() - 0.5) * 0.8
+            let far = (122 + w.rng.next_int(70).to_i64()).to_f64()
+            out.push((goal.x + (ic_core.cos(a) * far).to_i64(), goal.z + (ic_core.sin(a) * far).to_i64()))
+        }
+    }
+    out
+}
+
+fn site_crew(strength: i64, difficulty: i64) -> i64 {
+    (if strength <= 6 { 4 } else if strength <= 10 { 5 } else if strength <= 18 { 8 } else if strength <= 34 { 12 } else { 16 }) + (if difficulty >= 3 { 2 } else { 0 })
+}
+fn war_crew(r: Rules, rating: i64) -> i64 { std.num.max(4, std.num.min(r.max_infantry, 3 + rating / 4 + r.difficulty)) }
+
+/// From the second stage on half of them come by helicopter, jet or tank.
+fn on_foot(crew: i64, stage: i64) -> i64 { if stage >= 2 { std.num.max(3, crew / 2) } else { crew } }
+
+/// The ground a raid asked for in `Turn.musters`, or none was found.
+pub fn War.muster(mut w: War, owner: u64, from: Option<Spot>, mut realm: ic_realm.Realm, rt: ic_realm.Tables, mut turn: Turn) {
+    let .Some(i) = w.raid(owner) else { return }
+    let .Some(b) = w.boss(owner) else { return }
+    let now = turn.clock.now
+    let site = w.raids[i].place.clone()
+    let .Some(at) = from else {
+        w.raids[i].fails += 1
+        w.raids[i].phase = .Warn { until: now + (if site is .Some(_) { 40 } else { 100 }) }
+        if site is .Some(p) && w.raids[i].fails >= 5 {
+            // nowhere for them to come from: settled by numbers
+            let t = Threat { source: w.raids[i].source.clone(), place: p.key, march: .Waiting, drill: w.raids[i].drill }
+            let _ = w.raids.remove(i) ?? return
+            w.by_numbers(b, t, p, mut realm, rt, mut turn)
+        }
+        return
+    }
+    let rating: i64 = 0
+    for p in w.bosses[b].places { if p.owner == owner { rating += p.guns } }
+    let war = site is .None
+    let stage = w.raids[i].stage
+    let source = w.raids[i].source.clone()
+    let rides = if w.drives { w.t.rides(war, is_crime(rt, source), stage, if war { rating } else { w.raids[i].strength }) } else { [] }
+    let n = if !war { site_crew(w.raids[i].strength, w.t.rules.difficulty) } else if w.drives { on_foot(war_crew(w.t.rules, rating), stage) } else { war_crew(w.t.rules, rating) }
+    let goal = w.raids[i].goal
+    w.raids[i].units = w.crew(n, source, rt, false, at, 5)
+    for ride in rides {
+        for u in w.crew(1, source, rt, false, at, 8) { w.raids[i].units.push(Unit { vehicle: ride.vehicle.clone(), height: ride.height, ..u.clone() }) }
+    }
+    w.raids[i].kills = 0
+    w.raids[i].dropped = 0
+    w.raids[i].hold = 0
+    w.raids[i].sent = w.raids[i].units.len().to_i64()
+    w.raids[i].allied = false
+    w.raids[i].wave += 1
+    w.raids[i].phase = .Wave { since: now }
+    w.raids[i].waited = 0
+    w.raids[i].breaches = 0
+    let way = compass(goal.x, goal.z, at.x, at.z)
+    let dx = (at.x - goal.x).to_f64()
+    let dz = (at.z - goal.z).to_f64()
+    let far = ic_core.sqrt(dx * dx + dz * dz).to_i64()
+    let name = name_of(rt, source)
+    if site is .Some(p) { turn.horn(owner, "They are here", "$name coming from the $way, $far m from your ${p.kind.words()}.") }
+    else { turn.horn(owner, "Wave ${w.raids[i].wave}", "$name (stage ${w.raids[i].stage}) coming from the $way, $far m out.") }
+}
+
+/// Sergeants of a nation, or the gunmen of a crime group.
+fn War.crew(mut w: War, n: i64, side: str, rt: ic_realm.Tables, ally: bool, at: Spot, spread: i64) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    let wide = (spread * 2 + 1).to_u64()
+    for _i in 0..n {
+        let spot = Spot { x: at.x + w.rng.next_int(wide).to_i64() - spread, y: at.y, z: at.z + w.rng.next_int(wide).to_i64() - spread }
+        let named = ic_core.Rng.new(w.unit.to_i64() * 7919 + 1)
+        out.push(Unit { id: w.unit, name: if is_crime(rt, side) { "${ic_realm.gang_name(rt, side)} gunman" } else { ic_realm.soldier_name(rt, side, "patrol", mut named) }, side: side.clone(), ally: ally, down: false, from: spot, to: spot, at: spot })
+        w.unit += 1
+    }
+    out
+}
+
+/// Somebody of a raid died. What they leave behind goes into `Turn.drops`.
+pub fn War.fell(mut w: War, unit: u64, at: Spot, rt: ic_realm.Tables, mut turn: Turn) {
+    for r in mut w.raids {
+        for u in mut r.units {
+            if u.id != unit || u.down { continue }
+            u.down = true
+            if u.ally { return }
+            r.kills += 1
+            if u.vehicle != "" {
+                if w.t.wreck(u.vehicle, mut w.rng) is .Some(d) { turn.drops.push((at, d)) }
+                return
+            }
+            r.dropped += 1
+            if r.dropped > FULL_DROPS { return }
+            for d in w.t.drops(is_crime(rt, r.source), mut w.rng) { turn.drops.push((at, d.clone())) }
+            return
+        }
+    }
+}
+
+/// Whether this fighter is one of the attackers.
+pub fn War.hostile(w: War, unit: u64) -> bool { w.raids.any { r => r.units.any({ u => u.id == unit && !u.ally && !u.down }) } }
+
+/// Half a second of the fight of the boss with this number.
+pub fn War.fight(mut w: War, b: u64, mut realm: ic_realm.Realm, rt: ic_realm.Tables, mut market: ic_market.Market, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    let .Some(i) = w.raid(key) else { return }
+    let now = turn.clock.now
+    let name = name_of(rt, w.raids[i].source)
+    match w.raids[i].phase {
+        .Warn { until } => { w.count_down(i, "$name attacks in", until, mut turn) },
+        .Break { until } => { w.count_down(i, "$name next wave in", until, mut turn) },
+        .Wave { since } => {
+            if !w.raids[i].allied && now - since >= 600 {
+                let site = w.raids[i].place.clone()
+                if site is .Some(p) { w.call_allies(i, p, realm, rt, mut turn) }
+            }
+            let held = w.on_goal(w.raids[i]) && !w.contested(w.raids[i])
+            w.raids[i].hold = if held { w.raids[i].hold + FIGHT_STEP } else { std.num.max(0, w.raids[i].hold - FIGHT_STEP) }
+            let hold = w.raids[i].hold
+            if hold >= w.t.rules.hold_ticks {
+                w.lose(b, "They held your objective.", rt, mut market, mut turn)
+                return
+            }
+            let left = w.raids[i].left()
+            if !w.raids[i].seen {
+                w.raids[i].waited += FIGHT_STEP
+                if now % 40 < FIGHT_STEP { turn.bar(key, if hold > 0 { "$name holds your objective: ${hold / 20}/${w.t.rules.hold_ticks / 20} s. Get there!" } else { "$name waits for somebody to come ($left raiders)." }) }
+                return
+            }
+            if now % 40 < FIGHT_STEP {
+                let taken = if hold > 0 { "  |  OBJECTIVE ${hold / 20}/${w.t.rules.hold_ticks / 20} s" } else { "" }
+                turn.bar(key, "$name wave ${w.raids[i].wave} (stage ${w.raids[i].stage}): $left left$taken")
+            }
+            if left == 0 || now - since - w.raids[i].waited >= w.t.rules.wave_ticks { w.wave_over(b, left == 0 || w.raids[i].kills * 2 >= w.raids[i].sent, rt, mut turn) }
+        },
+    }
+}
+
+fn War.count_down(w: War, i: u64, what: str, until: i64, mut turn: Turn) {
+    let now = turn.clock.now
+    let owner = w.raids[i].owner
+    if now >= until {
+        turn.musters.push(owner)
+        return
+    }
+    let left = (until - now) / 20
+    if now % 20 >= FIGHT_STEP { return }
+    turn.bar(owner, "$what ${clock(left)}")
+    if left == 60 || left == 30 { turn.say(owner, "Attack in $left seconds.") }
+}
+
+/// Soldiers of the country around, half a minute after the attackers.
+fn War.call_allies(mut w: War, i: u64, p: Place, realm: ic_realm.Realm, rt: ic_realm.Tables, mut turn: Turn) {
+    w.raids[i].allied = true
+    let n = host_help(realm, rt, p, w.raids[i].source)
+    if n == 0 { return }
+    let goal = w.raids[i].goal
+    for u in w.crew(n, p.nation, rt, true, goal, 9) { w.raids[i].units.push(u.clone()) }
+    turn.say(w.raids[i].owner, "${ic_realm.nation_name(rt, p.nation)} sent $n soldiers to help you.")
+}
+
+fn War.on_goal(_w: War, r: Raid) -> bool {
+    for u in r.units {
+        // Aircraft hold nothing, and at a site no vehicle does.
+        if u.ally || u.down || u.hidden || u.taken || (u.vehicle != "" && (u.height > 0 || !r.war)) { continue }
+        let dx = u.at.x - r.goal.x
+        let dz = u.at.z - r.goal.z
+        let reach = if u.vehicle == "" { 7 } else { 20 }
+        if dx * dx + dz * dz < reach * reach && (u.at.y - r.goal.y).abs() < 8 { return true }
+    }
+    false
+}
+
+/// How far from what they go for a player who shares the land is still one of its defenders.
+const DEFENDER_BLOCKS: f64 = 96.0
+
+/// The players the attackers shoot at: the owner anywhere, and near the fight whoever shares that land.
+pub fn War.defenders(w: War, r: Raid) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for b in w.bosses {
+        if !b.here { continue }
+        let near = ic_core.hypot(b.x - r.goal.x.to_f64(), b.z - r.goal.z.to_f64()) < DEFENDER_BLOCKS
+        let shares = match r.place { .Some(p) => b.in_on(p), .None => b.places.any({ p => p.has(r.goal.x, r.goal.z) }) }
+        if b.who.key == r.owner || near && shares { out.push(b.who.key) }
+    }
+    out
+}
+
+/// Somebody of the owner's side stands on the objective, which stops the clock.
+fn War.contested(w: War, r: Raid) -> bool {
+    for u in r.units { if u.ally && !u.down && near_goal(r.goal, u.at) { return true } }
+    for g in w.book.guards { if g.owner == r.owner && g.duty is .Here && near_goal(r.goal, g.post) { return true } }
+    for b in w.bosses {
+        if !b.here || !near_goal(r.goal, Spot { x: std.f64.floor(b.x).to_i64(), y: std.f64.floor(b.y).to_i64(), z: std.f64.floor(b.z).to_i64() }) { continue }
+        if b.who.key == r.owner { return true }
+        if r.place is .Some(p) { if b.in_on(p) { return true } } else if b.places.any({ p => p.wild && p.has(r.goal.x, r.goal.z) }) { return true }
+    }
+    false
+}
+
+fn near_goal(goal: Spot, at: Spot) -> bool { (at.x - goal.x).abs() <= 7 && (at.z - goal.z).abs() <= 7 && at.y - goal.y >= -7 && at.y - goal.y <= 6 }
+
+fn War.wave_over(mut w: War, b: u64, beaten: bool, rt: ic_realm.Tables, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    let .Some(i) = w.raid(key) else { return }
+    let f = w.front(key)
+    w.raids[i].units = []
+    let .Fighting { source, won, step, jets } = w.book.fronts[f].campaign.clone() else {
+        w.win(b, if beaten { "Raid defeated." } else { "The raiders gave up and pulled back." }, rt, mut turn)
+        return
+    }
+    if !w.raids[i].war { return }
+    if beaten {
+        won += 1
+        step += 1
+        jets = jets || w.raids[i].stage == 3
+        w.book.fronts[f].campaign = .Fighting { source: source.clone(), won: won, step: step, jets: jets }
+        if if is_crime(rt, source) { won >= 5 } else { won >= 3 && jets } {
+            let rating: i64 = 0
+            for p in w.bosses[b].places { if p.owner == key { rating += p.guns } }
+            let cash = if is_crime(rt, source) { 5000 } else { std.num.min(30000, 9000 + 150 * rating) }
+            w.book.fronts[f].campaign = .Offered { source: source.clone(), cash: cash }
+            w.win(b, "You broke them.", rt, mut turn)
+            turn.horn(key, "Surrender offered", "${terms(rt, source, cash)} Answer in the War Room.")
+            return
+        }
+        turn.say(key, "Wave beaten ($won so far). Regroup.")
+    } else {
+        turn.say(key, "They pulled back to regroup. That one does not count.")
+    }
+    w.raids[i].stage = 1 + step % stages(rt, source)
+    w.raids[i].phase = .Break { until: turn.clock.now + REGROUP }
+    w.raids[i].hold = 0
+}
+
+fn terms(rt: ic_realm.Tables, source: str, cash: i64) -> str { "${name_of(rt, source)} offers to surrender: ${ic_core.money(cash)}, a crate of gear, neutral standing and a 7 day truce." }
+
+// ---- endings ----
+
+fn War.win(mut w: War, b: u64, why: str, rt: ic_realm.Tables, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    let .Some(i) = w.raid(key) else { return }
+    let r = w.raids.remove(i) ?? return
+    let f = w.front(key)
+    let name = name_of(rt, r.source)
+    w.book.fronts[f].won += 1
+    w.cool(f, r.source, r.drill, turn.clock.now)
+    w.book.fronts[f].note(if r.war { "Won: $name (war, wave ${r.wave})" } else { "Won: $name raid" })
+    if r.place is .Some(_) { w.beaten(b, r.source, mut turn) }
+    turn.say(key, if w.book.breaches.any({ q => q.owner == key }) { "$why Damaged fortifications are repaired." } else { why.clone() })
+}
+
+fn War.lose(mut w: War, b: u64, why: str, rt: ic_realm.Tables, mut market: ic_market.Market, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    let .Some(i) = w.raid(key) else { return }
+    let r = w.raids.remove(i) ?? return
+    let f = w.front(key)
+    let name = name_of(rt, r.source)
+    w.book.fronts[f].lost += 1
+    w.cool(f, r.source, r.drill, turn.clock.now)
+    turn.walls.push((key, name.clone()))
+    if r.place is .Some(p) {
+        w.book.fronts[f].note("Lost: $name raid, $$0")
+        for m in w.team(p) { turn.say(m, "$name raided the ${p.kind.words()} you share.") }
+        w.lose_goods(p, r.source, true, why, mut turn)
+        w.call_off(f)
+        return
+    }
+    let cash = std.num.min(25000, std.num.max(0, market.balance(key)) / 10)
+    if cash > 0 && !market.charge(key, cash, "Raided by $name", turn.clock.day) { cash = 0 }
+    w.book.fronts[f].note("Lost: $name (war), ${ic_core.money(cash)}")
+    w.book.fronts[f].campaign = .Peace
+    w.book.fronts[f].truce.insert(r.source.clone(), turn.clock.now + 2 * DAY)
+    let land: Vec<ic_site.Area> = []
+    for p in w.bosses[b].places { if p.wild { for a in p.land { land.push(a) } } }
+    turn.losses.push(Loss { owner: key, source: r.source, lead: "$why They took ${ic_core.money(cash)}.", land: land, around: r.goal, near: [], stacks: 3, money: -1, share: false })
+}
+
+/// So long a fight goes on without its owner.
+const DESERTED: i64 = 40
+
+/// The player left. Their fight is not touched here: a server that stops sends everybody away before it saves, and then
+/// the fight starts over with a new warning.
+pub fn War.left(mut w: War, player: u64) { w.bosses = w.bosses.filter { b => b.who.key != player } }
+
+/// Every `FIGHT_STEP` ticks: whose owner is gone for good, that fight is over. A war starts over with a new warning, an
+/// attack on a site is settled when they are back.
+pub fn War.deserted(mut w: War) {
+    let i = w.raids.len()
+    while i > 0 {
+        i -= 1
+        let owner = w.raids[i].owner
+        w.raids[i].gone = if w.boss(owner) is .Some(_) { 0 } else { w.raids[i].gone + FIGHT_STEP }
+        if w.raids[i].gone < DESERTED { continue }
+        if w.raids[i].place is .Some(_) { w.set_march(w.front(owner), .Deserted) }
+        let _ = w.raids.remove(i) ?? return
+    }
+}
+
+/// A leader who falls in a war has lost it.
+pub fn War.died(mut w: War, player: u64, rt: ic_realm.Tables, mut market: ic_market.Market, mut turn: Turn) {
+    let .Some(i) = w.raid(player) else { return }
+    let .Some(b) = w.boss(player) else { return }
+    if w.raids[i].place is .None && w.raids[i].phase is .Wave { .. } { w.lose(b, "You fell.", rt, mut market, mut turn) }
+}
+
+// ---- what the War Room does ----
+
+@derive(Copy, Eq)
+pub enum Deed { Declare, Accept, Decline, Peace, Surrender }
+
+fn Front.may_declare(front: Front, source: str, standing: i64, crime: bool, now: i64) -> bool {
+    if front.campaign != .Peace || front.truce_with(source, now) { return false }
+    let lately = if front.raided.lookup(source) is .Some(at) { now - at < 7 * DAY } else { false }
+    standing <= (if crime { -50 } else { -40 }) || lately
+}
+
+pub fn War.act(mut w: War, b: u64, what: Deed, source: str, mut realm: ic_realm.Realm, rt: ic_realm.Tables, mut market: ic_market.Market, mut turn: Turn) -> str {
+    let key = w.bosses[b].who.key
+    let f = w.front(key)
+    let now = turn.clock.now
+    let name = name_of(rt, source)
+    let ground = "Claim land with a deed first: wars are fought on your own territory."
+    if !w.t.rules.wars && (what == .Declare || what == .Accept) { return "Wars are turned off on this server." }
+    match what {
+        .Declare => {
+            if w.raid(key) is .Some(_) || !w.book.fronts[f].may_declare(source, stand(realm, rt, key, source), is_crime(rt, source), now) { return "You can't declare war on them now." }
+            if !w.bosses[b].has_ground() { return ground }
+            w.begin(b, source, rt, mut turn)
+            "You are at war with $name."
+        },
+        .Accept => {
+            if !w.book.fronts[f].asks(source) || w.book.fronts[f].campaign != .Peace || w.raid(key) is .Some(_) { return "They do not ask for war now." }
+            if !w.bosses[b].has_ground() { return ground }
+            w.begin(b, source, rt, mut turn)
+            "You are at war with $name."
+        },
+        .Decline => {
+            if !w.book.fronts[f].refuse(source) { return "They do not ask for war now." }
+            add_stand(mut realm, rt, key, source, -5, "You declined their war", mut turn)
+            "Declined. They may still raid you."
+        },
+        .Peace => {
+            let standing = stand(realm, rt, key, source)
+            let at_war = w.book.fronts[f].campaign.source() == source
+            let coming = if w.book.fronts[f].threat is .Some(t) { t.source == source } else { false }
+            if !at_war && !coming && !w.book.fronts[f].asks(source) && standing >= 0 { return "You are at peace with $name." }
+            let cost = peace_cost(standing)
+            if !market.charge(key, cost, "Peace with $name", turn.clock.day) { return "Peace costs ${ic_core.money(cost)}. You can't afford it." }
+            if w.raid(key) is .Some(i) && w.raids[i].source == source { let _ = w.raids.remove(i) ?? return "" }
+            if at_war { w.book.fronts[f].campaign = .Peace }
+            let _ = w.book.fronts[f].refuse(source)
+            w.book.fronts[f].truce.insert(source.clone(), now + 7 * DAY)
+            if coming { w.call_off(f) }
+            make_neutral(mut realm, rt, key, source, "Peace paid", mut turn)
+            w.book.fronts[f].note("Peace bought: $name, ${ic_core.money(cost)}")
+            "Peace with $name for 7 days."
+        },
+        .Surrender => {
+            let .Offered { source: from, cash } = w.book.fronts[f].campaign.clone() else { return "Nobody offers to surrender." }
+            let who = name_of(rt, from)
+            w.book.fronts[f].campaign = .Peace
+            w.book.fronts[f].truce.insert(from.clone(), now + 7 * DAY)
+            market.deposit(key, cash, "Surrender payment from $who", turn.clock.day, w.bosses[b].who.name)
+            for g in w.t.gear_crate() { turn.gifts.push((key, g.clone())) }
+            make_neutral(mut realm, rt, key, from, "Surrender", mut turn)
+            w.book.fronts[f].note("Surrender: $who, ${ic_core.money(cash)}")
+            "$who surrendered and paid ${ic_core.money(cash)}."
+        },
+    }
+}

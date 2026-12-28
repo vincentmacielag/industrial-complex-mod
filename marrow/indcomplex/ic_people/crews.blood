@@ -1,0 +1,182 @@
+namespace ic_people
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Crews that belong to a place and not to one machine: miners of a claim, the technicians of a moon base, the launch
+// crew at a mount, and installers who carry bought equipment to its spot. The ore, the base, the flights and the
+// buildings are other areas'; here is who is hired, what they are paid, and where they are seen.
+
+// ---- miners ----
+
+pub const MAX_MINERS: u32 = 6
+const MINE_STEP: i64 = 100
+const MINE_DAY: i64 = 24000
+const NOT_YOURS: str = "Only the owner (or a partner of the company) can"
+
+@derive(bind.Pack)
+pub struct MineCrew {
+    pub miners: u32
+    pub robots: u32
+    /// Ticks of the running day of work, only counted while somebody of the account was there.
+    pub progress: i64
+    pub miner_time: i64
+    pub robot_time: i64
+    pub tool_time: f64
+    pub away_time: i64
+}
+
+pub fn MineCrew.new() -> MineCrew { MineCrew { miners: 0, robots: 0, progress: 0, miner_time: 0, robot_time: 0, tool_time: 0.0, away_time: 0 } }
+
+pub fn MineCrew.hire(mut crew: MineCrew, tables: Tables, may: bool) -> str {
+    if !may { return "$NOT_YOURS hire here." }
+    if crew.miners >= MAX_MINERS { return "This claim already has $MAX_MINERS miners." }
+    crew.miners += 1
+    "Miner hired (${crew.miners}/$MAX_MINERS), ${ic_core.money(worker_wage(tables, "miner"))} per game day of work. They carry the ore to the site warehouse."
+}
+
+pub fn MineCrew.dismiss(mut crew: MineCrew, may: bool) -> str {
+    if !may { return "$NOT_YOURS do that." }
+    if crew.miners == 0 { return "No miner works this claim." }
+    crew.miners -= 1
+    "A miner was let go (${crew.miners}/$MAX_MINERS)."
+}
+
+/// Call every 100 ticks while the crew can work; `away` when only the Manager keeps it going. True when a day is full:
+/// then take it with `day`.
+pub fn MineCrew.step(mut crew: MineCrew, tool: f64, away: bool) -> bool {
+    if crew.miners == 0 && crew.robots == 0 { return false }
+    crew.progress += MINE_STEP
+    crew.miner_time += crew.miners.to_i64()
+    crew.robot_time += crew.robots.to_i64()
+    crew.tool_time += tool
+    if away { crew.away_time += MINE_STEP }
+    if crew.progress < MINE_DAY { return false }
+    crew.progress -= MINE_DAY
+    true
+}
+
+/// One load of the day that just ended. The wage is due only when the load fits the warehouse.
+@derive(Copy)
+pub struct MineLoad {
+    pub robot: bool
+    /// Items to dig.
+    pub units: i64
+    pub wage: i64
+}
+
+/// Everybody's loads for the time they were really there: half a day brings half a load for half the wage. Work done
+/// away costs twice the wage.
+pub fn MineCrew.day(mut crew: MineCrew, tables: Tables, quarry: bool) -> Vec<MineLoad> {
+    let steps = (MINE_DAY / MINE_STEP).to_f64()
+    let miners = crew.miner_time.to_f64() / steps
+    let robots = crew.robot_time.to_f64() / steps
+    let tool = std.num.max(1.0, crew.tool_time / steps)
+    let pay = 1.0 + std.num.min(1.0, crew.away_time.to_f64() / MINE_DAY.to_f64())
+    crew.miner_time = 0
+    crew.robot_time = 0
+    crew.tool_time = 0.0
+    crew.away_time = 0
+    let wage = worker_wage(tables, "miner").to_f64()
+    let out: Vec<MineLoad> = []
+    let left = miners
+    while left > 0.0 {
+        let share = std.num.min(1.0, left)
+        out.push(MineLoad { robot: false, units: java_round(if quarry { 48.0 } else { 36.0 } * tool * share), wage: java_round(wage * share * pay) })
+        left -= 1.0
+    }
+    left = robots
+    while left > 0.0 {
+        let share = std.num.min(1.0, left)
+        out.push(MineLoad { robot: true, units: java_round(if quarry { 72.0 } else { 54.0 } * tool * share), wage: 0 })
+        left -= 1.0
+    }
+    out
+}
+
+/// Somebody who does a job at a place and stays there.
+pub fn crew_part(key: u64, name: str, look: str, at: Block, goal: Goal, line: str = "") -> Part {
+    Part { key: key, name: name.clone(), line: line.clone(), look: look.clone(), from: at, order: Order { role: STEADY, place: at, goal: goal, speed: walk_speed(0.24, 0.6) }, safe: true }
+}
+
+// ---- moon base ----
+
+/// The crew seen at a base, in a row beside `above`, the block over its site. Only while there is power and a hab.
+pub fn moon_parts(base: u64, crew: u32, powered: bool, habs: u32, above: Block) -> Vec<Part> {
+    let out: Vec<Part> = []
+    if !powered || habs == 0 { return out }
+    for n in 0..crew {
+        out.push(crew_part(base * 64 + n.to_u64(), "Base technician", "civilian", block(above.dim, above.x + n.to_i32() * 2 - 1, above.y, above.z + 1), .Work))
+    }
+    out
+}
+
+// ---- launch crew ----
+
+/// The roles of a launch crew: title, and how many are seen of all who are hired. They wear everyday clothes.
+const LAUNCH_ROLES: [(str, u64); 3] = [("Launch Director", 1), ("Pad Crew", 2), ("Flight Controller", 1)]
+
+/// The launch crew of a company at its mount, `hired` as the row of their role and their name. While there is work the
+/// pad crew walk to the mount and back.
+pub fn launch_parts(company: u64, hired: Vec<(u64, str)>, mount: Block, working: bool, now: i64, floor: (i32, i32) -> i32) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let place_number: i32 = 0
+    for role in 0..LAUNCH_ROLES.len() {
+        let (title, most) = LAUNCH_ROLES[role]
+        let seen: u64 = 0
+        for person in hired {
+            if person.0 != role || seen == most { continue }
+            let at_mount = working && role == 1 && (now / 200 + seen.to_i64()) % 2 == 0
+            let x = mount.x + if at_mount { seen.to_i32() * 4 - 2 } else { place_number * 2 - 3 }
+            let z = mount.z + if at_mount { 6 } else { 12 }
+            out.push(crew_part(company * 64 + place_number.to_u64(), "$title ${person.1}", "civilian", block(mount.dim, x, floor(x, z), z), if at_mount { .Work } else { .Stand }))
+            place_number += 1
+            seen += 1
+        }
+    }
+    out
+}
+
+// ---- installers ----
+
+/// A machine that was paid for with installation and is not standing yet.
+pub struct InstallJob {
+    pub id: u64
+    pub payer: u64
+    pub item: str
+    /// Where the installer stands to set it down.
+    pub front: Block
+    /// Where installers come from: the road, or the door of the building.
+    pub from: Block
+    pub built: bool
+    pub loaded: bool
+    /// What is in the way, "" when nothing is.
+    pub blocked: str
+}
+
+fn can_install(job: InstallJob) -> bool { job.built && job.loaded && job.blocked == "" }
+
+/// The job a payer's installer is on: the first that can be done.
+pub fn install_next(jobs: Vec<InstallJob>, payer: u64) -> Option<u64> {
+    for index in 0..jobs.len() { if jobs[index].payer == payer && can_install(jobs[index]) { return .Some(index) } }
+    .None
+}
+
+/// One installer for everybody who paid and has something that can go up. Once `Cast.is_there` says so for the payer,
+/// the area that owns the building sets the machine down.
+pub fn install_parts(jobs: Vec<InstallJob>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for index in 0..jobs.len() {
+        if install_next(jobs, jobs[index].payer) != .Some(index) { continue }
+        let part = crew_part(jobs[index].payer, "Installer", "worker", jobs[index].front, .Work)
+        part.from = jobs[index].from
+        out.push(part)
+    }
+    out
+}
+
+/// What the equipment screen says about one paid machine.
+pub fn install_text(jobs: Vec<InstallJob>, index: u64) -> str {
+    let job = jobs[index]
+    if !job.built { return "Paid. Installed as soon as the building stands." }
+    if !job.loaded { return "Paid. The installer comes when somebody is near the building." }
+    if job.blocked != "" { return "The ${job.item} is paid but waits. ${job.blocked} Clear it, or press Refund on the equipment screen." }
+    if install_next(jobs, job.payer) == .Some(index) { "The installer is on the way with the ${job.item}." } else { "Paid. The installer brings it after the one before." }
+}

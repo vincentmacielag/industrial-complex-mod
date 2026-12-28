@@ -1,0 +1,108 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Frames on the floor of a finished building where equipment goes, for whoever may put it there: yellow for what the
+// building needs, grey for what is optional, blue for what is paid.
+
+pub const CH_MARKS: str = "indcomplex:marks"
+const MARKS_NEAR: i64 = 72
+const MOST_MARKS: u64 = 80
+const MARK_COLORS: [u32; 3] = [0xFFCC1AFF, 0xA6A6A6FF, 0x4D99FFFF]
+const MARK_REACH: f64 = 8.0
+
+/// A spot nothing stands on; `kind` is one of MARK_COLORS.
+@derive(Eq, std.Json)
+pub struct FloorMark { pub x: i64, pub y: i64, pub z: i64, pub wide: i64, pub deep: i64, pub kind: u64, pub item: str }
+
+fn marks_near(mut g: Game, key: u64, x: i64, y: i64, z: i64) -> Vec<FloorMark> needs { marrow.WorldRead } {
+    let out: Vec<FloorMark> = []
+    for k in 0..g.build.firms.jobs.len() {
+        if !g.build.firms.jobs[k].done || !g.build.firms.jobs[k].area.grow(MARKS_NEAR).has(x, z) || !may_equip(g, g.build.firms.jobs[k], key) { continue }
+        let .Some(t) = job_target(g.build.firms.book, g.build.firms.jobs[k]) else { continue }
+        for o in equip_offers(mut g, t) {
+            if o.fit is .Filled || out.len() >= MOST_MARKS { continue }
+            let .Some(at) = g.build.firms.book.placed(g.build.firms.jobs[k], o.spot) else { continue }
+            let (dx, dy, dz) = (at.low.x - x, at.low.y - y, at.low.z - z)
+            if dx * dx + dy * dy + dz * dz > MARKS_NEAR * MARKS_NEAR || !area_loaded(box_area(at)) { continue }
+            out.push(FloorMark { x: at.low.x, y: at.low.y, z: at.low.z, wide: at.high.x - at.low.x + 1, deep: at.high.z - at.low.z + 1,
+                kind: if o.fit is .Ordered { .. } { 2 } else if o.spot.needed { 0 } else { 1 }, item: o.name.clone() })
+        }
+    }
+    out
+}
+
+/// Tells everybody the marks near them when those changed.
+fn show_marks(mut g: Game, crowd: Crowd) needs { marrow.Net, marrow.WorldRead } {
+    if !g.build.firms.jobs.any({ j => j.done && !j.is_wall() }) && g.campus.marked.is_empty() { return }
+    let now: Vec<(u32, Vec<FloorMark>)> = []
+    for p in 0..crowd.count {
+        let key = g.trade.accounts.lookup(crowd.ids[p]) ?? 0
+        let marks: Vec<FloorMark> = if crowd.dims[p] == 0 && key != 0 { marks_near(mut g, key, crowd.xs[p], crowd.ys[p], crowd.zs[p]) } else { [] }
+        let old = ic_build.index_by(g.campus.marked, { m => m.0 == crowd.ids[p] })
+        let same = if old is .Some(i) { g.campus.marked[i].1 == marks } else { marks.is_empty() }
+        let text = std.json.encode(marks)
+        let raw: [u8] = text
+        // what did not get through counts as not told and goes out again
+        if !same && !ic_host.send_player(crowd.ids[p], ic_host.channel_hash(CH_MARKS), raw) {
+            if old is .Some(i) { now.push((crowd.ids[p], g.campus.marked[i].1.clone())) }
+            continue
+        }
+        if !marks.is_empty() { now.push((crowd.ids[p], marks)) }
+    }
+    g.campus.marked = now
+}
+
+pub fn marks_unpack(raw: [u8]) -> Option<Vec<FloorMark>> {
+    let text = std.text.from_utf8(raw.to_vec()) ?? ""
+    match try std.json.decode<Vec<FloorMark>>(text) { .Ok(m) => .Some(m.clone()), .Err(_) => .None }
+}
+
+/// Names the spot a player looks at.
+fn name_mark(g: Game, crowd: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for (player, marks) in g.campus.marked {
+        if !crowd.ids[0..crowd.count].any({ p => p == player }) { continue }
+        let .Some((dim, eye, step)) = ic_host.sight(player) else { continue }
+        if dim != 0 { continue }
+        for m in marks {
+            if !crosses(m, eye, step) { continue }
+            let _ = ic_host.hint(player, if m.kind == 2 { "Spot for the ${m.item}: paid for, the crew installs it" } else { "Spot for ${m.item}: place it by hand or buy it on the Equipment page (Sites)" })
+            break
+        }
+    }
+}
+
+/// Whether a look goes through the lowest layer of the spot, within reach.
+fn crosses(m: FloorMark, eye: (f64, f64, f64), step: (f64, f64, f64)) -> bool {
+    let (from, to): (f64, f64) = (0.0, MARK_REACH)
+    let low: [f64; 3] = [m.x.to_f64(), m.y.to_f64(), m.z.to_f64()]
+    let long: [f64; 3] = [m.wide.to_f64(), 1.0, m.deep.to_f64()]
+    let (e, s): ([f64; 3], [f64; 3]) = ([eye.0, eye.1, eye.2], [step.0, step.1, step.2])
+    for i in 0..3 {
+        if std.f64.abs(s[i]) < 1.0e-9 {
+            if e[i] < low[i] || e[i] > low[i] + long[i] { return false }
+            continue
+        }
+        let (a, b) = ((low[i] - e[i]) / s[i], (low[i] + long[i] - e[i]) / s[i])
+        from = std.f64.max(from, std.f64.min(a, b))
+        to = std.f64.min(to, std.f64.max(a, b))
+    }
+    from <= to
+}
+
+/// A thin frame on the floor and four short corner posts.
+fn marks_draw(marks: Vec<FloorMark>, eye: [f64; 3]) needs { marrow.Gpu } {
+    if marks.is_empty() { return }
+    let lines: Vec<marrow.BeamSegment> = []
+    for m in marks {
+        let color = MARK_COLORS[std.num.min(m.kind, 2)]
+        let y = m.y.to_f64() + 0.03
+        let (x0, z0) = (m.x.to_f64() + 0.05, m.z.to_f64() + 0.05)
+        let (x1, z1) = (x0 + m.wide.to_f64() - 0.1, z0 + m.deep.to_f64() - 0.1)
+        let corners: [(f64, f64); 4] = [(x0, z0), (x1, z0), (x1, z1), (x0, z1)]
+        for i in 0..4 {
+            let (a, b) = (corners[i], corners[(i + 1) % 4])
+            lines.push(ic_host.streak(eye, [a.0, y, a.1], [b.0, y, b.1], 0.05, color, color))
+            lines.push(ic_host.streak(eye, [a.0, y, a.1], [a.0, y + 0.6, a.1], 0.05, color, color))
+        }
+    }
+    ic_host.draw_streaks(lines)
+}

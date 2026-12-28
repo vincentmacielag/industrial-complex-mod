@@ -1,0 +1,1550 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Vehicles in the world. The rules and the driving are ic_move's; here they meet players, blocks and the game.
+// Near players each vehicle has one unseen entity that carries riders and takes clicks and hits.
+
+pub const CH_DRIVE: str = "indcomplex:drive"
+pub const CH_DASH: str = "indcomplex:dash"
+const NEAR: i64 = 40
+const FAR: i64 = 72
+const MIND_TICKS: u64 = 10
+/// A parked one with nobody this near is looked at only every fourth time.
+const PLAIN_TO_SEE: i64 = 24
+const SEAT_TICKS: u64 = 10
+const HUM_TICKS: u64 = 4
+const TRUTH_TICKS: u64 = 10
+
+/// What the game side knows of the vehicle with the same number in `Garage.m`.
+struct Stand {
+    entity: u64 = 0
+    /// The name events and riders give the entity, 0 until one of them did.
+    live: u64 = 0
+    boarded: u64 = 0
+    horn: u64 = 0
+    humming: bool = false
+    /// Somebody is near enough to see it stand on nothing.
+    seen_near: bool = false
+    dash: Vec<u8> = []
+    drawn: bool = false
+    /// Whether it was last drawn in its nation's colour.
+    striped: bool = false
+    /// Where its gun, doors or fork are, in degrees, and as they were last drawn.
+    aim_yaw: f64 = 0.0
+    aim_pitch: f64 = 0.0
+    shown_yaw: f64 = 0.0
+    shown_pitch: f64 = 0.0
+    /// Where a tank's turret points in the world.
+    turret: Option<f64> = .None
+    /// Where it was a second ago, for what charges only when it stands still.
+    spot: Option<(f64, f64, f64)> = .None
+    /// How long the submarine's arm has worked, and whether its key was down a tick ago.
+    grab: i64 = 0
+    acting: bool = false
+    /// Who drives when no player does.
+    hand: Hand = Hand {}
+    arms: Arms = Arms {}
+    crew: Drivers = Drivers {}
+    filling: Option<Filling> = .None
+    /// What takes clicks and hits along a long vehicle.
+    parts: Vec<Part> = []
+    /// The last tick in which a tank's muzzle flashes, 0 when it has not just fired.
+    flash: u64 = 0
+    /// Its damage, fuel and alarm a tick ago (`move_effects.blood`).
+    seen: Seen = Seen {}
+    /// Who was last let through to a ship's wheel.
+    wheel: u64 = 0
+}
+
+/// A part of a long vehicle as an entity, under both its names; which row of `Garage.parts` it is.
+@derive(Copy)
+struct Part { entity: u64, live: u64 = 0, row: u64 }
+
+/// How a part belongs to its vehicle: `kind` is its entity type, `off` how far ahead of the middle it stands.
+@derive(Copy)
+struct HullPart { profile: u64, kind: u64, number: u32, off: f64, width: f64, height: f64 }
+
+/// The controls as traffic holds them.
+@derive(Copy)
+struct Hand { on: bool = false, fwd: f64 = 0.0, steer: f64 = 0.0, flags: u32 = 0 }
+
+struct Tools { wrench: u64, can: u64, steel: u64, titanium: u64, paint: u64, tyre: u64, gold: u64, air_pump: u64, dyes: Vec<u64>, breach: Vec<u64> }
+
+const DYES: [str; 16] = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
+
+const JET_SKI: u8 = 7
+const SUB: u8 = 8
+
+fn floats(kind: u8) -> bool { kind == 4 || kind == JET_SKI || kind == SUB }
+fn is_bike(ride: u8) -> bool { ride == ic_move.MOTORCYCLE || ride == ic_move.DIRT_BIKE }
+
+pub struct Garage {
+    pub m: ic_move.Move
+    /// Profile by the hash of its item.
+    kinds: Map<u64, u32>
+    /// The entity types that carry riders, as the game names them, and the number of each.
+    pub hulls: Vec<u64>
+    numbers: Vec<u32>
+    /// How wide and high the game makes each.
+    sizes: Vec<(f32, f32)>
+    /// Whether the game was asked for those numbers.
+    numbered: bool
+    /// Entity type and item of each profile, 0 when it has none.
+    types: Vec<u64>
+    items: Vec<u64>
+    models: Vec<u32>
+    works: Vec<u8>
+    racks: Vec<Mount>
+    stands: Vec<Stand>
+    pub terrain: Terrain
+    grid: Grid
+    pub riders: Vec<ic_host.Rider>
+    pumps: Vec<Pump>
+    hires: Vec<Hire>
+    benches: Vec<Bench>
+    /// Bodies that were asked for by a name no table knows, so that there is none. The log tells of each once.
+    pub bodiless: Vec<str>
+    pub told: u64
+    sonar: Sonar
+    pads: Vec<Pad>
+    grips: Vec<Grip>
+    /// What fell out of wrecks and where; `Game` knows what it is called and drops it, see `spill_cargo`.
+    spilled: Vec<(i32, i32, i32, i32, ic_move.CargoStack)>
+    /// The clock of the last tick.
+    now: u64
+    crimes: Vec<Crime>
+    haul: Vec<Convoy>
+    robberies: Vec<Robbery>
+    shakes: Vec<Shake>
+    /// The rows of the car salesmen among the towns' people, once somebody looked.
+    dealers: Vec<u64>
+    dealers_known: bool
+    /// Where planes stand on show at the airports of the nation map.
+    marks: Vec<PlaneMark>
+    asked: Vec<Asked>
+    /// Forklifts whose driver pressed the action key.
+    fork_keys: Vec<u32>
+    /// Heavy-lift helicopters whose pilot did, and what hangs under them.
+    winch_keys: Vec<u32>
+    slings: Vec<Sling>
+    rng: ic_core.Rng
+    tools: Tools
+    /// The sound of each profile's engine.
+    engines: Vec<u64>
+    parts: Vec<HullPart>
+    found: Vec<ic_host.Body> = []
+    /// Is `grid` of this tick? It is filled for the first vehicle that moves.
+    gridded: bool = false
+    /// How often `shove` has asked the world who is in the way.
+    asked_ways: u64 = 0
+    /// Each nation's colour, RRGGBB, for the stripes of its helicopters.
+    colors: Vec<(str, u32)> = []
+    /// Army vehicles hotwired this tick, and by which player, for the paper.
+    pub thefts: Vec<(u64, u32)>
+    /// Where a player began to hotwire an army vehicle: that sets off an alarm.
+    alarms: Vec<(ic_fight.Spot, u32, bool)>
+    /// Which blocks a tank rolls over, as far as asked.
+    plants: Map<u32, bool>
+    /// How the players here call their keys.
+    pub key_names: Vec<(u32, ic_ui.KeyNames)>
+    /// Cars somebody finished breaking into this tick, by which player, and whether the lock gave way.
+    pub break_ins: Vec<(u64, u32, bool)> = []
+    /// How strict the police are, 0 to 100, where a car is being broken into now, by its number.
+    pub strict: Vec<(u32, i64)> = []
+}
+
+pub fn Garage.new() -> Garage {
+    let m = ic_move.Move.new(ic_move.Tables.load_text(move_table))
+    let ents = ic_core.Table.parse(entities_tsv())
+    let its = ic_core.Table.parse(items_tsv())
+    let kinds: Map<u64, u32> = Map.new()
+    let engines: Vec<u64> = []
+    for id in m.t.ids { engines.push(ic_host.hash_of("indcomplex:${engine_of(id)}")) }
+    let hulls: Vec<u64> = []
+    let numbers: Vec<u32> = []
+    let sizes: Vec<(f32, f32)> = []
+    let vehicles = ic_core.Table.parse(move_table("vehicles.tsv"))
+    let types: Vec<u64> = []
+    let items: Vec<u64> = []
+    let models: Vec<u32> = []
+    let works: Vec<u8> = []
+    let racks: Vec<Mount> = []
+    let dyes: Vec<u64> = []
+    let breach: Vec<u64> = []
+    for row in 0..its.len() { if breaks_in(its.text(row, 0)) { breach.push(our(its.text(row, 0))) } }
+    for d in DYES { dyes.push(content.id_hash("minecraft", "${d}_dye")) }
+    let cars = ic_core.Table.parse(move_table("transport.tsv"))
+    for row in 0..ents.len() {
+        let id = ents.text(row, 0)
+        if !is_hull(cars, id) { continue }
+        hulls.push(our(id))
+        numbers.push(sorted_block_index(ents, id))
+        sizes.push(type_size(ents, row, vehicles))
+    }
+    for p in 0..m.t.ids.len() {
+        let id = m.t.ids[p]
+        types.push(if ents.row(id) is .Some(_) { our(id) } else { 0 })
+        works.push(works_of(id))
+        racks.push(rack_of(id))
+        models.push(model_of(id))
+        let own = its.row(id) is .Some(_)
+        items.push(if own { our(id) } else { 0 })
+        // Trains run on rails and drones fly by remote: neither is put down like a car.
+        if own && types[p] != 0 && (m.t.hot[p].kind < 5 || floats(m.t.hot[p].kind)) { kinds.insert(our(id), p.to_u32()) }
+    }
+    Garage { m: m, kinds: kinds, hulls: hulls, numbers: numbers, sizes: sizes, numbered: false, types: types, items: items, models: models, works: works, racks: racks, stands: [], terrain: Terrain.new(), grid: Grid.new(m.t.width), riders: [], pumps: [], hires: [], benches: [], bodiless: [], told: 0, sonar: Sonar.new(), pads: [], grips: [], now: 0, crimes: [], haul: [], robberies: [], shakes: [], dealers: [], dealers_known: false, marks: [], spilled: [], asked: [], fork_keys: [], winch_keys: [], slings: [], rng: ic_core.Rng.new(7),
+        tools: Tools { wrench: our("wrench"), can: our("jerrycan"), steel: our("steel_plate"), titanium: our("titanium_plate"), paint: our("paint_kit"), tyre: our("kart_tire"), gold: content.id_hash("minecraft", "gold_ingot"), air_pump: our("aviation_fuel_pump"), dyes: move dyes, breach: move breach },
+        engines: engines, parts: part_kinds(m.t), thefts: [], alarms: [], plants: Map.new(), key_names: [] }
+}
+
+fn part_kinds(t: ic_move.Tables) -> Vec<HullPart> {
+    let out: Vec<HullPart> = []
+    let rows = ic_core.Table.parse(move_table("parts.tsv"))
+    for r in 0..rows.len() {
+        if t.index.lookup_str(rows.text(r, 0)) is .Some(p) {
+            out.push(HullPart { profile: p.to_u64(), kind: our(rows.text(r, 1)), number: u32.MAX, off: rows.num(r, 2), width: rows.num(r, 3), height: rows.num(r, 4) })
+        }
+    }
+    out
+}
+
+/// Where part `row` of a vehicle at a place stands: ahead or behind on the level, however steep the vehicle is.
+fn Garage.part_at(g: Garage, i: u64, row: u64) -> (f64, f64, f64) {
+    let (sin, cos) = ic_core.sin_cos(g.m.v[i].yaw * g.m.t.rules.deg_to_rad)
+    (g.m.v[i].x - sin * g.parts[row].off, g.m.v[i].y, g.m.v[i].z + cos * g.parts[row].off)
+}
+
+/// The box of that part.
+fn Garage.part_box(g: Garage, i: u64, row: u64) -> ic_move.Solid {
+    let (x, y, z) = g.part_at(i, row)
+    ic_move.body_at(x, y, z, g.parts[row].width, g.parts[row].height)
+}
+
+/// Moves the vehicle's entity and those of its parts to where it is now.
+fn Garage.pose(mut g: Garage, i: u64) needs { marrow.WorldWrite } {
+    ic_host.seat_pose(g.stands[i].entity, g.m.v[i].x, g.m.v[i].y, g.m.v[i].z, g.m.v[i].yaw.to_f32(), g.m.v[i].pitch.to_f32())
+    for k in 0..g.stands[i].parts.len() {
+        let (x, y, z) = g.part_at(i, g.stands[i].parts[k].row)
+        ic_host.seat_pose(g.stands[i].parts[k].entity, x, y, z, g.m.v[i].yaw.to_f32(), 0.0)
+    }
+}
+
+fn Garage.add_parts(mut g: Garage, i: u64) needs { marrow.WorldWrite } {
+    for row in 0..g.parts.len() {
+        let p = g.parts[row]
+        if p.profile != g.m.v[i].profile.to_u64() || p.number == u32.MAX { continue }
+        let (x, y, z) = g.part_at(i, row)
+        g.stands[i].parts.push(Part { entity: ic_host.seat_spawn(p.number, g.m.v[i].dim, x, y, z, p.width.to_f32(), p.height.to_f32()), row: row })
+    }
+}
+
+/// Learns the names that clicks and hits give the parts: each is the only one of its type in its place.
+fn Garage.name_parts(mut g: Garage, i: u64) needs { marrow.WorldRead } {
+    for k in 0..g.stands[i].parts.len() {
+        let part = g.stands[i].parts[k]
+        if part.live != 0 { continue }
+        let (x, y, z) = g.part_at(i, part.row)
+        ic_host.bodies(g.m.v[i].dim, [x - 0.1, y, z - 0.1], [x + 0.1, y + 0.2, z + 0.1], mut g.found)
+        for b in g.found {
+            if b.kind == g.parts[part.row].kind && ic_move.abs_f64(b.at[0] - x) + ic_move.abs_f64(b.at[1] - y) + ic_move.abs_f64(b.at[2] - z) < 0.01 { g.stands[i].parts[k].live = b.id }
+        }
+    }
+}
+
+/// Takes the vehicle's entities out of the world.
+fn Garage.leave_world(mut g: Garage, i: u64) needs { marrow.WorldWrite } {
+    if g.stands[i].entity != 0 { ic_host.seat_remove(g.stands[i].entity) }
+    let parts = std.mem.take(mut g.stands[i].parts)
+    for p in parts { ic_host.seat_remove(p.entity) }
+}
+
+/// Each has a model of its own name; warships come in four sizes and the one that is sold is the corvette.
+fn model_of(id: str) -> u32 { ic_scene.model_key(if id == "warship" { "warship_corvette" } else if id == ROVER { "moon_rover" } else { id.clone() }) }
+
+fn our(id: str) -> u64 { content.id_hash("indcomplex", id) }
+
+/// A stack is named by the hash of its item or by the shorter form the game packs it in.
+fn is_item(bits: u64, item: u64) -> bool { bits == item || bits == content.canonical_fold_id28(item).to_u64() << 32 }
+
+pub fn Garage.add(mut g: Garage, profile: u32, dim: i32, x: f64, y: f64, z: f64, yaw: f64) -> u64 {
+    let i = g.m.add(profile, x, y, z)
+    g.m.v[i].dim = dim
+    g.m.v[i].yaw = ic_move.round_f32(yaw)
+    g.stands.push(Stand { arms: full_arms(g.racks[profile.to_u64()]) })
+    i
+}
+
+/// Takes vehicle `i` out of the world; the last one gets its number.
+fn Garage.remove(mut g: Garage, mut scene: ic_scene.Scene, i: u64) needs { marrow.WorldWrite } {
+    g.hush(i)
+    g.leave_world(i)
+    let uid = g.m.v[i].uid
+    scene.remove(prop_of_uid(uid))
+    g.hires = g.hires.filter { h => h.uid != uid }
+    g.m.remove(i)
+    let _ = g.stands.swap_remove(i) ?? return
+}
+
+fn prop_of_uid(uid: u32) -> u64 { ic_scene.prop_id(Area.Move.number(), uid.to_u64()) }
+
+/// Shows the vehicle as it is now to all who can see it.
+fn Garage.draw(mut g: Garage, mut scene: ic_scene.Scene, i: u64) {
+    let (yaw, pitch) = (g.stands[i].aim_yaw, g.stands[i].aim_pitch)
+    let p = prop_of(g.m, i, g.models[g.m.v[i].profile.to_u64()])
+    if g.stands[i].flash != 0 { p.flags |= ic_mesh.MF_FIRE }
+    if g.m.t.hot[g.m.v[i].profile.to_u64()].kind == 2 { p.look = g.stripes(i) }
+    scene.put(prop_of_uid(g.m.v[i].uid), ic_scene.Prop { aim_yaw: yaw / 360.0, aim_pitch: pitch / 360.0, ..p })
+    g.stands[i].shown_yaw = yaw
+    g.stands[i].shown_pitch = pitch
+    g.stands[i].drawn = true
+    g.stands[i].striped = g.wears_stripes(i)
+}
+
+/// An army's helicopter has stripes in the nation's colour until somebody steals it.
+fn Garage.wears_stripes(g: Garage, i: u64) -> bool { g.m.t.hot[g.m.v[i].profile.to_u64()].kind == 2 && g.is_armys(i) }
+
+fn Garage.stripes(g: Garage, i: u64) -> u32 {
+    if g.wears_stripes(i) { for c in g.colors { if c.0 == g.m.v[i].extra.faction { return c.1 } } }
+    0
+}
+
+/// Learns the nations' colours, once. 0 would mean no colour, so black is almost black.
+fn Garage.learn_colors(mut g: Garage, market: ic_market.Market) {
+    if g.colors.len() > 0 { return }
+    for n in 0..market.t.nations.len() {
+        let nation = market.t.nations.text(n, 0).to_owned()
+        let color = (market.nation_color(nation) & 0xFFFFFF).to_u32()
+        g.colors.push((nation, std.num.max(color, 0x010101)))
+    }
+}
+
+fn prop_of(m: ic_move.Move, i: u64, model: u32) -> ic_scene.Prop {
+    let p = m.v[i].profile.to_u64()
+    let kind = m.t.hot[p].kind
+    let f = m.v[i].flags
+    let air = (kind == 2 || kind == 3) && m.v[i].on_ground == 0
+    let (sin, cos) = ic_core.sin_cos(m.v[i].yaw * m.t.rules.deg_to_rad)
+    let ahead = m.v[i].vz * cos - m.v[i].vx * sin
+    let flags = (if m.v[i].braking != 0 { ic_mesh.MF_BRAKE } else { 0 }) | (if ahead < -0.01 { ic_mesh.MF_REVERSE } else { 0 })
+        | (if f & 1 != 0 { ic_mesh.MF_ENGINE } else { 0 }) | (if f & 16 != 0 { ic_mesh.MF_AB } else { 0 }) | (if f & 64 != 0 { ic_mesh.MF_BURN } else { 0 })
+        | (if m.v[i].wrecked != 0 { ic_mesh.MF_WRECK } else { 0 }) | (if f & 32 != 0 || (kind == SUB && f & 16 != 0) { ic_mesh.MF_HEAD } else { 0 }) | (if air { ic_mesh.MF_FLYING } else { 0 }) | (m.v[i].dmg.to_u32() << 16)
+    let wheel = m.t.wheel_radius_px[p] / 16.0
+    // Between two words from the server the wheels go on at this many turns a second.
+    let spin = if kind == 2 { m.v[i].rotor_speed / 18.0 } else if wheel > 0.0 { std.f64.floor(ahead * 20.0 / (6.2831853 * wheel) * 8.0) / 8.0 } else { 0.0 }
+    ic_scene.Prop { model: model, look: if m.t.ids[p] == "forklift" { fork_look(m, i) } else if kind == 2 { 0 } else { m.v[i].look.to_u32() }, flags: flags, dim: m.v[i].dim, x: m.v[i].x, y: m.v[i].y, z: m.v[i].z,
+        yaw: m.v[i].yaw / 360.0, pitch: (m.v[i].pitch + m.v[i].pitch_vis) / 360.0, roll: m.v[i].roll_vis / 360.0,
+        phase: (if kind == 2 { m.v[i].rotor_angle } else { m.v[i].wheel_angle }) / 360.0, spin: spin, far: if kind == 4 || kind == 3 { 256.0 } else { 160.0 } }
+}
+
+fn Garage.rider_of(g: Garage, key: u64) -> Option<ic_host.Rider> {
+    for r in g.riders { if r.key == key { return .Some(r) } }
+    .None
+}
+
+fn Garage.tell_riders(g: Garage, i: u64, text: str) needs { marrow.WorldWrite } {
+    for key in g.m.v[i].extra.passengers { if g.rider_of(key) is .Some(r) { ic_host.say_bar(r.id, keys_in(g.key_names, r.id).fill(text)) } }
+}
+
+fn Garage.sound(g: Garage, i: u64, name: str, volume: f64, pitch: f64) needs { marrow.WorldWrite } {
+    ic_host.noise(name, g.m.v[i].dim, g.m.v[i].x, g.m.v[i].y, g.m.v[i].z, volume, pitch, .Neutral)
+}
+
+// ---- who is near whom ----
+
+const NOBODY: u32 = u32.MAX
+const GRID_SIDE: f64 = 16.0
+
+/// The vehicles by the square of the map they stand in, so nobody has to ask all others where they are.
+struct Grid { heads: Vec<u32>, next: Vec<u32>, pad: f64 }
+
+fn Grid.new(widths: Vec<f64>) -> Grid {
+    let widest = 0.0f64
+    for w in widths { widest = std.num.max(widest, w) }
+    // They move while the grid stands: a few blocks more than half the widest.
+    Grid { heads: Vec.filled<u32>(1024, NOBODY), next: [], pad: widest / 2.0 + 4.0 }
+}
+
+fn grid_slot(cx: i64, cz: i64) -> u64 { ((cx & 31) * 32 + (cz & 31)).to_u64() }
+
+fn Grid.first(g: Grid, cx: i64, cz: i64) -> u32 { g.heads[grid_slot(cx, cz)] }
+
+fn Grid.span(g: Grid, lo: f64, hi: f64) -> (i64, i64) { (cell((lo - g.pad) / GRID_SIDE), cell((hi + g.pad) / GRID_SIDE)) }
+
+fn Grid.fill(mut g: Grid, m: ic_move.Move) {
+    for k in 0..g.heads.len() { g.heads[k] = NOBODY }
+    g.next.clear()
+    for i in 0..m.len() {
+        let s = grid_slot(cell(m.v[i].x / GRID_SIDE), cell(m.v[i].z / GRID_SIDE))
+        g.next.push(g.heads[s])
+        g.heads[s] = i.to_u32()
+    }
+}
+
+// ---- every tick ----
+
+pub fn Garage.tick(mut g: Garage, mut scene: ic_scene.Scene, clock: u64, crowd: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.now = clock
+    if g.hires.len() > 0 { g.tick_hires() }
+    g.gridded = false
+    let i: u64 = 0
+    while i < g.stands.len() {
+        if (clock + g.m.v[i].uid.to_u64()) % MIND_TICKS == 0 { g.mind(i, crowd) }
+        if g.stands[i].entity != 0 && (clock + g.m.v[i].uid.to_u64()) % 20 == 0 { g.charge(i) }
+        if (clock + g.m.v[i].uid.to_u64()) % 20 == 0 { g.show_load(i) }
+        let ran = g.stands[i].entity != 0 && g.run(i, clock)
+        if g.stands[i].entity != 0 { g.aim(i) }
+        if g.stands[i].flash != 0 {
+            if clock > g.stands[i].flash { g.stands[i].flash = 0 }
+            g.stands[i].drawn = false
+        }
+        if ran || !g.stands[i].drawn || g.stands[i].striped != g.wears_stripes(i) { g.draw(mut scene, i) }
+        g.effects(i, clock)
+        if g.m.v[i].removed != 0 { g.wreck(mut scene, i) } else { i += 1 }
+    }
+    g.swing_loads(mut scene)
+}
+
+/// Puts somebody into the list of this tick's players at `k`, and says where the next one goes. Whoever had that place a
+/// tick ago keeps the account known of them.
+fn Garage.meet(mut g: Garage, k: u64, at: ic_host.Rider) -> u64 needs { marrow.WorldRead } {
+    let known = if k < g.riders.len() && g.riders[k].id == at.id { g.riders[k].key } else { 0 }
+    let .Some(r) = ic_host.rider_at(ic_host.Rider { key: known, ..at }) else { return k }
+    if k < g.riders.len() { g.riders[k] = r } else { g.riders.push(r) }
+    k + 1
+}
+
+/// Asks the game once for the numbers of our entity types, which other mods shift.
+fn Garage.learn_numbers(mut g: Garage) needs { marrow.Data } {
+    if g.numbered { return }
+    g.numbered = true
+    for i in 0..g.hulls.len() { if ic_host.entity_number(g.hulls[i]) is .Some(n) { g.numbers[i] = n } }
+    for k in 0..g.parts.len() { if ic_host.entity_number(g.parts[k].kind) is .Some(n) { g.parts[k].number = n } }
+}
+
+fn Garage.number_of(g: Garage, kind: u64) -> u32 {
+    for i in 0..g.hulls.len() { if g.hulls[i] == kind { return g.numbers[i] } }
+    u32.MAX
+}
+
+/// Gives a vehicle its entity when a player comes near, and takes it back when all have gone.
+fn Garage.mind(mut g: Garage, i: u64, crowd: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (dim, x, y, z) = (g.m.v[i].dim, g.m.v[i].x, g.m.v[i].y, g.m.v[i].z)
+    let best = i64.MAX
+    for p in 0..crowd.count {
+        if crowd.dims[p] != dim { continue }
+        let (dx, dy, dz) = (crowd.xs[p] - cell(x), crowd.ys[p] - cell(y), crowd.zs[p] - cell(z))
+        best = std.num.min(best, dx * dx + dy * dy + dz * dz)
+    }
+    g.name_parts(i)
+    let there = g.stands[i].entity != 0
+    let army = g.stands[i].crew.on || (g.haul.len() > 0 && g.haul[0].uid == g.m.v[i].uid)
+    let (near, far) = if army { (CREW_NEAR, CREW_FAR) } else { (NEAR, FAR) }
+    if there && best > far * far && g.m.v[i].extra.passengers.len() == 0 {
+        g.hush(i)
+        g.leave_world(i)
+        g.stands[i] = Stand { hand: g.stands[i].hand, arms: g.stands[i].arms, crew: std.mem.take(mut g.stands[i].crew), drawn: true }
+    } else if !there && best < near * near {
+        let p = g.m.v[i].profile.to_u64()
+        let id = ic_host.seat_spawn(g.number_of(g.types[p]), dim, x, y, z, g.m.t.width[p].to_f32(), g.m.t.height[p].to_f32())
+        g.stands[i] = Stand { entity: id, hand: g.stands[i].hand, arms: g.stands[i].arms, crew: std.mem.take(mut g.stands[i].crew), drawn: g.stands[i].drawn, filling: g.stands[i].filling }
+        g.add_parts(i)
+        g.pose(i)
+    }
+    g.stands[i].seen_near = best < PLAIN_TO_SEE * PLAIN_TO_SEE
+}
+
+/// False when it was left alone this tick.
+fn Garage.run(mut g: Garage, i: u64, clock: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.check_seats(i, clock)
+    if !g.stands[i].hand.on && !g.stands[i].crew.on && g.m.calm(i) && (clock + g.m.v[i].uid.to_u64()) % (if g.stands[i].seen_near { MIND_TICKS } else { MIND_TICKS * 4 }) != 0 {
+        g.hush(i)
+        return false
+    }
+    g.break_in(i, clock)
+    let (ox, oz, whole) = (g.m.v[i].x, g.m.v[i].z, g.m.v[i].health)
+    let warn = g.drive(i, clock)
+    // Only a crash takes this much at once.
+    if whole - g.m.v[i].health >= 4.0 { g.sound(i, "minecraft:entity.generic.explode", 0.5, 1.4) }
+    g.shove(i, g.m.v[i].x - ox, g.m.v[i].z - oz)
+    if warn & 1 != 0 { g.tell_riders(i, "LOW FUEL") }
+    if warn & 2 != 0 { g.tell_riders(i, if g.m.t.takes_fuel[g.m.v[i].profile.to_u64()] { "OUT OF FUEL" } else { "BATTERY EMPTY" }) }
+    g.ride_news(i, warn)
+    if clock % HUM_TICKS == 0 {
+        g.engine_sound(i)
+        g.send_dash(i)
+    }
+    if clock % TRUTH_TICKS == 0 || g.stands[i].boarded + 1 == clock { g.tell_driver(i) }
+    true
+}
+
+/// Animals and monsters in the way are pushed ahead and to the side; `dx`, `dz` is how far the vehicle went this tick. Asks the
+/// world once, and only for a vehicle that moves with a player near.
+fn Garage.shove(mut g: Garage, i: u64, dx: f64, dz: f64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let speed = ic_core.hypot(dx, dz)
+    if speed < 0.08 { return }
+    let p = g.m.v[i].profile.to_u64()
+    let (x, y, z, half) = (g.m.v[i].x, g.m.v[i].y, g.m.v[i].z, g.m.t.width[p] * 0.5 + 0.3)
+    g.asked_ways += 1
+    ic_host.bodies(g.m.v[i].dim, [x - half, y, z - half], [x + half, y + g.m.t.height[p], z + half], mut g.found)
+    let (nx, nz, ahead) = (dx / speed, dz / speed, 0.4 * std.num.min(speed, 1.0))
+    for b in g.found {
+        // Only what lives has health; vehicles are bodies too.
+        if b.player != 0 || b.dead || b.health <= 0.0 || g.hulls.any({ h => h == b.kind }) || g.parts.any({ h => h.kind == b.kind }) { continue }
+        let side = if (b.at[2] - z) * nx - (b.at[0] - x) * nz >= 0.0 { 0.5 } else { -0.5 }
+        ic_host.push(b, [nx * ahead - nz * side, 0.25, nz * ahead + nx * side])
+    }
+}
+
+/// What only the race car and the submarine have to say or do for those aboard.
+fn Garage.ride_news(mut g: Garage, i: u64, warn: u8) needs { marrow.WorldWrite } {
+    if warn & ic_move.WARN_TYRES_WORN != 0 { g.tell_riders(i, "Tyres are three quarters worn: pit soon (${ic_move.TYRES} Kart Tires).") }
+    if warn & ic_move.WARN_TYRES_GONE != 0 { g.tell_riders(i, "The tyres are gone: pit now.") }
+    if warn & ic_move.WARN_TYRES_LEFT != 0 { g.tell_riders(i, "Tyres ${((1.0 - g.m.v[i].extra.ride.wear) * 100.0 + 0.5).to_i32()}%") }
+    if warn & ic_move.WARN_TOO_DEEP != 0 { g.tell_riders(i, "TOO DEEP: the hull is taking damage. Climb with {key:vehicle_up}.") }
+    if warn & ic_move.WARN_NEW_TYRES != 0 {
+        for r in g.riders { if r.dim == g.m.v[i].dim && ic_core.hypot(r.x - g.m.v[i].x, r.z - g.m.v[i].z) < 8.0 { ic_host.say_bar(r.id, "New tyres on. Go!") } }
+    }
+    if g.m.t.hot[g.m.v[i].profile.to_u64()].kind == SUB && g.m.v[i].tick % 40 == 0 {
+        for key in g.m.v[i].extra.passengers {
+            if g.rider_of(key) is .Some(r) {
+                ic_host.effect(r.id, "minecraft:night_vision", 260)
+                ic_host.effect(r.id, "minecraft:water_breathing", 60)
+            }
+        }
+    }
+}
+
+/// A bike hit something: everybody goes over backwards, hurt but never killed.
+fn Garage.throw_off(mut g: Garage, i: u64) needs { marrow.WorldWrite } {
+    let s = g.m.v[i].extra.ride
+    for key in g.m.v[i].extra.passengers {
+        if g.rider_of(key) is .Some(r) {
+            ic_host.seat_leave(r.id)
+            ic_host.knock(r, 8.0, 2.0, -s.head_x * 0.45, 0.45, -s.head_z * 0.45)
+            ic_host.say_bar(r.id, "Crash! You came off the bike.")
+        }
+    }
+    g.m.v[i].extra.passengers.clear()
+}
+
+/// The driver's ticks that have come in, or one by the hand that drives instead. Returns what there is to warn of.
+fn Garage.drive(mut g: Garage, i: u64, clock: u64) -> u8 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let who: Option<ic_host.Rider> = if g.m.v[i].extra.passengers.len() > 0 { g.rider_of(g.m.v[i].extra.passengers[0]) } else { .None }
+    let .Some(r) = who else {
+        let h = g.stands[i].hand
+        // A crew has set its controls already, see move_crew.blood.
+        if !g.stands[i].crew.on { g.m.set_input(i, h.fwd, h.steer, h.flags, g.m.v[i].in_throttle, h.on) }
+        g.move_on(i)
+        return g.m.v[i].want_warn
+    }
+    let frames: Vec<Frame> = []
+    let quiet = true
+    if g.pad_of(r.id) is .Some(k) {
+        for _k in 0..g.pads[k].due() { frames.push(g.pads[k].next()) }
+        quiet = clock > g.pads[k].heard + SILENT_TICKS
+    }
+    // Until their client drives ahead by itself, the keys the game knows of must do.
+    if quiet && frames.len() == 0 {
+        let s = ic_host.stick(r.id)
+        frames.push(Frame { fwd: if s.forward > 0.0 { 1 } else if s.forward < 0.0 { -1 } else { 0 }, left: if s.left > 0.0 { 1 } else if s.left < 0.0 { -1 } else { 0 },
+            flags: (if s.jump { 128 } else { 0 }) | (if s.sprint { 64 } else { 0 }), yaw: r.yaw, pitch: r.pitch })
+    }
+    let warn: u8 = 0
+    for f in frames {
+        if f.flags.to_u32() & ic_move.IN_HORN != 0 && g.m.v[i].in_flags & ic_move.IN_HORN == 0 && clock >= g.stands[i].horn {
+            g.stands[i].horn = clock + (if g.is_ship(i) { HORN_WAIT } else { 20 })
+            g.sound(i, "indcomplex:ship_horn", if g.is_ship(i) { 3.0 } else { 1.4 }, g.m.t.horn_pitch[g.m.v[i].profile.to_u64()])
+        }
+        g.work_parts(i, f.flags.to_u32())
+        hold(mut g.m, i, f)
+        g.move_on(i)
+        warn |= g.m.v[i].want_warn
+        if g.m.v[i].removed != 0 || g.m.v[i].extra.passengers.len() == 0 { break }
+    }
+    warn
+}
+
+/// Lets the driver's client know how the vehicle really is.
+fn Garage.tell_driver(mut g: Garage, i: u64) needs { marrow.Net } {
+    if g.m.v[i].extra.passengers.len() == 0 { return }
+    let .Some(r) = g.rider_of(g.m.v[i].extra.passengers[0]) else { return }
+    if r.vehicle == 0 { return }
+    let done = match g.pad_of(r.id) { .Some(k) => g.pads[k].done, .None => 0 }
+    let _ = ic_host.send_player(r.id, ic_host.channel_hash(CH_TRUTH), truth_pack(done, g.m.glimpse(i)))
+}
+
+/// One tick of driving through the world around it.
+fn Garage.move_on(mut g: Garage, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (dim, x, y, z, yaw) = (g.m.v[i].dim, g.m.v[i].x, g.m.v[i].y, g.m.v[i].z, g.m.v[i].yaw)
+    let body = g.m.body(i)
+    let .Some(s) = set_out(mut g.m, mut g.terrain, i) else { return }
+    if s.fell { g.throw_off(i) }
+    if !g.gridded {
+        g.grid.fill(g.m)
+        g.gridded = true
+    }
+    let (x0, x1) = g.grid.span(s.needed.lo[0], s.needed.hi[0])
+    let (z0, z1) = g.grid.span(s.needed.lo[2], s.needed.hi[2])
+    for cz in z0..z1 + 1 {
+        for cx in x0..x1 + 1 {
+            let j = g.grid.first(cx, cz)
+            while j != NOBODY {
+                let k = j.to_u64()
+                j = g.grid.next[k]
+                if k == i || k >= g.stands.len() || g.m.v[k].dim != dim { continue }
+                let other = g.m.body(k)
+                if other.meets(s.needed) && !other.meets(body) { g.terrain.near.push(other) }
+            }
+        }
+    }
+    g.m.go(i, g.terrain.near, s.wanted, s.old_yaw, g.rng.next_int(1000).to_u32())
+    if g.m.v[i].x != x || g.m.v[i].y != y || g.m.v[i].z != z || g.m.v[i].yaw != yaw {
+        g.pose(i)
+    }
+}
+
+fn voice_of(uid: u32) -> u64 { 0x1C00_0000 + uid.to_u64() }
+
+fn engine_of(id: str) -> str {
+    match id {
+        "go_kart" => "kart_engine_loop",
+        "electric_kart" => "kart_motor_loop",
+        "motorcycle" => "motorcycle_engine",
+        "dirt_bike" => "dirt_bike_engine",
+        "race_car" => "race_car_engine",
+        "jet_ski" => "jet_ski_engine",
+        "salvage_submarine" => "submarine_motor",
+        _ => "boat_engine_loop",
+    }
+}
+
+/// How hard the engine works, 0 to 1.2: a helicopter by its rotor, a plane by its throttle, all others by their speed.
+fn Garage.effort(g: Garage, i: u64) -> f64 {
+    let v = g.m.v[i]
+    let p = v.profile.to_u64()
+    let kind = g.m.t.hot[p].kind
+    if kind == 2 { return ic_move.clamp_f64(v.rotor_speed / 50.0, 0.0, 1.0) }
+    if kind == 3 {
+        let ahead = v.in_ai_fwd
+        let power = if v.extra.passengers.len() > 0 { v.in_throttle } else if ahead > 0.0 { ahead } else { 0.3 }
+        return ic_move.clamp_f64(power, 0.0, 1.0) * 0.8 + (if v.flags & 16 != 0 || ahead > 1.5 { 0.4 } else { 0.0 })
+    }
+    ic_move.clamp_f64(ic_core.sqrt(v.vx * v.vx + v.vz * v.vz) / g.m.t.max_speed[p], 0.0, 1.1)
+}
+
+fn Garage.engine_sound(mut g: Garage, i: u64) needs { marrow.WorldWrite } {
+    if g.m.v[i].flags & 1 == 0 {
+        g.hush(i)
+        return
+    }
+    let p = g.m.v[i].profile.to_u64()
+    let load = g.effort(i)
+    ic_host.hum(g.engines[p], voice_of(g.m.v[i].uid), g.m.v[i].dim, g.m.v[i].x, g.m.v[i].y, g.m.v[i].z, 0.3 + load * 0.7, g.m.t.engine_pitch[p] * 0.6 + load * 0.9, false)
+    g.stands[i].humming = true
+}
+
+fn Garage.hush(mut g: Garage, i: u64) needs { marrow.WorldWrite } {
+    if !g.stands[i].humming { return }
+    ic_host.hum(g.engines[g.m.v[i].profile.to_u64()], voice_of(g.m.v[i].uid), g.m.v[i].dim, g.m.v[i].x, g.m.v[i].y, g.m.v[i].z, 0.0, 1.0, true)
+    g.stands[i].humming = false
+}
+
+/// Tells everybody aboard what their instruments show, when that has changed.
+fn Garage.send_dash(mut g: Garage, i: u64) needs { marrow.Net } {
+    if g.m.v[i].extra.passengers.len() == 0 { return }
+    let p = g.m.v[i].profile.to_u64()
+    let kind = g.m.t.hot[p].kind
+    let (vx, vy, vz) = (g.m.v[i].vx, if kind == 2 || kind == 3 { g.m.v[i].vy } else { 0.0 }, g.m.v[i].vz)
+    let d = Dash { uid: g.m.v[i].uid, profile: g.m.v[i].profile, fuel_name: g.m.t.fuel_name[p].clone(), litres: g.m.v[i].fuel.to_i32(), fuel: share(g.m.v[i].fuel, g.m.t.fuel_cap[p]),
+        hull: share(g.m.v[i].health, g.m.t.max_health[p]), speed: (ic_core.sqrt(vx * vx + vy * vy + vz * vz) * 72.0 + 0.5).to_u16(),
+        throttle: if kind == 3 { (g.m.v[i].in_throttle * 100.0 + 0.5).to_u8() } else { 255 },
+        takes_fuel: g.m.t.takes_fuel[p], dmg: g.m.v[i].dmg, burning: g.m.v[i].flags & 64 != 0, seat: 0, armed: false, ammo: g.ammo_line(i) }
+    let raw = dash_pack(d)
+    if raw == g.stands[i].dash { return }
+    for s in 0..g.m.v[i].extra.passengers.len() {
+        let .Some(r) = g.rider_of(g.m.v[i].extra.passengers[s]) else { continue }
+        d.seat = s.to_u8()
+        d.armed = g.gun_seat(i, s)
+        let _ = ic_host.send_player(r.id, ic_host.channel_hash(CH_DASH), dash_pack(d))
+    }
+    g.stands[i].dash = raw
+}
+
+fn share(part: f64, whole: f64) -> u16 { if whole <= 0.0 { 0 } else { (ic_move.clamp_f64(part / whole, 0.0, 1.0) * 1000.0 + 0.5).to_u16() } }
+
+// ---- getting in and out ----
+
+fn Garage.sit(mut g: Garage, i: u64, clock: u64) needs { marrow.WorldWrite } {
+    for s in 0..g.m.v[i].extra.passengers.len() {
+        if g.rider_of(g.m.v[i].extra.passengers[s]) is .Some(r) { 
+            ic_host.seat_mount(r.id, g.stands[i].entity, s.to_u32())
+            // Whatever they still had to say was about the seat before.
+            if g.pad_of(r.id) is .Some(k) { g.pads[k].waiting.clear() }
+        }
+    }
+    g.stands[i].boarded = clock
+    g.stands[i].dash = []
+}
+
+/// Who got off by sneaking, died or left the server is no passenger any more; the others move up.
+fn Garage.check_seats(mut g: Garage, i: u64, clock: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.m.v[i].flags & 64 != 0 && g.stands[i].live != 0 {
+        for r in g.riders { if r.vehicle == g.stands[i].live { ic_host.seat_leave(r.id) } }
+    }
+    let s: u64 = 0
+    let left = false
+    while s < g.m.v[i].extra.passengers.len() {
+        let key = g.m.v[i].extra.passengers[s]
+        let who = g.rider_of(key)
+        if who is .Some(r) && r.vehicle != 0 {
+            g.stands[i].live = r.vehicle
+            s += 1
+        } else if who is .Some(_) && clock < g.stands[i].boarded + SEAT_TICKS {
+            s += 1
+        } else {
+            let _ = ic_move.vehicle_remove_passenger(mut g.m, i, key)
+            if who is .Some(r) { g.step_out(i, s, r) }
+            left = true
+        }
+    }
+    if left && g.m.v[i].extra.passengers.len() > 0 { g.sit(i, clock) }
+}
+
+/// Puts someone who got out beside the vehicle, on whichever side has room.
+fn Garage.step_out(mut g: Garage, i: u64, seat: u64, r: ic_host.Rider) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (dim, x, y, z) = (g.m.v[i].dim, g.m.v[i].x, g.m.v[i].y, g.m.v[i].z)
+    if r.dim != dim || r.health <= 0.0 { return }
+    if g.m.t.hot[g.m.v[i].profile.to_u64()].kind == SUB {
+        // Up to the surface, so that nobody drowns by getting out.
+        let top = g.terrain.surface_over(dim, x, y + 1.0, z)
+        if top == top {
+            ic_host.put_player(r, x, top, z)
+            return
+        }
+    }
+    if g.m.t.hot[g.m.v[i].profile.to_u64()].kind == 2 {
+        if g.beside_heli(i, r, true) || g.m.v[i].on_ground == 0 && g.beside_heli(i, r, false) { return }
+        ic_host.put_player(r, x, y + g.m.t.height[g.m.v[i].profile.to_u64()] + 0.1, z)
+        return
+    }
+    let (sin, cos) = ic_core.sin_cos(g.m.v[i].yaw * g.m.t.rules.deg_to_rad)
+    let side = g.m.t.width[g.m.v[i].profile.to_u64()] * 0.5 + 0.9
+    for k in 0..4 {
+        let across = if (seat + k) % 2 == 0 { side } else { -side }
+        let along = (k / 2).to_f64() * 1.2
+        let (px, pz) = (x + across * cos - along * sin, z + across * sin + along * cos)
+        for lift in [0.0f64, 1.0, -1.0] {
+            let feet = ic_move.body_at(px, y + lift, pz, 0.6, 1.8)
+            let below = ic_move.body_at(px, y + lift - 0.6, pz, 0.2, 1.8)
+            if !g.terrain.look(dim, ic_move.reach(feet, [0.0, -0.7, 0.0], 0.0)) { continue }
+            if !g.terrain.blocked(feet) && g.terrain.blocked(below) {
+                ic_host.put_player(r, px, y + lift, pz)
+                return
+            }
+        }
+    }
+}
+
+/// Out of a helicopter: beside it, further out where that is taken, never behind a wall, and ahead of an attack helicopter's
+/// stub wings. False when there is no such place, on the ground when `ground`.
+fn Garage.beside_heli(mut g: Garage, i: u64, r: ic_host.Rider, ground: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (dim, x, y, z) = (g.m.v[i].dim, g.m.v[i].x, g.m.v[i].y, g.m.v[i].z)
+    let (sin, cos) = ic_core.sin_cos(g.m.v[i].yaw * g.m.t.rules.deg_to_rad)
+    let half = g.m.t.width[g.m.v[i].profile.to_u64()] * 0.5 + 0.9
+    let wings = if g.rack(i).gun == CHAIN_GUN { 2.8 } else { 0.0 }
+    // Those who get out one after another do not all land on one spot.
+    let first = g.m.v[i].extra.passengers.len()
+    for ring in 0..5 {
+        for k in 0..6 {
+            let n = (first + k) % 6
+            let out = half + ring.to_f64() * 1.2
+            let across = if n % 2 == 0 { out } else { -out }
+            let along = wings + (n / 2).to_f64() * 1.2
+            let (px, pz) = (x + across * cos - along * sin, z + across * sin + along * cos)
+            let way = ic_move.Solid { lo: [std.f64.min(x, px) - 0.4, y - 2.7, std.f64.min(z, pz) - 0.4], hi: [std.f64.max(x, px) + 0.4, y + 2.9, std.f64.max(z, pz) + 0.4] }
+            if !g.terrain.look(dim, way) { continue }
+            for lift in [0.0f64, 1.0, -1.0, -2.0] {
+                if g.terrain.blocked(ic_move.body_at(px, y + lift, pz, 0.6, 1.8)) || ground && !g.terrain.blocked(ic_move.body_at(px, y + lift - 0.6, pz, 0.2, 1.8)) { continue }
+                if g.terrain.between([x, y + 1.6, z], [px, y + 1.6, pz]) || g.terrain.between([px, y + 1.6, pz], [px, y + lift + 0.5, pz]) { continue }
+                ic_host.put_player(r, px, y + lift, pz)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The four seconds it takes to get into a car or an army vehicle that is not yours.
+fn Garage.break_in(mut g: Garage, i: u64, clock: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let breaker = g.m.v[i].extra.breaker
+    let key = if breaker != 0 { breaker } else { g.m.v[i].extra.hotwirer }
+    if key == 0 { return }
+    let .Some(r) = g.rider_of(key) else {
+        g.m.v[i].extra.breaker = 0
+        g.m.v[i].extra.hotwirer = 0
+        return
+    }
+    let msg = ""
+    let done = false
+    let inside = false
+    if breaker != 0 {
+        let police: i64 = 50
+        for s in g.strict { if s.0 == g.m.v[i].uid { police = s.1 } }
+        let o = ic_move.break_in_tick(mut g.m, i, key, r.health > 0.0, r.x, r.y, r.z, r.health, r.creative, g.rng.next_f64(), police, clock.to_i64())
+        msg = o.msg.clone()
+        done = o.ok >= 2
+        inside = o.ok == 2
+        if o.ok > 0 && (o.progress == 1 || o.progress % 10 == 0) { g.sound(i, "minecraft:block.note_block.pling", 2.5, if o.progress / 10 % 2 == 0 { 1.6 } else { 2.0 }) }
+        if o.ok == 2 || o.ok == 3 { g.break_ins.push((i, r.id, inside)) }
+        if o.ok == 3 { for k in 0..8 { g.sound(i, "minecraft:block.note_block.pling", 2.5, if k % 2 == 0 { 1.6 } else { 2.0 }) } }
+    } else {
+        let o = ic_move.hotwire_tick(mut g.m, i, key, r.health > 0.0, r.x, r.y, r.z, r.health)
+        msg = o.msg.clone()
+        done = o.code >= 2
+        inside = o.code == 3
+        if inside {
+            g.thefts.push((i, r.id))
+        }
+    }
+    if msg.len() > 0 {
+        if done { let _ = ic_host.tell(r.id, last_part(msg)) } else { ic_host.say_bar(r.id, msg) }
+    }
+    if inside { g.sit(i, clock) }
+}
+
+/// The rules put a progress bar and the words that end it into one text, with a `|` between.
+fn last_part(msg: str) -> str {
+    let from: u64 = 0
+    for k in 0..msg.len() { if msg[k..k + 1] == "|" { from = k + 1 } }
+    msg[from..msg.len()].clone()
+}
+
+// ---- using items and clicking ----
+
+const SNEAKING_USE: u32 = 1
+const OFF_HAND_USE: u32 = 2
+
+fn move_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if ev.entity != 0 && (g.ship_click(ev) || g.hire_click(ev) || g.dealer_click(ev) || g.plane_click(ev) || g.salesman_click(ev)) { return true }
+    let (handled, view) = g.garage.used(mut g.scene, ev, g.clock)
+    if view is .Some(v) { let _ = g.open(ev.player_id, v) }
+    handled
+}
+
+/// True when the click was for a vehicle; a screen to open comes with it.
+pub fn Garage.used(mut g: Garage, mut scene: ic_scene.Scene, u: ic_host.Event, clock: u64) -> (bool, Option<View>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(r) = ic_host.rider(u.player_id) else { return (false, .None) }
+    if g.rider_of(r.key) is .None { g.riders.push(r) }
+    if u.entity != 0 {
+        let .Some(i) = g.stand_of(u.entity) else {
+            let .Some(b) = g.bench_of(u.entity) else { return (false, .None) }
+            let boards = g.benches[b].open && u.flags & (OFF_HAND_USE | SNEAKING_USE) == 0 && !r.watching
+            return (boards && g.board(g.benches[b].prop, r, clock), .None)
+        }
+        return (true, if u.flags & OFF_HAND_USE != 0 || r.watching { .None } else { g.click(mut scene, i, r, u, clock) })
+    }
+    if u.item_hash == g.tools.can && !r.watching && g.use_can(r, u) { return (true, .None) }
+    if u.item_hash == g.tools.air_pump && !r.watching && g.place_air_pump(r, u) { return (true, .None) }
+    if g.kinds.lookup(u.item_hash) is .Some(p) && !r.watching {
+        // A click goes through water, so what floats asks where the player looks.
+        let spot: Option<(f64, f64, f64)> = if floats(g.m.t.hot[p.to_u64()].kind) && ic_host.look_spot(r, 5.0) is .Some(s) { .Some(s) } else { u.at }
+        if spot is .Some((x, y, z)) {
+            g.put_down(p, r, u, x, y, z)
+            return (true, .None)
+        }
+    }
+    (false, .None)
+}
+
+/// Which vehicle an entity belongs to.
+fn Garage.stand_of(mut g: Garage, live: u64) -> Option<u64> needs { marrow.WorldRead } {
+    for i in 0..g.stands.len() { if g.stands[i].entity != 0 && (g.stands[i].live == live || g.stands[i].entity == live) { return .Some(i) } }
+    for i in 0..g.stands.len() { for p in g.stands[i].parts { if live != 0 && (p.live == live || p.entity == live) { return .Some(i) } } }
+    if ic_host.body(live) is .Some(b) && g.parts.any({ p => p.kind == b.kind }) {
+        for i in 0..g.stands.len() {
+            g.name_parts(i)
+            for p in g.stands[i].parts { if p.live == live { return .Some(i) } }
+        }
+        return .None
+    }
+    // Nobody has named it yet: it is the one standing exactly there.
+    let .Some((x, y, z)) = ic_host.entity_at(live) else { return .None }
+    for i in 0..g.stands.len() {
+        let off = ic_move.abs_f64(g.m.v[i].x - x) + ic_move.abs_f64(g.m.v[i].y - y) + ic_move.abs_f64(g.m.v[i].z - z)
+        if g.stands[i].entity != 0 && g.stands[i].live == 0 && off < 0.5 {
+            g.stands[i].live = live
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Puts a vehicle where the player clicked, a little higher when the ground is not even.
+fn Garage.put_down(mut g: Garage, p: u32, r: ic_host.Rider, u: ic_host.Event, x: f64, y: f64, z: f64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slot: u16 = if u.flags & OFF_HAND_USE != 0 { 40 } else { r.slot }
+    let held = ic_host.player_stack_get(r.id, slot)
+    if held.count == 0 || !is_item(held.bits, u.item_hash) { return }
+    let (w, h) = (g.m.t.width[p.to_u64()], g.m.t.height[p.to_u64()])
+    let at = y + 0.05
+    let kind = g.m.t.hot[p.to_u64()].kind
+    if floats(kind) {
+        let top = g.terrain.surface(r.dim, x, y + (if kind == 4 { 2.0 } else { 0.0 }), z)
+        if top == top { at = top - (if kind == 4 { g.m.t.hot[p.to_u64()].draft } else if kind == SUB { 1.2 } else { 0.30 }) }
+        else if kind == 4 {
+            ic_host.say_bar(r.id, "Ships go on the water")
+            return
+        }
+    }
+    let free = false
+    for _k in 0..5 {
+        let body = ic_move.body_at(x, at, z, w, h)
+        for a in 0..3 {
+            body.lo[a] += 0.05
+            body.hi[a] -= 0.05
+        }
+        if !g.terrain.look(r.dim, body) { return }
+        for j in 0..g.stands.len() { if g.m.v[j].dim == r.dim { g.terrain.near.push(g.m.body(j)) } }
+        free = !g.terrain.blocked(body)
+        if free { break }
+        at += 0.5
+    }
+    if !free {
+        ic_host.say_bar(r.id, "No room here")
+        return
+    }
+    let i = g.add(p, r.dim, x, at, z, r.yaw.to_f64())
+    if ic_host.stack_meta_read(held.meta) is .Some((_grade, _seen, note)) { g.read_note(i, note) }
+    let used = ic_host.marks_read(held.meta).0.used
+    if used == 2 { g.m.v[i].flags |= ARMYS }
+    if g.m.t.hot[p.to_u64()].ride == 0 && !g.is_ship(i) { g.m.v[i].look = if used >= PAINTED { used - PAINTED } else { g.rng.next_int(PAINTS.to_u64()).to_u8() } }
+    if g.m.t.hot[p.to_u64()].car || g.m.t.hot[p.to_u64()].ride == ic_move.RACE_CAR { ic_move.car_set_owner(mut g.m, i, r.key) }
+    if g.m.t.ids[p.to_u64()] == ROVER || g.is_ship(i) { g.m.v[i].extra.owner = r.key }
+    if !r.creative { let _ = ic_host.set_player_stack_meta(r.id, slot, held.bits, held.count - 1, held.meta) }
+}
+
+/// Whether the player has one of the item, and takes it when `take`; creative players always do and keep it.
+fn has_one(r: ic_host.Rider, item: u64, take: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if r.creative { return true }
+    for k in 0..36u16 {
+        let s = ic_host.player_stack_get(r.id, k)
+        if s.count > 0 && is_item(s.bits, item) { return !take || ic_host.set_player_stack_meta(r.id, k, s.bits, s.count - 1, s.meta) }
+    }
+    false
+}
+
+/// Repairing, filling up, loading and repainting; true when the held item did something.
+fn Garage.mend(mut g: Garage, i: u64, r: ic_host.Rider, item: u64, now: i64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.is_ship(i) { return g.mend_ship(i, r, item) }
+    if item != 0 && g.rack(i).gun != NO_GUN && !g.is_armys(i) && g.load_arms(i, r, item) { return true }
+    if item == g.tools.wrench {
+        let o = ic_move.vehicle_wrench(mut g.m, i, now, has_one(r, g.tools.steel, false), r.creative)
+        if o.plate_used { let _ = has_one(r, g.tools.steel, true) }
+        if o.sound == 1 { g.sound(i, "minecraft:block.iron_trapdoor.close", 0.5, 1.5) }
+        if o.sound == 2 { g.sound(i, "minecraft:block.anvil.use", 0.8, 1.1) }
+        if o.handled { ic_host.say_bar(r.id, if o.repaired { last_part(o.msg) } else { o.msg.clone() }) }
+        return o.handled
+    }
+    if item == g.tools.can {
+        let held = ic_host.player_stack_get(r.id, r.slot)
+        let litres = litres_in(held)
+        let o = ic_move.jerrycan_pour(mut g.m, i, litres, r.creative)
+        if o.can != litres { set_litres(r, r.slot, held, o.can) }
+        if o.handled {
+            g.sound(i, "minecraft:item.bucket.empty", 0.8, 0.7)
+            ic_host.say_bar(r.id, o.msg)
+        }
+        return o.handled
+    }
+    if item == g.tools.steel || item == g.tools.titanium {
+        let (fixed, msg, spent) = ic_move.vehicle_plate_repair(mut g.m, i, item == g.tools.titanium, r.creative)
+        if spent { let _ = has_one(r, item, true) }
+        if fixed {
+            g.sound(i, "minecraft:block.anvil.use", 0.6, 1.2)
+            ic_host.say_bar(r.id, msg)
+        }
+        return fixed
+    }
+    if item == g.tools.paint {
+        let msg = ic_move.vehicle_strip_paint(mut g.m, i)
+        if msg.len() > 0 {
+            let _ = has_one(r, item, true)
+            ic_host.say_bar(r.id, msg)
+        }
+        return msg.len() > 0
+    }
+    let ride = g.m.t.hot[g.m.v[i].profile.to_u64()].ride
+    if ride == ic_move.RACE_CAR && item == g.tools.tyre {
+        let held = ic_host.player_stack_get(r.id, r.slot)
+        let (spent, msg) = ic_move.start_pit(mut g.m, i, held.count, r.creative)
+        if spent > 0 { let _ = ic_host.set_player_stack_meta(r.id, r.slot, held.bits, held.count - spent, held.meta) }
+        if msg == "Pit stop..." { g.sound(i, "minecraft:block.anvil.use", 0.8, 1.7) }
+        ic_host.say_bar(r.id, msg)
+        return true
+    }
+    if is_bike(ride) {
+        for d in 0..g.tools.dyes.len() {
+            if item != g.tools.dyes[d] { continue }
+            if g.m.v[i].look.to_u64() != d + 1 {
+                g.m.v[i].look = (d + 1).to_u8()
+                g.stands[i].drawn = false
+                let _ = has_one(r, item, true)
+                g.sound(i, "minecraft:item.brush.brushing.generic", 1.0, 1.0)
+                ic_host.say_bar(r.id, "Painted ${DYES[d].replace("_", " ")}.")
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// A jet ski on land, with nobody on it: slides it back into the water.
+fn Garage.push_off(mut g: Garage, i: u64, r: ic_host.Rider) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let p = g.m.v[i].profile.to_u64()
+    if g.m.t.hot[p].kind != JET_SKI || g.m.v[i].extra.passengers.len() > 0 { return false }
+    let (dim, x, y, z) = (g.m.v[i].dim, g.m.v[i].x, g.m.v[i].y, g.m.v[i].z)
+    if y < g.terrain.surface(dim, x, y - 1.0, z) + 0.35 { return false }
+    let .Some((px, py, pz)) = g.terrain.water_near(dim, x, y, z, g.m.t.width[p], g.m.t.height[p]) else {
+        ic_host.say_bar(r.id, "Beached, and no water within 4 blocks. Sneak and right-click to pick it up.")
+        return true
+    }
+    g.m.v[i].x = px
+    g.m.v[i].y = py
+    g.m.v[i].z = pz
+    g.m.v[i].vx = 0.0
+    g.m.v[i].vy = 0.0
+    g.m.v[i].vz = 0.0
+    g.m.v[i].on_ground = 0
+    g.sound(i, "minecraft:entity.generic.splash", 0.8, 1.0)
+    ic_host.say_bar(r.id, "Pushed back into the water.")
+    true
+}
+
+fn Garage.click(mut g: Garage, mut scene: ic_scene.Scene, i: u64, r: ic_host.Rider, u: ic_host.Event, clock: u64) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    // Nothing brings a destroyed tank back.
+    if g.m.v[i].wrecked != 0 { return .None }
+    if g.mend(i, r, u.item_hash, clock.to_i64()) { return .None }
+    if g.works[g.m.v[i].profile.to_u64()] == VAULT_DOORS {
+        if !g.at_vault(i, r, u.item_hash) { return .None }
+        return .Some(View { area: .Move, id: g.m.v[i].uid.to_i64(), dim: r.dim, x: cell(r.x).to_i32(), y: cell(r.y).to_i32(), z: cell(r.z).to_i32() })
+    }
+    let car = g.m.t.hot[g.m.v[i].profile.to_u64()].car
+    let key = car && ic_move.car_has_key(g.m, i, r.key, r.creative, false)
+    let ship = g.m.t.hot[g.m.v[i].profile.to_u64()].kind == 4
+    let load = View { area: .Move, id: g.m.v[i].uid.to_i64(), dim: r.dim, x: cell(r.x).to_i32(), y: cell(r.y).to_i32(), z: cell(r.z).to_i32() }
+    if u.flags & SNEAKING_USE != 0 {
+        // A ship has hatches on its deck, not a trunk at its back.
+        if ship && g.m.v[i].extra.cargo.len() > 0 {
+            if g.m.v[i].vx * g.m.v[i].vx + g.m.v[i].vz * g.m.v[i].vz <= 0.0036 { return .Some(load) }
+            ic_host.say_bar(r.id, "Slow down to open the hold")
+            return .None
+        }
+        if car && key && g.m.v[i].extra.owner != 0 {
+            let locked = ic_move.car_toggle_lock(mut g.m, i)
+            g.sound(i, "minecraft:block.chain.place", 1.0, if locked { 1.4 } else { 1.8 })
+            ic_host.say_bar(r.id, if locked { "Locked" } else { "Unlocked" })
+        } else if !car && !ship && u.item_hash == 0 {
+            // A ship stays at sea, whoever it belongs to.
+            g.pack_up(mut scene, i, r)
+        }
+        return .None
+    }
+    if !ship && g.m.v[i].extra.cargo.len() > 0 && g.behind(i, r) && (!car || key) { return .Some(load) }
+    if g.push_off(i, r) { return .None }
+    let o = ic_move.vehicle_board(mut g.m, i, r.key, r.creative, car, r.x, r.y, r.z, r.health, clock.to_i64())
+    if o.msg.len() > 0 {
+        ic_host.say_bar(r.id, o.msg)
+        if o.code == 2 { g.alarms.push((g.spot_of(i), r.id, g.m.v[i].extra.faction == "ironclad")) }
+    }
+    if o.code == 1 { g.sit(i, clock) }
+    .None
+}
+
+/// Standing at the back of the vehicle, where its trunk or bed is.
+fn Garage.behind(g: Garage, i: u64, r: ic_host.Rider) -> bool {
+    let p = g.m.v[i].profile.to_u64()
+    let (sin, cos) = ic_core.sin_cos(g.m.v[i].yaw * g.m.t.rules.deg_to_rad)
+    let (dx, dz) = (r.x - g.m.v[i].x, r.z - g.m.v[i].z)
+    // The original draws a vehicle up to 0.6 of its length and a block away.
+    let long = (g.m.t.cull_radius[p] - 1.0) / 0.6
+    -dx * sin + dz * cos < -(long / 2.0 - 0.2) && ic_move.abs_f64(dx * cos + dz * sin) < g.m.t.width[p] * 0.7
+}
+
+fn Garage.pack_up(mut g: Garage, mut scene: ic_scene.Scene, i: u64, r: ic_host.Rider) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let item = g.items[g.m.v[i].profile.to_u64()]
+    if g.m.t.ids[g.m.v[i].profile.to_u64()] == ROVER && !g.owns(i, r) {
+        ic_host.say_bar(r.id, "Only whoever set it down can pick it up.")
+        return
+    }
+    let o = ic_move.vehicle_pack_up(mut g.m, i, item != 0)
+    if o.msg.len() > 0 { ic_host.say_bar(r.id, o.msg) }
+    if !o.removed { return }
+    let meta = g.hull_meta(i, g.m.v[i].health)
+    g.remove(mut scene, i)
+    for k in 0..36u16 { if ic_host.player_stack_get(r.id, k).count == 0 && ic_host.set_player_stack_meta(r.id, k, item, 1, meta) { return } }
+    ic_host.drop_item_meta(r.dim, cell(r.x).to_i32(), cell(r.y).to_i32(), cell(r.z).to_i32(), item, 1, meta)
+}
+
+/// Of a vehicle's flags: an army had it once, whatever its paint says now. The market pays little for such a one.
+const ARMYS: u8 = 128
+/// `Marks.used` of a car: this and which of the `PAINTS` it has.
+const PAINTED: u8 = 3
+
+/// A vehicle item remembers that it was driven, and how much of its hull is missing. That of a ride, whose hull is small, also has the missing
+/// sixteenths of its tank and its paint or worn tyres, as `ride_note` takes them apart.
+fn Garage.hull_meta(g: Garage, i: u64, health: f64) -> u32 needs { marrow.WorldWrite } {
+    let p = g.m.v[i].profile.to_u64()
+    let missing = g.m.t.max_health[p] - health
+    let ride = g.m.t.hot[p].ride
+    if ride == 0 {
+        let army = g.m.v[i].extra.faction != "" || g.m.v[i].flags & ARMYS != 0
+        return ic_host.marks_write(ic_host.Marks { wear: ic_move.clamp_f64(missing, 0.0, 65535.0).to_u16(), used: if g.m.t.hot[p].car { PAINTED + g.m.v[i].look % PAINTS } else if army { 2 } else { 1 } }) ?? 0
+    }
+    let empty = ic_move.clamp_f64((1.0 - g.m.v[i].fuel / g.m.t.fuel_cap[p]) * 16.0 + 0.5, 0.0, 15.0).to_u16()
+    let wear = ic_move.clamp_f64(g.m.v[i].extra.ride.wear, 0.0, 1.0)
+    // Tyres to the percent: 0 for new ones, else 101 less what is left of them.
+    let own: u16 = if is_bike(ride) { g.m.v[i].look.to_u16() } else if wear <= 0.0 { 0 } else { 101 - ((1.0 - wear) * 100.0 + 0.5).to_u16() }
+    let hull = hull_steps(ride)
+    ic_host.stack_meta_write(-1, false, ic_move.clamp_f64(missing + 0.5, 0.0, (hull - 1).to_f64()).to_u16() + hull * (empty + 16 * own))
+}
+
+/// A bike has 64 paints at most and up to 64 of hull; the others have up to 40 of hull, which leaves room for 102 states of the tyres.
+fn hull_steps(ride: u8) -> u16 { if is_bike(ride) { 64 } else { 40 } }
+
+/// What is missing of a ride's hull, the missing sixteenths of its tank, and its paint or worn tyres.
+fn ride_note(ride: u8, note: u16) -> (u16, u16, u16) {
+    let hull = hull_steps(ride)
+    (note % hull, note / hull % 16, note / hull / 16)
+}
+
+fn Garage.read_note(mut g: Garage, i: u64, note: u16) {
+    let p = g.m.v[i].profile.to_u64()
+    let whole = g.m.v[i].health
+    let ride = g.m.t.hot[p].ride
+    let (hull, empty, own) = ride_note(ride, note)
+    let missing = if ride == 0 { note } else { hull }
+    g.m.v[i].health = ic_move.round_f32(ic_move.clamp_f64(whole - missing.to_f64(), 1.0, whole))
+    if ride == 0 { return }
+    g.m.v[i].fuel = ic_move.round_f32(g.m.t.fuel_cap[p] * (1.0 - empty.to_f64() / 16.0))
+    if is_bike(ride) { g.m.v[i].look = own.to_u8() } else { g.m.v[i].extra.ride.wear = if own == 0 { 0.0 } else { ic_move.round_f32((own - 1).to_f64() / 100.0) } }
+}
+
+// ---- riders on the props of other areas ----
+
+/// Seats on a prop another area moves: a train car, a coaster car, a ship's deck.
+struct Bench {
+    prop: u64
+    /// The type of the entity that carries the riders, how big it is and how many it seats.
+    kind: u64
+    width: f64
+    height: f64
+    seats: u64
+    /// A click on it seats the player. Shut, the click goes on to the other areas.
+    open: bool
+    entity: u64 = 0
+    /// The entity as its riders name it.
+    live: u64 = 0
+    boarded: u64 = 0
+    crew: Vec<u64> = []
+    /// The number of its first seat among those of the type.
+    first: u64 = 0
+    /// Something long has more entities along it, all of the same size: how long, and each with the name players give it.
+    long: f64 = 0.0
+    step: f64 = 3.0
+    more: Vec<(u64, u64)> = []
+    /// How far below the prop its riders are for now.
+    sunk: f64 = 0.0
+}
+
+/// Lets players ride the prop. `kind` is a vehicle of data\move\vehicles.tsv, whose size and seats it gets. Call it
+/// when the prop first stands in the scene, and again to open or shut it; it ends by itself when the prop is removed.
+pub fn Garage.bench(mut g: Garage, prop: u64, kind: str, open: bool) {
+    for b in 0..g.benches.len() {
+        if g.benches[b].prop == prop {
+            g.benches[b].open = open
+            return
+        }
+    }
+    let p = (g.m.t.index.lookup_str(kind) ?? u32.MAX).to_u64()
+    if p >= g.types.len() || g.types[p] == 0 {
+        g.no_body(kind)
+        return
+    }
+    g.benches.push(Bench { prop: prop, kind: g.types[p], width: g.m.t.width[p], height: g.m.t.height[p], seats: std.num.max(1, g.m.t.seats[p].to_u64()), open: open })
+}
+
+/// Which vehicle a name of a table means. The log tells of one that nobody knows, and a pickup truck stands in for it.
+fn Garage.profile_of(mut g: Garage, kind: str) -> u32 {
+    if g.m.t.index.lookup_str(kind) is .None { g.no_body(kind) }
+    g.m.t.profile_id(kind)
+}
+
+fn Garage.no_body(mut g: Garage, kind: str) { if !g.bodiless.any({ k => k == kind }) { g.bodiless.push(kind.clone()) } }
+
+/// How a long bench is made: its length, how far apart the entities along it are, and which of the type's seats it has.
+@derive(Copy)
+pub struct LongBench { pub long: f64 = 0.0, pub first: u64 = 0, pub seats: u64 = 0, pub step: f64 = 3.0 }
+
+/// A bench that is always shut, as big as its type: `kind` is a row of data\registry\entities.tsv that `is_hull` knows. For something so long that one entity could not take the clicks and hits all along it.
+pub fn Garage.long_bench(mut g: Garage, prop: u64, kind: str, how: LongBench) {
+    for b in g.benches { if b.prop == prop { return } }
+    let own = our(kind)
+    let .Some(k) = g.hulls.find_index({ h => h == own }) else {
+        g.no_body(kind)
+        return
+    }
+    let (wide, high) = g.sizes[k]
+    g.benches.push(Bench { prop: prop, kind: own, width: wide.to_f64(), height: high.to_f64(), seats: how.seats, open: false, first: how.first, long: how.long, step: how.step })
+}
+
+/// Lets the riders of a prop hang this far under it, until it is called again.
+pub fn Garage.sink(mut g: Garage, prop: u64, by: f64) { for b in 0..g.benches.len() { if g.benches[b].prop == prop { g.benches[b].sunk = by } } }
+
+/// Puts one rider off.
+pub fn Garage.put_off(mut g: Garage, prop: u64, key: u64, clock: u64) needs { marrow.WorldWrite } {
+    for b in 0..g.benches.len() {
+        if g.benches[b].prop != prop || !g.benches[b].crew.contains(key) { continue }
+        g.benches[b].crew = g.benches[b].crew.filter { k => k != key }
+        if g.rider_of(key) is .Some(r) { ic_host.seat_leave(r.id) }
+        g.seat_crew(b, clock)
+    }
+}
+
+fn Garage.clear_bench(mut g: Garage, b: u64) needs { marrow.WorldWrite } {
+    if g.benches[b].entity != 0 { ic_host.seat_remove(g.benches[b].entity) }
+    for e in g.benches[b].more { ic_host.seat_remove(e.0) }
+    g.benches[b].entity = 0
+    g.benches[b].live = 0
+    g.benches[b].more = []
+}
+
+/// How far entity `k` of `n` along something long is from its middle.
+fn along_bench(long: f64, n: u64, k: u64) -> f64 { (k.to_f64() + 0.5) * long / n.to_f64() - long / 2.0 }
+
+/// Seats a player on it, open or shut; false when it is full or nobody is near it.
+pub fn Garage.board(mut g: Garage, prop: u64, r: ic_host.Rider, clock: u64) -> bool needs { marrow.WorldWrite } {
+    for b in 0..g.benches.len() {
+        if g.benches[b].prop != prop { continue }
+        if g.benches[b].crew.contains(r.key) { return true }
+        if g.benches[b].entity == 0 || g.benches[b].crew.len() >= g.benches[b].seats { return false }
+        g.benches[b].crew.push(r.key)
+        g.seat_crew(b, clock)
+        return true
+    }
+    false
+}
+
+/// The accounts of those who ride it, by seat.
+pub fn Garage.aboard(g: Garage, prop: u64) -> Vec<u64> {
+    for b in g.benches { if b.prop == prop { return b.crew.clone() } }
+    []
+}
+
+/// The account in its first seat, 0 when that is free.
+pub fn Garage.first_aboard(g: Garage, prop: u64) -> u64 {
+    for b in 0..g.benches.len() { if g.benches[b].prop == prop { return if g.benches[b].crew.is_empty() { 0 } else { g.benches[b].crew[0] } } }
+    0
+}
+
+/// The prop whose seats this entity is, for clicks on one that is shut.
+pub fn Garage.prop_under(mut g: Garage, entity: u64) -> Option<u64> needs { marrow.WorldRead } {
+    let .Some(b) = g.bench_of(entity) else { return .None }
+    .Some(g.benches[b].prop)
+}
+
+fn Garage.bench_of(mut g: Garage, live: u64) -> Option<u64> needs { marrow.WorldRead } {
+    if live == 0 { return .None }
+    for b in 0..g.benches.len() {
+        if g.benches[b].entity == live || g.benches[b].live == live { return .Some(b) }
+        for e in g.benches[b].more { if e.0 == live || e.1 == live { return .Some(b) } }
+    }
+    // Nobody has named it yet: it is the one standing exactly there.
+    let .Some((x, y, z)) = ic_host.entity_at(live) else { return .None }
+    for b in 0..g.benches.len() {
+        if g.benches[b].entity == 0 || g.benches[b].live != 0 { continue }
+        let .Some((bx, by, bz)) = ic_host.entity_at(g.benches[b].entity) else { continue }
+        if ic_move.abs_f64(bx - x) + ic_move.abs_f64(by - y) + ic_move.abs_f64(bz - z) < 0.01 {
+            g.benches[b].live = live
+            return .Some(b)
+        }
+    }
+    for b in 0..g.benches.len() {
+        for e in 0..g.benches[b].more.len() {
+            if g.benches[b].more[e].1 != 0 { continue }
+            let .Some((bx, by, bz)) = ic_host.entity_at(g.benches[b].more[e].0) else { continue }
+            if ic_move.abs_f64(bx - x) + ic_move.abs_f64(by - y) + ic_move.abs_f64(bz - z) < 0.01 {
+                g.benches[b].more[e].1 = live
+                return .Some(b)
+            }
+        }
+    }
+    .None
+}
+
+fn Garage.seat_crew(mut g: Garage, b: u64, clock: u64) needs { marrow.WorldWrite } {
+    for s in 0..g.benches[b].crew.len() { if g.rider_of(g.benches[b].crew[s]) is .Some(r) { ic_host.seat_mount(r.id, g.benches[b].entity, (g.benches[b].first + s).to_u32()) } }
+    g.benches[b].boarded = clock
+}
+
+/// After all areas have moved their props: the seats and their riders go where the props are now.
+fn Garage.tick_benches(mut g: Garage, scene: ic_scene.Scene, crowd: Crowd, clock: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let b: u64 = 0
+    while b < g.benches.len() {
+        let .Some(p) = scene.get(g.benches[b].prop) else {
+            g.clear_bench(b)
+            let _ = g.benches.swap_remove(b) ?? return
+            continue
+        }
+        let best = i64.MAX
+        for k in 0..crowd.count {
+            if crowd.dims[k] != p.dim { continue }
+            let (dx, dy, dz) = (crowd.xs[k] - cell(p.x), crowd.ys[k] - cell(p.y), crowd.zs[k] - cell(p.z))
+            best = std.num.min(best, dx * dx + dy * dy + dz * dz)
+        }
+        let n = std.f64.ceil(g.benches[b].long / g.benches[b].step).to_u64()
+        let (sin, cos) = ic_core.sin_cos(p.yaw * 360.0 * g.m.t.rules.deg_to_rad)
+        // a prop's nose goes down with its pitch
+        let (down, flat) = ic_core.sin_cos(p.pitch * 360.0 * g.m.t.rules.deg_to_rad)
+        if g.benches[b].entity == 0 && best < NEAR * NEAR {
+            let (w, h) = (g.benches[b].width.to_f32(), g.benches[b].height.to_f32())
+            let number = g.number_of(g.benches[b].kind)
+            g.benches[b].entity = ic_host.seat_spawn(number, p.dim, p.x, p.y, p.z, w, h)
+            for k in 0..n {
+                let off = along_bench(g.benches[b].long, n, k)
+                // the one that carries the riders stands in the middle already
+                if ic_move.abs_f64(off) > 0.1 {
+                    g.benches[b].more.push((ic_host.seat_spawn(number, p.dim, p.x - sin * flat * off, p.y - down * off, p.z + cos * flat * off, w, h), 0))
+                }
+            }
+        } else if g.benches[b].entity != 0 && best > FAR * FAR && g.benches[b].crew.len() == 0 {
+            g.clear_bench(b)
+        }
+        if g.benches[b].entity != 0 {
+            g.count_crew(b, clock)
+            let (yaw, pitch) = ((p.yaw * 360.0).to_f32(), (p.pitch * 360.0).to_f32())
+            ic_host.seat_pose(g.benches[b].entity, p.x, p.y - g.benches[b].sunk, p.z, yaw, pitch)
+            let e: u64 = 0
+            for k in 0..n {
+                let off = along_bench(g.benches[b].long, n, k)
+                if ic_move.abs_f64(off) <= 0.1 || e >= g.benches[b].more.len() { continue }
+                ic_host.seat_pose(g.benches[b].more[e].0, p.x - sin * flat * off, p.y - down * off, p.z + cos * flat * off, yaw, pitch)
+                e += 1
+            }
+        }
+        b += 1
+    }
+}
+
+/// Who got off is no rider any more, and the others move up.
+fn Garage.count_crew(mut g: Garage, b: u64, clock: u64) needs { marrow.WorldWrite } {
+    let still: Vec<u64> = []
+    for key in g.benches[b].crew {
+        let .Some(r) = g.rider_of(key) else { continue }
+        if r.vehicle != 0 { g.benches[b].live = r.vehicle }
+        if r.vehicle != 0 || clock < g.benches[b].boarded + SEAT_TICKS { still.push(key) }
+    }
+    let left = still.len() < g.benches[b].crew.len()
+    g.benches[b].crew = still
+    if left { g.seat_crew(b, clock) }
+}
+
+// ---- damage ----
+
+/// True when the hit was on a vehicle and the game must not count it itself.
+pub fn Garage.hurt(mut g: Garage, mut scene: ic_scene.Scene, h: ic_host.Hurt) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = g.stand_of(h.target) else { return g.bench_of(h.target) is .Some(_) }
+    g.harm(mut scene, i, h.amount, h.player, ic_host.entity_at(h.attacker), bounces(h))
+}
+
+/// What bounces off a tank: arrows, and bullets of guns held in the hand.
+fn bounces(h: ic_host.Hurt) -> bool { h.arrow || (!h.boom && h.bullet) }
+
+/// Damage to vehicle `i` from what stands at `by`; `player` did it, 0 for nobody. The vehicle may be gone afterwards.
+fn Garage.harm(mut g: Garage, mut scene: ic_scene.Scene, i: u64, amount: f64, player: u32, by: Option<(f64, f64, f64)>, light: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount <= 0.0 || g.shielded(i, player) || (player != 0 && g.sits_in(i, player)) { return true }
+    if g.m.v[i].extra.hotwirer != 0 {
+        if g.rider_of(g.m.v[i].extra.hotwirer) is .Some(r) { ic_host.say_bar(r.id, "Hotwire interrupted (alarm)") }
+        g.m.v[i].extra.hotwirer = 0
+    }
+    if g.is_ship(i) {
+        g.hurt_ship(mut scene, i, amount, player)
+        return true
+    }
+    let (rx, ry, rz) = match by { .Some((x, y, z)) => (x - g.m.v[i].x, y - g.m.v[i].y, z - g.m.v[i].z), .None => (0.0f64, 0.0f64, 0.0f64) }
+    let creative = player != 0 && ic_host.rider(player) is .Some(r) && r.creative
+    // What burns already or is burnt out is past harm, makes no sound of it, and nobody minds.
+    if (g.m.v[i].flags & 64 != 0 || g.m.v[i].wrecked != 0) && !creative { return true }
+    let o = ic_move.vehicle_hurt(mut g.m, i, amount * g.m.t.armor[g.m.v[i].profile.to_u64()], g.m.v[i].extra.display, g.m.v[i].flags & 64 != 0, creative, light, rx, ry, rz, by is .Some(_), mut g.rng)
+    if o.removed {
+        g.remove(mut scene, i)
+        return true
+    }
+    g.sound(i, "minecraft:block.anvil.land", 0.3, 1.4 + g.rng.next_f64() * 0.3)
+    if o.msg.len() > 0 { g.tell_riders(i, o.msg) }
+    if player != 0 {
+        g.provoke(i, player, g.now)
+        g.robbed(i, player, false)
+    }
+    if g.m.v[i].wrecked != 0 { g.tank_scrap(i) }
+    true
+}
+
+/// What falls out of a tank that blew up; its hulk stays for a while.
+fn Garage.tank_scrap(mut g: Garage, i: u64) needs { marrow.WorldWrite } {
+    let (dim, x, y, z) = (g.m.v[i].dim, cell(g.m.v[i].x).to_i32(), cell(g.m.v[i].y).to_i32() + 1, cell(g.m.v[i].z).to_i32())
+    ic_host.puff("minecraft:explosion_emitter", dim, (g.m.v[i].x, g.m.v[i].y + 1.5, g.m.v[i].z), (0.8, 0.3, 0.8), 0.0, 2)
+    ic_host.puff("minecraft:large_smoke", dim, (g.m.v[i].x, g.m.v[i].y + 1.5, g.m.v[i].z), (1.8, 1.0, 1.8), 0.06, 60)
+    ic_host.puff("minecraft:flame", dim, (g.m.v[i].x, g.m.v[i].y + 1.3, g.m.v[i].z), (1.6, 0.6, 1.6), 0.04, 40)
+    g.sound(i, "indcomplex:explosion_big", 2.0, 0.8)
+    // Item, how likely, the least and how many more there may be.
+    let falls: [(str, f64, i64, i64); 9] = [("steel_ingot", 1.0, 6, 7), ("steel_nugget", 1.0, 8, 9), ("titanium_plate", 0.5, 1, 4), ("gear", 0.35, 1, 2), ("hull_plate", 0.35, 1, 2),
+        ("bushing", 0.35, 1, 2), ("shaft", 0.35, 1, 2), ("vehicle_engine", 0.4, 1, 1), ("circuit_board", 0.5, 1, 3)]
+    for f in falls { if g.rng.next_f64() < f.1 { ic_host.drop_item(dim, x, y, z, our(f.0), (f.2 + g.rng.next_int(f.3.to_u64()).to_i64()).to_u32()) } }
+}
+
+/// `/kill` and the like took the entity: the vehicle is gone with it.
+pub fn Garage.gone(mut g: Garage, mut scene: ic_scene.Scene, target: u64) needs { marrow.WorldWrite } {
+    for i in 0..g.stands.len() {
+        if target != 0 && g.stands[i].entity != 0 && (g.stands[i].live == target || g.stands[i].entity == target) {
+            g.stands[i].entity = 0
+            g.remove(mut scene, i)
+            return
+        }
+    }
+}
+
+/// The end of a burnt out vehicle: what it carried and a wreck worth a quarter of its hull fall out.
+fn Garage.wreck(mut g: Garage, mut scene: ic_scene.Scene, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    g.fork_spill(i)
+    let (dim, x, y, z) = (g.m.v[i].dim, cell(g.m.v[i].x).to_i32(), cell(g.m.v[i].y).to_i32(), cell(g.m.v[i].z).to_i32())
+    for c in std.mem.take(mut g.m.v[i].extra.cargo) { if c.count > 0 { g.spilled.push((dim, x, y, z, c)) } }
+    // A tank left its scrap when it blew up; the hulk goes without a sound.
+    if g.m.v[i].wrecked != 0 {
+        g.remove(mut scene, i)
+        return
+    }
+    g.sound(i, "indcomplex:explosion_big", 1.4, 1.0)
+    let item = g.items[g.m.v[i].profile.to_u64()]
+    if item != 0 && (g.m.v[i].extra.faction.len() == 0 || g.m.v[i].extra.owned) {
+        ic_host.drop_item_meta(dim, x, y, z, item, 1, g.hull_meta(i, ic_move.vehicle_wreck_stack_health(g.m, i)))
+    } else if item != 0 {
+        // An army's leaves scrap, not something to drive off in.
+        let n: u32 = match g.m.t.ids[g.m.v[i].profile.to_u64()] { "apc" => 4, "pickup_truck" => 2, "attack_helicopter" => 5, "transport_helicopter" => 5, "fighter_jet" => 7, _ => 3 }
+        ic_host.drop_item(dim, x, y, z, our("military_salvage"), n + g.rng.next_int(3).to_u32())
+    }
+    g.remove(mut scene, i)
+}
+
+/// The controls of one tick from a player's client.
+pub fn Garage.heard(mut g: Garage, player: u32, f: Frame, clock: u64) {
+    if g.pad_of(player) is .None { g.pads.push(Pad { player: player, waiting: [], done: 0, budget: 0, heard: clock }) }
+    if g.pad_of(player) is .Some(k) { g.pads[k].take(f, clock) }
+}
+
+fn Garage.pad_of(g: Garage, player: u32) -> Option<u64> {
+    for k in 0..g.pads.len() { if g.pads[k].player == player { return .Some(k) } }
+    .None
+}
+
+/// A player left: their next controls count from one again.
+pub fn Garage.forget(mut g: Garage, player: u32) {
+    if g.pad_of(player) is .Some(k) { let _ = g.pads.swap_remove(k) ?? return }
+}
+
+// ---- the trunk ----
+
+fn trunk_of(g: Game, v: View) -> Option<u64> { if v.kind == KIND_DEALER { .None } else { g.garage.m.find(v.id.to_u32()) } }
+
+fn move_page(g: Game, v: View) -> Option<ic_ui.Page> {
+    if v.kind == KIND_DEALER { return .Some(dealer_page(g, v)) }
+    let .Some(i) = trunk_of(g, v) else { return .None }
+    let kind = g.garage.m.v[i].profile.to_u64()
+    let name = ic_move.car_kind_label(g.garage.m, i)
+    let p = ic_ui.Page.new(if name.len() > 0 { "${name} trunk" } else { "Load" })
+    let stacks: Vec<ic_ui.Stack> = []
+    for c in g.garage.m.v[i].extra.cargo { stacks.push(ic_ui.Stack { item: c.item, count: c.count, grade: c.grade, wear: c.wear, inspected: c.inspected }) }
+    p.grid("", 0, 9, move stacks)
+    p.bar("Fuel", g.garage.m.v[i].fuel.to_i64(), g.garage.m.t.fuel_cap[kind].to_i64(), .Good)
+    p.bar("Hull", g.garage.m.v[i].health.to_i64(), g.garage.m.t.max_health[kind].to_i64(), .Accent)
+    p.widgets.push(.Inventory)
+    .Some(p)
+}
+
+fn move_slots(g: Game, v: View) -> u64 { match trunk_of(g, v) { .Some(i) => g.garage.m.v[i].extra.cargo.len(), .None => 0 } }
+
+fn move_get(g: Game, v: View, slot: u64) -> ic_host.StackInfo needs { marrow.WorldWrite } {
+    let .Some(i) = trunk_of(g, v) else { return ic_host.StackInfo {} }
+    let c = g.garage.m.v[i].extra.cargo[slot]
+    if c.count == 0 { return ic_host.StackInfo {} }
+    ic_host.StackInfo { bits: c.item, count: c.count, meta: meta_of(g, c.item, c.grade, c.inspected, c.wear) }
+}
+
+fn move_set(mut g: Game, v: View, slot: u64, h: ic_host.StackInfo) needs { marrow.WorldRead } {
+    let .Some(i) = trunk_of(g, v) else { return }
+    if h.count == 0 {
+        g.garage.m.v[i].extra.cargo[slot] = ic_move.CargoStack {}
+        return
+    }
+    let (grade, inspected, wear) = ic_host.stack_meta_read(h.meta) ?? (-1, false, 0)
+    let item = match g.item_of.lookup(h.bits) { .Some(id) => g.work.t.items.hashes[id.to_u64()], .None => h.bits }
+    g.garage.m.v[i].extra.cargo[slot] = ic_move.CargoStack { item: item, count: h.count, wear: wear, grade: grade, inspected: inspected }
+}
+
+fn move_room(g: Game, h: ic_host.StackInfo) -> u32 needs { marrow.WorldRead } {
+    // What we could not give back as it was stays out.
+    if h.meta != 0 && ic_host.stack_meta_read(h.meta) is .None { return 0 }
+    match g.item_of.lookup(h.bits) { .Some(id) => g.work.t.items.max_stack[id.to_u64()], .None => h.count }
+}
+
+// ---- saves ----
+
+const MOVE_SAVE: u16 = 3
+
+/// What is saved of the vehicles and all that goes with them; `cars` is as `ic_move` writes them.
+@derive(bind.Pack)
+struct GarageSave { pumps: Vec<(ic_fight.Spot, bool)>, hires: Vec<Hire>, sonar: Sonar, stands: Vec<StandSave>, haul: Vec<(u32, ic_move.Trip)>, cars: Vec<u8> }
+
+/// The arms of a vehicle, and where its crew is going when they are under way.
+@derive(bind.Pack)
+struct StandSave { rounds: u32, second: u32, missiles: u32, crew: Option<CrewSave> }
+
+@derive(bind.Pack)
+struct CrewSave { holds: bool, x: f64, z: f64, way: Vec<(f64, f64)>, foes: Vec<str> }
+
+fn move_save(g: Game) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(MOVE_SAVE).finish()
+    let cars = g.garage.m.save()
+    out.reserve(cars.len() + 4_000)
+    bind.Pack.pack(GarageSave {
+        pumps: [(ic_fight.Spot { dim: p.dim, x: p.x, y: p.y, z: p.z }, p.rules.placed_by_player) for p in g.garage.pumps],
+        hires: [Hire { asked: 0, asking: 0, ..h } for h in g.garage.hires],
+        sonar: g.garage.sonar.at_rest(), stands: g.garage.saved_stands(), haul: g.garage.saved_haul(), cars: cars,
+    }, mut out.items)
+    out
+}
+
+fn move_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let fresh = Garage.new()
+    let saved: GarageSave = ic_core.unpacked(ic_core.SaveReader.new(move data, MOVE_SAVE)?)?
+    fresh.pumps = [Pump { dim: at.dim, x: at.x, y: at.y, z: at.z, rules: ic_move.FuelPump { placed_by_player: placed, ..ic_move.FuelPump.new() } } for (at, placed) in saved.pumps]
+    fresh.hires = saved.hires.clone()
+    fresh.sonar = saved.sonar.clone()
+    for p in mut fresh.sonar.spots { p.kind = std.num.min(p.kind, 2u8) }
+    fresh.stands = [saved_stand(s) for s in saved.stands]
+    for (uid, trip) in saved.haul { fresh.haul.push(Convoy { uid: uid, trip: trip.clone(), alone: 0, robbers: [] }) }
+    fresh.m = ic_move.Move.load(ic_move.Tables.load_text(move_table), saved.cars)?
+    if fresh.stands.len() != fresh.m.len() { fail .Short }
+    for i in 0..fresh.m.len() {
+        fresh.m.v[i].extra.passengers = []
+        fresh.m.v[i].extra.breaker = 0
+        fresh.m.v[i].extra.hotwirer = 0
+        // What hung on a hook falls.
+        if fresh.m.v[i].slung != 0 { fresh.m.v[i].on_ground = 0 }
+        fresh.m.v[i].slung = 0
+        fresh.m.v[i].hooked = 0
+        // These count ticks since the server started.
+        fresh.m.v[i].extra.alarm_until = 0
+        fresh.m.v[i].extra.wrench_last = 0
+    }
+    for i in 0..g.garage.m.len() { g.scene.remove(prop_of_uid(g.garage.m.v[i].uid)) }
+    fresh.key_names = std.mem.take(mut g.garage.key_names)
+    g.garage = fresh
+}

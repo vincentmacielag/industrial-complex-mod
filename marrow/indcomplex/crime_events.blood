@@ -1,0 +1,552 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Crimes near players every 20 to 40 minutes: an ambush, a toll checkpoint, a jewelry robbery, a shakedown or a smuggling
+// drop. Whoever helps to stop one shares the bounty; after six minutes everything is gone again. The crooks are ic_realm's
+// (crooks.blood), how they shoot is the guards' `person_fights`.
+
+/// Our people in the cast and our props: crime's number, beside those of `Area`.
+const CRIME_CAST: u8 = 20
+/// Crooks count from here in our cast, casino staff from 1.
+const CROOK_KEYS: u64 = 1u64 << 40
+const CROOK_SKILL: ic_fight.Skill = ic_fight.Skill { hit: 4.5, sees: 44.0, fires: 42.0 }
+const CROOK_SPEED: f64 = 0.28
+/// No event this near to land that is somebody's or for sale.
+const KEEP_OUT: i64 = 208
+const ALERT_FAR: f64 = 450.0
+/// A death keeps events away this far and this long.
+const MOURN_FAR: i64 = 150
+const MOURN_TICKS: i64 = 6000
+const SHOP_FAR: f64 = 420.0
+const SHOP_REST: i64 = 24000
+const CREW_CASES: u64 = 12
+const TRUCK_LEAVES: i64 = 900
+const TRUCK_STUCK: i64 = 1700
+const CREW_GONE: i64 = 2400
+
+@derive(Copy)
+struct Getaway { c: ic_fight.Cruiser, from: ic_fight.Vec3, phase: f64 = 0.0 }
+
+pub struct Crooks {
+    fighters: Vec<Fighter>
+    truck: Option<Getaway>
+    /// The thieves sit in the truck, or it is no use to them any more.
+    aboard: bool
+    on_foot: bool
+    /// Where and when players died.
+    pub deaths: Vec<(i64, i64, i64)>
+    ground: Map<u32, ic_fight.Footing>
+}
+
+pub fn Crooks.new() -> Crooks { Crooks { fighters: [], truck: .None, aboard: false, on_foot: false, deaths: [], ground: Map.new() } }
+
+fn truck_prop() -> u64 { ic_scene.prop_id(CRIME_CAST, 1u64 << 54) }
+
+// ---- time ----
+
+fn crooks_tick(mut g: Game, who: Crowd, players: [u32]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let now = g.lands.realm.now
+    if now % 20 == 3 {
+        if g.lands.realm.crime.event is .Some(_) { event_second(mut g, players) }
+        else if !players.is_empty() && g.lands.realm.crime_event_due(g.lands.t, now, mut g.lands.rng) { let _ = event_start(mut g, players, "") }
+    }
+    if g.lands.realm.crime.event is .None { return }
+    truck_step(mut g, players)
+    crooks_fight(mut g, who, players)
+}
+
+fn crooks_fight(mut g: Game, who: Crowd, players: [u32]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.desk.crooks.fighters.is_empty() { return }
+    let .Some(e) = g.lands.realm.crime.event.clone() else { return }
+    let now = g.lands.realm.now
+    let near = threats(g, players, true)
+    let armed: Vec<u32> = []
+    for player in players { if g.combat.guns.contains(ic_host.player_stack_get(player, ic_host.selected_slot(player)).bits) { armed.push(player) } }
+    let soldiers: Vec<u64> = []
+    for m in g.folk.cast.members { if m.area == Area.People.number() && g.folk.people.t.towns.rows[m.key].role == "soldier" { soldiers.push(m.key) } }
+    let fighters = std.mem.replace(mut g.desk.crooks.fighters, [])
+    let i = fighters.len()
+    while i > 0 {
+        i -= 1
+        let c: Option<ic_realm.Crook> = .None
+        for k in e.crooks { if k.key == fighters[i].key { c = .Some(k.clone()) } }
+        let at = g.folk.cast.body_of(g.folk.crowd, CRIME_CAST, fighters[i].key)
+        if c is .Some(me) && at is .Some(b) {
+            let here = body_at(g.folk.crowd.bodies[b])
+            let foes: Vec<u32> = []
+            for t in near { if t.someone is .Player { player } { if t.dim == 0 && me.hates(std.f64.sqrt(ic_fight.vec_dist_sqr(t.f.at, here)), armed.contains(player), now) { foes.push(player) } } }
+            // the insurgents fight the nations' troops
+            let at_war = me.dust && me.role != "toll"
+            let fray = person_fights(mut g, mut fighters[i], near, CROOK_SKILL, who, players, { s => match s {
+                .Player { player } => foes.contains(player),
+                .Person { area, key, .. } => at_war && area == Area.People.number() && soldiers.contains(key),
+                .Beast { .. } => false,
+            } })
+            if fray != .Gone { continue }
+        }
+        let _ = fighters.swap_remove(i) ?? break
+    }
+    g.desk.crooks.fighters = move fighters
+}
+
+/// Once a second: whether they got away, are all down, or the time is up.
+fn event_second(mut g: Game, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(e) = g.lands.realm.crime.event.clone() else { return }
+    let now = g.lands.realm.now
+    let short = e.label.split(" (")[0].clone()
+    if e.flee is .Some(_) && e.paid_at == 0 && !e.crooks.is_empty() {
+        let since = now - e.start
+        if !g.desk.crooks.aboard && !g.desk.crooks.on_foot {
+            if g.desk.crooks.truck is .Some(_) { g.desk.crooks.aboard = since > TRUCK_LEAVES } else { g.desk.crooks.on_foot = since > TRUCK_LEAVES + 300 }
+        }
+        if since > CREW_GONE && !crew_watched(g, e, players) {
+            event_story(mut g, "The crew got away: $short", e.at)
+            event_over(mut g)
+            return
+        }
+    }
+    // after they got into the truck, so nobody stands beside it as well
+    show_ours(mut g)
+    for c in e.crooks {
+        if !g.desk.crooks.fighters.any({ f => f.key == c.key }) { if Fighter.new(g, CRIME_CAST, c.key) is .Some(f) { g.desk.crooks.fighters.push(f) } }
+    }
+    if e.paid_at == 0 && e.crooks.is_empty() && !e.fighters.is_empty() {
+        let pay = ic_realm.event_bounty(e.sent)
+        for key in e.fighters {
+            g.trade.market.deposit(key, pay, "Crime bounty", market_day(g), "")
+            if player_among(g, players, key) is .Some(player) { let _ = ic_host.tell(player, "Crime stopped. Bounty ${ic_core.money(pay)}.") }
+        }
+        event_story(mut g, "Crime stopped: $short", e.at)
+        e.paid_at = now
+        g.lands.realm.crime.event = .Some(e)
+        return
+    }
+    if now >= e.end || e.paid_at > 0 && now - e.paid_at > 1200 { event_over(mut g) }
+}
+
+fn crew_watched(g: Game, e: ic_realm.CrimeEvent, players: [u32]) -> bool needs { marrow.WorldRead } {
+    let spots: Vec<ic_fight.Vec3> = []
+    if g.desk.crooks.truck is .Some(t) && g.desk.crooks.aboard { spots.push(t.c.at) }
+    for c in e.crooks { if g.folk.cast.body_of(g.folk.crowd, CRIME_CAST, c.key) is .Some(b) { spots.push(body_at(g.folk.crowd.bodies[b])) } }
+    for player in players {
+        let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { continue }
+        for s in spots { if dim == 0 && ic_fight.vec_dist_sqr(s, ic_fight.vec3(x, y, z)) < 576.0 { return true } }
+    }
+    false
+}
+
+fn event_story(mut g: Game, headline: str, at: ic_realm.Spot3) {
+    let nation = nation_at(mut g, 0, at.x, at.z)
+    let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "crime", headline: headline.clone(), nation: nation, flags: 2, x: at.x, y: at.y, z: at.z }, g.trade.market.now)
+}
+
+/// Takes the crooks and what they put down away. Blocks on land nobody loads wait in the event until somebody does.
+fn event_over(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(e) = g.lands.realm.crime.event.clone() else { return }
+    e.crooks = []
+    e.fighters = []
+    e.end = 0
+    let left: Vec<ic_realm.EventBlock> = []
+    for b in e.blocks {
+        let (x, y, z) = (b.at.x.to_i32(), b.at.y.to_i32(), b.at.z.to_i32())
+        if !ic_host.is_loaded(0, x, z) { left.push(b.clone()) }
+        else if ic_host.block_name(0, x, y, z).split("[")[0] == b.name.split("[")[0] { ic_host.lift_out(0, x, y, z, false) }
+    }
+    e.blocks = left
+    g.lands.realm.crime.event = if e.blocks.is_empty() { .None } else { .Some(e) }
+    g.scene.remove(truck_prop())
+    let deaths = std.mem.replace(mut g.desk.crooks.deaths, [])
+    g.desk.crooks = Crooks.new()
+    g.desk.crooks.deaths = move deaths
+    show_ours(mut g)
+}
+
+// ---- how one starts ----
+
+/// `forced` is the kind, or "" for one drawn by where the player is. True when one began.
+fn event_start(mut g: Game, players: [u32], forced: str) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    g.desk.crooks.deaths.retain({ d => now - d.2 < MOURN_TICKS })
+    let first = g.lands.rng.next_int(players.len())
+    for n in 0..players.len() {
+        let player = players[(first + n) % players.len()]
+        let .Some(a) = ic_host.aim(player) else { continue }
+        let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { continue }
+        if dim != 0 || !a.alive || !ic_host.plays_along(player) { continue }
+        let me = ic_fight.vec3(x, y, z)
+        let kind = forced.clone()
+        if forced == "" { kind = ic_realm.crime_event_pick_kind(g.lands.t, is_desert(whole(x).to_i32(), whole(y).to_i32(), whole(z).to_i32()), g.lands.rng.next_f64()) }
+        let e = ic_realm.CrimeEvent { kind: kind, label: "", at: table_spot(0, 0, 0), start: now, end: now + ic_realm.crime_event_ticks(g.lands.t), crooks: [], sent: 0, fighters: [], blocks: [], loot: [], flee: .None, paid_at: 0 }
+        let begun = match e.kind {
+            "ambush" => ambush(mut g, mut e, me),
+            "checkpoint" => checkpoint(mut g, mut e, me, a.yaw.to_f64()),
+            "smuggle" => smuggle(mut g, mut e, me),
+            "robbery" => shop_crime(mut g, mut e, me, true),
+            "shakedown" => shop_crime(mut g, mut e, me, false),
+            _ => false,
+        }
+        if !begun { continue }
+        e.sent = e.crooks.len().to_i64()
+        event_story(mut g, e.label, e.at)
+        for p in players {
+            let .Some((d, px, _py, pz, _pyaw)) = ic_host.server_player_pose(p) else { continue }
+            let (dx, dz) = (e.at.x.to_f64() - px, e.at.z.to_f64() - pz)
+            let far = std.f64.sqrt(dx * dx + dz * dz)
+            if d == 0 && far <= ALERT_FAR { let _ = ic_host.tell(p, "CRIME ALERT: ${e.label} (${far.to_i64()} m ${ic_realm.compass_way(dx, dz)}, at ${e.at.x} ${e.at.z}). Stop them for a reward, or stay clear.") }
+        }
+        g.lands.realm.crime_event_tried(g.lands.t, now, .Some(e), mut g.lands.rng)
+        return true
+    }
+    g.lands.realm.crime_event_tried(g.lands.t, now, .None, mut g.lands.rng)
+    false
+}
+
+fn is_desert(x: i32, y: i32, z: i32) -> bool needs { marrow.Data, marrow.WorldRead } {
+    let b = ic_host.biome_name(0, x, y, z)
+    b.ends_with(":desert") || b.contains("badlands")
+}
+
+fn mourned(g: Game, x: i64, z: i64) -> bool {
+    let now = g.lands.realm.now
+    g.desk.crooks.deaths.any({ d => (d.0 - x) * (d.0 - x) + (d.1 - z) * (d.1 - z) < MOURN_FAR * MOURN_FAR && now - d.2 < MOURN_TICKS })
+}
+
+/// Free land, away from towns, gang places and everything that is somebody's or for sale.
+fn nobodys(g: Game, at: ic_realm.Spot3) -> bool {
+    if ic_realm.zone_floor(g.combat.towns, at.x, at.y, at.z) is .Some(_) || ic_realm.in_spawn_area(at.x, at.z, 0, 0) { return false }
+    if in_den(g, ic_fight.Spot { dim: 0, x: at.x.to_i32(), y: at.y.to_i32(), z: at.z.to_i32() }) { return false }
+    let round = ic_site.Area { x0: at.x - KEEP_OUT, z0: at.z - KEEP_OUT, x1: at.x + KEEP_OUT, z1: at.z + KEEP_OUT }
+    !g.realty.land.lots.any({ l => l.area.meets(round) }) && !g.realty.land.deeds.any({ d => d.area.meets(round) })
+}
+
+/// Flat, loaded land of nobody `least` to `most` blocks from the player: the free block on top of it.
+fn event_spot(mut g: Game, me: ic_fight.Vec3, least: i64, most: i64) -> Option<ic_realm.Spot3> needs { marrow.WorldRead } {
+    for _t in 0..24 {
+        let a = g.lands.rng.next_f64() * 6.283185307179586
+        let d = (least + g.lands.rng.next_int((most - least).to_u64()).to_i64()).to_f64()
+        let (x, z) = (whole(me.x + std.f64.cos(a) * d).to_i32(), whole(me.z + std.f64.sin(a) * d).to_i32())
+        let .Some(top) = dry_ground(x, z) else { continue }
+        let flat = true
+        for dx in [-3i32, 0i32, 3i32] { for dz in [-3i32, 0i32, 3i32] {
+            let h = dry_ground(x + dx, z + dz) ?? top + 9
+            if h - top > 2 || top - h > 2 { flat = false }
+        } }
+        let at = table_spot(x, top + 1, z)
+        if flat && !mourned(g, at.x, at.z) && nobodys(g, at) { return .Some(at) }
+    }
+    .None
+}
+
+fn dry_ground(x: i32, z: i32) -> Option<i32> needs { marrow.WorldRead } {
+    if !ic_host.is_loaded(0, x, z) { return .None }
+    let y = ic_host.ground_top(0, x, z)?
+    if ic_host.footing(ic_host.get_block(0, x, y, z)) == .Avoid { .None } else { .Some(y) }
+}
+
+fn send_crook(mut g: Game, mut e: ic_realm.CrimeEvent, dust: bool, role: str, near: ic_realm.Spot3, spread: i64, wild: bool) needs { marrow.WorldRead } {
+    let side = (spread * 2 + 1).to_u64()
+    for _t in 0..8 {
+        let x = (near.x + g.lands.rng.next_int(side).to_i64() - spread).to_i32()
+        let z = (near.z + g.lands.rng.next_int(side).to_i64() - spread).to_i32()
+        let .Some(y) = dry_ground(x, z) else { continue }
+        g.lands.realm.crime.next_crook += 1
+        e.crooks.push(ic_realm.Crook.new(CROOK_KEYS + g.lands.realm.crime.next_crook, dust, role, table_spot(x, y + 1, z), wild, mut g.lands.rng))
+        return
+    }
+}
+
+fn event_block(mut e: ic_realm.CrimeEvent, dx: i64, dy: i64, dz: i64, name: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = ic_realm.Spot3 { x: e.at.x + dx, y: e.at.y + dy, z: e.at.z + dz }
+    let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+    let .Some(state) = ic_host.state_like(name) else { return }
+    if !ic_host.is_free(0, x, y, z) { return }
+    ic_host.put_state(0, x, y, z, state)
+    e.blocks.push(ic_realm.EventBlock { at: at, name: name.clone() })
+}
+
+fn chest_fill(at: ic_realm.Spot3, goods: Vec<ic_market.Gift>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for s in goods {
+        let meta = ic_host.marks_write(marks_of(s.piece)) ?? 0
+        let _ = ic_host.storage_put(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), ic_host.StackInfo { bits: item_bits(s.item)[0], count: s.count.to_u32(), meta: meta }, false)
+    }
+}
+
+fn cash_gift(sum: i64) -> ic_market.Gift { ic_market.Gift { item: "cash_bundle", count: 1, piece: ic_market.Piece { paid: sum } } }
+
+fn ambush(mut g: Game, mut e: ic_realm.CrimeEvent, me: ic_fight.Vec3) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(at) = event_spot(mut g, me, 60, 110) else { return false }
+    e.at = at
+    for _i in 0..4 { send_crook(mut g, mut e, true, "raider", at, 5, true) }
+    if e.crooks.len() < 3 { return false }
+    let nation = nation_at(mut g, 0, at.x, at.z)
+    e.label = if nation == "" { "The Dust Reckoning is raiding the road" } else { "The Dust Reckoning is raiding the road in ${ic_realm.nation_name(g.lands.t, nation)}" }
+    event_block(mut e, 0, 0, 0, "minecraft:chest")
+    let goods: Vec<ic_market.Gift> = []
+    let rng = ic_fight.LegacyRng.from_i64(g.lands.rng.next_long())
+    for s in ic_fight.Stash.Cargo.roll(mut rng) { if goods.len() < 20 { goods.push(ic_market.Gift { item: s.item.clone(), count: s.count.to_i64(), piece: ic_market.Piece { paid: s.worth } }) } }
+    goods.push(cash_gift(500 + g.lands.rng.next_int(900).to_i64()))
+    chest_fill(at, goods)
+    true
+}
+
+/// On the road ahead when there is one, with the walls across it.
+fn checkpoint(mut g: Game, mut e: ic_realm.CrimeEvent, me: ic_fight.Vec3, yaw: f64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(at) = event_spot(mut g, me, 60, 110) else { return false }
+    e.at = at
+    let across = true
+    let way = ic_fight.yaw_way(yaw)
+    for far in [80.0f64, 70.0f64, 60.0f64, 50.0f64] {
+        let .Some(r) = g.streets.roads.nearest(me.x + way.x * far, me.z + way.z * far, 12.0) else { continue }
+        let (x, _y, z) = g.streets.roads.roads[r.road].path.at(r.d)
+        let (nx, _ny, nz) = g.streets.roads.roads[r.road].path.at(r.d + 2.0)
+        let .Some(top) = dry_ground(whole(x).to_i32(), whole(z).to_i32()) else { continue }
+        let there = table_spot(whole(x).to_i32(), top + 1, whole(z).to_i32())
+        if !nobodys(g, there) { continue }
+        e.at = there
+        across = (nz - z).abs() >= (nx - x).abs()
+        break
+    }
+    let (left, right) = if across { ("west", "east") } else { ("north", "south") }
+    for side in [-1i64, 1i64] {
+        for k in 2..5i64 {
+            let joins = if k == 3 { "$left=low,$right=low" } else if (k == 2) == (side > 0) { "$right=low" } else { "$left=low" }
+            lay(mut e, across, side * k, 0, 0, "minecraft:sandstone_wall[$joins,up=${k != 3}]")
+        }
+        lay(mut e, across, side * 4, 1, 0, "minecraft:lantern")
+        lay(mut e, across, side * 3, 0, 1, "minecraft:barrel")
+    }
+    let men: [(str, i64, i64, i64); 4] = [("toll", 0, 2, 1), ("toll", 1, 2, 1), ("raider", 0, -2, 3), ("raider", 0, -3, 3)]
+    for m in men {
+        let (dx, dz) = if across { (m.1, m.2) } else { (m.2, m.1) }
+        let by = ic_realm.Spot3 { x: e.at.x + dx, y: e.at.y, z: e.at.z + dz }
+        send_crook(mut g, mut e, true, m.0, by, m.3, false)
+    }
+    e.label = "Insurgents set up a toll checkpoint on the road ($$200 to pass)"
+    if e.crooks.len() >= 3 { return true }
+    for b in e.blocks { ic_host.lift_out(0, b.at.x.to_i32(), b.at.y.to_i32(), b.at.z.to_i32(), false) }
+    false
+}
+
+fn lay(mut e: ic_realm.CrimeEvent, across: bool, a: i64, dy: i64, b: i64, name: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if across { event_block(mut e, a, dy, b, name) } else { event_block(mut e, b, dy, a, name) }
+}
+
+fn smuggle(mut g: Game, mut e: ic_realm.CrimeEvent, me: ic_fight.Vec3) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(at) = event_spot(mut g, me, 70, 120) else { return false }
+    e.at = at
+    let dust = is_desert(at.x.to_i32(), at.y.to_i32(), at.z.to_i32()) || g.lands.rng.next_int(2) == 0
+    for _i in 0..3 { send_crook(mut g, mut e, dust, "raider", at, 4, false) }
+    if e.crooks.len() < 2 { return false }
+    e.label = if dust { "Insurgents are making a contraband drop" } else { "Syndicate smugglers are making a contraband drop" }
+    event_block(mut e, 0, 0, 0, "minecraft:barrel")
+    event_block(mut e, 1, 0, 0, "minecraft:chest")
+    event_block(mut e, -1, 0, 0, "minecraft:hay_block")
+    event_block(mut e, 0, 0, 1, "minecraft:lantern")
+    let gems = 2 + g.lands.rng.next_int(3).to_i64()
+    let phones = 3 + g.lands.rng.next_int(4).to_i64()
+    let cash = 800 + g.lands.rng.next_int(1200).to_i64()
+    let laptops = 1 + g.lands.rng.next_int(2).to_i64()
+    chest_fill(ic_realm.Spot3 { x: at.x + 1, y: at.y, z: at.z }, [
+        ic_market.Gift { item: "jewel_gem", count: gems, piece: ic_realm.stolen_piece() },
+        ic_market.Gift { item: "gadget_phone", count: phones, piece: ic_realm.stolen_piece() },
+        cash_gift(cash),
+        ic_market.Gift { item: "gadget_laptop", count: laptops, piece: ic_realm.stolen_piece() }])
+    true
+}
+
+/// A crew at the nearest shop that had none lately: it empties the display cases, or only frightens the clerk.
+fn shop_crime(mut g: Game, mut e: ic_realm.CrimeEvent, me: ic_fight.Vec3, robs: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    let .Some(shop) = g.lands.realm.shop_to_hit(g.lands.t, g.has_towns(), me.x, me.z, SHOP_FAR, now, { at => ic_host.is_loaded(0, at.x.to_i32(), at.z.to_i32()) && !mourned(g, at.x, at.z) }) else { return false }
+    e.at = shop.at
+    let name = match shop.kind { "electronics" => "electronics store", "pawn" => "pawn shop", _ => "jewelry store" }
+    let front = e.at
+    for _i in 0..3 { send_crook(mut g, mut e, false, if robs { "thief" } else { "raider" }, front, if robs { 2 } else { 3 }, robs) }
+    if e.crooks.len() < 2 { return false }
+    g.lands.realm.crime.shops_hit.insert(ic_realm.pack_pos(front.x, front.y, front.z), now + SHOP_REST)
+    if !robs {
+        e.label = "Syndicate thugs are shaking down a $name for protection money"
+        return true
+    }
+    let (fx, fy, fz) = (front.x.to_i32(), front.y.to_i32(), front.z.to_i32())
+    for dx in (-14i32)..15i32 { for dy in (-2i32)..7i32 { for dz in (-14i32)..15i32 {
+        let at = ic_fight.Spot { dim: 0, x: fx + dx, y: fy + dy, z: fz + dz }
+        if e.loot.len() >= CREW_CASES || ic_host.get_block(0, at.x, at.y, at.z) == 0 { continue }
+        let block = mark_name(at)
+        if !block.starts_with("jewel_case") { continue }
+        let .Some(m) = ic_realm.mark_of(block) else { continue }
+        if block.contains(m.robbed) { continue }
+        turn_mark(at, block, m.full, m.robbed)
+        ic_host.noise("minecraft:block.glass.break", 0, at.x.to_f64() + 0.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5, 1.4, 1.0)
+        let case = table_spot(at.x, at.y, at.z)
+        g.lands.realm.heist_schedule_restock(g.lands.t, case.x, case.y, case.z, now)
+        g.lands.realm.refill_at(case, now + ic_realm.CASE_MINUTES * 1200)
+        let rng = ic_fight.LegacyRng.from_i64(1)
+        for s in m.haul.roll(mut rng) { e.loot.push(s.item.clone()) }
+    } } }
+    g.combat.fixtures.security.sound_sirens(ic_fight.Spot { dim: 0, x: fx, y: fy, z: fz }, 50, g.clock.to_i64())
+    g.desk.crooks.truck = .None
+    if dry_ground(fx, fz + 6) is .Some(y) {
+        let from = ic_fight.vec3(fx.to_f64() + 0.5, y.to_f64() + 1.0, fz.to_f64() + 6.5)
+        g.desk.crooks.truck = .Some(Getaway { c: ic_fight.Cruiser.new(false, .Leave, from, 90.0), from: from })
+    }
+    let a = g.lands.rng.next_f64() * 6.283185307179586
+    e.flee = .Some(ic_realm.Spot3 { x: front.x + (std.f64.cos(a) * 70.0).to_i64(), y: front.y, z: front.z + (std.f64.sin(a) * 70.0).to_i64() })
+    e.label = "Syndicate crew is robbing a $name (${e.loot.len()} cases smashed). Police are on the way"
+    true
+}
+
+// ---- the truck they leave in ----
+
+fn truck_step(mut g: Game, players: [u32]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(t) = g.desk.crooks.truck else { return }
+    let .Some(e) = g.lands.realm.crime.event.clone() else { return }
+    let now = g.lands.realm.now
+    if g.desk.crooks.aboard {
+        let watched: f64 = 1.0e9
+        for player in players {
+            let .Some((d, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { continue }
+            if d == 0 { watched = std.num.min(watched, std.f64.sqrt(ic_fight.vec_dist_sqr(t.c.at, ic_fight.vec3(x, y, z)))) }
+        }
+        let known = std.mem.replace(mut g.desk.crooks.ground, Map.new())
+        // it drives away from whom it is after, here the shop
+        let shop = ic_fight.Quarry { at: spot_top(e.at.x, e.at.y, e.at.z), seen: now, rides: false, stars: 0 }
+        let r = t.c.step(.Some(shop), watched, now, mut g.lands.rng, { x, y, z => police_ground(mut known, x, y, z) }, { => false })
+        g.desk.crooks.ground = known
+        if r.gone {
+            g.scene.remove(truck_prop())
+            g.desk.crooks.truck = .None
+            return
+        }
+        // no way out by truck: they run
+        if now - e.start > TRUCK_STUCK && ic_fight.vec_dist_sqr(t.c.at, t.from) < 36.0 { crew_out(mut g, t.c.at) }
+        t.phase += t.c.speed / 2.2
+    }
+    g.desk.crooks.truck = .Some(t)
+    let rolls = g.desk.crooks.aboard
+    g.scene.put(truck_prop(), ic_scene.Prop { model: ic_scene.model_key("pickup_truck"), flags: (if rolls { ic_mesh.MF_ENGINE | ic_mesh.MF_HEAD | ic_mesh.MF_DRIVER } else { 0 }) | (if t.c.health < 22.0 { ic_mesh.MF_BURN } else { 0 }),
+        x: t.c.at.x, y: t.c.at.y, z: t.c.at.z, yaw: t.c.yaw / 360.0, aim_yaw: t.c.wheel / 360.0, phase: t.phase, spin: t.c.speed * 20.0 / 2.2, far: 160.0 })
+    g.garage.bench(truck_prop(), "pickup_truck", false)
+}
+
+/// The thieves climb out where the truck stands and go on by foot.
+fn crew_out(mut g: Game, at: ic_fight.Vec3) {
+    g.desk.crooks.aboard = false
+    g.desk.crooks.on_foot = true
+    let .Some(e) = g.lands.realm.crime.event.clone() else { return }
+    for c in mut e.crooks { c.home = ic_realm.Spot3 { x: whole(at.x), y: whole(at.y + 0.01), z: whole(at.z) } }
+    g.lands.realm.crime.event = .Some(e)
+}
+
+/// A hit on the truck. True when it was that.
+fn truck_struck(mut g: Game, h: ic_host.Hurt) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(t) = g.desk.crooks.truck else { return false }
+    if g.garage.prop_under(h.target) != .Some(truck_prop()) { return false }
+    t.c.health -= h.amount.to_f32()
+    g.desk.crooks.truck = .Some(t)
+    if t.c.health > 0.0 {
+        ic_host.sound(ic_host.hash_of("minecraft:block.anvil.land"), 0, at3(t.c.at), 0.4, 1.6, .Hostile)
+        return true
+    }
+    ic_host.sound(ic_host.hash_of("minecraft:entity.generic.explode"), 0, at3(t.c.at), 1.0, 1.0, .Hostile)
+    g.scene.remove(truck_prop())
+    g.desk.crooks.truck = .None
+    if g.desk.crooks.aboard { crew_out(mut g, t.c.at) }
+    true
+}
+
+// ---- the crooks as people ----
+
+/// Everybody of ours in the cast: who works at the casino tables, and the crooks of an event.
+fn show_ours(mut g: Game) {
+    let parts = g.desk.dealers.clone()
+    if g.lands.realm.crime.event is .Some(e) && !g.desk.crooks.aboard {
+        for c in e.crooks {
+            let home = ic_people.block(0, c.home.x.to_i32(), c.home.y.to_i32(), c.home.z.to_i32())
+            let post = home
+            // on the run they head for where they flee to
+            if e.flee is .Some(f) && g.desk.crooks.on_foot { post = ic_people.block(0, f.x.to_i32(), f.y.to_i32(), f.z.to_i32()) }
+            parts.push(ic_people.Part { key: c.key, name: c.name.clone(), color: if c.dust { ic_realm.RAIDER_COLOR } else { THIEF_COLOR }, look: if c.dust { "insurgent" } else { "syndicate" }, from: home, safe: false, attacker: true, health: 30.0, armor: 4.0, held: held_look("guard_rifle"),
+                order: ic_people.Order { role: ic_people.STEADY, place: post, goal: .Guard, speed: ic_people.walk_speed(CROOK_SPEED, if g.desk.crooks.on_foot { 1.25 } else { 1.0 }) } })
+        }
+    }
+    g.folk.cast.show(mut g.folk.crowd, CRIME_CAST, parts, g.folk.now)
+}
+
+/// A crook was hit or killed by a player. False when it was somebody else.
+fn crook_struck(mut g: Game, m: u64, player: u32, died: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let who = g.folk.cast.members[m].key
+    if g.folk.cast.members[m].area != CRIME_CAST || who < CROOK_KEYS { return false }
+    let .Some(e) = g.lands.realm.crime.event.clone() else { return true }
+    let me: Option<ic_realm.Crook> = .None
+    for c in e.crooks { if c.key == who { me = .Some(c.clone()) } }
+    let .Some(c) = me else { return true }
+    let .Some(b) = g.folk.crowd.find(g.folk.cast.members[m].id) else { return true }
+    let here = body_at(g.folk.crowd.bodies[b])
+    let key = g.trade.account(player)
+    if key != 0 {
+        if !e.fighters.contains(key) { e.fighters.push(key) }
+        for i in 0..g.desk.crooks.fighters.len() {
+            let .Some(o) = g.folk.cast.body_of(g.folk.crowd, CRIME_CAST, g.desk.crooks.fighters[i].key) else { continue }
+            if ic_fight.vec_dist_sqr(body_at(g.folk.crowd.bodies[o]), here) > ic_realm.CROOK_CALLS * ic_realm.CROOK_CALLS { continue }
+            g.desk.crooks.fighters[i].g.provoke(key, g.lands.realm.now, ic_realm.CROOK_GRUDGE)
+        }
+    }
+    if died {
+        let at = block_near(here)
+        for s in c.pockets(mut g.lands.rng) { drop_gift(at, s) }
+        if key != 0 {
+            if c.role == "thief" && !e.loot.is_empty() { drop_gift(at, ic_market.Gift { item: e.loot.pop() ?? "", count: 1, piece: ic_realm.stolen_piece() }) }
+            g.trade.market.deposit(key, ic_realm.CROOK_BOUNTY, "Crook bounty", market_day(g), "")
+        }
+        e.crooks.retain({ k => k.key != who })
+    }
+    g.lands.realm.crime.event = .Some(e)
+    true
+}
+
+fn drop_gift(at: ic_people.Block, s: ic_market.Gift) needs { marrow.WorldWrite } {
+    ic_host.drop_item_meta(at.dim, at.x, at.y, at.z, item_bits(s.item)[0], s.count.to_u32(), ic_host.marks_write(marks_of(s.piece)) ?? 0)
+}
+
+/// A click on a crook; false when it is somebody else.
+fn crook_click(mut g: Game, m: u64, player: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let who = g.folk.cast.members[m].key
+    if g.folk.cast.members[m].area != CRIME_CAST || who < CROOK_KEYS { return false }
+    let .Some(e) = g.lands.realm.crime.event.clone() else { return true }
+    let key = g.trade.account(player)
+    let now = g.lands.realm.now
+    let day = market_day(g)
+    let angry = g.desk.crooks.fighters.any({ f => f.key == who && f.g.angry_at(key, now) })
+    for i in 0..e.crooks.len() {
+        if e.crooks[i].key != who { continue }
+        let line = e.crooks[i].talk(mut g.trade.market, key, angry, now, day)
+        if line != "" { ic_host.say_bar(player, line) }
+    }
+    g.lands.realm.crime.event = .Some(e)
+    true
+}
+
+/// For operators: what goes on, a kind to start now, stop, or go there.
+fn event_command(mut g: Game, player: u32, players: [u32], what: str) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if what == "stop" {
+        event_over(mut g)
+        return "The crime event is over."
+    }
+    if what == "jewelry" || what == "pawn" || what == "electronics" {
+        if player == 0 { return "Only a player can do that." }
+        let at = stands_at(player)
+        g.lands.realm.crime.shops.push(ic_realm.CrimeShop { kind: what.clone(), at: ic_realm.Spot3 { x: at.0, y: at.1, z: at.2 } })
+        return "The front of a shop ($what) is at ${at.0} ${at.1} ${at.2} now."
+    }
+    if what == "go" {
+        if g.lands.realm.crime.event is .Some(e) && player != 0 { let _ = ic_host.teleport_facing(player, 0, [e.at.x.to_f64() + 0.5, e.at.y.to_f64(), e.at.z.to_f64() - 13.5], 0.0, 0.0) }
+    } else if what != "" {
+        if g.lands.realm.crime.event is .Some(_) { return "One is going on already." }
+        if players.is_empty() || !event_start(mut g, players, what) { return "No place for $what near any player." }
+    }
+    let now = g.lands.realm.now
+    match g.lands.realm.crime.event {
+        .Some(e) => "${e.kind} at ${e.at.x} ${e.at.y} ${e.at.z}, ${std.num.max(0, (e.end - now) / 20)} s left, ${e.sent - e.crooks.len().to_i64()}/${e.sent} down",
+        .None => "No crime event running; the next one in about ${std.num.max(0, (g.lands.realm.crime.next_event_at - now) / 1200)} min",
+    }
+}

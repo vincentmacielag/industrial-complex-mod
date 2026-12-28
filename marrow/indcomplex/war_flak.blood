@@ -1,0 +1,174 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The anti-aircraft guns and missile launchers of the nations' bases, and those a player puts up near one: they fire at
+// aircraft flown by somebody the nation is after, and at a vehicle stolen from the base while its alarm is on. Nothing
+// happens here as long as no player flies.
+
+const FLAK_STEALTH: str = "stealth_jet"
+const FLAK_SEEN: f64 = 250.0
+/// Slower than this on the ground counts as parked.
+const FLAK_PARKED: f64 = 0.0004
+
+/// A vehicle that counts as an aircraft, and the account of the player who flies it.
+@derive(Copy)
+struct Flown { uid: u32, key: u64 }
+
+fn flak_prop(id: u64) -> u64 { ic_scene.block_prop_id(Area.War.number(), 2, id.to_i64(), 0, 0) }
+
+/// Remembers a gun or a launcher; any other block is none of this.
+fn Camp.flak_stands(mut c: Camp, at: ic_war.Spot, kind: ic_war.ShownKind) {
+    if (kind == .Gun || kind == .Sam) && !c.flaks.any({ f => f.at == at }) { c.flaks.push(ic_war.Flak { at: at, sam: kind == .Sam }) }
+}
+
+/// Turns the model of one to where it points.
+fn Camp.flak_turned(c: Camp, at: ic_war.Spot, mut p: ic_scene.Prop) {
+    for f in c.flaks {
+        if f.at != at { continue }
+        if f.aim is .Some((yaw, up)) {
+            p.aim_yaw = yaw / 360.0
+            p.aim_pitch = up / 360.0
+        }
+        return
+    }
+}
+
+fn flak_tick(mut g: Game, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.camp.flak_missiles.len() > 0 { flak_flies(mut g) }
+    if now % ic_war.FLAK_STEP != 2 || g.camp.flaks.is_empty() || g.garage.riders.is_empty() { return }
+    g.camp.flown.clear()
+    for i in 0..g.garage.m.len() {
+        if g.garage.m.v[i].dim != 0 || g.garage.m.v[i].extra.passengers.len() == 0 { continue }
+        let kind = g.garage.m.v[i].profile.to_u64()
+        // by its name, but a jet ski does not fly
+        let id = g.garage.m.t.ids[kind]
+        if id == "jet_ski" || (!id.contains("jet") && !id.contains("heli")) { continue }
+        let key = g.garage.m.v[i].extra.passengers[0]
+        if g.garage.rider_of(key) is .Some(_) { g.camp.flown.push(Flown { uid: g.garage.m.v[i].uid, key: key }) }
+    }
+    if g.camp.flown.is_empty() { return }
+    let n = g.camp.flaks.len()
+    while n > 0 {
+        n -= 1
+        let at = g.camp.flaks[n].at
+        if !flak_in_reach(g, g.camp.flaks[n]) || !war_loaded(at) { continue }
+        let block = bare_name(ic_host.block_name(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32()))
+        if block != "indcomplex:aa_gun" && block != "indcomplex:sam_launcher" {
+            let _ = g.camp.flaks.swap_remove(n) ?? break
+            continue
+        }
+        flak_looks(mut g, n, now)
+    }
+}
+
+/// Whether any of those in the air may be near enough, before anything is looked up.
+fn flak_in_reach(g: Game, f: ic_war.Flak) -> bool {
+    let eye = f.eye()
+    for a in g.camp.flown {
+        let .Some(i) = g.garage.m.find(a.uid) else { continue }
+        if std.f64.abs(g.garage.m.v[i].x - eye.x) <= ic_war.FLAK_FAR && std.f64.abs(g.garage.m.v[i].z - eye.z) <= ic_war.FLAK_FAR { return true }
+    }
+    false
+}
+
+/// The nearest aircraft gun `n` may fire at, and how far it is.
+fn flak_prey(g: Game, n: u64, now: i64) -> Option<(u32, f64)> {
+    let f = g.camp.flaks[n]
+    let camp = camp_near(g, f.at.x, f.at.z, ic_war.FLAK_BASE)?
+    let stolen: u32 = 0
+    for a in g.regions.alerts { if a.camp == camp && a.until > now { stolen = a.car } }
+    let eye = f.eye()
+    let best: Option<(u32, f64)> = .None
+    let least: f64 = 1.0e18
+    for a in g.camp.flown {
+        let .Some(i) = g.garage.m.find(a.uid) else { continue }
+        let far = ic_fight.vec_len(ic_fight.vec_sub(ic_fight.vec3(g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z), eye))
+        if far >= least || !f.reaches(far, g.garage.m.t.ids[g.garage.m.v[i].profile.to_u64()] == FLAK_STEALTH) { continue }
+        if a.uid != stolen {
+            let (vx, vy, vz) = (g.garage.m.v[i].vx, g.garage.m.v[i].vy, g.garage.m.v[i].vz)
+            if g.garage.m.v[i].on_ground != 0 && vx * vx + vy * vy + vz * vz < FLAK_PARKED { continue }
+            let nation = g.regions.camps[camp].nation
+            if g.lands.realm.standing(g.lands.t, a.key, nation) > ic_realm.rule_int(g.lands.t, "hostile_below", -40) && !g.lands.realm.provoked(a.key, nation, now) && !camp_after(g, a.key, nation) { continue }
+        }
+        least = far
+        best = .Some((a.uid, far))
+    }
+    best
+}
+
+/// The middle of a vehicle; `.None` once it is gone.
+fn flak_middle(g: Game, uid: u32) -> Option<ic_fight.Vec3> {
+    let i = g.garage.m.find(uid)?
+    .Some(ic_fight.vec3(g.garage.m.v[i].x, g.garage.m.v[i].y + g.garage.m.t.height[g.garage.m.v[i].profile.to_u64()] * 0.5, g.garage.m.v[i].z))
+}
+
+fn flak_looks(mut g: Game, n: u64, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((uid, far)) = flak_prey(g, n, now) else { return }
+    let .Some(i) = g.garage.m.find(uid) else { return }
+    let .Some(middle) = flak_middle(g, uid) else { return }
+    let f = g.camp.flaks[n]
+    let eye = f.eye()
+    let way = f.point(middle, ic_fight.vec3(g.garage.m.v[i].vx, g.garage.m.v[i].vy, g.garage.m.v[i].vz), far)
+    let fires = f.fires(now)
+    g.camp.flaks[n] = f
+    if g.scene.get(proving_prop(f.at)) is .Some(old) {
+        let p = old
+        g.camp.flak_turned(f.at, mut p)
+        g.scene.put(proving_prop(f.at), p)
+    }
+    if !fires { return }
+    let from = [f.at.x.to_f64() + 0.5, f.at.y.to_f64() + 0.5, f.at.z.to_f64() + 0.5]
+    if f.sam {
+        let id = g.combat.rules.next_projectile
+        g.combat.rules.next_projectile += 1
+        g.camp.flak_missiles.push(ic_war.FlakMissile { id: id, at: ic_fight.vec_add3(eye, 0.0, 0.8, 0.0), way: way, prey: uid })
+        ic_host.sound(ic_host.hash_of("indcomplex:missile_launch"), 0, from, 3.0, 1.0, .Hostile)
+        ic_host.puff("minecraft:cloud", 0, (eye.x, eye.y - 0.4, eye.z), (0.3, 0.2, 0.3), 0.05, 18)
+        return
+    }
+    let bar = ic_fight.vec_add(eye, ic_fight.vec_scale(way, 2.2))
+    ic_host.puff("minecraft:flame", 0, (bar.x, bar.y, bar.z), (0.05, 0.05, 0.05), 0.01, 2)
+    for k in 1..7i64 {
+        let q = ic_fight.vec_add(bar, ic_fight.vec_scale(way, k.to_f64() * std.num.min(far, 60.0) / 6.0))
+        ic_host.puff("minecraft:crit", 0, (q.x, q.y, q.z), (0.0, 0.0, 0.0), 0.0, 1)
+    }
+    ic_host.sound(ic_host.hash_of("indcomplex:gun_rifle"), 0, from, 2.0, 0.7, .Hostile)
+    if g.combat.guards.rng.next_f64() >= ic_war.flak_chance(far) { return }
+    ic_host.puff("minecraft:explosion", 0, (g.garage.m.v[i].x, g.garage.m.v[i].y + 1.0, g.garage.m.v[i].z), (0.4, 0.4, 0.4), 0.0, 1)
+    let _ = g.garage.harm(mut g.scene, i, ic_war.FLAK_HARM, 0, .None, false)
+}
+
+/// Whether no block is there.
+fn flak_open(at: ic_fight.Vec3) -> bool needs { marrow.WorldRead } {
+    let state = ic_host.get_block(0, std.f64.floor(at.x).to_i32(), std.f64.floor(at.y).to_i32(), std.f64.floor(at.z).to_i32())
+    state == 0 || bare_name(ic_host.state_name(state)).ends_with("_air")
+}
+
+/// One tick of every missile. It breaks no blocks and hurts only what it is after.
+fn flak_flies(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let n = g.camp.flak_missiles.len()
+    while n > 0 {
+        n -= 1
+        let m = g.camp.flak_missiles[n]
+        let was = m.at
+        let ends = m.fly(flak_middle(g, m.prey))
+        if ends == .Flies {
+            if !ic_host.loaded(0, m.at.x, m.at.z) {
+                g.scene.remove(flak_prop(m.id))
+                let _ = g.camp.flak_missiles.swap_remove(n) ?? return
+                continue
+            }
+            if m.life <= 6 || flak_open(m.at) {
+                g.camp.flak_missiles[n] = m
+                g.scene.put(flak_prop(m.id), ic_scene.Prop { model: ic_scene.model_key("naval_rocket"), x: m.at.x, y: m.at.y + 0.2, z: m.at.z,
+                    yaw: ic_core.atan2(-m.way.x, m.way.z) / 6.283185307179586, pitch: ic_core.atan2(-m.way.y, ic_fight.vec_horiz_len(m.way)) / 6.283185307179586, far: FLAK_SEEN })
+                ic_host.puff("minecraft:campfire_cosy_smoke", 0, (was.x, was.y, was.z), (0.0, 0.0, 0.0), 0.0, 1)
+                continue
+            }
+        }
+        ic_host.puff("minecraft:explosion_emitter", 0, (m.at.x, m.at.y, m.at.z), (0.0, 0.0, 0.0), 0.0, 1)
+        ic_host.sound(ic_host.hash_of("indcomplex:explosion_big"), 0, at3(m.at), 3.0, 1.0, .Hostile)
+        g.scene.remove(flak_prop(m.id))
+        let _ = g.camp.flak_missiles.swap_remove(n) ?? return
+        if ends == .Hits && g.garage.m.find(m.prey) is .Some(i) { let _ = g.garage.harm(mut g.scene, i, ic_war.FLAK_MISSILE_HARM, 0, .None, false) }
+    }
+}

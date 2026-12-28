@@ -1,0 +1,224 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The wearer's side of armor: suit keys, the charge of a jump, and what the helmet shows.
+
+const SPACE: i32 = 32
+const HUD_CYAN: u32 = 0x3CE6FFFF
+const HUD_GREEN: u32 = 0x7CFF6AFF
+const HUD_AMBER: u32 = 0xFFC832FF
+const HUD_RED: u32 = 0xFF8080FF
+
+pub struct SuitView {
+    pieces: Map<u64, u32>
+    t: ic_fight.Tables
+    /// What the server said: 1 powered, 2 switched on, 4 thrusters used, then the weapon.
+    flags: u8
+    waits: [u32; 6]
+    exo: u32
+    head: i32
+    energy: i32
+    mods: u8
+    goggles: bool
+    /// Wear left on the suit, of all it had.
+    whole: f32
+    shells: u32
+    yaw: f32
+    grounded: bool
+    charge: u8
+    air_held: u32
+    keys: ic_host.SuitKeys
+    ticks: u32
+    full_since: u32
+    was_full: bool
+}
+
+pub fn SuitView.new() -> SuitView {
+    let t = ic_fight.Tables.load_text(fight_table)
+    SuitView { pieces: worn_items(t), t: t, flags: 0, waits: [0; 6], exo: 0, head: -1, energy: 0, mods: 0, goggles: false, whole: 0.0, shells: 0, yaw: 0.0, grounded: true,
+        charge: 0, air_held: 0, keys: ic_host.SuitKeys {}, ticks: 0, full_since: 0, was_full: false }
+}
+
+fn SuitView.suited(v: SuitView) -> bool { v.exo == 4 && v.energy > 0 && v.flags & 3 == 3 }
+
+pub fn SuitView.hear(mut v: SuitView, flags: u8, waits: [u16]) {
+    v.flags = flags
+    for i in 0..std.num.min(waits.len(), 6) { v.waits[i] = waits[i].to_u32() }
+}
+
+/// On the ground the jump key charges the suit's own jump, so the game must not jump by itself.
+pub fn SuitView.swallows(v: SuitView, p: ic_host.Press) -> bool { p.key == SPACE && v.grounded && v.suited() }
+
+/// One tick; gives the suit keys that the server has to hear of.
+pub fn SuitView.tick(mut v: SuitView, screen_open: bool) -> Vec<[u8; 2]> needs { marrow.Input, marrow.WorldRead } {
+    let out: Vec<[u8; 2]> = []
+    v.ticks += 1
+    for i in 0..6u64 { v.waits[i] -= std.num.min(v.waits[i], 1) }
+    v.look()
+    let old = v.keys
+    let k = if screen_open { ic_host.SuitKeys {} } else { ic_host.suit_keys() }
+    v.keys = k
+    if k.goggles && !old.goggles && v.head >= 0 { out.push([SUIT_KEY | SUIT_KEY_NVG, 0]) }
+    if v.exo > 0 {
+        if k.toggle && !old.toggle { out.push([SUIT_KEY | 5, 0]) }
+        if k.missiles && !old.missiles { out.push([SUIT_KEY | SUIT_KEY_MISSILES, 0]) }
+        if k.cycle && !old.cycle { out.push([SUIT_KEY | 7, 0]) }
+        // Held down it goes on every tick; only a fresh press may complain.
+        if k.fire { out.push([SUIT_KEY | SUIT_KEY_FIRE, if old.fire { 0 } else { 1 }]) }
+    }
+    let .Some(m) = ic_host.motion(0) else { return out }
+    v.grounded = m.on_ground && !m.in_water
+    if !v.suited() {
+        v.charge = 0
+        v.air_held = 0
+        return out
+    }
+    if v.grounded {
+        v.air_held = 0
+        if k.jump { v.charge = std.num.min(v.charge + 1, 24) } else if v.charge > 0 {
+            out.push([SUIT_KEY, v.charge])
+            v.charge = 0
+        }
+    } else {
+        v.charge = 0
+        if k.jump {
+            v.air_held += 1
+            if !old.jump { out.push([SUIT_KEY | 1, 0]) } else if v.air_held > 6 && v.flags & 4 != 0 { out.push([SUIT_KEY | 2, 0]) }
+        } else { v.air_held = 0 }
+    }
+    out
+}
+
+fn SuitView.look(mut v: SuitView) needs { marrow.WorldRead } {
+    v.exo = 0
+    v.head = -1
+    v.energy = 0
+    v.mods = 0
+    v.goggles = false
+    let left = 0i32
+    let all = 0i32
+    for i in 0..4u64 {
+        let st = ic_host.player_stack_get(0, body_slot(i))
+        all += 1
+        if st.count == 0 { continue }
+        let .Some(n) = v.pieces.lookup(st.bits) else { continue }
+        let d = v.t.armor_pieces[n.to_u64()]
+        if i == 0 {
+            v.head = d.tier
+            v.goggles = (ic_host.item_word(st.meta, KEY_NVG) ?? 0) != 0
+        }
+        if d.tier != v.t.armor_exo { continue }
+        v.exo += 1
+        all += d.max_damage - 1
+        left += d.max_damage - (ic_host.item_word(st.meta, "minecraft:damage") ?? 0)
+        if i == 1 {
+            v.energy = ic_host.item_word(st.meta, KEY_ENERGY) ?? FULL_CHARGE / 2
+            v.mods = (ic_host.item_word(st.meta, KEY_MODS) ?? 0).to_u8()
+        }
+    }
+    v.whole = left.to_f32() / all.to_f32()
+    v.shells = 0
+    if v.mods & ic_fight.SUIT_LAUNCHER != 0 {
+        for s in 0u16..36u16 {
+            let st = ic_host.player_stack_get(0, s)
+            if st.count > 0 && is_item(st.bits, item_hash("grenade_40mm")) { v.shells += st.count }
+        }
+    }
+    if (v.exo == 4) != v.was_full {
+        v.was_full = v.exo == 4
+        v.full_since = v.ticks
+    }
+    v.yaw = match marrow.WorldRead.player_pose(0) { .Some(p) => p.1, .None => 0.0 }
+}
+
+// ---- the helmet's display ----
+
+fn word(text: str, x: f32, y: f32, color: u32) needs { marrow.Ui } { ic_host.glyph("", text, x, y, color) }
+fn word_mid(text: str, x: f32, y: f32, color: u32) needs { marrow.Ui } { word(text, std.f32.round(x - ic_host.measure(text) / 2.0), y, color) }
+
+fn suit_gauge(x: f32, y: f32, h: f32, part: f32, color: u32) needs { marrow.Ui } {
+    ic_host.fill(ic_host.box(x - 1.0, y - 1.0, 8.0, h + 2.0), 0x000000C0)
+    let full = std.f32.round(h * std.f32.clamp(part, 0.0, 1.0))
+    ic_host.fill(ic_host.box(x, y + h - full, 6.0, full), color)
+}
+
+fn turn_within(a: f32) -> f32 {
+    let t = a - std.f32.floor(a / 360.0) * 360.0
+    if t >= 180.0 { t - 360.0 } else { t }
+}
+
+pub fn SuitView.draw_hud(v: SuitView, keys: ic_ui.KeyNames) needs { marrow.Ui } {
+    let (w, h) = ic_host.viewport()
+    if v.head == v.t.armor_tactical && v.goggles { ic_host.fill(ic_host.box(0.0, 0.0, w, h), 0x00FF4022) }
+    if v.head < 0 || v.head != v.t.armor_exo { return }
+    let on = v.energy > 0
+    let part = v.energy.to_f32() / FULL_CHARGE.to_f32()
+    let accent: u32 = if on { HUD_CYAN } else { 0x884444FF }
+    let color: u32 = if part > 0.5 { HUD_CYAN } else if part > 0.2 { HUD_AMBER } else { 0xFF3C3CFF }
+    let y = if h < 400.0 { 74.0f32 } else { h / 2.0 - 40.0 }
+    let tall = std.f32.clamp(h - 154.0 - y, 24.0, 80.0)
+    suit_gauge(26.0, y, tall, part, color)
+    for i in 1..5 { ic_host.fill(ic_host.box(25.0, y + i.to_f32() * tall / 5.0, 3.0, 1.0), 0x000000FF) }
+    word("PWR", 24.0, y - 12.0, accent)
+    word("${std.f32.round(part * 100.0).to_i32()}%", 36.0, y + tall / 2.0 - 4.0, color)
+    word(if on { "ONLINE" } else { "NO POWER" }, 36.0, y + tall / 2.0 + 6.0, accent)
+    suit_gauge(w - 33.0, y, tall, v.whole, HUD_GREEN)
+    word("ARM", w - 39.0, y - 12.0, HUD_GREEN)
+    let left = "${std.f32.round(v.whole * 100.0).to_i32()}%"
+    word(left, w - 37.0 - ic_host.measure(left), y + tall / 2.0 - 4.0, HUD_GREEN)
+    v.draw_compass(w / 2.0, accent)
+    if v.ticks - v.full_since < 100 { word_mid(if v.exo == 4 { "Frame: full set" } else { "Frame: partial" }, w / 2.0, 52.0, if v.exo == 4 { HUD_GREEN } else { HUD_AMBER }) }
+    if part < 0.2 {
+        word_mid(if on { "Suit power low: keep a Power Cell in your inventory or use a Charging Station" } else { "No power (armor still protects): carry a Power Cell or use a Charging Station" },
+            w / 2.0, 38.0, if on { HUD_AMBER } else { HUD_RED })
+    }
+    v.draw_panel(w - 224.0, 84.0, on, keys)
+}
+
+fn SuitView.draw_compass(v: SuitView, x: f32, accent: u32) needs { marrow.Ui } {
+    ic_host.fill(ic_host.box(x - 60.0, 22.0, 120.0, 12.0), 0x00000080)
+    let names: [str; 8] = ["S", "SW", "W", "NW", "N", "NE", "E", "SE"]
+    for k in 0..24u64 {
+        let off = std.f32.round(turn_within(k.to_f32() * 15.0 - v.yaw))
+        if off < -60.0 || off > 60.0 { continue }
+        if k % 3 == 0 { word_mid(names[k / 3], x + off, 24.0, accent) } else { ic_host.fill(ic_host.box(x + off, 28.0, 1.0, 4.0), 0xFFFFFF90) }
+    }
+    ic_host.fill(ic_host.box(x, 20.0, 1.0, 3.0), 0xFFFFFFFF)
+}
+
+fn ready_in(ticks: u32) -> str { if ticks == 0 { "READY" } else { "${ticks / 20}.${ticks % 20 / 2}s" } }
+
+fn panel_line(x: f32, y: f32, label: str, state: str, color: u32, on: bool) needs { marrow.Ui } {
+    word(label, x, y, if on { 0xDDDDDDFF } else { 0x777777FF })
+    let c = if !on { 0x777777FF } else if color != 0 { color } else if state.starts_with("READY") || state.starts_with("HOVER") { HUD_GREEN } else { HUD_AMBER }
+    word(state, x + 144.0 - ic_host.measure(state), y, c)
+}
+
+fn SuitView.draw_panel(v: SuitView, x: f32, top: f32, powered: bool, keys: ic_ui.KeyNames) needs { marrow.Ui } {
+    let guns = "Weapon [${keys.of("suit_cycle")}] switch  [${keys.of("suit_fire")}] fire"
+    // Some keys have long names.
+    ic_host.fill(ic_host.box(x - 3.0, top - 2.0, std.num.max(149.0, ic_host.measure(guns) + 6.0), 93.0), 0x00000090)
+    if v.exo < 4 {
+        word("ABILITIES: need full exo set", x, top, 0x999999FF)
+        return
+    }
+    if !powered {
+        word("ABILITIES: no power", x, top, HUD_RED)
+        return
+    }
+    let on = v.flags & 2 != 0
+    word("POWER ARMOR  [${keys.of("suit_toggle")}] ${if on { "ON" } else { "OFF" }}", x, top, if on { HUD_CYAN } else { HUD_RED })
+    let y = top + 10.0
+    panel_line(x, y, "Jump (hold Space)", if v.charge > 0 { "CHARGING ${v.charge.to_u32() * 100 / 24}%" } else { ready_in(v.waits[0]) }, if v.charge > 0 { HUD_AMBER } else { 0 }, on)
+    panel_line(x, y + 9.0, "Thrust (Space in air)", if v.flags & 4 != 0 { "HOVER (hold)" } else { ready_in(v.waits[1]) }, 0, on)
+    panel_line(x, y + 18.0, "Pound (sneak in air)", ready_in(v.waits[2]), 0, on)
+    word(guns, x, y + 27.0, HUD_CYAN)
+    let picked = v.flags >> 3 & 3
+    for i in 0..4u8 {
+        let have = i < 2 || v.mods & (i - 1) != 0
+        let name = match i { 0 => "Blaster", 1 => "Missiles", 2 => "Minigun", _ => "Grenades" }
+        let state = if !have { "not installed" } else {
+            match i { 0 => ready_in(v.waits[4]), 1 => "${ready_in(v.waits[3])} [${keys.of("suit_missiles")}]", 2 => "READY (hold)", _ => if v.shells == 0 { "no ammo" } else { "${ready_in(v.waits[5])} x${v.shells}" } }
+        }
+        panel_line(x, y + 36.0 + i.to_f32() * 9.0, "${if picked == i { "> " } else { "  " }}${name}", state, if !have { 0x666666FF } else if picked == i { 0 } else { 0xAAAAAAFF }, on)
+    }
+}

@@ -1,0 +1,726 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The arms trade: twenty defense companies with orders of the day, and guns run to a nation in the dark with the risk of
+// being caught. Orders and jobs are not stored: the day and the world's seed make the same ones for everybody.
+
+const MOST_JOBS: u64 = 2
+const BOTH_WINDOW: i64 = 72000
+const JOB_TICKS: i64 = 30000
+const VISIT_TICKS: i64 = 6000
+const NAG_TICKS: i64 = 400
+const DROP_BLOCKS: f64 = 14.0
+/// The numbers of crates of this trade start here, those of the quartermasters count from 1.
+const CRATE_IDS: i64 = 1000000
+const CRATE: str = "contraband_crate"
+const DUST: str = "dust_reckoning"
+const SOURCES: [str; 3] = ["A syndicate fixer", "A black-market broker", "A quartermaster's runner"]
+
+pub struct Company {
+    pub id: str, pub name: str, pub short: str, pub nation: str, pub note: str
+    /// What they pay against the list price, the worst grade they take (-1 any), how large their orders are.
+    pub pays: f64, pub grade: i64, pub bulk: f64
+    pub wants: Vec<str>, pub items: Vec<str>
+}
+
+pub struct Order { pub key: str, pub item: str, pub count: i64, pub left: i64, pub unit: i64, pub premium: bool }
+
+/// A job offered today. `goods` are item and count.
+pub struct Offer { pub key: str, pub source: str, pub buyer: str, pub goods: Vec<(str, i64)>, pub value: i64, pub crate_pays: i64, pub own_pays: i64, pub night: bool, pub x: i64, pub z: i64 }
+
+/// A job somebody took. `crate_id` 0 means their own guns.
+@derive(bind.Pack)
+pub struct Job {
+    pub key: str, pub side: str, pub source: str, pub crate_id: i64, pub goods: Vec<(str, i64)>
+    pub x: i64, pub z: i64, pub pays: i64, pub value: i64, pub until: i64, pub night: bool
+    /// How policed the way was, over how many looks, and through whose land it went.
+    pub seen: f64, pub looks: i64, pub lands: Vec<(str, f64)>, pub patrols: i64
+    pub nagged: i64
+}
+
+/// A hired courier on the way with the player's guns; `left` ticks while the player is here.
+@derive(bind.Pack)
+pub struct Trip { pub hire: u32, pub name: str, pub job: Job, pub left: i64 }
+
+@derive(bind.Pack)
+pub struct Dealer {
+    pub player: u64
+    heat: f64, heat_at: i64
+    pub sold: i64, pub runs: i64, pub caught: i64, pub earned: i64
+    /// Who was armed, and when.
+    pub past: Vec<(str, i64)>
+    pub jobs: Vec<Job>
+    /// Today's jobs that are used up.
+    pub done: Vec<str>
+    /// Every nation that ever got arms from them.
+    pub armed: Vec<str>
+    pub trips: Vec<Trip>
+}
+
+@derive(bind.Pack)
+pub struct Arms { pub dealers: Vec<Dealer>, pub delivered: Vec<(str, i64)>, pub next: i64 }
+
+pub fn Arms.new() -> Arms { Arms { dealers: [], delivered: [], next: CRATE_IDS } }
+
+@derive(Copy, Eq)
+pub enum Ride { Walks, Rides, Armored }
+
+/// What is around somebody who carries guns.
+pub struct Around { pub nation: str = "", pub patrols: i64 = 0, pub escort: i64 = 0, pub ride: Ride = .Walks, pub night: bool = false }
+
+/// The world of this day, for orders and jobs.
+@derive(Copy)
+pub struct Today { pub day: i64, pub seed: i64, pub spawn: (i64, i64) }
+
+pub fn War.dealer(mut w: War, player: u64) -> u64 {
+    for i in 0..w.book.arms.dealers.len() { if w.book.arms.dealers[i].player == player { return i } }
+    w.book.arms.dealers.push(Dealer { player: player, heat: 0.0, heat_at: 0, sold: 0, runs: 0, caught: 0, earned: 0, past: [], jobs: [], done: [], armed: [], trips: [] })
+    w.book.arms.dealers.len() - 1
+}
+
+/// Cools one point a minute.
+pub fn Dealer.heat_now(d: Dealer, now: i64) -> f64 { std.num.max(0.0, d.heat - std.num.max(0, now - d.heat_at).to_f64() / 1200.0) }
+
+fn Dealer.warm(mut d: Dealer, now: i64, by: f64) {
+    d.heat = std.num.min(100.0, d.heat_now(now) + by)
+    d.heat_at = now
+}
+
+fn Dealer.arms_go_to(mut d: Dealer, nation: str) { if !d.armed.contains(nation) { d.armed.push(nation.clone()) } }
+
+fn enemies(realm: ic_realm.Realm, rt: ic_realm.Tables, nation: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in nations(rt) { if n != nation && realm.war_between(nation, n) { out.push(n.clone()) } }
+    out
+}
+
+fn nations(rt: ic_realm.Tables) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in 0..rt.nations.len() { if rt.nations.text(r, 0) != DUST { out.push(rt.nations.text(r, 0).to_owned()) } }
+    out
+}
+
+fn fights(realm: ic_realm.Realm, rt: ic_realm.Tables, nation: str) -> bool { enemies(realm, rt, nation).len() > 0 }
+
+/// As Java's long, which runs over without a word.
+@overflow(wrap)
+fn mix(day: i64, seed: i64, by: i64) -> i64 { day + seed * by }
+
+/// What the trade counts a thing at that no list has a price for.
+fn guess(item: str) -> i64 {
+    if item.contains("rpg_launcher") || item.contains("missile") { return 1800 }
+    if item.contains("tank") && !item.contains("shell") { return 9000 }
+    if item == "apc" || item.contains("jet") || item.contains("helicopter") { return 7000 }
+    if ["sniper", "marksman", "light_machine", "assault", "rail_rifle"].any({ word => item.contains(word) }) { return 900 }
+    if ["rifle", "carbine", "shotgun", "pistol", "smg"].any({ word => item.contains(word) }) { return 480 }
+    if ["ammo", "shells", "rocket", "grenade", "shell"].any({ word => item.contains(word) }) { return 25 }
+    if item.contains("ballistic") || item.contains("tactical") { return 220 }
+    if item.contains("plate") { 70 } else if item.contains("ingot") { 30 } else { 120 }
+}
+
+fn list_price(market: ic_market.Market, item: str) -> i64 {
+    let base = market.base(item)
+    if base > 0 { base } else { guess(item) }
+}
+
+/// Java's Collections.shuffle.
+fn shuffle(mut all: Vec<str>, mut rng: ic_core.Rng) {
+    let i = all.len()
+    while i > 1 {
+        i -= 1
+        let j = rng.next_int(i + 1)
+        let a = all[i].clone()
+        all[i] = all[j].clone()
+        all[j] = a
+    }
+}
+
+// ---- orders ----
+
+fn price_factor(c: Company, standing: i64, war: bool, premium: bool) -> f64 {
+    c.pays * (if war { 1.4 } else { 1.0 }) * (1.0 + std.num.clamp(standing, -100, 100).to_f64() / 250.0) * (if premium { 1.2 } else { 1.0 })
+}
+
+/// What a company wants today: more of it in a war, and one order more, a better one, for a friend of the nation.
+pub fn War.orders(w: War, c: Company, today: Today, standing: i64, war: bool, mut market: ic_market.Market) -> Vec<Order> {
+    let rng = ic_core.Rng.new(mix(today.day * 7919 + ic_core.java_hash(c.id) * 31, today.seed, 1))
+    let pool = c.items.clone()
+    shuffle(mut pool, mut rng)
+    let want: u64 = if standing >= 40 { 5 } else { 4 }
+    let out: Vec<Order> = []
+    for item in pool {
+        if out.len() >= want { break }
+        let premium = out.len() == 4
+        let list = list_price(market, item)
+        let unit = std.num.max(1, round(list.to_f64() * price_factor(c, standing, war, premium)))
+        let cap = std.f64.floor(market.price_cap(item, ic_market.Piece { paid: ic_market.ANY }, today.day) + 0.000001)
+        if unit.to_f64() > cap { unit = std.num.max(1, cap.to_i64()) }
+        let target = (2200 + rng.next_int(7000)).to_f64() * c.bulk * (if war { 1.8 } else { 1.0 }) * (if premium { 1.5 } else { 1.0 })
+        let most = 16 + rng.next_int(49).to_i64() + std.num.max(0, standing) * 4
+        let count = std.num.max(1, std.num.min(std.num.min(512, most), round(target / std.num.max(1, list).to_f64())))
+        let key = "${c.id}:${today.day}:${out.len()}"
+        let had: i64 = 0
+        for d in w.book.arms.delivered { if d.0 == key { had = d.1 } }
+        out.push(Order { key: key, item: item.clone(), count: count, left: std.num.max(0, count - had), unit: unit, premium: premium })
+    }
+    out
+}
+
+/// What of a player's things goes to an order: slots with counts, how many together, and what they pay for it.
+fn on_offer(held: [ic_market.Held], c: Company, o: Order, market: ic_market.Market) -> (Vec<(u64, i64)>, i64, i64) {
+    let picks: Vec<(u64, i64)> = []
+    let n: i64 = 0
+    let v: f64 = 0.0
+    let list = list_price(market, o.item).to_f64()
+    for h in held {
+        if n >= o.left { break }
+        let graded = h.piece.grade >= 0
+        if h.item != o.item || (graded && c.grade >= 0 && h.piece.grade > c.grade) { continue }
+        let factor = if graded { market.quality_of(h.item, h.piece) } else if c.grade >= 0 { 0.85 } else { 1.0 }
+        factor *= market.used_worth(h.item, h.piece, list) / list
+        let take = std.num.min(h.count, o.left - n)
+        picks.push((h.slot, take))
+        n += take
+        v += (take * o.unit).to_f64() * factor
+    }
+    (picks, n, round(v))
+}
+
+fn gain_for(war: bool, v: i64) -> i64 { if war { std.num.clamp(round(v.to_f64() / 900.0), 1, 8) } else { std.num.min(2, round(v.to_f64() / 1500.0)) } }
+
+/// What one enemy of the buyer's nation thinks of a sale, below 0.
+fn anger(aggression: i64, v: i64) -> i64 { -std.num.clamp(round(v.to_f64() / 600.0 * (0.6 + aggression.to_f64() / 100.0)), 1, 16) }
+
+/// What the companies buy that is civil goods, whoever buys it: metals, trucks and plain parts. All else is arms.
+const CIVIL: [str; 20] = ["steel_ingot", "steel_plate", "aluminum_ingot", "aluminum_plate", "titanium_ingot", "titanium_plate", "nickel_ingot", "inconel_ingot", "inconel_plate",
+    "pickup_truck", "vehicle_engine", "frame_rail", "body_panel", "jet_engine", "composite_rotor_blade", "avionics_bay", "flight_controller", "uav_airframe", "propeller", "fin_set"]
+
+fn is_arms(item: str) -> bool { !CIVIL.any({ c => c == item }) }
+
+/// Who will be unhappy about a sale of `item`, told before it. "" when nobody is.
+fn warning(realm: ic_realm.Realm, rt: ic_realm.Tables, nation: str, item: str, v: i64) -> str {
+    let out = ""
+    if !is_arms(item) { return out }
+    for e in enemies(realm, rt, nation) {
+        if out != "" { out.push("; ") }
+        out.push("${ic_realm.nation_name(rt, e).split(" ")[0]} will not like this: about ${anger(ic_realm.policy_of(rt, e).aggression, v)}")
+    }
+    out
+}
+
+fn sale_effects(mut realm: ic_realm.Realm, rt: ic_realm.Tables, player: u64, nation: str, v: i64, arms: bool, why: str, day: i64) {
+    let foes = enemies(realm, rt, nation)
+    let gain = gain_for(arms && foes.len() > 0, v)
+    if gain > 0 { let _ = realm.add_standing(rt, player, nation, gain, why, day) }
+    if !arms { return }
+    for e in foes { let _ = realm.add_standing(rt, player, e, anger(ic_realm.policy_of(rt, e).aggression, v), "You armed their enemy", day) }
+}
+
+/// A contract for a defense company of this nation was delivered: that counts as a sale to it.
+pub fn War.contract_sold(mut w: War, player: u64, nation: str, company: str, value: i64, mut realm: ic_realm.Realm, rt: ic_realm.Tables, day: i64) {
+    let i = w.dealer(player)
+    w.book.arms.dealers[i].sold += value
+    w.book.arms.dealers[i].arms_go_to(nation)
+    sale_effects(mut realm, rt, player, nation, value, true, "Contract for $company", day)
+}
+
+/// Hands over what the player has for an order of the company.
+fn War.sell(mut w: War, player: u64, c: Company, at: u64, held: [ic_market.Held], today: Today, mut realm: ic_realm.Realm, rt: ic_realm.Tables, mut market: ic_market.Market, mut turn: Turn) -> str {
+    let standing = realm.standing(rt, player, c.nation)
+    if standing < -30 { return "${c.name} will not deal with you (standing $standing)." }
+    let all = w.orders(c, today, standing, fights(realm, rt, c.nation), mut market)
+    if at >= all.len() { return "No such order." }
+    let o = all[at].clone()
+    if o.left <= 0 { return "That order is filled." }
+    let (picks, n, value) = on_offer(held, c, o, market)
+    if n <= 0 { return "You have none of ${market.item_name(o.item)}${if c.grade >= 0 { " at their grade." } else { "." }}" }
+    for p in picks { turn.takes.push((player, p.0, p.1)) }
+    let known = false
+    for d in mut w.book.arms.delivered {
+        if d.0 == o.key {
+            d.1 += n
+            known = true
+        }
+    }
+    if !known {
+        // what was delivered on other days is of no use any more
+        w.book.arms.delivered = w.book.arms.delivered.filter { d => d.0.contains(":${today.day}:") }
+        w.book.arms.delivered.push((o.key.clone(), n))
+    }
+    let i = w.dealer(player)
+    w.book.arms.dealers[i].sold += value
+    let arms = is_arms(o.item)
+    if arms { w.book.arms.dealers[i].arms_go_to(c.nation) }
+    market.pay(player, value, c.name, turn.clock.day)
+    let angry = warning(realm, rt, c.nation, o.item, value)
+    sale_effects(mut realm, rt, player, c.nation, value, arms, "Sold ${if arms { "arms" } else { "goods" }} to ${c.name}", turn.clock.day)
+    "Sold $n ${market.item_name(o.item)} to ${c.name} for ${ic_core.money(value)}.${if angry == "" { "" } else { " ($angry)" }}"
+}
+
+// ---- jobs ----
+
+fn is_ammo(item: str) -> bool { item.contains("ammo") || item.contains("shells") }
+
+fn way_from_spawn(today: Today, x: i64, z: i64) -> f64 {
+    let dx = (x - today.spawn.0).to_f64()
+    let dz = (z - today.spawn.1).to_f64()
+    std.f64.sqrt(dx * dx + dz * dz)
+}
+
+/// Pay for the danger, which grows with the way from the spawn.
+fn risk_pay(today: Today, x: i64, z: i64) -> f64 { 5000.0 + std.num.min(15000.0, 2.0 * way_from_spawn(today, x, z)) }
+
+fn tens(v: f64) -> i64 { round(v / 10.0) * 10 }
+
+/// Today's six jobs, the same for everybody. In a war both sides ask.
+pub fn War.offers(w: War, today: Today, realm: ic_realm.Realm, rt: ic_realm.Tables, market: ic_market.Market) -> Vec<Offer> {
+    let rng = ic_core.Rng.new(mix(today.day * 104729, today.seed, 13))
+    let all = nations(rt)
+    let sides: Vec<str> = []
+    for a in all {
+        for b in all {
+            if a.cmp(b) != .Less || !realm.war_between(a, b) { continue }
+            sides.push(a.clone())
+            sides.push(b.clone())
+        }
+    }
+    let guns: Vec<str> = []
+    let ammo: Vec<str> = []
+    for item in w.t.small_arms { if is_ammo(item) { ammo.push(item.clone()) } else { guns.push(item.clone()) } }
+    let out: Vec<Offer> = []
+    if guns.len() == 0 { return out }
+    for i in 0..6u64 {
+        let buyer = if sides.len() > 0 && i < 4 { sides[i % sides.len()].clone() } else { all[rng.next_int(all.len())].clone() }
+        let war = fights(realm, rt, buyer)
+        let gun = guns[rng.next_int(guns.len())].clone()
+        let n = 3 + rng.next_int(6).to_i64()
+        let value = list_price(market, gun) * n
+        let goods: Vec<(str, i64)> = [(gun, n)]
+        if ammo.len() > 0 {
+            let more = ammo[rng.next_int(ammo.len())].clone()
+            let many = 64 * (1 + rng.next_int(3).to_i64())
+            value += list_price(market, more) * many
+            goods.push((more, many))
+        }
+        let mine = realm.sites.filter { s => s.nation == buyer }
+        let (cx, cz) = today.spawn
+        if mine.len() > 0 {
+            let s = mine[rng.next_int(mine.len())].clone()
+            cx = s.x
+            cz = s.z
+        }
+        let a = rng.next_f64() * 6.283
+        let far = if mine.len() > 0 { 70 + rng.next_int(30).to_i64() } else { 0 }
+        // without a site of theirs the drop is somewhere round the town, each way with its own luck
+        let along = if mine.len() > 0 { far } else { 250 + rng.next_int(200).to_i64() }
+        let across = if mine.len() > 0 { far } else { 250 + rng.next_int(200).to_i64() }
+        let x = cx + (ic_core.cos(a) * along.to_f64()).to_i64()
+        let z = cz + (ic_core.sin(a) * across.to_f64()).to_i64()
+        let risk = risk_pay(today, x, z)
+        let much = if war { 1.5 } else { 1.0 }
+        let source = SOURCES[rng.next_int(3)].clone()
+        out.push(Offer { key: "run:${today.day}:$i", source: source, buyer: buyer, goods: goods, value: value, crate_pays: tens((value.to_f64() * 0.4 + risk) * much),
+            own_pays: tens((value.to_f64() * 1.3 + risk * 1.25) * much), night: rng.next_int(10) < 6, x: x, z: z })
+    }
+    out
+}
+
+fn goods_text(market: ic_market.Market, goods: [(str, i64)]) -> str {
+    let out = ""
+    for g in goods {
+        if out != "" { out.push(", ") }
+        out.push("${g.1}x ${market.item_name(g.0)}")
+    }
+    out
+}
+
+fn carries(held: [ic_market.Held], goods: [(str, i64)]) -> bool {
+    for g in goods {
+        let n: i64 = 0
+        for h in held { if h.item == g.0 { n += h.count } }
+        if n < g.1 { return false }
+    }
+    true
+}
+
+fn crate_slot(held: [ic_market.Held], id: i64) -> Option<u64> {
+    for h in held { if h.item == CRATE && h.piece.paid == id { return .Some(h.slot) } }
+    .None
+}
+
+/// Takes what a job was about out of the player's hands.
+fn give_up(player: u64, j: Job, held: [ic_market.Held], mut turn: Turn) {
+    if j.crate_id > 0 {
+        if crate_slot(held, j.crate_id) is .Some(slot) { turn.takes.push((player, slot, 1)) }
+        return
+    }
+    for g in j.goods {
+        let left = g.1
+        for h in held {
+            if left <= 0 || h.item != g.0 { continue }
+            let n = std.num.min(left, h.count)
+            turn.takes.push((player, h.slot, n))
+            left -= n
+        }
+    }
+}
+
+fn War.take_job(mut w: War, player: u64, key: str, own: bool, held: [ic_market.Held], today: Today, realm: ic_realm.Realm, rt: ic_realm.Tables, market: ic_market.Market, mut turn: Turn) -> str {
+    let offer: Option<Offer> = .None
+    for o in w.offers(today, realm, rt, market) { if o.key == key { offer = .Some(o.clone()) } }
+    let .Some(o) = offer else { return "That job is gone." }
+    let i = w.dealer(player)
+    w.book.arms.dealers[i].done = w.book.arms.dealers[i].done.filter { k => k.starts_with("run:${today.day}:") }
+    if w.book.arms.dealers[i].done.contains(key) { return "You already took that one." }
+    if w.book.arms.dealers[i].jobs.len() >= MOST_JOBS { return "You already carry two jobs." }
+    if w.book.arms.dealers[i].jobs.any({ j => j.key == key }) { return "You already took that one." }
+    if own && !carries(held, o.goods) { return "You need ${goods_text(market, o.goods)} in your pockets." }
+    let id: i64 = 0
+    let pays = if own { o.own_pays } else { o.crate_pays }
+    if !own {
+        id = w.book.arms.next
+        w.book.arms.next += 1
+        turn.gifts.push((player, ic_market.Gift { item: CRATE.clone(), count: 1, piece: ic_market.Piece { paid: id, named: "§7Unmarked crate" }, about: "Pays $$$pays on delivery" }))
+    }
+    let now = turn.clock.now
+    w.book.arms.dealers[i].jobs.push(Job { key: key.clone(), side: o.buyer.clone(), source: o.source.clone(), crate_id: id, goods: o.goods.clone(), x: o.x, z: o.z, pays: pays, value: o.value,
+        until: now + JOB_TICKS, night: o.night, seen: 0.0, looks: 0, lands: [], patrols: 0, nagged: -NAG_TICKS })
+    w.book.arms.dealers[i].warm(now, 1.0)
+    "${o.source} gives you a job: ${if own { "your own guns" } else { "an unmarked crate" }} for ${ic_realm.nation_name(rt, o.buyer)}. Drop near ${o.x}, ${o.z}${if o.night { ", after dark" } else { "" }}, within 25 minutes. Pays ${ic_core.money(pays)}."
+}
+
+// ---- couriers ----
+
+/// Sends a courier with the player's own guns: there and back at the pace of a van, three minutes at least.
+fn War.send_courier(mut w: War, b: u64, key: str, held: [ic_market.Held], today: Today, realm: ic_realm.Realm, rt: ic_realm.Tables, market: ic_market.Market, mut turn: Turn) -> str {
+    let player = w.bosses[b].who.key
+    let i = w.dealer(player)
+    let offer: Option<Offer> = .None
+    for o in w.offers(today, realm, rt, market) { if o.key == key { offer = .Some(o.clone()) } }
+    let .Some(o) = offer else { return "That job is gone." }
+    if w.book.arms.dealers[i].done.contains(key) || w.book.arms.dealers[i].jobs.any({ j => j.key == key }) { return "You already took that one." }
+    if w.bosses[b].couriers.is_empty() { return "Your courier is busy, or you have none." }
+    if !carries(held, o.goods) { return "You need the goods in your inventory: ${goods_text(market, o.goods)}." }
+    let job = Job { key: key.clone(), side: o.buyer.clone(), source: o.source.clone(), crate_id: 0, goods: o.goods.clone(), x: o.x, z: o.z, pays: o.own_pays, value: o.value,
+        until: 0, night: false, seen: 0.0, looks: 1, lands: [], patrols: 2, nagged: 0 }
+    let who = w.bosses[b].couriers.remove(0) ?? return "Your courier is busy, or you have none."
+    turn.errands.push((who.0, true))
+    give_up(player, job, held, mut turn)
+    w.book.arms.dealers[i].done.push(key.clone())
+    w.book.arms.dealers[i].warm(turn.clock.now, 1.0)
+    let left = std.num.max(3600, round(way_from_spawn(today, o.x, o.z) * 2.0 / 7.0 * 20.0))
+    w.book.arms.dealers[i].trips.push(Trip { hire: who.0, name: who.1.clone(), job: job, left: left })
+    "${who.1} is on the way with your goods."
+}
+
+/// One second of the couriers of the boss with this number.
+fn War.run_trips(mut w: War, b: u64, mut realm: ic_realm.Realm, rt: ic_realm.Tables, mut market: ic_market.Market, mut turn: Turn) {
+    let player = w.bosses[b].who.key
+    let i = w.dealer(player)
+    let k = w.book.arms.dealers[i].trips.len()
+    while k > 0 {
+        k -= 1
+        w.book.arms.dealers[i].trips[k].left -= STEP
+        if w.book.arms.dealers[i].trips[k].left > 0 { continue }
+        let t = w.book.arms.dealers[i].trips.remove(k) ?? return
+        // one who was let go on the way still brings the guns there, as in the original
+        turn.errands.push((t.hire, false))
+        let roll = w.rng.next_f64()
+        w.courier_back(player, t, roll, mut realm, rt, mut market, mut turn)
+    }
+}
+
+/// The way of a courier leads through the police of whoever would catch him, past two patrols.
+fn courier_chance(d: Dealer, j: Job, realm: ic_realm.Realm, rt: ic_realm.Tables, now: i64) -> f64 {
+    let way = j.clone()
+    way.seen = ic_realm.policy_of(rt, catcher(j, realm, rt)).police.to_f64() / 100.0
+    catch_chance(d, way, Around {}, realm, rt, now)
+}
+
+fn War.courier_back(mut w: War, player: u64, t: Trip, roll: f64, mut realm: ic_realm.Realm, rt: ic_realm.Tables, mut market: ic_market.Market, mut turn: Turn) {
+    let i = w.dealer(player)
+    let now = turn.clock.now
+    if roll >= courier_chance(w.book.arms.dealers[i], t.job, realm, rt, now) {
+        market.pay(player, t.job.pays, "Courier run", turn.clock.day)
+        w.book.arms.dealers[i].runs += 1
+        w.book.arms.dealers[i].earned += t.job.pays
+        turn.shady(player, "${t.name} delivered: ${ic_core.money(t.job.pays)}.")
+        return
+    }
+    w.book.arms.dealers[i].caught += 1
+    let _ = realm.add_standing(rt, player, catcher(t.job, realm, rt), -(12 + std.num.min(18, t.job.value / 500)), "Courier caught gun running", turn.clock.day)
+    w.book.arms.dealers[i].warm(now, 25.0)
+    turn.shady(player, "${t.name} was caught. Nothing is paid and your standing fell.")
+}
+
+fn War.drop_job(mut w: War, player: u64, key: str, held: [ic_market.Held], mut turn: Turn) -> str {
+    let i = w.dealer(player)
+    for k in 0..w.book.arms.dealers[i].jobs.len() {
+        if w.book.arms.dealers[i].jobs[k].key != key { continue }
+        let j = w.book.arms.dealers[i].jobs.remove(k) ?? return ""
+        // the guns were theirs, only the crate goes
+        if j.crate_id > 0 { give_up(player, j, held, mut turn) }
+        return "You walk away from the job."
+    }
+    "No such job."
+}
+
+// ---- being caught ----
+
+fn armed_both(d: Dealer, realm: ic_realm.Realm, side: str, now: i64) -> bool { d.past.any { p => now - p.1 <= BOTH_WINDOW && p.0 != side && realm.war_between(p.0, side) } }
+
+/// Who would catch this job: the buyer's enemy at war, else whose land the way crossed most, else the buyer's rival.
+fn catcher(j: Job, realm: ic_realm.Realm, rt: ic_realm.Tables) -> str {
+    let foes = enemies(realm, rt, j.side)
+    if foes.len() > 0 { return foes[0].clone() }
+    let best = ""
+    let most: f64 = 0.0
+    for l in j.lands {
+        if l.0 != j.side && l.1 > most {
+            most = l.1
+            best = l.0.clone()
+        }
+    }
+    if best != "" { best } else { ic_realm.nation_rival(rt, j.side) }
+}
+
+/// The chance of being caught, from 0.03 to 0.85.
+fn catch_chance(d: Dealer, j: Job, a: Around, realm: ic_realm.Realm, rt: ic_realm.Tables, now: i64) -> f64 {
+    let law = ic_realm.policy_of(rt, catcher(j, realm, rt))
+    let c = 0.05
+    c += law.smuggling_risk.to_f64() / 100.0 * 0.30 + law.police.to_f64() / 100.0 * 0.10
+    c += d.heat_now(now) / 100.0 * 0.30
+    c += if j.looks <= 0 { 0.0 } else { std.num.min(1.0, j.seen / j.looks.to_f64()) * 0.20 }
+    c += std.num.min(4, std.num.max(a.patrols, j.patrols)).to_f64() * 0.05
+    c -= std.num.min(2, a.escort).to_f64() * 0.05
+    match a.ride {
+        .Walks => {},
+        .Rides => { c -= 0.04 },
+        .Armored => { c -= 0.12 },
+    }
+    if a.night { c -= 0.08 }
+    if armed_both(d, realm, j.side, now) { c += 0.12 }
+    std.num.clamp(c, 0.03, 0.85)
+}
+
+pub fn War.has_jobs(w: War, player: u64) -> bool { w.book.arms.dealers.any { d => d.player == player && d.jobs.len() + d.trips.len() > 0 } }
+
+/// One second of the jobs and couriers of the boss with this number.
+pub fn War.run_jobs(mut w: War, b: u64, a: Around, held: [ic_market.Held], mut realm: ic_realm.Realm, rt: ic_realm.Tables, mut market: ic_market.Market, mut turn: Turn) {
+    w.run_trips(b, mut realm, rt, mut market, mut turn)
+    let player = w.bosses[b].who.key
+    let now = turn.clock.now
+    let i = w.dealer(player)
+    let k = w.book.arms.dealers[i].jobs.len()
+    while k > 0 {
+        k -= 1
+        let j = w.book.arms.dealers[i].jobs[k].clone()
+        if now > j.until {
+            let _ = w.book.arms.dealers[i].jobs.remove(k) ?? return
+            if j.crate_id > 0 { give_up(player, j, held, mut turn) }
+            turn.shady(player, "The job for ${ic_realm.nation_name(rt, j.side)} fell through: too slow.")
+            continue
+        }
+        if now % 100 < STEP {
+            j.looks += 1
+            if a.nation != "" {
+                let police = ic_realm.policy_of(rt, a.nation).police.to_f64() / 100.0
+                j.seen += police
+                let known = false
+                for l in mut j.lands {
+                    if l.0 == a.nation {
+                        l.1 += police
+                        known = true
+                    }
+                }
+                if !known { j.lands.push((a.nation.clone(), police)) }
+            }
+            j.patrols = std.num.max(j.patrols, a.patrols)
+        }
+        let dx = w.bosses[b].x - j.x.to_f64()
+        let dz = w.bosses[b].z - j.z.to_f64()
+        let there = w.bosses[b].here && dx * dx + dz * dz <= DROP_BLOCKS * DROP_BLOCKS
+        let why = if !there { "" } else if j.night && !a.night { "The buyer only comes after dark. Wait here." }
+            else if j.crate_id > 0 && crate_slot(held, j.crate_id) is .None { "Where is the crate?" }
+            else if j.crate_id == 0 && !carries(held, j.goods) { "You are missing goods: ${goods_text(market, j.goods)}" } else { "" }
+        if why != "" && now - j.nagged > NAG_TICKS {
+            j.nagged = now
+            turn.shady(player, why)
+        }
+        if there && why == "" {
+            let _ = w.book.arms.dealers[i].jobs.remove(k) ?? return
+            give_up(player, j, held, mut turn)
+            let roll = w.rng.next_f64()
+            w.hand_over(b, j, a, roll, mut realm, rt, mut market, mut turn)
+        } else {
+            w.book.arms.dealers[i].jobs[k] = j
+        }
+    }
+}
+
+/// The buyer came, or somebody else did. `roll` is the luck, from 0 to 1.
+fn War.hand_over(mut w: War, b: u64, j: Job, a: Around, roll: f64, mut realm: ic_realm.Realm, rt: ic_realm.Tables, mut market: ic_market.Market, mut turn: Turn) {
+    let player = w.bosses[b].who.key
+    let now = turn.clock.now
+    let i = w.dealer(player)
+    let chance = catch_chance(w.book.arms.dealers[i], j, a, realm, rt, now)
+    let percent = round(chance * 100.0)
+    let foe = catcher(j, realm, rt)
+    w.book.arms.dealers[i].done.push(j.key.clone())
+    w.book.arms.dealers[i].past = w.book.arms.dealers[i].past.filter { p => now - p.1 <= BOTH_WINDOW }
+    w.book.arms.dealers[i].past.push((j.side.clone(), now))
+    w.book.arms.dealers[i].arms_go_to(j.side)
+    if roll >= chance {
+        market.pay(player, j.pays, "Gun running", turn.clock.day)
+        w.book.arms.dealers[i].warm(now, std.num.clamp(j.value.to_f64() / 500.0, 2.0, 20.0))
+        w.book.arms.dealers[i].runs += 1
+        w.book.arms.dealers[i].earned += j.pays
+        turn.shady(player, "Delivered to ${ic_realm.nation_name(rt, j.side)}. ${ic_core.money(j.pays)}. Nobody saw it, no standing changes. (Catch chance was $percent%.)")
+        return
+    }
+    w.book.arms.dealers[i].caught += 1
+    let both = armed_both(w.book.arms.dealers[i], realm, j.side, now)
+    let hit = -(12 + std.num.min(18, j.value / 500))
+    let hurt: Vec<str> = [foe.clone()]
+    if both {
+        for p in w.book.arms.dealers[i].past { if p.0 != foe && realm.war_between(p.0, foe) && !hurt.contains(p.0) { hurt.push(p.0.clone()) } }
+        if !hurt.contains(j.side) && realm.war_between(j.side, foe) { hurt.push(j.side.clone()) }
+    }
+    for n in hurt { let _ = realm.add_standing(rt, player, n, hit, if n == foe { "Caught gun running" } else { "Armed both sides" }, turn.clock.day) }
+    w.book.arms.dealers[i].warm(now, 25.0)
+    if realm.raise_stars(player, 2, 1) is .Some(line) {
+        turn.say(player, line)
+        turn.says.push(Say { to: player, voice: .Chat, text: "§cWanted: you were caught running guns." })
+    }
+    let who = w.bosses[b].who.name.clone()
+    let name = ic_realm.nation_name(rt, foe)
+    turn.news.push(if both { "Arms dealer caught supplying BOTH sides of the war: $who" } else { "Gun runner caught by $name patrol: $who" })
+    turn.shady(player, "CAUGHT by $name. Goods seized, wanted, standing $hit${if both { " with both sides" } else { "" }}. (Chance was $percent%.)")
+}
+
+// ---- the pages ----
+
+pub fn War.company(w: War, id: str) -> Option<u64> {
+    for i in 0..w.t.companies.len() { if w.t.companies[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether the player stood before a sales officer of late and is still near.
+fn War.at_counter(w: War, look: WarLook, b: u64, now: i64) -> bool {
+    let .Some((since, x, z)) = look.visit else { return false }
+    let dx = std.f64.floor(w.bosses[b].x).to_i64() - x
+    let dz = std.f64.floor(w.bosses[b].z).to_i64() - z
+    now - since < VISIT_TICKS && dx * dx + dz * dz <= 400
+}
+
+fn grade_text(grade: i64) -> str { if grade < 0 { "Any grade" } else if grade == 0 { "Grade 0 only" } else { "Grade $grade or better" } }
+
+/// Tab 0 the companies and their orders, 1 the jobs nobody talks about, 2 what the player did so far.
+pub fn War.page_arms(mut w: War, look: WarLook, b: u64, tab: u32, held: [ic_market.Held], today: Today, realm: ic_realm.Realm, rt: ic_realm.Tables, mut market: ic_market.Market, now: i64) -> ic_ui.Page {
+    let key = w.bosses[b].who.key
+    let p = ic_ui.Page.new("Defense")
+    p.tabs = ["Buyers", "Underground", "My record"]
+    p.tab = std.num.min(tab, 2)
+    p.row("Bank", ic_core.money(market.balance(key)), .Plain)
+    let i = w.dealer(key)
+    if p.tab == 0 { w.buyers(mut p, look, b, held, today, realm, rt, mut market, now) }
+    else if p.tab == 1 { w.underground(mut p, b, w.book.arms.dealers[i], today, realm, rt, market, now) }
+    else {
+        let d = w.book.arms.dealers[i]
+        p.heading("Standing with nations")
+        for n in nations(rt) {
+            let foes = enemies(realm, rt, n)
+            let names = ""
+            for e in foes { names.push("${if names == "" { "" } else { ", " }}${ic_realm.nation_name(rt, e)}") }
+            p.row(ic_realm.nation_name(rt, n), "${realm.standing(rt, key, n)}${if names == "" { "" } else { ", at war with $names" }}", if names == "" { .Plain } else { .Bad })
+        }
+        p.row("Open sales to defense companies", ic_core.money(d.sold), .Plain)
+        p.row("Gun runs", "${d.runs} delivered, ${d.caught} caught, earned ${ic_core.money(d.earned)}", .Plain)
+        p.row("Heat now", "${round(d.heat_now(now))}/100", .Plain)
+    }
+    p
+}
+
+fn War.buyers(w: War, mut p: ic_ui.Page, look: WarLook, b: u64, held: [ic_market.Held], today: Today, realm: ic_realm.Realm, rt: ic_realm.Tables, mut market: ic_market.Market, now: i64) {
+    let key = w.bosses[b].who.key
+    let at = w.company(look.company) ?? 0
+    let lines: Vec<ic_ui.Line> = []
+    for i in 0..w.t.companies.len() {
+        let war = fights(realm, rt, w.t.companies[i].nation)
+        lines.push(ic_ui.Line { a: i.to_i64(), cells: [w.t.companies[i].short.clone(), if war { "WAR" } else { "" }], tone: if war { .Bad } else { .Plain }, chosen: i == at })
+    }
+    p.widgets.push(.Split { shares: [2, 3] })
+    p.widgets.push(.List { verb: DO_COMPANY, heads: ["Company", ""], widths: [5, 1], lines: lines, show: 12 })
+    p.widgets.push(.Next)
+    let c = w.t.companies[at]
+    let standing = realm.standing(rt, key, c.nation)
+    p.heading(c.name)
+    p.row(ic_realm.nation_name(rt, c.nation), "standing $standing", if standing >= 0 { .Good } else { .Bad })
+    p.text(c.note, .Muted)
+    let wants = ""
+    for k in c.wants { wants.push("${if wants == "" { "" } else { ", " }}$k") }
+    p.text("Buys: $wants  |  ${grade_text(c.grade)}", .Muted)
+    for e in enemies(realm, rt, c.nation) { p.text("AT WAR with ${ic_realm.nation_name(rt, e)}: higher prices, bigger orders", .Bad) }
+    let counter = w.at_counter(look, b, now)
+    let all = w.orders(c, today, standing, fights(realm, rt, c.nation), mut market)
+    for n in 0..all.len() {
+        let o = all[n]
+        let (_picks, have, value) = on_offer(held, c, o, market)
+        p.row("${if o.premium { "* " } else { "" }}${market.item_name(o.item)}", "needs ${o.left} of ${o.count} at ${ic_core.money(o.unit)}, you have $have", .Plain)
+        if have <= 0 { continue }
+        let angry = warning(realm, rt, c.nation, o.item, value)
+        if angry != "" { p.text(angry, .Warn) }
+        p.button_if(DO_SELL_ARMS, at.to_i64(), n.to_i64(), "Sell $have for ${ic_core.money(value)}", if counter { "" } else { "To sell, talk to a sales officer." })
+    }
+    p.widgets.push(.End)
+}
+
+fn War.underground(w: War, mut p: ic_ui.Page, b: u64, d: Dealer, today: Today, realm: ic_realm.Realm, rt: ic_realm.Tables, market: ic_market.Market, now: i64) {
+    p.bar("Heat (cools 1 a minute; more heat, more likely to be caught)", round(d.heat_now(now)), 100, .Warn)
+    for k in 0..d.jobs.len() {
+        let j = d.jobs[k]
+        let chance = round(catch_chance(d, j, Around {}, realm, rt, now) * 100.0)
+        p.heading("${if j.crate_id > 0 { "Crate" } else { "Your guns" }} for ${ic_realm.nation_name(rt, j.side)}")
+        p.text("Drop near ${j.x}, ${j.z}${if j.night { " (night)" } else { "" }}. ${std.num.max(0, j.until - now) / 1200} min left, pays ${ic_core.money(j.pays)}, caught $chance% if you went now.", .Plain)
+        p.button_ask(DO_DROP_JOB, k.to_i64(), 0, "Drop job", "")
+    }
+    for t in d.trips { p.row("${t.name}, courier to ${ic_realm.nation_name(rt, t.job.side)}", "pays ${ic_core.money(t.job.pays)}, about ${t.left / 1200 + 1} min left", .Plain) }
+    let all = w.offers(today, realm, rt, market)
+    for n in 0..all.len() {
+        let o = all[n]
+        let war = fights(realm, rt, o.buyer)
+        let why = if d.done.contains(o.key) || d.jobs.any({ j => j.key == o.key }) { "You already took that one." } else if d.jobs.len() >= MOST_JOBS { "You already carry two jobs." } else { "" }
+        p.row("${o.source} wants guns run to ${ic_realm.nation_name(rt, o.buyer)}", "${if war { "at war" } else { "" }}${if war && o.night { ", " } else { "" }}${if o.night { "night only" } else { "" }}", if war { .Bad } else { .Plain })
+        p.text(goods_text(market, o.goods), .Muted)
+        p.button_if(DO_RUN, n.to_i64(), 0, "Crate ${ic_core.money(o.crate_pays)}", why)
+        p.button_if(DO_RUN, n.to_i64(), 1, "Mine ${ic_core.money(o.own_pays)}", why)
+        if w.bosses[b].sends && !d.done.contains(o.key) { p.button_ask(DO_SEND, n.to_i64(), 0, "Send courier with my goods", if w.bosses[b].couriers.is_empty() { "Your courier is busy." } else { "" }) }
+    }
+    p.text("Not caught: paid, and no standing change. Caught: goods gone, wanted, standing crash (both sides if you armed both).", .Muted)
+}
+
+/// Does what a player asked on the Defense app and gives the line to tell them.
+pub fn War.click_arms(mut w: War, mut look: WarLook, b: u64, act: ic_ui.Action, held: [ic_market.Held], today: Today, mut realm: ic_realm.Realm, rt: ic_realm.Tables, mut market: ic_market.Market, mut turn: Turn) -> str {
+    let key = w.bosses[b].who.key
+    let at = std.num.max(0, act.a).to_u64()
+    match act.verb {
+        DO_COMPANY => {
+            if at < w.t.companies.len() { look.company = w.t.companies[at].id.clone() }
+            ""
+        },
+        DO_SELL_ARMS => {
+            if at >= w.t.companies.len() { return "Unknown company." }
+            if !w.at_counter(look, b, turn.clock.now) { return "Walk up to a company's sales officer to sell." }
+            let c = w.t.companies[at].clone()
+            w.sell(key, c, std.num.max(0, act.b).to_u64(), held, today, mut realm, rt, mut market, mut turn)
+        },
+        DO_RUN => w.take_job(key, "run:${today.day}:$at", act.b == 1, held, today, realm, rt, market, mut turn),
+        DO_SEND => w.send_courier(b, "run:${today.day}:$at", held, today, realm, rt, market, mut turn),
+        DO_DROP_JOB => {
+            let i = w.dealer(key)
+            if at >= w.book.arms.dealers[i].jobs.len() { return "No such job." }
+            let job = w.book.arms.dealers[i].jobs[at].key.clone()
+            w.drop_job(key, job, held, mut turn)
+        },
+        _ => "",
+    }
+}

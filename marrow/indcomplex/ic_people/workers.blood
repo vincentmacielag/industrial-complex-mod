@@ -1,0 +1,313 @@
+namespace ic_people
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(bind.Pack)
+pub struct Worker {
+    pub owner: u64
+    pub role: str
+    pub name: str
+    pub hired: bool
+    pub paused: bool
+    pub last_pay_day: i64
+    pub owed_days: i64
+    pub has_machine: bool
+    pub machine: Place
+    pub stuck_text: str
+    pub order_status: str
+    pub training: Training
+    pub post: Post
+}
+
+pub fn worker_new(owner: u64, role: str, name: str) -> Worker {
+    Worker {
+        owner: owner, role: role.clone(), name: name.clone(), hired: true, paused: false, last_pay_day: -1,
+        owed_days: 0, has_machine: false, machine: place(0, 0, 0), stuck_text: "", order_status: "",
+        training: Training.new(), post: Post.new(0, block(0, 0, 0, 0)),
+    }
+}
+
+/// Percent a salesperson keeps of each sale.
+pub const SALES_CUT: i64 = 10
+
+pub fn after_cut(pay: f64) -> i64 { java_round(pay * (100 - SALES_CUT).to_f64() / 100.0) }
+
+pub fn worker_wage(tables: Tables, role: str) -> i64 {
+    if tables.wage_map.lookup(role) is .Some(value) { value }
+    else { tables.wage_map.lookup("machinist") ?? 0 }
+}
+
+pub fn worker_small_talk(tables: Tables, role: str, uuid_lsb: i64) -> str {
+    let texts = if role == "merchant" || role == "salesperson" || role == "dealer" {
+        tables.talk_shop
+    } else if role == "clerk" || role == "banker" || role == "agent" || role == "exec"
+        || role == "officer" {
+        tables.talk_clerk
+    } else if role == "machinist" {
+        tables.talk_mach
+    } else {
+        tables.talk_any
+    }
+    let count = texts.len()
+    if count == 0 { return "" }
+    let shifted = uuid_lsb.to_u64() >> 3
+    let slot = ((shifted % count).to_i64() + count.to_i64()) % count.to_i64()
+    texts[slot.to_u64()].clone()
+}
+
+fn short_pos(p: Place) -> str {
+    "${p.x}, ${p.y}, ${p.z}"
+}
+
+pub struct WorkerMachine {
+    pub found: bool
+    pub type_name: str
+    pub job: str
+    pub problem: str
+}
+
+pub struct WorkerStatusInput {
+    pub machine: WorkerMachine
+    pub job_text: str
+}
+
+pub fn worker_status(worker: Worker, input: WorkerStatusInput) -> str {
+    if worker.stuck_text != "" { return worker.stuck_text.clone() }
+    if worker.has_machine && !worker.paused && worker.order_status != "" {
+        return worker.order_status.clone()
+    }
+    if worker.has_machine || (worker.role != "loader" && worker.role != "hauler"
+        && worker.role != "salesperson") {
+        if worker.paused { return "Paused" }
+        if worker.has_machine {
+            if input.machine.found {
+                if input.machine.problem != "" {
+                    return "Waiting: ${input.machine.problem}"
+                }
+                if input.machine.job != "" {
+                    return "Tending ${input.machine.type_name} (${input.machine.job})"
+                }
+                return "Tending ${input.machine.type_name}"
+            }
+            return "Tending the machine at ${short_pos(worker.machine)}"
+        }
+        if worker.role == "guard" { return "Guarding" }
+        return "No task yet"
+    }
+    input.job_text.clone()
+}
+
+pub struct PayResult {
+    pub paid: i64
+    pub quit: bool
+    pub message: str
+}
+
+pub fn worker_pay(mut worker: Worker, mut market: ic_market.Market, day: i64, wage: i64,
+    owner_online: bool) -> PayResult {
+    worker.count_days(day)
+    if worker.owed_days > 0 && owner_online {
+        let amount = worker.owed_days * wage
+        if market.charge(worker.owner, amount, "Wages: ${worker.name}", day) {
+            worker.owed_days = 0
+            return PayResult { paid: amount, quit: false, message: "" }
+        }
+        worker.hired = false
+        let message = "${worker.name} quit: you couldn't pay $$${amount} in wages."
+        return PayResult { paid: 0, quit: true, message: message }
+    }
+    PayResult { paid: 0, quit: false, message: "" }
+}
+
+@derive(bind.Pack)
+pub struct WorkerBook {
+    pub owners: Vec<u64>
+    pub workers: Vec<Vec<Worker>>
+}
+
+pub fn worker_book() -> WorkerBook {
+    WorkerBook { owners: [], workers: [] }
+}
+
+fn book_slot(mut book: WorkerBook, owner: u64) -> u64 {
+    for index in 0..book.owners.len() {
+        if book.owners[index] == owner { return index }
+    }
+    let index = book.owners.len()
+    book.owners.push(owner)
+    book.workers.push([])
+    index
+}
+
+pub fn WorkerBook.add(mut book: WorkerBook, owner: u64, mut worker: Worker) {
+    let slot = book_slot(mut book, owner)
+    worker.owner = owner
+    book.workers[slot].push(worker.clone())
+}
+
+@derive(Copy)
+pub struct BookPay {
+    pub paid: i64
+    pub quit: i64
+}
+
+pub fn WorkerBook.pay(mut book: WorkerBook, owner: u64, mut market: ic_market.Market, day: i64,
+    owner_online: bool, tables: Tables) -> BookPay {
+    let paid: i64 = 0
+    let quit: i64 = 0
+    for slot in 0..book.owners.len() {
+        if book.owners[slot] != owner { continue }
+        for index in 0..book.workers[slot].len() {
+            let item = book.workers[slot][index].clone()
+            let result = worker_pay(mut item, mut market, day,
+                worker_wage(tables, item.role) * wage_mult(item.training), owner_online)
+            book.workers[slot][index] = item
+            paid += result.paid
+            if result.quit { quit += 1 }
+        }
+    }
+    BookPay { paid: paid, quit: quit }
+}
+
+pub fn worker_fire_message(name: str) -> str {
+    let release = "go"
+    "${name} let $release."
+}
+
+pub fn worker_fire_actionbar(name: str) -> str {
+    let release = "go"
+    "${name} has been let $release."
+}
+
+pub fn worker_pause_message(name: str, paused: bool) -> str {
+    if paused { "${name} paused." } else { "${name} back to work." }
+}
+
+pub struct WorkerActionResult {
+    pub result: str
+    pub actionbar: str
+    pub removed: bool
+}
+
+pub fn worker_action(mut worker: Worker, actor: u64, action: str) -> WorkerActionResult {
+    if worker.owner != actor {
+        return WorkerActionResult { result: "That worker isn't yours.", actionbar: "", removed: false }
+    }
+    if action == "fire" {
+        worker.hired = false
+        return WorkerActionResult {
+            result: worker_fire_message(worker.name),
+            actionbar: worker_fire_actionbar(worker.name),
+            removed: true,
+        }
+    }
+    if action == "pause" {
+        worker.paused = !worker.paused
+        return WorkerActionResult {
+            result: worker_pause_message(worker.name, worker.paused),
+            actionbar: "",
+            removed: false,
+        }
+    }
+    WorkerActionResult { result: "", actionbar: "", removed: false }
+}
+
+pub struct HireRequest {
+    pub role: str
+    pub rec_state: str
+    pub existing: str
+    pub machine_display: str
+    pub npc_name: str
+}
+
+pub struct HireOutcome {
+    pub text: str
+    pub hired: bool
+    pub fee: i64
+    pub reason: str
+    pub guard: bool
+}
+
+fn hire_role_valid(role: str) -> bool {
+    role == "machinist" || role == "loader" || role == "hauler" || role == "salesperson"
+        || role == "guard" || role == "welder" || role == "aircraft_tech"
+}
+
+fn fee_message(fee: i64) -> str {
+    "You need $$${fee} for the signing fee."
+}
+
+pub fn hire_worker(tables: Tables, mut market: ic_market.Market, player: u64, request: HireRequest,
+    day: i64) -> HireOutcome {
+    let role = request.role
+    let rec_state = request.rec_state
+    let existing = request.existing
+    let machine_display = request.machine_display
+    let npc_name = request.npc_name
+    if !hire_role_valid(role) {
+        return HireOutcome { text: "", hired: false, fee: 0, reason: "", guard: false }
+    }
+    let fee = worker_wage(tables, role)
+    if role == "guard" {
+        let reason = "Hire guard"
+        if !market.charge(player, fee, reason, day) {
+            return HireOutcome { text: fee_message(fee), hired: false, fee: fee, reason: reason,
+                guard: false }
+        }
+        return HireOutcome {
+            text: "Guard hired ($$${fee}/day). They stay here and hold fire until provoked.",
+            hired: true, fee: fee, reason: reason, guard: true,
+        }
+    }
+    if role == "loader" || role == "hauler" || role == "salesperson" {
+        let reason = "Hire $role"
+        if !market.charge(player, fee, reason, day) {
+            return HireOutcome { text: fee_message(fee), hired: false, fee: fee, reason: reason,
+                guard: false }
+        }
+        let pick = if role == "salesperson" { "Pick their chest" } else { "Set their route" }
+        return HireOutcome {
+            text: "${npc_name} hired ($$${fee}/day) and waiting. $pick with the Task Clipboard: see chat or CREW.",
+            hired: true, fee: fee, reason: reason, guard: false,
+        }
+    }
+    let crew = role == "welder" || role == "aircraft_tech"
+    if rec_state == "none" || rec_state == "unowned" {
+        return HireOutcome {
+            text: "Pick one of your machines on the left first. (You need property and a machine.)",
+            hired: false, fee: fee, reason: "", guard: false,
+        }
+    }
+    if rec_state == "unloaded" {
+        return HireOutcome {
+            text: "Go to that machine first: it isn't loaded.",
+            hired: false, fee: fee, reason: "", guard: false,
+        }
+    }
+    if !crew {
+        if existing != "" {
+            return HireOutcome { text: "This machine already has a machinist.",
+                hired: false, fee: fee, reason: "", guard: false }
+        }
+        let reason = "Hire machinist"
+        if !market.charge(player, fee, reason, day) {
+            return HireOutcome { text: fee_message(fee), hired: false, fee: fee, reason: reason,
+                guard: false }
+        }
+        return HireOutcome {
+            text: "${npc_name} hired ($$${fee}/day) and is tending the ${machine_display}. Put stock in a chest touching the machine.",
+            hired: true, fee: fee, reason: reason, guard: false,
+        }
+    }
+    let readable = role.replace("_", " ")
+    if existing == role {
+        return HireOutcome { text: "This machine already has a $readable.",
+            hired: false, fee: fee, reason: "", guard: false }
+    }
+    let reason = "Hire $readable"
+    if !market.charge(player, fee, reason, day) {
+        return HireOutcome { text: fee_message(fee), hired: false, fee: fee, reason: reason, guard: false }
+    }
+    HireOutcome {
+        text: "${npc_name} hired as $readable ($$${fee}/day) and works the ${machine_display}: that machine runs 35% faster.",
+        hired: true, fee: fee, reason: reason, guard: false,
+    }
+}

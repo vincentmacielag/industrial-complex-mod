@@ -1,0 +1,399 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Where the shipping company goes: ports, airports, pickup yards and Loading Bays, the lanes ships take between ports,
+// and which places share an island. They are in atlas.bin.
+
+@derive(Copy, Eq)
+pub enum PlaceKind { Port, Yard, Airport, Bay, Mine }
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Mode { Truck, Sea, Air }
+
+/// A place keeps its number while the game runs; saves know it by its `id`.
+pub struct Place {
+    pub id: str
+    pub kind: PlaceKind
+    pub name: str
+    pub nation: str
+    pub x: i64
+    pub y: i64 = 0
+    pub z: i64
+    /// Trucks drive between places with the same number.
+    pub land: i64
+    pub issuer: str = ""
+    /// A landing: a small port ships only reach by way of this one.
+    pub hub: Option<u32> = .None
+    /// A Loading Bay that was taken down; goods may still be on their way to it.
+    pub gone: bool = false
+    /// The account that built this port, "" for the places of the map.
+    pub owner: str = ""
+    /// Nothing new goes to a closed port; what lies there can still be taken out. An airport is closed until an operator opens it.
+    pub closed: bool = false
+}
+
+struct Town { name: str, nation: str, x: i64, z: i64, land: i64, isle: i64 }
+
+/// `ends` are its two ports, as `pair` has them.
+struct Lane { ends: u64, points: Vec<(i64, i64)>, long: f64 }
+
+pub struct Atlas {
+    pub places: Vec<Place>
+    by_id: Map<str, u32>
+    lanes: Vec<Lane>
+    /// By the numbers of both ports, the lower one first.
+    lane_at: Map<u64, u64>
+    towns: Vec<Town>
+    /// The file as it was, for the islands at `isles_at`: where each line of cells ends, then its runs.
+    data: Vec<u8>
+    isles_at: u64
+    /// Pairs of places that can have loads at all.
+    roads: Vec<(u32, u32)>
+    passages: Vec<(u32, u32)>
+    flights: Vec<(u32, u32)>
+    /// How many places and lanes the map itself has; those of the players come after them.
+    of_map: (u64, u64)
+}
+
+const ISLE_LINES: i64 = 4096
+const ISLE_EDGE: i64 = 16384
+/// An island no town stands on.
+const LONE: i64 = 1000000
+/// A depot of an airfield or a port gets loads for the nearest four ports and airports, this far off at least.
+const NEAR_ONES: u64 = 4
+const SHORT_HAUL: f64 = 360.0
+/// Between a private port and one this near by sea the way would be almost free: no loads.
+const SHORT_LANE: f64 = 1500.0
+
+pub fn Atlas.none() -> Atlas {
+    Atlas { places: [], by_id: Map.new(), lanes: [], lane_at: Map.new(), towns: [], data: [], isles_at: 0, roads: [], passages: [], flights: [], of_map: (0, 0) }
+}
+
+fn kind_named(name: str) -> PlaceKind { match name { "PORT" => .Port, "YARD" => .Yard, "AIRPORT" => .Airport, _ => .Mine } }
+
+fn pair(a: u32, b: u32) -> u64 { std.num.min(a, b).to_u64() << 32 | std.num.max(a, b).to_u64() }
+
+pub fn Atlas.load(move data: Vec<u8>) -> Atlas {
+    if data.len() < 4 { return Atlas.none() }
+    let size = std.bytes.load_u32_be(data, 0).to_u64()
+    let raw = std.compress.deflate.inflate_zlib(data[4..4 + size], std.compress.deflate.Options.default()) ?? []
+    let t = ic_core.Table.parse(std.text.from_utf8(raw) ?? "")
+    let a = Atlas.none()
+    a.data = data
+    a.isles_at = 4 + size
+    let hubs: Vec<(u64, str)> = []
+    for r in 0..t.len() {
+        let (id, x, z, land) = (t.text(r, 1), t.int(r, 5), t.int(r, 6), t.int(r, 7))
+        match t.text(r, 0) {
+            "place" => {
+                if t.text(r, 9) != "" { hubs.push((a.places.len(), t.text(r, 9).to_owned())) }
+                a.add(Place { id: id.to_owned(), kind: kind_named(t.text(r, 2)), name: t.text(r, 3).to_owned(), nation: t.text(r, 4).to_owned(), x: x, z: z, land: land, issuer: t.text(r, 8).to_owned() })
+            },
+            "town" => a.towns.push(Town { name: t.text(r, 3).to_owned(), nation: t.text(r, 4).to_owned(), x: x, z: z, land: land, isle: t.int(r, 10) }),
+            _ => {
+                let ends = id.to_owned().split("|")
+                if a.find("port:${ends[0]}") is .Some(from) && a.find("port:${ends[1]}") is .Some(to) {
+                    a.set_lane(Lane { ends: pair(from, to), points: lane_points(t.text(r, 12).to_owned()), long: t.num(r, 11) })
+                }
+            },
+        }
+    }
+    for h in hubs { a.places[h.0].hub = a.find(h.1) }
+    a.of_map = (a.places.len(), a.lanes.len())
+    a.pair_up()
+    a
+}
+
+fn lane_points(text: str) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for p in text.split(";") {
+        let c = p.split(",")
+        out.push((std.num.parse_i64(c[0]) ?? 0, std.num.parse_i64(c[1]) ?? 0))
+    }
+    out
+}
+
+fn Atlas.add(mut a: Atlas, move p: Place) {
+    a.by_id.insert(p.id.clone(), a.places.len().to_u32())
+    a.places.push(p)
+}
+
+fn Atlas.set_lane(mut a: Atlas, move l: Lane) {
+    if a.lane_at.lookup(l.ends) is .Some(at) {
+        a.lanes[at] = l
+        return
+    }
+    a.lane_at.insert(l.ends, a.lanes.len())
+    a.lanes.push(l)
+}
+
+/// The same map without what players built on it.
+fn Atlas.bare(a: Atlas) -> Atlas {
+    let out = a.clone()
+    out.places.truncate(a.of_map.0)
+    out.lanes.truncate(a.of_map.1)
+    out.by_id = Map.new()
+    for i in 0..out.places.len() { out.by_id.insert(out.places[i].id.clone(), i.to_u32()) }
+    out.lane_at = Map.new()
+    for i in 0..out.lanes.len() { out.lane_at.insert(out.lanes[i].ends, i) }
+    out.pair_up()
+    out
+}
+
+pub fn Atlas.find(a: Atlas, id: str) -> Option<u32> { a.by_id.lookup(id) }
+
+pub fn Atlas.is(a: Atlas, p: u32, kind: PlaceKind) -> bool { p.to_u64() < a.places.len() && a.places[p.to_u64()].kind == kind }
+
+/// A port of the map that ships reach by a lane of their own.
+pub fn Atlas.country_port(a: Atlas, p: u32) -> bool { a.is(p, .Port) && a.places[p.to_u64()].hub is .None && !a.private(p) }
+
+/// A port somebody built.
+fn Atlas.private(a: Atlas, p: u32) -> bool { a.places[p.to_u64()].owner != "" }
+
+/// Whether an account may use a place: private ports serve their owner only.
+pub fn Atlas.serves(a: Atlas, account: str, p: u32) -> bool {
+    p.to_u64() < a.places.len() && (a.places[p.to_u64()].owner == "" || a.places[p.to_u64()].owner == account)
+}
+
+/// Which airports there are: their numbers and ids, as the map has them.
+pub fn Atlas.airports(a: Atlas) -> Vec<(u32, str)> { [(i.to_u32(), a.places[i].id[4..].clone()) for i in 0..a.places.len() if a.places[i].kind == .Airport] }
+
+/// Opens or closes airports; the loads change only when one did.
+pub fn Atlas.open_airports(mut a: Atlas, open: Vec<(u32, bool)>) {
+    let new = false
+    for o in open {
+        if a.places[o.0.to_u64()].closed != o.1 { continue }
+        a.places[o.0.to_u64()].closed = !o.1
+        new = true
+    }
+    if new { a.pair_up() }
+}
+
+/// Whether this is an airport that nobody has opened yet.
+fn Atlas.unopened(a: Atlas, p: u32) -> bool { a.is(p, .Airport) && a.places[p.to_u64()].closed }
+
+/// Whether an account can send something there now.
+pub fn Atlas.takes(a: Atlas, account: str, p: u32) -> bool { a.serves(account, p) && !a.places[p.to_u64()].closed }
+
+/// An airfield or a depot of one of the large lands.
+fn Place.living(p: Place) -> bool {
+    p.kind == .Yard && (p.id.ends_with("_air") || p.id.ends_with("_port")) || p.kind == .Airport && p.id.ends_with("_air")
+}
+
+fn Atlas.apart(a: Atlas, p: u32, q: u32) -> f64 {
+    let (at, to) = (p.to_u64(), q.to_u64())
+    ic_core.hypot((a.places[at].x - a.places[to].x).to_f64(), (a.places[at].z - a.places[to].z).to_f64())
+}
+
+/// Which pairs can have loads: a yard and a port or airport by road, two ports, two airports. Landings have none.
+fn Atlas.pair_up(mut a: Atlas) {
+    a.roads = []
+    a.passages = []
+    a.flights = []
+    let all = [i.to_u32() for i in 0..a.places.len() if a.places[i].hub is .None && !a.places[i].closed]
+    let (ports, airs, yards) = (all.filter { p => a.is(p, .Port) }, all.filter { p => a.is(p, .Airport) }, all.filter { p => a.is(p, .Yard) })
+    let ends = ports.clone()
+    for p in airs { ends.push(p) }
+    // An airport that is not open has no loads, but it counts among the nearest.
+    let shut = [i.to_u32() for i in 0..a.places.len() if a.unopened(i.to_u32())]
+    let round = ends.clone()
+    for p in shut { round.push(p) }
+    let skies = airs.clone()
+    for p in shut { skies.push(p) }
+    for y in yards {
+        for p in ends {
+            if a.places[y.to_u64()].land != a.places[p.to_u64()].land { continue }
+            if a.places[y.to_u64()].living() || a.places[p.to_u64()].living() {
+                let far = a.apart(y, p)
+                let closer = round.filter { q => q != p && !a.private(q) && a.places[q.to_u64()].land == a.places[y.to_u64()].land && a.apart(q, y) < far }.len()
+                if closer >= NEAR_ONES || far < SHORT_HAUL { continue }
+            }
+            a.roads.push((y, p))
+        }
+    }
+    for p in ports {
+        for q in ports {
+            if p == q || (a.private(p) || a.private(q)) && a.long(p, q) < SHORT_LANE { continue }
+            a.passages.push((p, q))
+        }
+    }
+    for p in airs {
+        for q in airs {
+            if p == q { continue }
+            if a.places[p.to_u64()].living() || a.places[q.to_u64()].living() {
+                let far = a.apart(p, q)
+                if skies.filter({ o => o != p && a.apart(o, p) < far }).len() >= NEAR_ONES { continue }
+            }
+            a.flights.push((p, q))
+        }
+    }
+}
+
+// ---- lanes ----
+
+/// Which landing's port a way between two ports runs by, when no lane joins them.
+fn Atlas.way_by(a: Atlas, from: u32, to: u32) -> Option<u32> {
+    if a.places[from.to_u64()].hub is .Some(h) && h != to { return .Some(h) }
+    if a.places[to.to_u64()].hub is .Some(h) && h != from { return .Some(h) }
+    .None
+}
+
+fn Atlas.lane_long(a: Atlas, from: u32, to: u32) -> Option<f64> {
+    if a.lane_at.lookup(pair(from, to)) is .Some(l) { return .Some(a.lanes[l].long) }
+    let hub = a.way_by(from, to)?
+    .Some(a.lane_long(from, hub)? + a.lane_long(hub, to)?)
+}
+
+/// Blocks from one place to another: by lane between ports, else straight.
+pub fn Atlas.long(a: Atlas, from: u32, to: u32) -> f64 {
+    if from == to { return 0.0 }
+    if a.is(from, .Port) && a.is(to, .Port) && a.lane_long(from, to) is .Some(long) { return long }
+    a.apart(from, to)
+}
+
+fn Place.square_off(p: Place, e: (i64, i64)) -> i64 { (e.0 - p.x) * (e.0 - p.x) + (e.1 - p.z) * (e.1 - p.z) }
+
+/// The lane's points from the end nearer to `from` on.
+fn Atlas.lane(a: Atlas, from: u32, to: u32) -> Option<Vec<(i64, i64)>> {
+    let p = a.places[from.to_u64()]
+    if a.lane_at.lookup(pair(from, to)) is .Some(l) {
+        let points = a.lanes[l].points.clone()
+        let (first, last) = (points[0], points[points.len() - 1])
+        if p.square_off(first) > p.square_off(last) { points.reverse() }
+        return .Some(points)
+    }
+    let hub = a.way_by(from, to)?
+    let points = a.lane(from, hub)?
+    for p in a.lane(hub, to)? { points.push(p) }
+    .Some(points)
+}
+
+pub fn Atlas.way(a: Atlas, from: u32, to: u32) -> Vec<(i64, i64)> {
+    if a.is(from, .Port) && a.is(to, .Port) && a.lane(from, to) is .Some(points) { return points }
+    let p = a.places[from.to_u64()]
+    let q = a.places[to.to_u64()]
+    [(p.x, p.z), (q.x, q.z)]
+}
+
+fn way_step(way: Vec<(i64, i64)>, i: u64) -> f64 { ic_core.hypot((way[i].0 - way[i - 1].0).to_f64(), (way[i].1 - way[i - 1].1).to_f64()) }
+
+/// Where something is that has done this part of a way, 0 to 1.
+pub fn way_point(way: Vec<(i64, i64)>, part: f64) -> (f64, f64) {
+    let left: f64 = 0.0
+    for i in 1..way.len() { left += way_step(way, i) }
+    left *= std.num.clamp(part, 0.0, 1.0)
+    for i in 1..way.len() {
+        let d = way_step(way, i)
+        if left <= d && d > 0.0 {
+            return (way[i - 1].0.to_f64() + (way[i].0 - way[i - 1].0).to_f64() * left / d, way[i - 1].1.to_f64() + (way[i].1 - way[i - 1].1).to_f64() * left / d)
+        }
+        left -= d
+    }
+    let end = way[way.len() - 1]
+    (end.0.to_f64(), end.1.to_f64())
+}
+
+/// Whether a ship lane runs this near to a place.
+pub fn Atlas.lane_near(a: Atlas, x: i64, z: i64, reach: f64) -> bool {
+    for l in a.lanes {
+        for i in 1..l.points.len() {
+            let (px, pz) = l.points[i - 1]
+            let (dx, dz) = (l.points[i].0 - px, l.points[i].1 - pz)
+            let long = dx * dx + dz * dz
+            let part = if long == 0 { 0.0 } else { std.num.clamp(((x - px) * dx + (z - pz) * dz).to_f64() / long.to_f64(), 0.0, 1.0) }
+            if ic_core.hypot((x - px).to_f64() - dx.to_f64() * part, (z - pz).to_f64() - dz.to_f64() * part) < reach { return true }
+        }
+    }
+    false
+}
+
+// ---- islands ----
+
+/// The island of a cell of the map, 0 in the sea. A line holds runs of (first cell, island), two bytes each.
+fn Atlas.isle_cell(a: Atlas, i: i64, j: i64) -> i64 {
+    if a.data.is_empty() || i < 0 || j < 0 || i >= ISLE_LINES || j >= ISLE_LINES { return 0 }
+    let runs = a.isles_at + ISLE_LINES.to_u64() * 4
+    let low = if j == 0 { 0 } else { std.bytes.load_u32_be(a.data, a.isles_at + (j.to_u64() - 1) * 4).to_u64() }
+    let high = std.bytes.load_u32_be(a.data, a.isles_at + j.to_u64() * 4).to_u64()
+    // The last run that starts at or before the cell.
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if std.bytes.load_u16_be(a.data, runs + mid * 4).to_i64() <= i { low = mid } else { high = mid }
+    }
+    std.bytes.load_u16_be(a.data, runs + low * 4 + 2).to_i64()
+}
+
+/// The island at a place, or of the nearest land within 48 blocks; 0 in the open sea.
+fn Atlas.isle(a: Atlas, x: i64, z: i64) -> i64 {
+    let (i, j) = ((x + ISLE_EDGE) >> 3, (z + ISLE_EDGE) >> 3)
+    let found = a.isle_cell(i, j)
+    for r in 1..7i64 {
+        if found != 0 { return found }
+        let best = i64.MAX
+        for di in -r..r + 1 {
+            for dj in -r..r + 1 {
+                let k = a.isle_cell(i + di, j + dj)
+                if k != 0 && di * di + dj * dj < best {
+                    best = di * di + dj * dj
+                    found = k
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The town nearest to a place, on this island only when it is not 0.
+fn Atlas.town(a: Atlas, x: i64, z: i64, isle: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let far = i64.MAX
+    for t in 0..a.towns.len() {
+        if isle != 0 && a.towns[t].isle != isle { continue }
+        let d = (a.towns[t].x - x) * (a.towns[t].x - x) + (a.towns[t].z - z) * (a.towns[t].z - z)
+        if d < far {
+            far = d
+            best = .Some(t)
+        }
+    }
+    best
+}
+
+/// Which places can be reached by road from here.
+pub fn Atlas.land_at(a: Atlas, x: i64, z: i64) -> i64 {
+    let isle = a.isle(x, z)
+    if isle > 0 { return if a.town(x, z, isle) is .Some(t) { a.towns[t].land } else { LONE + isle } }
+    // On the open sea it belongs to whatever is nearest.
+    let far = i64.MAX
+    let land: i64 = 0
+    if a.town(x, z, 0) is .Some(t) {
+        far = (a.towns[t].x - x) * (a.towns[t].x - x) + (a.towns[t].z - z) * (a.towns[t].z - z)
+        land = a.towns[t].land
+    }
+    for p in a.places {
+        let d = (p.x - x) * (p.x - x) + (p.z - z) * (p.z - z)
+        if p.kind != .Bay && p.kind != .Mine && p.owner == "" && d < far {
+            far = d
+            land = p.land
+        }
+    }
+    land
+}
+
+pub fn bay_id(x: i64, y: i64, z: i64) -> str { "bay:$x,$y,$z" }
+
+/// The Loading Bay that stands here from now on.
+pub fn Atlas.bay(mut a: Atlas, x: i64, y: i64, z: i64) -> u32 {
+    let id = bay_id(x, y, z)
+    if a.find(id) is .Some(p) {
+        a.places[p.to_u64()].gone = false
+        return p
+    }
+    a.add(Place { id: id, kind: .Bay, name: "your Loading Bay", nation: "", x: x, y: y, z: z, land: a.land_at(x, z) })
+    a.places.len().to_u32() - 1
+}
+
+/// What a store of goods is called: Loading Bays go by the town nearest to them.
+pub fn Atlas.store_name(a: Atlas, p: u32) -> str {
+    let at = a.places[p.to_u64()]
+    if at.kind != .Bay { return at.name.clone() }
+    if a.town(at.x, at.z, 0) is .Some(t) { "Loading Bay near ${a.towns[t].name}" } else { "Loading Bay at ${at.x} ${at.z}" }
+}

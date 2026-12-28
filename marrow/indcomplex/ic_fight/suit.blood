@@ -1,0 +1,555 @@
+namespace ic_fight
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The power suit: charged jump, thrusters, hover, ground pound and four arm weapons, all paid from the cell.
+
+@derive(Copy, Eq)
+pub enum SuitAct { Jump, Double, Hover, Missiles, Blaster, Toggle, Fire, Cycle }
+
+@derive(Copy, Eq)
+pub enum SuitWeapon { Blaster, Missiles, Minigun, Launcher }
+
+pub const SUIT_MINIGUN: u8 = 1
+pub const SUIT_LAUNCHER: u8 = 2
+pub const SUIT_JUMP_TICKS: i32 = 24
+pub const SUIT_SPIN_TICKS: i32 = 15
+
+// The wearer this tick, read from the game.
+@derive(Copy)
+pub struct Wearer {
+    pub id: u64
+    pub vehicle: u64
+    // exo pieces worn, and the energy in the chestplate
+    pub pieces: i32
+    pub mods: u8
+    pub creative: bool
+    pub on_ground: bool
+    pub in_water: bool
+    pub riding: bool
+    pub flying: bool
+    pub sprinting: bool
+    pub walking: bool
+    pub sneaking: bool
+    pub grenades: i32
+    pub pos: Vec3
+    pub vel: Vec3
+    pub eye: Vec3
+    pub look: Vec3
+    pub fall: f32
+}
+
+@derive(Copy)
+pub struct SuitHit {
+    pub target: u64
+    pub damage: f32
+    // ground pound only: throws the target away from the wearer
+    pub knock: f64
+    pub away: Vec3
+}
+
+@derive(Copy, Eq)
+pub enum SuitFx { Jump, Thruster, Hover, SlamStart, Slam, Missiles, Launch, Blaster, SpinUp, Minigun, Grenade, Toggle, Cycle }
+
+// What the game has to carry out after a call. The host clears it and keeps it between ticks.
+pub struct SuitWork {
+    pub vel: Vec3
+    pub moved: bool
+    pub fall: f32
+    pub say: str
+    pub sync: bool
+    pub used_grenade: bool
+    pub hits: Vec<SuitHit>
+    pub shots: Vec<Projectile>
+    pub fx: Vec<SuitFx>
+    // The pitch of a jump, a spinning gun or the switch.
+    pub tone: f32
+    pub impact: Vec3
+}
+
+@derive(Copy)
+pub struct Suit {
+    pub energy: i32
+    pub on: bool
+    pub weapon: SuitWeapon
+    pub double_used: bool
+    pub slamming: bool
+    pub spin: i32
+    // game ticks at which each ability is ready again
+    pub jump_at: i64
+    pub double_at: i64
+    pub slam_at: i64
+    pub missiles_at: i64
+    pub blaster_at: i64
+    pub grenade_at: i64
+    priv air_ticks: i32
+    priv peak: f64
+    priv slam_peak: f64
+    priv last_hover: i64
+    priv trigger_at: i64
+    priv last_sync: i64
+    priv was_active: bool
+    // missiles of a salvo that have not left yet
+    priv salvo: i32
+    priv salvo_age: i32
+    priv salvo_target: u64
+    priv lobs: i32
+}
+
+pub fn Suit.new(energy: i32) -> Suit {
+    Suit {
+        energy: energy, on: true, weapon: .Blaster, double_used: false, slamming: false, spin: 0, jump_at: 0, double_at: 0,
+        slam_at: 0, missiles_at: 0, blaster_at: 0, grenade_at: 0, air_ticks: 0, peak: 0.0, slam_peak: 0.0, last_hover: 0,
+        trigger_at: 0, last_sync: 0, was_active: false, salvo: 0, salvo_age: 0, salvo_target: 0, lobs: 0,
+    }
+}
+
+pub fn SuitWork.new() -> SuitWork {
+    let zero = vec3(0.0, 0.0, 0.0)
+    SuitWork {
+        vel: zero, moved: false, fall: 0.0, say: "", sync: false, used_grenade: false, hits: [], shots: [], fx: [], tone: 1.0, impact: zero,
+    }
+}
+
+pub fn SuitWork.begin(mut work: SuitWork, w: Wearer) {
+    work.vel = w.vel
+    work.fall = w.fall
+    work.moved = false
+    work.sync = false
+    work.used_grenade = false
+    if work.say.len() > 0 { work.say = "" }
+    work.hits.clear()
+    work.shots.clear()
+    work.fx.clear()
+}
+
+pub fn SuitWeapon.title(weapon: SuitWeapon) -> str {
+    match weapon {
+        .Blaster => "Arm Blaster", .Missiles => "Missile Salvo", .Minigun => "Arm Minigun", .Launcher => "Grenade Launcher",
+    }
+}
+
+pub fn SuitWeapon.index(weapon: SuitWeapon) -> u8 {
+    match weapon { .Blaster => 0, .Missiles => 1, .Minigun => 2, .Launcher => 3 }
+}
+
+pub fn Suit.fitted(_s: Suit, w: Wearer, weapon: SuitWeapon) -> bool {
+    match weapon {
+        .Minigun => (w.mods & SUIT_MINIGUN) != 0, .Launcher => (w.mods & SUIT_LAUNCHER) != 0, _ => true,
+    }
+}
+
+pub fn Suit.powered(s: Suit, w: Wearer) -> bool {
+    w.pieces == 4 && s.energy > 0
+}
+
+pub fn Suit.active(s: Suit, w: Wearer) -> bool {
+    s.powered(w) && s.on
+}
+
+priv fn Suit.ready(s: Suit, w: Wearer, chest: bool, tell: bool, mut work: SuitWork) -> bool {
+    if s.active(w) { return true }
+    if !tell { return false }
+    if s.powered(w) { work.say = "Suit abilities are switched off." }
+        else if chest {
+            work.say = if w.pieces < 4 { "Power armor abilities need the full exo set (helmet, chestplate, leggings, boots)." }
+                else { "Suit power is out." }
+        }
+    false
+}
+
+priv fn Suit.spend(mut s: Suit, cost: i32, tell: bool, mut work: SuitWork) -> bool {
+    if s.energy < cost {
+        if tell { work.say = "Not enough suit power (${cost} needed)." }
+        return false
+    }
+    s.energy -= cost
+    true
+}
+
+priv fn cooled(now: i64, ready_at: i64, tell: bool, mut work: SuitWork) -> bool {
+    if now >= ready_at { return true }
+    if tell {
+        let tenths = (ready_at - now + 1) / 2
+        work.say = "Recharging... ${tenths / 10}.${tenths % 10} s"
+    }
+    false
+}
+
+priv fn flat_look(look: Vec3) -> Vec3 {
+    let flat = vec3(look.x, 0.0, look.z)
+    if vec_len_sqr(flat) > 1.0e-4 { vec_norm(flat) } else { flat }
+}
+
+priv fn right_of(look: Vec3) -> Vec3 {
+    let right = vec_cross(look, vec3(0.0, 1.0, 0.0))
+    if vec_len_sqr(right) < 1.0e-4 { vec3(1.0, 0.0, 0.0) } else { vec_norm(right) }
+}
+
+// A key of the wearer. `arg` is the charge in ticks for Jump, and 0 for a held-key repeat of Fire, which stays silent.
+// `chest` is whether the exo chestplate is worn; `targets` are the entities around the wearer.
+pub fn Suit.act(mut s: Suit, w: Wearer, chest: bool, act: SuitAct, arg: i32, now: i64, targets: [ShotEntity],
+    clip: (Vec3, Vec3) -> BlockHit, mut noise: Gaussian, mut work: SuitWork) {
+    match act {
+        .Toggle => {
+            if !chest { return }
+            s.on = !s.on
+            work.say = if s.on { "Suit abilities ON" } else { "Suit abilities OFF" }
+            work.fx.push(.Toggle)
+            work.tone = if s.on { 1.8 } else { 1.1 }
+            s.sync(now, mut work)
+        },
+        .Cycle => {
+            if !chest { return }
+            s.weapon = s.next_weapon(w)
+            s.spin = 0
+            work.say = "Suit weapon: ${s.weapon.title()}"
+            work.fx.push(.Cycle)
+            s.sync(now, mut work)
+        },
+        .Jump => s.jump(w, chest, arg, now, mut work),
+        .Double => s.double_jump(w, chest, now, mut work),
+        .Hover => s.hover(w, chest, now, mut work),
+        .Missiles => s.missiles(w, chest, true, now, targets, clip, mut work),
+        .Blaster => s.blaster(w, chest, true, now, targets, clip, mut work),
+        .Fire => {
+            let tell = arg != 0
+            if !s.fitted(w, s.weapon) { s.weapon = .Blaster }
+            match s.weapon {
+                .Blaster => s.blaster(w, chest, tell, now, targets, clip, mut work),
+                .Missiles => s.missiles(w, chest, tell, now, targets, clip, mut work),
+                .Minigun => s.minigun(w, chest, tell, now, targets, clip, mut noise, mut work),
+                .Launcher => s.lob(w, chest, tell, now, mut work),
+            }
+        },
+    }
+}
+
+priv fn Suit.next_weapon(s: Suit, w: Wearer) -> SuitWeapon {
+    match s.weapon {
+        .Blaster => .Missiles,
+        .Missiles => if s.fitted(w, .Minigun) { .Minigun } else if s.fitted(w, .Launcher) { .Launcher } else { .Blaster },
+        .Minigun => if s.fitted(w, .Launcher) { .Launcher } else { .Blaster },
+        .Launcher => .Blaster,
+    }
+}
+
+priv fn Suit.jump(mut s: Suit, w: Wearer, chest: bool, held: i32, now: i64, mut work: SuitWork) {
+    if !s.ready(w, chest, true, mut work) { return }
+    if (!w.on_ground && s.air_ticks > 3) || w.in_water || w.riding || !cooled(now, s.jump_at, true, mut work) { return }
+    let charge = clamp_f64(held.to_f64() / SUIT_JUMP_TICKS.to_f64(), 0.0, 1.0)
+    if !s.spend(floor_i64(150.0 + 450.0 * charge + 0.5).to_i32(), true, mut work) { return }
+    s.jump_at = now + 30
+    let push = if w.sprinting { 0.15 + 0.45 * charge } else { 0.0 }
+    let ahead = flat_look(w.look)
+    work.vel = vec3(w.vel.x + ahead.x * push, 0.5 + charge, w.vel.z + ahead.z * push)
+    work.moved = true
+    work.fall = 0.0
+    s.air_ticks = 4
+    s.double_used = false
+    work.fx.push(.Jump)
+    work.tone = 0.7 + 0.3 * charge.to_f32()
+    s.sync(now, mut work)
+}
+
+priv fn Suit.double_jump(mut s: Suit, w: Wearer, chest: bool, now: i64, mut work: SuitWork) {
+    if !s.ready(w, chest, false, mut work) { return }
+    if w.on_ground || s.air_ticks < 3 || s.double_used || w.in_water || w.riding || w.flying || now < s.double_at { return }
+    if !s.spend(200, true, mut work) { return }
+    s.double_used = true
+    s.double_at = now + 10
+    let ahead = flat_look(w.look)
+    let push = if w.sprinting || w.walking { 0.4 } else { 0.0 }
+    work.vel = vec3(w.vel.x + ahead.x * push, 0.85, w.vel.z + ahead.z * push)
+    work.moved = true
+    work.fall = 0.0
+    work.fx.push(.Thruster)
+    s.sync(now, mut work)
+}
+
+// Holding jump in the air after the thruster burst.
+priv fn Suit.hover(mut s: Suit, w: Wearer, chest: bool, now: i64, mut work: SuitWork) {
+    if !s.ready(w, chest, false, mut work) { return }
+    if w.on_ground || !s.double_used || w.in_water || w.riding || s.last_hover == now { return }
+    s.last_hover = now
+    if !s.spend(8, false, mut work) { return }
+    work.vel = vec3(w.vel.x, std.num.min(0.32, w.vel.y + 0.17), w.vel.z)
+    work.moved = true
+    work.fall = 0.0
+    if now % 2 == 0 { work.fx.push(.Hover) }
+}
+
+priv fn Suit.missiles(mut s: Suit, w: Wearer, chest: bool, tell: bool, now: i64, targets: [ShotEntity],
+    clip: (Vec3, Vec3) -> BlockHit, mut work: SuitWork) {
+    if !s.ready(w, chest, tell, mut work) || !cooled(now, s.missiles_at, tell, mut work) || !s.spend(700, tell, mut work) { return }
+    s.missiles_at = now + 160
+    s.salvo = 4
+    s.salvo_age = 0
+    s.salvo_target = lock_target(w, targets, clip)
+    work.say = if s.salvo_target != 0 { "Missile salvo: locked on" } else { "Missile salvo away" }
+    work.fx.push(.Missiles)
+    s.sync(now, mut work)
+}
+
+// The living target nearest to the crosshair: within 14 degrees, 3 to 48 blocks away and in sight.
+priv fn lock_target(w: Wearer, targets: [ShotEntity], clip: (Vec3, Vec3) -> BlockHit) -> u64 {
+    let best: u64 = 0
+    let best_dot = ic_core.cos(14.0 * TO_RADIANS)
+    for target in targets {
+        if !target.living || target.spectator || target.id == w.id { continue }
+        let middle = vec3((target.min_x + target.max_x) / 2.0, target.y + (target.max_y - target.min_y) * 0.5,
+            (target.min_z + target.max_z) / 2.0)
+        let to = vec_sub(middle, w.eye)
+        let distance = vec_len(to)
+        if distance < 3.0 || distance > 48.0 { continue }
+        let dot = vec_dot(vec_norm(to), w.look)
+        if dot < best_dot || clip(w.eye, vec_add(w.eye, to)).hit { continue }
+        best_dot = dot
+        best = target.id
+    }
+    best
+}
+
+@derive(Copy)
+priv struct ArmShot { target: u64, block: bool, at: Vec3 }
+
+// The first thing on a straight line from the eye; `wider` grows every box, on top of its pick radius.
+priv fn arm_shot(w: Wearer, dir: Vec3, range: f64, wider: f64, targets: [ShotEntity], clip: (Vec3, Vec3) -> BlockHit) -> ArmShot {
+    let end = vec_add(w.eye, vec_scale(dir, range))
+    let block = clip(w.eye, end)
+    let stop = if block.hit { block_hit_pos(block) } else { end }
+    let shot = ArmShot { target: 0, block: block.hit, at: stop }
+    let path = box_around(w.eye, stop, 1.0)
+    let nearest = 1.0e300
+    for target in targets {
+        if target.spectator || !target.pickable || target.id == w.id || target.id == w.vehicle { continue }
+        let box = ClipBox {
+            min_x: target.min_x, min_y: target.min_y, min_z: target.min_z, max_x: target.max_x, max_y: target.max_y, max_z: target.max_z,
+        }
+        if !boxes_touch(box, path) { continue }
+        let cut = aabb_clip(grown(box, std.num.max(0.1, target.pick_radius) + wider), w.eye, stop)
+        if !cut.hit { continue }
+        let at = clip_point_at(w.eye, stop, cut.t)
+        let distance = vec_dist_sqr(w.eye, at)
+        if distance < nearest {
+            nearest = distance
+            shot.target = target.id
+            shot.at = at
+        }
+    }
+    shot
+}
+
+priv fn arm_hit(shot: ArmShot, damage: f32, mut work: SuitWork) {
+    work.impact = shot.at
+    if shot.target != 0 { work.hits.push(SuitHit { target: shot.target, damage: damage, knock: 0.0, away: vec3(0.0, 0.0, 0.0) }) }
+}
+
+priv fn Suit.blaster(mut s: Suit, w: Wearer, chest: bool, tell: bool, now: i64, targets: [ShotEntity],
+    clip: (Vec3, Vec3) -> BlockHit, mut work: SuitWork) {
+    if !s.ready(w, chest, tell, mut work) || !cooled(now, s.blaster_at, tell, mut work) || !s.spend(150, tell, mut work) { return }
+    s.blaster_at = now + 24
+    arm_hit(arm_shot(w, w.look, 64.0, 0.1, targets, clip), 14.0, mut work)
+    work.fx.push(.Blaster)
+    s.sync(now, mut work)
+}
+
+priv fn Suit.minigun(mut s: Suit, w: Wearer, chest: bool, tell: bool, now: i64, targets: [ShotEntity],
+    clip: (Vec3, Vec3) -> BlockHit, mut noise: Gaussian, mut work: SuitWork) {
+    if !s.ready(w, chest, tell, mut work) { return }
+    s.trigger_at = now
+    if s.spin < SUIT_SPIN_TICKS {
+        s.spin += 1
+        if s.spin % 4 == 1 {
+            work.fx.push(.SpinUp)
+            work.tone = 0.6 + 0.9 * s.spin.to_f32() / SUIT_SPIN_TICKS.to_f32()
+        }
+        return
+    }
+    if !s.spend(6, tell, mut work) { return }
+    let x = noise.next() * 0.022
+    let y = noise.next() * 0.022
+    let z = noise.next() * 0.022
+    arm_hit(arm_shot(w, vec_norm(vec_add3(w.look, x, y, z)), 56.0, 0.05, targets, clip), 4.0, mut work)
+    work.fx.push(.Minigun)
+}
+
+priv fn Suit.lob(mut s: Suit, w: Wearer, chest: bool, tell: bool, now: i64, mut work: SuitWork) {
+    if !s.ready(w, chest, tell, mut work) || !cooled(now, s.grenade_at, tell, mut work) { return }
+    if w.grenades <= 0 {
+        if tell { work.say = "No 40mm grenades in your inventory." }
+        return
+    }
+    if !s.spend(100, tell, mut work) { return }
+    work.used_grenade = !w.creative
+    s.grenade_at = now + 20
+    s.lobs += 1
+    work.fx.push(.Grenade)
+    s.sync(now, mut work)
+}
+
+// Once per tick after the keys. `gap` is whether nothing is under the wearer for 3 blocks, `nearby` the living around.
+pub fn Suit.tick(mut s: Suit, w: Wearer, now: i64, tick: i64, gap: () -> bool, nearby: [ProjEntity], mut work: SuitWork) {
+    let active = s.active(w)
+    if s.slamming { s.slam_peak = std.num.max(s.slam_peak, w.pos.y) }
+    if w.on_ground || w.in_water || w.riding {
+        s.air_ticks = 0
+        s.double_used = false
+        s.peak = w.pos.y
+    } else {
+        s.air_ticks += 1
+        s.peak = std.num.max(s.peak, w.pos.y)
+    }
+    if active && w.sprinting && tick % 20 == 0 { let _ = s.spend(6, false, mut work) }
+    if !active { s.slamming = false } else {
+        if !s.slamming && !w.on_ground && w.sneaking && s.air_ticks >= 6 && !w.in_water && !w.flying && now >= s.slam_at && gap()
+            && s.spend(250, true, mut work) {
+            s.slamming = true
+            s.slam_peak = std.num.max(s.peak, w.pos.y)
+            work.fx.push(.SlamStart)
+            s.sync(now, mut work)
+        }
+        if s.slamming {
+            if w.on_ground && s.air_ticks == 0 { s.slam(w, s.slam_peak - w.pos.y, now, nearby, mut work) } else {
+                work.vel = vec3(work.vel.x * 0.3, -2.0, work.vel.z * 0.3)
+                work.moved = true
+                work.fall = std.num.max(work.fall, (s.slam_peak - w.pos.y).to_f32())
+            }
+        }
+    }
+    if s.spin > 0 && now - s.trigger_at > 1 { s.spin = std.num.max(0, s.spin - 2) }
+    if (w.pieces > 0 || s.was_active) && now - s.last_sync >= 40 { s.sync(now, mut work) }
+    if active != s.was_active {
+        s.was_active = active
+        s.sync(now, mut work)
+    }
+}
+
+// The landing itself; true when it was a ground pound, so the ordinary stomp is skipped.
+pub fn Suit.land(mut s: Suit, w: Wearer, fell: f32, now: i64, nearby: [ProjEntity], mut work: SuitWork) -> bool {
+    if !s.slamming { return false }
+    s.slam(w, std.num.max(fell.to_f64(), s.slam_peak - w.pos.y), now, nearby, mut work)
+    true
+}
+
+priv fn Suit.slam(mut s: Suit, w: Wearer, height: f64, now: i64, nearby: [ProjEntity], mut work: SuitWork) {
+    s.slamming = false
+    s.slam_at = now + 60
+    s.double_used = false
+    let power = clamp_f64((height - 2.0) / 18.0, 0.0, 1.0)
+    let damage = (6.0 + 26.0 * power).to_f32()
+    let radius = 3.5 + 4.5 * power
+    for target in nearby {
+        if !target.alive || target.id == w.id { continue }
+        if target.min_x >= w.pos.x + radius || target.max_x <= w.pos.x - radius || target.min_z >= w.pos.z + radius
+            || target.max_z <= w.pos.z - radius || target.min_y >= w.pos.y + 2.5 || target.max_y <= w.pos.y - 2.5 { continue }
+        let dx = target.x - w.pos.x
+        let dz = target.z - w.pos.z
+        let distance = ic_core.sqrt(dx * dx + dz * dz)
+        if distance > radius { continue }
+        let share = (1.0 - 0.6 * distance / radius).to_f32()
+        work.hits.push(SuitHit {
+            target: target.id, damage: damage * share, knock: 0.8 + 2.2 * power * share.to_f64(),
+            away: vec3(dx, 0.25 + 0.45 * power, dz),
+        })
+    }
+    work.fx.push(.Slam)
+    s.sync(now, mut work)
+}
+
+priv fn Suit.sync(mut s: Suit, now: i64, mut work: SuitWork) {
+    s.last_sync = now
+    work.sync = true
+}
+
+// Its wearer leaves the game. What the suit has to wait for goes on, what it is doing does not.
+pub fn Suit.leave(mut s: Suit) {
+    s.slamming = false
+    s.spin = 0
+    s.salvo = 0
+    s.lobs = 0
+    s.air_ticks = 0
+}
+
+// Missiles and grenades that leave the suit this tick; four missiles follow each other every 3 ticks.
+pub fn Suit.launch(mut s: Suit, w: Wearer, dim: u32, mut rng: LegacyRng, mut work: SuitWork) {
+    if s.salvo > 0 {
+        if s.salvo_age % 3 == 0 {
+            let side = if s.salvo % 2 == 0 { 0.55 } else { -0.55 }
+            s.salvo -= 1
+            let x = (rng.next_double() - 0.5) * 0.10
+            let y = (rng.next_double() - 0.5) * 0.06 + 0.04
+            let z = (rng.next_double() - 0.5) * 0.10
+            let shot = suit_shot(w, dim, PROJ_SUIT_MISSILE, side, vec_scale(vec_norm(vec_add3(w.look, x, y, z)), 1.7))
+            shot.target = s.salvo_target
+            work.shots.push(shot)
+            work.fx.push(.Launch)
+        }
+        s.salvo_age += 1
+    }
+    while s.lobs > 0 {
+        s.lobs -= 1
+        work.shots.push(suit_shot(w, dim, PROJ_SUIT_GRENADE, -0.55, vec_add3(vec_scale(w.look, 1.5), 0.0, 0.12, 0.0)))
+    }
+}
+
+priv fn suit_shot(w: Wearer, dim: u32, kind: u8, side: f64, vel: Vec3) -> Projectile {
+    let at = vec_add3(vec_add(vec_add(w.eye, vec_scale(w.look, 0.9)), vec_scale(right_of(w.look), side)), 0.0, 0.12, 0.0)
+    let shot = Projectile.new_projectile(kind, dim, 0)
+    shot.owner = w.id
+    shot.x = at.x
+    shot.y = at.y
+    shot.z = at.z
+    shot.vx = vel.x
+    shot.vy = vel.y
+    shot.vz = vel.z
+    shot
+}
+
+// Flight of a suit missile (homes after 4 ticks) or grenade (falls).
+pub fn Projectile.step_suit(mut p: Projectile, entities: [ProjEntity], min_build_y: f64, config: ProjConfig,
+    clip: (Vec3, Vec3) -> BlockHit, protected: (i64, i64, i64) -> bool) -> ProjStep {
+    let grenade = p.kind == PROJ_SUIT_GRENADE
+    let power: f32 = if grenade { 2.4 } else { 2.0 }
+    p.age += 1
+    let old = vec3(p.x, p.y, p.z)
+    let vel = vec3(p.vx, p.vy, p.vz)
+    if grenade { vel.y -= 0.045 } else if p.target != 0 && p.age > 4 {
+        for entity in entities {
+            if entity.id != p.target || !entity.alive { continue }
+            let want = vec_norm(vec_sub(entity.middle(), old))
+            vel = vec_scale(vec_norm(vec_add(vec_scale(vec_norm(vel), 0.8), vec_scale(want, 0.2))), 1.7)
+            break
+        }
+    }
+    p.vx = vel.x
+    p.vy = vel.y
+    p.vz = vel.z
+    let next = vec_add(old, vel)
+    let hit = clip(old, next)
+    let path = box_around(old, if hit.hit { block_hit_pos(hit) } else { next }, 0.45)
+    let at = next
+    let struck: u64 = 0
+    for entity in entities {
+        if !entity.alive || !entity.pickable || entity.id == p.owner || !box_hits(entity, path) { continue }
+        struck = entity.id
+        at = vec3(entity.x, entity.y + (entity.bb_height.to_f32() / 2.0).to_f64(), entity.z)
+        break
+    }
+    if struck == 0 && hit.hit { at = dmg_off(hit, 0.4) }
+    if struck == 0 && !hit.hit && p.age <= (if grenade { 70 } else { 90 }) && next.y >= min_build_y {
+        p.x = next.x
+        p.y = next.y
+        p.z = next.z
+        let step = proj_empty()
+        step.moved = true
+        step.x = next.x
+        step.y = next.y
+        step.z = next.z
+        return step
+    }
+    let blocks = config.missile_block_damage && !protected(floor_i64(at.x), floor_i64(at.y), floor_i64(at.z))
+    detonate_step(mut p, at, power, blocks, struck, false, 0.0)
+}
+
+priv fn ProjEntity.middle(entity: ProjEntity) -> Vec3 {
+    vec3(entity.x, entity.y + entity.bb_height * 0.5, entity.z)
+}

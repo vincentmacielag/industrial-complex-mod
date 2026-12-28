@@ -1,0 +1,239 @@
+namespace ic_move
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Pure civil fixed-wing tick (CivilPlane). Shares Fighter's gear/serverTick rules,
+// but uses CivilPlane.physics with per-subclass cruise/accel/rotate/stall/yaw/pitch limits.
+pub fn step_plane(mut moves: Move, index: u64, surface_height: i64) -> Wanted {
+    let hot = moves.t.hot[moves.v[index].profile.to_u64()]
+    let rules = moves.t.rules
+    let tick_before = moves.v[index].tick.to_u64()
+    let tick = tick_before + 1
+    moves.v[index].tick = tick.to_u32()
+
+    let old_yaw = moves.v[index].yaw
+    let old_pitch = moves.v[index].pitch
+    let old_y = moves.v[index].y
+    let on_ground = moves.v[index].on_ground != 0
+    let fwd0 = moves.v[index].in_fwd.to_f32()
+    let steer0 = moves.v[index].in_steer.to_f32()
+    let thr0 = moves.v[index].in_throttle.to_f32()
+    let raw_flags = moves.v[index].in_flags
+    let raw_driver = moves.v[index].in_driver != 0
+    let driver = raw_driver && hot.controls
+    let ai_fwd = moves.v[index].in_ai_fwd.to_f32()
+    let ai_steer = moves.v[index].in_ai_steer.to_f32()
+    let ai_pitch = moves.v[index].in_ai_pitch.to_f32()
+    let look_yaw = moves.v[index].in_look_yaw.to_f32()
+    let look_pitch = moves.v[index].in_look_pitch.to_f32()
+    let ai_request = ai_fwd != 0.0f32
+
+    let flags = moves.v[index].flags
+    let dmg = moves.v[index].dmg
+    let fuel_f = moves.v[index].fuel.to_f32()
+    let burn_acc_f = moves.v[index].burn_acc.to_f32()
+    let health = moves.v[index].health
+    let burn_ticks = moves.v[index].burn_ticks
+    let removed = moves.v[index].removed
+    let wrecked = moves.v[index].wrecked
+    let wreck_timer = moves.v[index].wreck_timer
+    let needs_fuel = driver && hot.needs_fuel
+    let out_level = rules.fuel_out_level.to_f32()
+    let low_frac = rules.fuel_low_frac.to_f32()
+    let warn: u8 = 0
+
+    let burning_before = (flags & 64) != 0
+    let engine_out_before = (needs_fuel && fuel_f <= out_level) || (dmg & 2) != 0
+        || (dmg & 32) != 0 || burning_before
+    if (driver || ai_request) && !engine_out_before {
+        if (flags & 1) == 0 { flags = flags + 1 }
+    } else if (flags & 1) != 0 {
+        flags = flags - 1
+    }
+    if burning_before {
+        if burn_ticks <= 1 {
+            burn_ticks = 0
+            removed = 1
+            if (flags & 1) != 0 { flags = flags - 1 }
+        } else {
+            burn_ticks = burn_ticks - 1
+        }
+    } else if health <= 0.0 && tick > rules.wreck_after_ticks.to_u64() {
+        health = 0.0
+        if (flags & 64) == 0 { flags = flags + 64 }
+        if (flags & 1) != 0 { flags = flags - 1 }
+        if (flags & 32) != 0 { flags = flags - 32 }
+        if (flags & 16) != 0 { flags = flags - 16 }
+        let offset = (tick % rules.wreck_burn_span.to_u64()).to_u32()
+        burn_ticks = rules.wreck_burn_base + offset
+    }
+
+    // CivilPlane.needsFuel() is always false, so V2.tick never burns fuel here.
+    let _ = (fuel_f, burn_acc_f, low_frac)
+
+    // Fighter.serverTick: gear flag 8 (altitude uses old x/y/z and zero tick displacement).
+    let alt = std.f64.floor(old_y).to_i64() - surface_height
+    let gear = on_ground || alt < 9
+    if gear {
+        if (flags & 8) == 0 { flags = flags + 8 }
+    } else if (flags & 8) != 0 {
+        flags = flags - 8
+    }
+
+    moves.v[index].flags = flags
+    moves.v[index].fuel = fuel_f.to_f64()
+    moves.v[index].burn_acc = burn_acc_f.to_f64()
+    moves.v[index].health = health
+    moves.v[index].burn_ticks = burn_ticks
+    moves.v[index].removed = removed
+    moves.v[index].wrecked = wrecked
+    moves.v[index].wreck_timer = wreck_timer
+    moves.v[index].want_warn = warn
+
+    let burning_now = (flags & 64) != 0
+    let engine_out = (needs_fuel && fuel_f <= out_level) || (dmg & 2) != 0
+        || (dmg & 32) != 0 || burning_now
+    let power: f32 = if engine_out {
+        0.0f32
+    } else if (dmg & 1) != 0 {
+        if tick % rules.engine_flash_period.to_u64() < rules.engine_flash_off.to_u64() {
+            0.0f32
+        } else {
+            rules.engine_flash_power.to_f32()
+        }
+    } else {
+        1.0f32
+    }
+
+    let thr = thr0
+    let in_flags = raw_flags
+    if removed == 0 && power < 1.0f32 {
+        thr = thr * power
+        if power <= 0.0f32 {
+            in_flags = in_flags & 0xffff_ffbfu32
+        }
+    }
+
+    if moves.v[index].slung != 0 {
+        return Wanted { vx: 0.0, vy: 0.0, vz: 0.0, yaw: old_yaw, warn: warn }
+    }
+
+    // CivilPlane.physics
+    let cruise = hot.max_speed
+    let accel = hot.accel
+    let rotate_at = hot.rotate_at
+    let stall = hot.stall
+    let yaw_rate = hot.plane_yaw_rate.to_f32()
+    let pitch_rate = hot.plane_pitch_rate.to_f32()
+    let pitch_limit = hot.pitch_limit.to_f32()
+    let speed = moves.v[index].speed
+    let throttle: f64 = if driver { thr.to_f64() } else { 0.0 }
+    let brake = driver && (in_flags & 128) != 0
+    let target = throttle * cruise
+    if driver && power <= 0.0f32 {
+        speed *= 0.9988
+    } else if target > speed {
+        speed = if target < speed + accel * power.to_f64() { target } else { speed + accel * power.to_f64() }
+    } else {
+        let dec = speed - accel * 1.6
+        speed = if target > dec { target } else { dec }
+    }
+    if brake {
+        speed *= if on_ground { 0.94 } else { 0.985 }
+    }
+    if !on_ground {
+        let prad0 = old_pitch.to_f32() * rules.deg_to_rad.to_f32()
+        let sin_p = ic_core.MthTable.sin(moves.t.mth, prad0).to_f64()
+        speed += sin_p * 0.004
+    }
+    if on_ground {
+        speed *= if throttle > 0.05 { 0.9995 } else { 0.992 }
+    }
+    let cap = cruise * 1.12
+    speed = clamp_f64(speed, 0.0, cap)
+
+    let yaw = old_yaw.to_f32()
+    let pitch = old_pitch.to_f32()
+    let dy: f32 = if driver {
+        wrap_deg_f32_air(look_yaw - yaw)
+    } else {
+        ai_steer * 3.0f32
+    }
+    let pitch_delta: f32 = if driver {
+        wrap_deg_f32_air(look_pitch - pitch)
+    } else {
+        ai_pitch - pitch
+    }
+    let turn_factor: f32 = clamp_f64(speed / (cruise * 0.7), 0.3, 1.0).to_f32()
+    let flying = !on_ground || speed > rotate_at
+    if on_ground && speed < rotate_at * 0.9 {
+        let steer = if driver { steer0 } else { ai_steer }
+        let inner: f32 = clamp_f64(speed * 8.0, 0.25, 1.0).to_f32()
+        yaw = yaw - (steer * 2.2f32 * inner)
+        pitch = pitch * 0.8f32
+        if driver && abs_f64(steer0.to_f64()) < 0.01 && speed > 0.1 {
+            yaw = yaw + clamp_f32_air(dy, -0.9f32, 0.9f32)
+        }
+    } else {
+        let yr_lim = yaw_rate * turn_factor
+        yaw = yaw + clamp_f32_air(dy, -yr_lim, yr_lim)
+        let pr_lim = pitch_rate * turn_factor
+        let new_pitch = pitch + clamp_f32_air(pitch_delta, -pr_lim, pr_lim)
+        if speed < rotate_at && on_ground {
+            new_pitch = max_f32_air(new_pitch, 0.0f32)
+        }
+        if !on_ground && speed < stall {
+            new_pitch = new_pitch + ((45.0f32 - new_pitch) * 0.04f32)
+        }
+        pitch = clamp_f32_air(new_pitch, -pitch_limit, pitch_limit)
+    }
+
+    let yrad = yaw * rules.deg_to_rad.to_f32()
+    let prad = pitch * rules.deg_to_rad.to_f32()
+    let sin_yaw = ic_core.MthTable.sin(moves.t.mth, yrad)
+    let cy = ic_core.MthTable.cos(moves.t.mth, yrad)
+    let sin_pitch = ic_core.MthTable.sin(moves.t.mth, prad)
+    let cos_pitch = ic_core.MthTable.cos(moves.t.mth, prad)
+    let nose_x = (-sin_yaw * cos_pitch).to_f64()
+    let nose_y = (-sin_pitch).to_f64()
+    let nose_z = (cy * cos_pitch).to_f64()
+    let velocity_y = nose_y * speed
+    if !on_ground {
+        let sink = stall * 1.35 - speed
+        if sink > 0.0 { velocity_y -= sink * 0.3 }
+    } else if !flying {
+        velocity_y = (if velocity_y < 0.0 { velocity_y } else { 0.0 }) - 0.05
+    }
+    let dx = nose_x * speed
+    let dz = nose_z * speed
+    if on_ground && !flying {
+        dx = (-sin_yaw).to_f64() * speed
+        dz = cy.to_f64() * speed
+    }
+
+    moves.v[index].speed = speed
+    moves.v[index].yaw = yaw.to_f64()
+    moves.v[index].pitch = pitch.to_f64()
+    let _ = (fwd0, ai_fwd)
+    Wanted { vx: dx, vy: velocity_y, vz: dz, yaw: yaw.to_f64(), warn: warn }
+}
+
+pub fn finish_plane(mut moves: Move, index: u64, wanted: Wanted, touch: AirTouch, roll: u32) {
+    if moves.v[index].slung != 0 { return }
+    let impact = ic_core.sqrt(wanted.vx * wanted.vx + wanted.vy * wanted.vy
+        + wanted.vz * wanted.vz)
+    if touch.hcol {
+        if !touch.client_side && impact > 0.45 {
+            crash_damage(mut moves, index, round_f32(impact * 55.0), roll)
+            moves.v[index].speed = moves.v[index].speed * 0.3
+        } else {
+            moves.v[index].speed = moves.v[index].speed * 0.6
+        }
+    }
+    if !touch.client_side && touch.vcol && wanted.vy < -0.45 {
+        let soft = moves.v[index].pitch.to_f32() < 25.0f32 && wanted.vy > -0.9
+            && (moves.v[index].flags & 8) != 0
+        if !soft {
+            crash_damage(mut moves, index, round_f32(-wanted.vy * 50.0), roll)
+            moves.v[index].speed = moves.v[index].speed * 0.6
+        }
+    }
+}

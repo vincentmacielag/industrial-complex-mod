@@ -1,0 +1,140 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Cars parked in the streets and car parks of the nations map, in an ordinary world at the places that stand there. Each is locked and an ordinary vehicle of the garage; one that
+// nobody has touched goes away with the players, and one that was taken leaves its place empty for a while.
+
+const PARKED_SEEN: f64 = 96.0
+const PARKED_LOST: f64 = 112.0
+const MOST_PARKED: u64 = 40
+/// So many come in a second.
+const PARKED_AT_ONCE: u64 = 8
+const REFILL_TICKS: i64 = 24000
+/// A place with something in the way is looked at again after this.
+const BLOCKED_TICKS: i64 = 600
+
+struct CarSpot { x: f64, y: f64, z: f64, yaw: f64, kind: str, paint: u8, fuel: f64 }
+
+/// `refill` is the tick from which a place that was emptied gets a car again, 0 for one that never was; `live` are places with
+/// their cars.
+pub struct CarPark { spots: Vec<CarSpot>, refill: Vec<i64>, live: Vec<(u64, u32)> }
+
+fn CarPark.of(move spots: Vec<CarSpot>) -> CarPark {
+    let n = spots.len()
+    CarPark { spots: spots, refill: Vec.filled<i64>(n, 0), live: [] }
+}
+
+fn CarPark.new() -> CarPark {
+    let t = ic_core.Table.parse(move_table("parked.tsv"))
+    CarPark.of([CarSpot { x: t.num(r, 0), y: t.num(r, 1), z: t.num(r, 2), yaw: t.num(r, 3), kind: t.text(r, 4).to_owned(), paint: t.int(r, 5).to_u8(), fuel: t.num(r, 6) } for r in 0..t.len()])
+}
+
+/// Which places there are is known later than what the save says of them.
+fn CarPark.fit(mut p: CarPark) {
+    p.refill.truncate(p.spots.len())
+    while p.refill.len() < p.spots.len() { p.refill.push(0) }
+    p.live = p.live.filter { l => l.0 < p.spots.len() }
+}
+
+/// Adds the cars of the map that park at a place that stands here.
+fn CarPark.settle(mut p: CarPark, map: [CarSpot], t: ic_site.Twin) {
+    for s in map {
+        let (x, z) = t.point(s.x, s.z)
+        if t.has(std.f64.floor(x).to_i64(), std.f64.floor(z).to_i64()) { p.spots.push(CarSpot { x: x, y: s.y + t.up.to_f64(), z: z, yaw: t.yaw(s.yaw), ..s.clone() }) }
+    }
+}
+
+/// Once a second: untouched cars go when everybody has gone, and empty places near players get theirs, the nearest first.
+fn parked_cars_tick(mut g: Game, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.streets.park.refill.len() != g.streets.park.spots.len() { g.streets.park.fit() }
+    let near = g.garage.riders.filter { r => r.dim == 0 && !r.watching && r.health > 0.0 }
+    let k: u64 = 0
+    while k < g.streets.park.live.len() {
+        let (s, uid) = g.streets.park.live[k]
+        let spot = g.streets.park.spots[s].clone()
+        let car = g.garage.m.find(uid)
+        if car is .Some(i) && !g.garage.touched(i, spot) {
+            if near.any({ r => ic_core.hypot(r.x - spot.x, r.z - spot.z) < PARKED_LOST }) {
+                k += 1
+                continue
+            }
+            g.garage.remove(mut g.scene, i)
+        } else { g.streets.park.refill[s] = now + REFILL_TICKS }
+        let _ = g.streets.park.live.swap_remove(k) ?? return
+    }
+    let empty: Vec<(i64, u64)> = []
+    for s in 0..g.streets.park.spots.len() {
+        if g.streets.park.refill[s] > now { continue }
+        let (x, z) = (g.streets.park.spots[s].x, g.streets.park.spots[s].z)
+        let best = PARKED_SEEN
+        for r in near { best = std.f64.min(best, ic_core.hypot(r.x - x, r.z - z)) }
+        if best < PARKED_SEEN && !g.streets.park.live.any({ l => l.0 == s }) { empty.push(((best * 256.0).to_i64(), s)) }
+    }
+    empty.sort_by { a, b => a.0.cmp(b.0) }
+    let made: u64 = 0
+    for (_, s) in empty {
+        if made == PARKED_AT_ONCE || g.streets.park.live.len() >= MOST_PARKED { return }
+        let spot = g.streets.park.spots[s].clone()
+        if !ic_host.loaded(0, spot.x, spot.z) { continue }
+        // a place that was emptied fills only while nobody looks
+        if g.streets.park.refill[s] > 0 && near.any({ r => looks_at(r, spot) }) { continue }
+        match g.garage.park_car(spot) {
+            .Some(uid) => {
+                g.streets.park.live.push((s, uid))
+                made += 1
+            },
+            .None => g.streets.park.refill[s] = now + BLOCKED_TICKS,
+        }
+    }
+}
+
+fn looks_at(r: ic_host.Rider, spot: CarSpot) -> bool {
+    let (dx, dy, dz) = (spot.x - r.x, spot.y + 1.0 - (r.y + r.eyes), spot.z - r.z)
+    let far = ic_core.sqrt(dx * dx + dy * dy + dz * dz)
+    if far > PARKED_LOST || far < 3.0 { return far < 3.0 }
+    let (lx, lz) = flat_look(r)
+    let (down, _) = ic_core.sin_cos(r.pitch.to_f64() * 0.017453292519943295)
+    (dx * lx - dy * down + dz * lz) / far > 0.35
+}
+
+/// Whether anybody got in, opened, hit, pushed or filled a parked car: from then on it is like any other.
+fn Garage.touched(g: Garage, i: u64, spot: CarSpot) -> bool {
+    let v = g.m.v[i]
+    !v.extra.locked || v.extra.passengers.len() > 0 || v.health < g.m.t.max_health[v.profile.to_u64()] || v.extra.cargo.any({ c => c.count > 0 }) || ic_core.hypot(v.x - spot.x, v.z - spot.z) > 0.5
+}
+
+/// Puts the car of a place there and gives its number, when nothing is in the way.
+fn Garage.park_car(mut g: Garage, spot: CarSpot) -> Option<u32> needs { marrow.WorldRead } {
+    let profile = g.profile_of(spot.kind)
+    let y = g.car_floor(profile.to_u64(), spot) ?? return .None
+    let i = g.add(profile, 0, spot.x, y, spot.z, spot.yaw)
+    g.m.v[i].look = spot.paint
+    g.m.v[i].extra.locked = true
+    g.m.v[i].fuel = ic_move.round_f32(g.m.t.fuel_cap[profile.to_u64()] * spot.fuel)
+    .Some(g.m.v[i].uid)
+}
+
+/// The height a parked car's wheels stand at: the road may be a slab, or a block higher or lower than the place says.
+fn Garage.car_floor(mut g: Garage, p: u64, spot: CarSpot) -> Option<f64> needs { marrow.WorldRead } {
+    let (x, z) = (std.f64.floor(spot.x), std.f64.floor(spot.z))
+    for up in [0.0f64, 1.0, -1.0, 2.0] {
+        let y = std.f64.floor(spot.y + 0.001) + up
+        if !g.terrain.look(0, ic_move.Solid { lo: [x + 0.1, y - 0.9, z + 0.1], hi: [x + 0.9, y - 0.1, z + 0.9] }) { return .None }
+        let top = -1000.0f64
+        for s in g.terrain.near { if s.lo[1] >= y - 1.0 { top = std.f64.max(top, s.hi[1]) } }
+        if top <= y + 0.01 && top >= y - 0.6 && g.car_fits(p, spot, top) { return .Some(top) }
+    }
+    .None
+}
+
+/// Whether a car has room there with its whole length; every place lies along the grid.
+fn Garage.car_fits(mut g: Garage, p: u64, spot: CarSpot, y: f64) -> bool needs { marrow.WorldRead } {
+    // the original draws a vehicle up to 0.6 of its length and a block away
+    let (long, wide) = ((g.m.t.cull_radius[p] - 1.0) / 1.2, g.m.t.width[p] / 2.0)
+    for (along, side, low) in [(long - 0.2, wide - 0.2, 0.3f64), (wide - 0.05, wide - 0.05, 0.05f64)] {
+        let (dx, dz) = if spot.yaw % 180.0 == 0.0 { (side, along) } else { (along, side) }
+        let body = ic_move.Solid { lo: [spot.x - dx, y + low, spot.z - dz], hi: [spot.x + dx, y + g.m.t.height[p], spot.z + dz] }
+        if !g.terrain.look(0, body) || g.terrain.blocked(body) { return false }
+        for j in 0..g.m.len() { if g.m.v[j].dim == 0 && g.m.body(j).meets(body) { return false } }
+    }
+    true
+}

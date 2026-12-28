@@ -1,0 +1,299 @@
+namespace ic_energy
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Where the loads of a mine go: they stay in its warehouse, are sold, are carried to a container on the owner's land, or
+// go to the mill. The host knows the containers; here is what is chosen, what a carrier costs and what has room.
+
+pub const SHIP_VIEW: u32 = 40
+pub const SHIP_TO: u32 = 41
+pub const SHIP_NOW: u32 = 42
+pub const ITEM_MODE: u32 = 43
+pub const MILL_METAL: u32 = 44
+pub const MILL_BACK_TO: u32 = 45
+pub const MILL_BACK_ME: u32 = 46
+pub const MILL_EACH: u32 = 47
+pub const MILL_NOW: u32 = 48
+/// To a place of the shipping company, whose number they carry: with an own truck, or the haulage firm.
+pub const HAUL_OWN: u32 = 49
+pub const HAUL_FIRM: u32 = 50
+
+/// Pages of a plot: its own, where loads go, the mill.
+pub const TAB_PLOT: u32 = 0
+pub const TAB_SHIP: u32 = 1
+pub const TAB_MILL: u32 = 2
+
+const CHEST_PILE: i64 = 64
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Mode { Keep, Sell, Deliver, Mill }
+
+/// A block of the overworld.
+@derive(Copy, Eq, bind.Pack)
+pub struct Spot { pub x: i64, pub y: i64, pub z: i64 }
+
+pub fn Spot.text(s: Spot) -> str { "${s.x} ${s.y} ${s.z}" }
+/// The two numbers a button carries.
+pub fn Spot.a(s: Spot) -> i64 { s.x }
+pub fn Spot.b(s: Spot) -> i64 { (s.y + 4096) << 32 | (s.z + 0x4000_0000) }
+pub fn spot_from(a: i64, b: i64) -> Spot { Spot { x: a, y: (b >> 32) - 4096, z: (b & 0xFFFF_FFFF) - 0x4000_0000 } }
+
+/// A container somebody put up or opened. `by` put it up, 0 when nobody knows.
+@derive(Eq, bind.Pack)
+pub struct Depot { pub at: Spot, pub what: str, pub by: u64 }
+
+/// A container a page offers.
+@derive(Eq)
+pub struct Place { pub at: Spot, pub name: str }
+
+/// A Loading Bay, port or airport a page offers, with what the haulage firm asks for all there is.
+pub struct Haul { pub place: u32, pub name: str, pub fee: i64, pub minutes: i64 }
+
+@derive(Eq, bind.Pack)
+struct OwnMode { item: str, mode: Mode }
+
+/// What a plot's owner chose for its loads.
+@derive(Eq, bind.Pack)
+pub struct Route {
+    pub mode: Mode = .Keep
+    /// Items that go their own way.
+    own: Vec<OwnMode> = []
+    /// The container loads are carried to.
+    pub spot: Option<Spot> = .None, pub spot_name: str = ""
+    /// What the mill makes, "" for the same metal, and where that goes: .None is to `by`, who set it up.
+    pub ingot: str = "", pub back: Option<Spot> = .None, pub back_name: str = "", pub by: u64 = 0
+    /// Still to be carried, and still to be sent to the mill.
+    pub owed: Vec<Goods> = [], pub to_mill: Vec<Goods> = []
+    /// Somebody has to go now.
+    pub due: bool = false
+    /// What came of the last load, and whether the owner was told that it waits.
+    pub note: str = "", pub told: bool = false
+}
+
+/// Do goods wait because the way they were to go is shut?
+pub fn Route.waits(r: Route) -> bool { r.note.contains("wait") || r.note.contains("not paid") }
+
+/// One line for the chat when a delivery begins to wait. A mine that stopped has said so already.
+pub fn Mines.tell_waiting(mut m: Mines, i: u64) {
+    let waits = m.plots[i].halt == .None && m.plots[i].route.waits()
+    if waits && !m.plots[i].route.told {
+        m.notes.push(Note { account: m.plots[i].account.clone(), text: "[Mine] ${m.t.mines[m.t.pads[m.plots[i].pad].mine].name} ${m.plots[i].route.note} Check what happens with the ore (claim desk or My Businesses)." })
+    }
+    m.plots[i].route.told = waits
+}
+
+pub fn Route.mode_of(r: Route, item: str) -> Mode {
+    for o in r.own { if o.item == item { return o.mode } }
+    r.mode
+}
+
+pub fn Route.has_own(r: Route, item: str) -> bool { r.own.any({ o => o.item == item }) }
+
+/// The next choice for one item: as the plot, stay, sell, carry, mill.
+pub fn Route.turn(mut r: Route, item: str, melts: bool) {
+    let i = r.own.find_index({ o => o.item == item })
+    let next: Option<Mode> = match i {
+        .None => .Some(.Keep),
+        .Some(n) => match r.own[n].mode {
+            .Keep => .Some(.Sell),
+            .Sell => if r.spot is .Some(_) { .Some(.Deliver) } else if melts { .Some(.Mill) } else { .None },
+            .Deliver => if melts { .Some(.Mill) } else { .None },
+            .Mill => .None,
+        },
+    }
+    r.own.retain({ o => o.item != item })
+    if next is .Some(mode) { r.own.push(OwnMode { item: item.clone(), mode: mode }) }
+    r.forget_others()
+}
+
+/// Nothing waits for a way that is no longer chosen.
+pub fn Route.forget_others(mut r: Route) {
+    let kept: Vec<Goods> = []
+    for g in r.owed { if r.mode_of(g.item) == .Deliver { kept.push(g.clone()) } }
+    let melting: Vec<Goods> = []
+    for g in r.to_mill { if r.mode_of(g.item) == .Mill { melting.push(g.clone()) } }
+    r.owed = kept
+    r.to_mill = melting
+    if r.owed.is_empty() && r.to_mill.is_empty() { r.due = false }
+}
+
+pub fn mode_text(m: Mode) -> str { match m { .Keep => "stays here", .Sell => "is sold", .Deliver => "is carried", .Mill => "to the mill" } }
+
+/// Ore or rock, not a robot or a battery pack that lies in the warehouse.
+pub fn is_ore(item: str) -> bool { item != ROBOT && item != PACK }
+
+/// The ore and rock in the plot's warehouse.
+pub fn Mines.ore(m: Mines, i: u64) -> Vec<Goods> {
+    let p = m.plots[i]
+    match m.store(p.account, m.t.pads[p.pad].mine) { .Some(s) => s.goods.filter({ o => is_ore(o.item) }), .None => [] }
+}
+
+/// Goods that come back to a warehouse; they are let in even when it is full.
+pub fn Mines.put_back(mut m: Mines, account: str, mine: u64, item: str, count: i64) {
+    let s = m.section(account, mine)
+    add_goods(mut m.sections[s].goods, item, count)
+}
+
+/// The same without what its owner wants to stay.
+pub fn Mines.loose(m: Mines, i: u64) -> Vec<Goods> {
+    let r = m.plots[i].route
+    m.ore(i).filter({ o => !r.has_own(o.item) || r.mode_of(o.item) != .Keep })
+}
+
+/// As much of `want` as there is.
+pub fn clipped(want: Vec<Goods>, there: Vec<Goods>) -> Vec<Goods> {
+    let out: Vec<Goods> = []
+    for w in want { for t in there { if t.item == w.item { add_goods(mut out, w.item, std.num.min(w.count, t.count)) } } }
+    out
+}
+
+/// `list` without what went.
+pub fn without(list: Vec<Goods>, gone: Vec<Goods>) -> Vec<Goods> {
+    let out: Vec<Goods> = []
+    for l in list {
+        let left = l.count
+        for g in gone { if g.item == l.item { left -= g.count } }
+        add_goods(mut out, l.item, left)
+    }
+    out
+}
+
+// ---- the carrier ----
+
+/// Blocks from the warehouse of the mine.
+pub fn Mine.away(m: Mine, to: Spot) -> i64 { round(flat(m.store, (to.x, to.z))) }
+
+/// $15 and $1 a stack for a kilometre, as the mill asks for its own deliveries.
+pub fn carrier_fee(goods: Vec<Goods>, away: i64) -> i64 { stack_fee(stacks(goods), away) }
+
+fn stack_fee(count: i64, away: i64) -> i64 { DELIVERY_BASE + round(count.to_f64() * std.num.max(1.0, std.f64.ceil(away.to_f64() / 100.0)) / 10.0) }
+
+/// About how many stacks one day's load is.
+fn Mines.usual_stacks(m: Mines, i: u64) -> i64 {
+    if !m.plots[i].last.is_empty() { return stacks(m.plots[i].last) }
+    let n = m.per_day(i)
+    std.num.max(1, (n + 63) / 64 + std.num.min(n, 4))
+}
+
+// ---- room ----
+
+/// Would all of it go into these slots? A free slot is one with nothing in it.
+pub fn has_room(slots: Vec<Goods>, all: Vec<Goods>) -> bool {
+    let s = slots.clone()
+    for g in all {
+        let left = g.count
+        for i in 0..s.len() {
+            if left <= 0 { break }
+            if s[i].count > 0 && s[i].item != g.item { continue }
+            let n = std.num.clamp(CHEST_PILE - s[i].count, 0, left)
+            if n == 0 { continue }
+            s[i] = Goods { item: g.item.clone(), count: s[i].count + n }
+            left -= n
+        }
+        if left > 0 { return false }
+    }
+    true
+}
+
+/// Would these ingots go into the container, with those that are on their way to it already?
+pub fn Mill.has_room(m: Mill, slots: Vec<Goods>, at: Spot, more: Vec<Goods>) -> bool {
+    let all = more.clone()
+    for o in m.orders { if o.spot == .Some(at) { for g in o.out { add_goods(mut all, g.item, g.count) } } }
+    has_room(slots, all)
+}
+
+/// As much of `want` as the container takes in ingots; all of it when all of it fits, or nothing does.
+pub fn Mill.fit(m: Mill, account: str, want: Vec<Goods>, choice: str, from: (i64, i64), slots: Vec<Goods>, at: Spot) -> Vec<Goods> {
+    let to = (at.x, at.z)
+    let whole = m.quote(account, want, choice, from, to, false)
+    if want.is_empty() || whole.why != "" || m.has_room(slots, at, whole.out) { return want.clone() }
+    let best = want.clone()
+    let (lo, hi) = (1i64, 63i64)
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        let part: Vec<Goods> = []
+        for g in want { add_goods(mut part, g.item, g.count * mid / 64) }
+        let q = m.quote(account, part, choice, from, to, false)
+        // Too little for an ingot is no answer about the room.
+        if q.why != "" { lo = mid + 1 } else if m.has_room(slots, at, q.out) {
+            best = part.clone()
+            lo = mid + 1
+        } else { hi = mid - 1 }
+    }
+    best
+}
+
+// ---- the pages ----
+
+/// Why a carrier is dear, "" when they are not. `worth` is what the last load sells for, or the stock before there was one.
+fn Mines.dear(m: Mines, i: u64, fee: i64, worth: i64) -> str {
+    let none = m.plots[i].last.is_empty()
+    if none && m.ore(i).is_empty() || fee <= worth { "" } else { "That is more than ${if none { "the stock" } else { "a load" }} sells for (about ${ic_core.money(worth)})." }
+}
+
+/// "Where do loads go?" `worth` is what a load sells for.
+pub fn Mines.page_ship(m: Mines, i: u64, places: Vec<Place>, worth: i64, hauls: Vec<Haul>) -> ic_ui.Page {
+    let q = m.plots[i]
+    let mine = m.t.mines[m.t.pads[q.pad].mine]
+    let p = ic_ui.Page.new("Deliver to a container of yours")
+    p.button(SHIP_VIEW, TAB_PLOT.to_i64(), 0, "Back to the mine")
+    p.text("Chests, barrels, part bins and Loading Bays on your land. A carrier takes each load there for a fee.", .Muted)
+    if places.is_empty() { p.text("No container found. Buy land (Tablet > Buy land > Lots for sale), put a chest or a Loading Bay on it or open the one there, then come back.", .Warn) }
+    for o in places {
+        let away = mine.away(o.at)
+        let fee = stack_fee(m.usual_stacks(i), away)
+        let here = q.route.spot == .Some(o.at)
+        p.row(o.name, "$away blocks away, about ${ic_core.money(fee)} per load of ${m.usual_stacks(i)} stacks", if here { .Good } else { .Plain })
+        let warn = m.dear(i, fee, worth)
+        if warn != "" { p.text(warn, .Bad) }
+        p.widgets.push(.Button { verb: SHIP_TO, a: o.at.a(), b: o.at.b(), label: if here && q.route.mode == .Deliver { "Loads go here" } else { "Deliver here" }, why: "", ask: false, tone: if here && q.route.mode == .Deliver { .Accent } else { .Plain } })
+    }
+    if hauls.is_empty() { return p }
+    p.heading("What lies here now, by road")
+    p.text("To the store of your shipping company, up to 108 stacks at a time. See Tablet > Shipping for where it is.", .Muted)
+    let none = if m.loose(i).is_empty() { "There is no ore in the warehouse." } else { "" }
+    for h in hauls {
+        p.row(h.name, "haulage firm ${ic_core.money(h.fee)}, ${h.minutes} min", .Plain)
+        p.widgets.push(.Split { shares: [50, 50] })
+        p.button_if(HAUL_OWN, h.place.to_i64(), 0, "With your own truck", none)
+        p.widgets.push(.Next)
+        p.widgets.push(.Button { verb: HAUL_FIRM, a: h.place.to_i64(), b: 0, label: "Haulage firm", why: none.clone(), ask: true, tone: .Plain })
+        p.widgets.push(.End)
+    }
+    p
+}
+
+fn order_state(o: MillOrder, now: i64) -> str {
+    if o.arrive > now { "arrives ${wait_text(o.arrive - now)}" } else if o.note != "" { o.note.clone() } else if o.spot is .None { "waiting for you" } else { "arriving" }
+}
+
+/// "To the mill". `q` is the quote for all there is, or for what the container takes of it when `part` is true.
+pub fn Mines.page_melt(m: Mines, i: u64, places: Vec<Place>, makes: Vec<str>, q: MillQuote, raw: i64, part: bool, orders: Vec<MillOrder>, now: i64) -> ic_ui.Page {
+    let r = m.plots[i].route
+    let p = ic_ui.Page.new("Send to the mill")
+    p.widgets.push(.Split { shares: [33, 33, 34] })
+    p.button(SHIP_VIEW, TAB_PLOT.to_i64(), 0, "Back to the mine")
+    p.text("The mill turns ore and raw metal into ingots for 3% of their value plus delivery. Stone, coal and gems stay here.", .Muted)
+    p.heading("Ingots go to")
+    p.widgets.push(.Button { verb: MILL_BACK_ME, a: 0, b: 0, label: "You", why: "", ask: false, tone: if r.back is .None { .Accent } else { .Plain } })
+    for o in places { p.widgets.push(.Button { verb: MILL_BACK_TO, a: o.at.a(), b: o.at.b(), label: o.name.clone(), why: "", ask: false, tone: if r.back == .Some(o.at) { .Accent } else { .Plain } }) }
+    p.widgets.push(.Next)
+    p.heading("Make")
+    let lines: Vec<ic_ui.Line> = [ic_ui.Line { a: -1, cells: ["Same metal"], chosen: r.ingot == "", tone: .Plain }]
+    for n in 0..INGOTS.len() { if makes.contains(INGOTS[n]) { lines.push(ic_ui.Line { a: n.to_i64(), cells: [nice(INGOTS[n])], chosen: r.ingot == INGOTS[n], tone: .Plain }) } }
+    p.widgets.push(.List { verb: MILL_METAL, heads: ["Metal"], widths: [100], lines: lines, show: 10 })
+    p.widgets.push(.Next)
+    p.heading("Send")
+    p.widgets.push(.Button { verb: MILL_EACH, a: 0, b: 0, label: if r.mode == .Mill { "Each load goes: on" } else { "Send each load" }, why: "", ask: r.mode != .Mill, tone: if r.mode == .Mill { .Accent } else { .Plain } })
+    if q.why != "" { p.text(q.why, .Muted) } else {
+        p.row(if part { "It has room for" } else { "In the warehouse" }, metal_text(q.take), .Plain)
+        p.row("You get", metal_text(q.out), .Good)
+        p.row("Mill fee", ic_core.money(q.fee), .Plain)
+        p.row("Delivery", ic_core.money(q.delivery), .Plain)
+        p.row("Arrives in", wait_text(q.ticks), .Plain)
+        p.text("Sold raw it would pay about ${ic_core.money(raw)}.", .Muted)
+    }
+    p.button_if(MILL_NOW, q.stamp(), 0, "Send now", q.why)
+    if !orders.is_empty() { p.heading("At the mill") }
+    for o in orders { p.row(metal_text(o.out), order_state(o, now), .Plain) }
+    p.widgets.push(.End)
+    p
+}

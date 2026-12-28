@@ -1,0 +1,369 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The desert places in the game: their fighters and stalls, what makes them angry, and the raids on them. The fighters
+// and raiders are soldiers like the nations' own; the people behind the stalls are those the original had there.
+
+const RAIDER_SPEED: f64 = 0.28
+const RAIDER_ARMOR: f64 = 4.0
+/// The fighters of a place count from here, a thousand for each.
+const DESERT_KEYS: u64 = 1u64 << 20
+/// A seller has this number plus their row of the table towns.
+const SELLER_KEYS: u64 = 1u64 << 30
+const TALK_PAPERS: u32 = 1
+const TALK_ELDER: u32 = 2
+const DO_PAY: u32 = 10
+const PAPERS_PRICE: i64 = 3000
+const GIFT_PRICE: i64 = 500
+/// What is theirs to go through.
+const THEIR_CHESTS: [str; 7] = ["chest", "barrel", "hopper", "furnace", "smoker", "shulker_box", "dispenser"]
+
+struct Stallkeeper { row: u64, site: i64 }
+
+// ---- who lives there ----
+
+/// Finds the desert places of the map and the people the original had in them.
+fn desert_chart(mut g: Game) {
+    let sites: Vec<ic_realm.DesertSite> = []
+    let stalls: Vec<ic_people.Placed> = []
+    for place in 0..g.lands.t.desert_places.len() { sites.push(g.lands.realm.desert.sites[g.lands.realm.desert_charted(g.lands.t, place)].clone()) }
+    for s in sites {
+        // the tour left before anybody had moved into one of the two cities, and both are the same
+        let rows = desert_people(g, s)
+        if s.kind == "insurgent_city" { for o in sites { if rows.is_empty() && o.kind == s.kind { rows = move_in(mut g, o, s) } } }
+        for row in rows {
+            let home = g.folk.people.t.towns.rows[row].home
+            g.regions.sellers.push(Stallkeeper { row: row, site: s.id })
+            stalls.push(ic_people.Placed { low: home, high: home })
+        }
+    }
+    // they shut in a raid, so we put them there
+    let _ = g.folk.leave_out("regions", stalls)
+}
+
+/// The rows of towns.tsv with the people of a desert place.
+fn desert_people(g: Game, s: ic_realm.DesertSite) -> Vec<u64> {
+    let near = g.folk.people.t.towns.homes_near(s.x, s.z, ic_realm.desert_site_radius(s.kind) + 8)
+    near.filter { row => g.folk.people.t.towns.rows[row].company.starts_with("dust_") }
+}
+
+/// The people of one place in another, as new rows, which stand in no square: only we show them.
+fn move_in(mut g: Game, from: ic_realm.DesertSite, to: ic_realm.DesertSite) -> Vec<u64> {
+    let first = g.folk.people.t.towns.rows.len()
+    for row in desert_people(g, from) {
+        let man = g.folk.people.t.towns.rows[row].clone()
+        let home = ic_people.block(0, man.home.x + (to.x - from.x).to_i32(), man.home.y + (to.y - from.y).to_i32(), man.home.z + (to.z - from.z).to_i32())
+        g.folk.people.t.towns.rows.push(ic_people.Townsman { at: home, home: home, ..man })
+    }
+    [i for i in first..g.folk.people.t.towns.rows.len()]
+}
+
+fn site_keys(id: i64) -> (u64, u64) { (DESERT_KEYS + id.to_u64() * 1000, DESERT_KEYS + id.to_u64() * 1000 + 1000) }
+
+fn dead_of(g: Game, id: i64) -> i64 {
+    let (from, to) = site_keys(id)
+    let n: i64 = 0
+    for k in g.regions.lost { if k.to_u64() >= from && k.to_u64() < to { n += 1 } }
+    n
+}
+
+fn fighters_come(mut g: Game, who: Crowd) {
+    for d in g.lands.realm.desert.sites {
+        if player_far(who, d.x.to_f64(), d.z.to_f64()) > POST_NEAR + 128.0 { continue }
+        for n in 0..d.guards {
+            let key = site_keys(d.id).0 + n.to_u64()
+            let (x, y, z) = ic_realm.desert_post(g.lands.t, d, n)
+            if player_far(who, x.to_f64(), z.to_f64()) > POST_NEAR || g.regions.lost.contains(key.to_u32()) || g.regions.soldiers.any({ s => s.key == key }) { continue }
+            let named = ic_core.Rng.new(key.to_i64())
+            let at = ic_people.block(0, x.to_i32(), y.to_i32(), z.to_i32())
+            g.regions.soldiers.push(Soldier { key: key, nation: ic_realm.DUST, role: "raider", name: ic_realm.dust_raider_name(mut named), post: at, place: at, pace: 0.45, way: [], prey: [], site: d.id })
+        }
+    }
+}
+
+fn sellers_stand(g: Game, who: Crowd, mut parts: Vec<ic_people.Part>) {
+    for s in g.regions.sellers {
+        let man = g.folk.people.t.towns.rows[s.row]
+        if player_far(who, man.home.x.to_f64(), man.home.z.to_f64()) > POST_FAR { continue }
+        if !g.lands.realm.desert.sites.any({ d => d.id == s.site && ic_realm.desert_open(d, g.lands.realm.now) }) { continue }
+        parts.push(ic_people.Part { key: SELLER_KEYS + s.row, name: man.name.clone(), look: town_look(man), from: man.home, safe: true,
+            order: ic_people.Order { role: ic_people.STEADY, place: man.home, goal: .Stand, speed: ic_people.walk_speed(0.24, WORK_SPEED) } })
+    }
+}
+
+fn sellers_face(mut g: Game) {
+    for s in g.regions.sellers {
+        let .Some(id) = g.folk.cast.id_of(Area.Regions.number(), SELLER_KEYS + s.row) else { continue }
+        if g.folk.crowd.find(id) is .Some(b) { g.folk.crowd.bodies[b].yaw = g.folk.people.t.towns.rows[s.row].yaw }
+    }
+}
+
+/// The row in towns.tsv of one of our people, for those who are from there.
+fn seller_row(key: u64) -> Option<u64> { if key >= SELLER_KEYS && key < SQUAD_KEYS { .Some(key - SELLER_KEYS) } else { .None } }
+
+/// Two in three have money on them.
+fn raider_drops(mut g: Game, at: ic_people.Block) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.regions.rng.next_float() >= 0.65 { return }
+    let cash = 120 + g.regions.rng.next_int(380).to_i64()
+    let ev = ic_host.Event { hook: 0, dim: at.dim, x: at.x, y: at.y, z: at.z, player_id: 0, face: 1, flags: 0, block_hash: 0, item_hash: 0, block_state_id: 0 }
+    drop_gifts(g.trade, ev, [ic_market.Gift { item: "cash_bundle", count: 1, piece: ic_market.Piece { paid: cash } }])
+}
+
+// ---- raids ----
+
+/// How far the nearest player in the overworld is, by the longer of both ways.
+fn player_square(who: Crowd, x: i64, z: i64) -> i64 {
+    let least: i64 = 1000000
+    for i in 0..who.count { if who.dims[i] == 0 { least = std.num.min(least, std.num.max((who.xs[i] - x).abs(), (who.zs[i] - z).abs())) } }
+    least
+}
+
+fn desert_second(mut g: Game, who: Crowd, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.lands.realm.desert.sites.len() == 0 { return }
+    let now = g.lands.realm.now
+    let _ = g.lands.realm.desert_war_tick(g.lands.t, now, mut g.regions.rng)
+    for i in 0..g.lands.realm.desert.sites.len() { if g.lands.realm.desert.sites[i].place >= 0 { site_second(mut g, who, players, i) } }
+    for player in players { desert_feels(mut g, player) }
+}
+
+fn site_second(mut g: Game, who: Crowd, players: [u32], i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    let s = g.lands.realm.desert.sites[i].clone()
+    let far = player_square(who, s.x, s.z)
+    if s.state == 0 && far >= 130 { return }
+    if s.topped_at == 0 {
+        g.lands.realm.desert_settled(g.lands.t, i, mut g.trade.market, now)
+        return
+    }
+    extras_come(mut g, s)
+    let raiders: i64 = 0
+    for o in g.regions.soldiers { if o.site == s.id && o.nation != ic_realm.DUST { raiders += 1 } }
+    let step = g.lands.realm.desert_raid_tick(g.lands.t, s.id, now, far < 130, raiders, mut g.regions.rng)
+    if step.message != "" {
+        let reach: f64 = if step.cleanup { 200.0 } else { 220.0 }
+        for player in players {
+            let .Some((dim, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { continue }
+            if dim == 0 && (x - s.x.to_f64()).abs() < reach && (z - s.z.to_f64()).abs() < reach { let _ = ic_host.tell(player, step.message) }
+        }
+        if !step.cleanup { ic_realm.war_news(mut g.trade.market, step.message, now) }
+    }
+    if step.started && !raid_comes(mut g, s, step) { g.lands.realm.desert.sites[i].state_until = now + 100 }
+    if step.cleanup {
+        g.regions.soldiers.retain({ o => o.site != s.id || o.ends == 0 })
+        for (site, uid) in g.regions.raid_cars { if site == s.id { g.garage.dismiss(mut g.scene, uid) } }
+        g.regions.raid_cars.retain({ c => c.0 != s.id })
+    }
+    if s.state == 2 && g.regions.rng.next_int(3) == 0 { raid_bangs(mut g, s) }
+    if g.lands.realm.desert_filled_up(i, now, far < 100, s.guards - dead_of(g, s.id)) {
+        let (from, to) = site_keys(s.id)
+        g.regions.lost.retain({ k => k.to_u64() < from || k.to_u64() >= to })
+    }
+}
+
+/// Puts each animal and pickup of a place there once. Whoever kills it has killed it, as in the original. The name on it
+/// keeps a second one away should the game have saved the animal and not us.
+fn extras_come(mut g: Game, s: ic_realm.DesertSite) needs { marrow.WorldRead } {
+    for a in ic_realm.desert_extras(g.lands.t, s) {
+        let (x, y, z) = a.at
+        if g.regions.penned.contains(a.key) || !ic_host.loaded(0, x.to_f64(), z.to_f64()) { continue }
+        g.regions.penned.push(a.key)
+        if a.kind == "pickup_truck" {
+            let _ = park(mut g, a.kind, ic_realm.DUST, x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5, a.yaw)
+            continue
+        }
+        let tag = "indcomplex_pen_${a.key}"
+        g.cosmos.commands.push("/execute in minecraft:overworld positioned ${x.to_f64() + 0.5} $y ${z.to_f64() + 0.5} unless entity @e[tag=$tag,distance=..64] run summon minecraft:${a.kind} ~ ~ ~ {PersistenceRequired:1b,Tags:[\"$tag\"]}")
+    }
+}
+
+/// Somebody for the time of a raid, on the ground in this column. False where nobody can stand.
+fn raid_man(mut g: Game, s: ic_realm.DesertSite, nation: str, role: str, x: f64, z: f64, life: i64) -> bool needs { marrow.WorldRead } {
+    let (bx, bz) = (x.to_i32(), z.to_i32())
+    let .Some(y) = near_column(bx, s.y.to_i32() + 1, bz, 24) else { return false }
+    let at = ic_people.block(0, bx, y, bz)
+    let dust = nation == ic_realm.DUST
+    let name = if dust { ic_realm.dust_raider_name(mut g.regions.rng) } else { ic_realm.soldier_name(g.lands.t, nation, role, mut g.regions.rng) }
+    g.regions.soldiers.push(Soldier { key: g.regions.next, nation: nation.clone(), role: role.clone(), name: name, post: at, place: at, way: if dust { [] } else { [(s.x, s.z)] }, prey: [],
+        ends: g.lands.realm.now + life, site: s.id })
+    g.regions.next += 1
+    true
+}
+
+/// The enemy walks in from one side, and more fighters come out of the houses. False when none of the enemy got here.
+fn raid_comes(mut g: Game, s: ic_realm.DesertSite, step: ic_realm.DesertRaidStep) -> bool needs { marrow.WorldRead } {
+    let radius = ic_realm.desert_site_radius(s.kind)
+    let way = g.regions.rng.next_float().to_f64() * 6.283185307179586
+    let (cos, sin) = (std.f64.cos(way), std.f64.sin(way))
+    let far = (radius + 30).to_f64()
+    let made = false
+    for k in 0..step.raiders {
+        let role = if k == 0 { "patrol" } else { "trooper" }
+        let (dx, dz) = (g.regions.rng.next_int(9).to_f64() - 4.0, g.regions.rng.next_int(9).to_f64() - 4.0)
+        let came = raid_man(mut g, s, step.enemy, role, s.x.to_f64() + cos * far + dx, s.z.to_f64() + sin * far + dz, 7200)
+            || raid_man(mut g, s, step.enemy, role, s.x.to_f64() + cos * (far - 25.0), s.z.to_f64() + sin * (far - 25.0), 7200)
+        made = made || came
+    }
+    let (x, z) = (s.x.to_f64() + cos * (far + 8.0), s.z.to_f64() + sin * (far + 8.0))
+    if near_column(std.f64.floor(x).to_i32(), s.y.to_i32() + 1, std.f64.floor(z).to_i32(), 24) is .Some(y) {
+        let uid = g.garage.enlist(step.vehicle, step.enemy, 0, x, y.to_f64() + (if step.vehicle == "helicopter" { 14.0 } else { 0.0 }), z, 0.0)
+        g.regions.raid_cars.push((s.id, uid))
+    }
+    for _k in 0..step.extra_fighters {
+        let turn = g.regions.rng.next_float().to_f64() * 6.283185307179586
+        let out = 10.0 + g.regions.rng.next_int((radius / 2).to_u64()).to_f64()
+        // they stay for the clean-up, which ends the raid for them
+        let _ = raid_man(mut g, s, ic_realm.DUST, "raider", s.x.to_f64() + std.f64.cos(turn) * out, s.z.to_f64() + std.f64.sin(turn) * out, 12000)
+    }
+    made
+}
+
+fn raid_bangs(mut g: Game, s: ic_realm.DesertSite) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let turn = g.regions.rng.next_float().to_f64() * 6.283185307179586
+    let out = g.regions.rng.next_float().to_f64() * ic_realm.desert_site_radius(s.kind).to_f64() * 0.7
+    let (x, z) = (s.x.to_f64() + std.f64.cos(turn) * out, s.z.to_f64() + std.f64.sin(turn) * out)
+    let .Some(top) = ic_host.top_free(0, std.f64.floor(x).to_i32(), std.f64.floor(z).to_i32()) else { return }
+    let y = top.to_f64()
+    ic_host.puff("minecraft:large_smoke", 0, (x, y + 1.0, z), (1.5, 1.5, 1.5), 0.02, 12)
+    ic_host.puff("minecraft:explosion", 0, (x, y + 1.0, z), (1.0, 0.5, 1.0), 0.0, 2)
+    ic_host.sound(ic_host.hash_of("minecraft:entity.generic.explode"), 0, [x, y, z], 3.0, 0.8 + g.regions.rng.next_float() * 0.3, .Hostile)
+}
+
+/// A player hit or killed somebody of a raid or a desert place. True when that is all there is to it.
+fn desert_struck(mut g: Game, i: u64, player: u32, key: u64, died: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    let day = market_day(g)
+    if g.regions.soldiers[i].nation == ic_realm.DUST {
+        if died { g.trade.market.deposit(key, 100, "Crook bounty", day, "") }
+        desert_offends(mut g, player, key, if died { "you killed one of them" } else { "you hurt one of them" }, true)
+        return true
+    }
+    if died {
+        let kill = g.lands.realm.desert_raider_killed(g.lands.t, mut g.trade.market, key, g.regions.soldiers[i].site, now, day)
+        if kill.message != "" { let _ = ic_host.tell(player, kill.message) }
+    }
+    false
+}
+
+// ---- how they feel ----
+
+fn desert_offends(mut g: Game, player: u32, key: u64, why: str, grave: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    let made = g.lands.realm.desert_provoke(g.lands.t, key, now, why, ic_realm.TemperProvokeState { grave: grave, creative: !ic_host.plays_along(player), spectator: false })
+    if made.first { let _ = ic_host.tell(player, made.message) }
+}
+
+/// Once a second: whether a player gives a desert place a reason, and whether it is over.
+fn desert_feels(mut g: Game, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(key) = g.trade.accounts.lookup(player) else { return }
+    let .Some(a) = ic_host.aim(player) else { return }
+    let now = g.lands.realm.now
+    let was = g.lands.realm.desert_hostile(key, now)
+    let state = ic_realm.TemperTickState { inside: false, marked: false, marked_why: "", enemy_standing: 0, is_war_nation: true }
+    let aimed = false
+    if a.dim == 0 && ic_host.plays_along(player) {
+        if g.lands.realm.desert_nearest(a.eye[0], a.eye[2], 110.0) is .Some(i) {
+            let s = g.lands.realm.desert.sites[i].clone()
+            let reach = (ic_realm.desert_site_radius(s.kind) + 8).to_f64()
+            aimed = g.lands.realm.desert_aim_tick(g.lands.t, key, now, aims_at_them(g, player, a))
+            state.inside = (a.eye[0] - s.x.to_f64()).abs() < reach && (a.eye[2] - s.z.to_f64()).abs() < reach
+        }
+    }
+    if state.inside {
+        let enemy = g.lands.realm.desert.war_nation.clone()
+        state.enemy_standing = g.lands.realm.standing(g.lands.t, key, enemy)
+        // nothing the mod has to wear or carry shows a nation's colours
+        state.marked = rides_for(mut g, a.vehicle, enemy)
+        state.marked_why = "you rode in on the enemy's vehicle"
+    }
+    let turn = g.lands.realm.desert_temper_tick(g.lands.t, key, now, state)
+    if !was && g.lands.realm.desert_hostile(key, now) { let _ = ic_host.tell(player, ic_realm.desert_marked(if aimed { "you aimed a gun at them" } else { turn.why })) }
+    if turn.cooled { let _ = ic_host.tell(player, turn.message) }
+}
+
+/// Somebody of a desert place within so many blocks, and in the direction `look` when there is one.
+fn dust_near(g: Game, eye: ic_fight.Vec3, far: f64, look: Option<ic_fight.Vec3>) -> bool {
+    for m in g.folk.cast.members {
+        if m.area != Area.Regions.number() || seller_row(m.key) is .None && !g.regions.soldiers.any({ s => s.key == m.key && s.nation == ic_realm.DUST }) { continue }
+        let .Some(b) = g.folk.crowd.find(m.id) else { continue }
+        if g.folk.crowd.bodies[b].dim != 0 { continue }
+        let to = ic_fight.vec_sub(ic_fight.vec_add3(body_at(g.folk.crowd.bodies[b]), 0.0, GUARD_EYES, 0.0), eye)
+        if to.x.abs() > far || to.y.abs() > far || to.z.abs() > far { continue }
+        let .Some(way) = look else { return true }
+        let n = ic_fight.vec_norm(to)
+        if ic_fight.vec_len(to) >= 0.5 && n.x * way.x + n.y * way.y + n.z * way.z > 0.97 { return true }
+    }
+    false
+}
+
+fn aims_at_them(g: Game, player: u32, a: ic_host.Aim) -> bool needs { marrow.WorldRead } {
+    let h = ic_host.player_stack_get(player, a.slot)
+    h.count > 0 && g.combat.guns.contains(h.bits) && dust_near(g, v3(a.eye), 14.0, .Some(ic_fight.view_vector(g.combat.rules.t.mth, a.pitch, a.yaw)))
+}
+
+fn rides_for(mut g: Game, vehicle: u64, nation: str) -> bool needs { marrow.WorldRead } {
+    if vehicle == 0 { return false }
+    match g.garage.stand_of(vehicle) { .Some(i) => g.garage.m.v[i].extra.faction == nation, .None => false }
+}
+
+/// A player opens a chest of a desert place while somebody looks on.
+fn desert_sees(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.dim != 0 || g.lands.realm.desert.sites.len() == 0 { return }
+    let name = ic_host.block_name(ev.dim, ev.x, ev.y, ev.z)
+    if !THEIR_CHESTS.any({ w => name.contains(w) }) { return }
+    let .Some(a) = ic_host.aim(ev.player_id) else { return }
+    if g.lands.realm.desert_nearest(a.eye[0], a.eye[2], 100.0) is .None || !dust_near(g, v3(a.eye), 14.0, .None) { return }
+    let key = g.trade.account(ev.player_id)
+    desert_offends(mut g, ev.player_id, key, "you went through their things", false)
+}
+
+// ---- the stalls ----
+
+/// What the one behind this stall says to not dealing with a player, or "" when they do.
+fn seller_refuses(g: Game, player: u32, key: u64, company: str) -> str needs { marrow.WorldRead } {
+    let raid = false
+    if ic_host.server_player_pose(player) is .Some((_dim, x, _y, z, _yaw)) { if g.lands.realm.desert_nearest(x, z, 140.0) is .Some(i) { raid = g.lands.realm.desert.sites[i].state == 2 } }
+    ic_realm.desert_allowed(ic_realm.DesertAccess { near_raid: raid, hostile: g.lands.realm.desert_hostile(key, g.lands.realm.now) }, company).message
+}
+
+fn seller_click(mut g: Game, player: u32, row: u64) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let company = g.folk.people.t.towns.rows[row].company.clone()
+    let at = g.folk.people.t.towns.rows[row].home
+    let key = g.trade.account(player)
+    let no = if company == "dust_folk" { ic_realm.desert_folk(g.lands.t, g.regions.rng.next_int(8).to_i64()) } else { seller_refuses(g, player, key, company) }
+    if no != "" {
+        let _ = ic_host.tell(player, no)
+        return .None
+    }
+    let talk = View { area: .Regions, id: row.to_i64(), dim: at.dim, x: at.x, y: at.y, z: at.z }
+    if company == "dust_papers" { return .Some(View { kind: TALK_PAPERS, ..talk }) }
+    if company == "dust_elder" { return .Some(View { kind: TALK_ELDER, ..talk }) }
+    let _ = market_counter(mut g, player, ic_market.Desk { company: company, person: true, favour: 1.0 }, at.dim, at.x, at.y, at.z)
+    .None
+}
+
+fn regions_page(g: Game, v: View) -> Option<ic_ui.Page> {
+    let page = ic_ui.Page.new(g.folk.people.t.towns.rows[v.id.to_u64()].name)
+    if v.kind == TALK_PAPERS {
+        page.text("\"A clean slate with the law costs $3000. New papers, new name.\"", .Plain)
+        page.button(DO_PAY, 0, 0, "Buy papers")
+    } else {
+        page.text("\"Trouble finds us. A gift of $500 buys you some peace here, and helping us when soldiers come buys more.\"", .Plain)
+        page.button(DO_PAY, 0, 0, "Give $500")
+    }
+    .Some(page)
+}
+
+fn regions_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if act.verb != DO_PAY { return "" }
+    let key = g.trade.account(player)
+    let day = market_day(g)
+    if v.kind == TALK_PAPERS {
+        let no = seller_refuses(g, player, key, "dust_papers")
+        if no != "" { return no }
+        if !g.trade.market.charge(key, PAPERS_PRICE, "Forged papers", day) { return "Wick: \"Come back with $3000.\"" }
+        g.lands.realm.clear_stars(key)
+        return "Wick slides you papers. The law has lost your file."
+    }
+    if !g.trade.market.charge(key, GIFT_PRICE, "Gift to the elder", day) { return "Elder: \"Come back with $500, friend.\"" }
+    let now = g.lands.realm.now
+    g.lands.realm.desert_peace(g.lands.t, key, now, 36000, "The elder takes your gift. You are a guest here for a while.")
+}

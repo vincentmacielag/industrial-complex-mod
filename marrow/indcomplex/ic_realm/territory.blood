@@ -1,0 +1,368 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(Copy)
+pub struct TerritoryMap {
+    pub has_town: bool
+    pub map_mode: bool
+}
+
+@derive(Copy)
+pub struct GunCarry {
+    pub holding: bool
+    pub licensed: bool
+}
+
+pub struct HostileInput {
+    pub nation: str
+    pub soldier_armed: bool
+    pub player_eligible: bool
+    pub spared: bool
+    pub safe_zone: bool
+    pub provoked: bool
+    pub standing: i64
+    pub territory: str
+    pub factions_hostile: bool
+}
+
+pub struct GunLawOutcome {
+    pub message: str
+    pub charged: i64
+    pub charge_reason: str
+    pub charge_paid: bool
+    pub provoked: bool
+    pub standing_delta: i64
+    pub standing_why: str
+}
+
+pub fn Realm.capital_index(realm: Realm, nation: str) -> i64 {
+    for index in 0..realm.sites.len() {
+        let site = realm.sites[index]
+        if site.capital && site.nation == nation { return index.to_i64() }
+    }
+    -1
+}
+
+pub fn in_safe_zone(tables: Tables, x: i64, z: i64, town_x: i64, town_z: i64,
+    has_town: bool) -> bool {
+    if !has_town { return false }
+    let dx = x - town_x
+    let dz = z - town_z
+    let radius = rule_int(tables, "safe_radius", 300)
+    dx * dx + dz * dz < radius * radius
+}
+
+priv fn territory_sites(realm: Realm, tables: Tables, x: i64, z: i64) -> str {
+    let best = ""
+    let best_distance = 1000000000.0
+    let capital_radius = rule_int(tables, "territory_capital", 300)
+    let outpost_radius = rule_int(tables, "territory_outpost", 90)
+    for index in 0..realm.sites.len() {
+        let site = realm.sites[index]
+        let dx = (x - site.x).to_f64()
+        let dz = (z - site.z).to_f64()
+        let distance = ic_core.sqrt(dx * dx + dz * dz)
+        let radius = if site.capital { capital_radius } else { outpost_radius }
+        if distance <= radius.to_f64() && distance < best_distance {
+            best_distance = distance
+            best = site.nation.clone()
+        }
+    }
+    best
+}
+
+pub fn Realm.territory_at(realm: Realm, tables: Tables, x: i64, z: i64, town_x: i64,
+    town_z: i64, has_town: bool) -> str {
+    if in_safe_zone(tables, x, z, town_x, town_z, has_town) { return "" }
+    territory_sites(realm, tables, x, z)
+}
+
+pub fn Realm.territory_at_map(realm: Realm, tables: Tables, x: i64, z: i64, town_x: i64,
+    town_z: i64, flags: TerritoryMap, map_nation: (i64, i64) -> str) -> str {
+    if in_safe_zone(tables, x, z, town_x, town_z, flags.has_town) { return "" }
+    if flags.map_mode { return map_nation(x, z) }
+    territory_sites(realm, tables, x, z)
+}
+
+pub fn Realm.sanctioned(realm: Realm, tables: Tables, player: u64, nation: str) -> str {
+    if !nation_exists(tables, nation) || sells_to_both(tables, nation) { return "" }
+    if nation == "tarnfell" {
+        for index in 0..tables.nations.len() {
+            let other = tables.nations.text(index, 0)
+            if other != nation && realm.standing(tables, player, other) <= -60 {
+                return other.to_owned()
+            }
+        }
+        return ""
+    }
+    if realm.standing(tables, player, nation) >= 40 { return "" }
+    for index in 0..tables.nations.len() {
+        let other = tables.nations.text(index, 0)
+        if other != nation && realm.relation(nation, other) <= -50
+            && realm.standing(tables, player, other) >= 40 {
+            return other.to_owned()
+        }
+    }
+    ""
+}
+
+pub fn hostile_below(tables: Tables, nation: str) -> i64 {
+    let base = rule_int(tables, "hostile_below", -40)
+    let policy = policy_of(tables, nation)
+    if policy.foreign == "Isolationist" { base + 30 }
+    else if nation == "kaldera" { base + 25 }
+    else if policy.police >= 85 { base + 10 }
+    else if policy.police <= 30 { base - 15 }
+    else { base }
+}
+
+pub fn provoke_ticks(tables: Tables, nation: str) -> i64 {
+    rule_int(tables, "provoke_base", 1200) + policy_of(tables, nation).police * rule_int(tables, "provoke_police_mul", 36)
+}
+
+pub fn has_curfew(nation: str) -> bool {
+    nation == "ostrand" || nation == "ironhaven"
+}
+
+pub fn curfew_fine(tables: Tables, nation: str) -> i64 {
+    60 + policy_of(tables, nation).police * 2
+}
+
+pub fn embassy_provoke_ticks(ticks: i64, citizen: bool) -> i64 {
+    if citizen { ticks / 3 } else { ticks }
+}
+
+priv fn provoke_slot(realm: Realm, player: u64, nation: str) -> i64 {
+    for index in 0..realm.provokes.len() {
+        let entry = realm.provokes[index]
+        if entry.player == player && entry.nation == nation { return index.to_i64() }
+    }
+    -1
+}
+
+pub fn Realm.provoke_at(mut realm: Realm, player: u64, nation: str, now: i64, until: i64) {
+    let slot = provoke_slot(realm, player, nation)
+    if slot >= 0 {
+        realm.provokes[slot.to_u64()].until = until
+    } else {
+        realm.provokes.push(ProvokeEntry { player: player, nation: nation.clone(), until: until })
+    }
+}
+
+pub fn Realm.provoke_by(mut realm: Realm, player: u64, nation: str, now: i64, ticks: i64,
+    citizen: bool) {
+    realm.provoke_at(player, nation, now, now + embassy_provoke_ticks(ticks, citizen))
+}
+
+pub fn Realm.provoked(realm: Realm, player: u64, nation: str, now: i64) -> bool {
+    let slot = provoke_slot(realm, player, nation)
+    slot >= 0 && realm.provokes[slot.to_u64()].until > now
+}
+
+pub fn Realm.clear_provoke(mut realm: Realm, player: u64, nation: str, now: i64) {
+    realm.provoke_at(player, nation, now, now - 1)
+}
+
+pub fn hostile_to(tables: Tables, input: HostileInput) -> bool {
+    if !(input.soldier_armed && input.player_eligible && !input.spared) { return false }
+    if input.safe_zone { return false }
+    if input.provoked { return true }
+    if !input.factions_hostile { return false }
+    if input.standing >= hostile_below(tables, input.nation) { return false }
+    input.nation == input.territory
+}
+
+priv fn gun_strike_slot(realm: Realm, player: u64) -> i64 {
+    for index in 0..realm.gun_strikes.len() {
+        if realm.gun_strikes[index].player == player { return index.to_i64() }
+    }
+    -1
+}
+
+priv fn empty_gun_law() -> GunLawOutcome {
+    GunLawOutcome {
+        message: "", charged: 0, charge_reason: "", charge_paid: false, provoked: false,
+        standing_delta: 0, standing_why: "",
+    }
+}
+
+pub fn Realm.gun_law_step(mut realm: Realm, tables: Tables, mut market: ic_market.Market,
+    day: i64, player: u64, territory: str, carry: GunCarry, now: i64) -> GunLawOutcome {
+    let holding = territory != "" && carry.holding
+    let policy = policy_of(tables, territory)
+    let licensed = policy.gun_law == "LICENSED"
+    let licensed_needed = holding && licensed && !carry.licensed
+    let armed = holding && (policy.gun_law == "BANNED" || licensed_needed)
+    let slot = gun_strike_slot(realm, player)
+    if !armed {
+        if slot >= 0 && now - realm.gun_strikes[slot.to_u64()].last > 1200 {
+            realm.gun_strikes = realm.gun_strikes.filter { entry => entry.player != player }
+        }
+        return empty_gun_law()
+    }
+    let count: i64 = 0
+    let last = now - 1000
+    if slot >= 0 {
+        count = realm.gun_strikes[slot.to_u64()].count
+        last = realm.gun_strikes[slot.to_u64()].last
+    } else {
+        realm.gun_strikes.push(GunStrike { player: player, count: 0, last: now - 1000 })
+    }
+    let strike_slot = if slot >= 0 { slot.to_u64() } else { realm.gun_strikes.len() - 1 }
+    let outcome = empty_gun_law()
+    if now - last >= 600 {
+        count += 1
+        last = now
+        if licensed && territory == "kaldera" && count == 2 { count = 3 }
+        if count == 1 {
+            let nation = nation_name(tables, territory)
+            outcome.message = if licensed {
+                "${nation} requires a gun licence. Buy one at a gun shop or put the weapon away."
+            } else {
+                "${nation} bans carrying guns in the open. Put it away."
+            }
+        } else if count == 2 {
+            outcome.message = if licensed {
+                "Last warning: no licence, no weapon. A fine is next."
+            } else {
+                "Last warning: holster that weapon or ${nation_adjective(tables, territory)} police will deal with you."
+            }
+        } else if licensed {
+            let fine = if territory == "kaldera" { 500 } else { 300 }
+            outcome.charged = fine
+            outcome.charge_reason = "Unlicensed weapon fine"
+            outcome.charge_paid = market.charge(player, fine, "Unlicensed weapon fine", day)
+            if outcome.charge_paid {
+                outcome.message = "Fined $$${fine} for an unlicensed weapon."
+            } else {
+                outcome.standing_delta = -3
+                outcome.standing_why = "Unlicensed weapon"
+                let change = realm.add_standing(tables, player, territory, -3, "Unlicensed weapon", day)
+                outcome.message = change.message
+            }
+            count = 0
+        } else {
+            let until = now + embassy_provoke_ticks(provoke_ticks(tables, territory), realm.is_citizen(player, territory))
+            realm.provoke_at(player, territory, now, until)
+            outcome.provoked = true
+            outcome.standing_delta = -5
+            outcome.standing_why = "Armed in a gun-free nation"
+            let change = realm.add_standing(tables, player, territory, -5, "Armed in a gun-free nation", day)
+            outcome.message = change.message
+            count = 0
+        }
+    }
+    realm.gun_strikes[strike_slot].count = count
+    realm.gun_strikes[strike_slot].last = last
+    outcome
+}
+
+pub struct CurfewOutcome {
+    pub active: bool
+    pub message: str
+    pub charged: i64
+    pub charge_reason: str
+    pub charge_paid: bool
+    pub standing_delta: i64
+    pub standing_why: str
+}
+
+pub struct PaperOutcome {
+    pub message: str
+    pub charged: i64
+    pub charge_reason: str
+    pub charge_paid: bool
+}
+
+priv fn curfew_slot(realm: Realm, player: u64) -> i64 {
+    for index in 0..realm.curfew.len() {
+        if realm.curfew[index].player == player { return index.to_i64() }
+    }
+    -1
+}
+
+pub fn Realm.curfew_step(mut realm: Realm, tables: Tables, mut market: ic_market.Market,
+    player: u64, nation: str, day: i64, now: i64, night: bool) -> CurfewOutcome {
+    let outcome = CurfewOutcome {
+        active: false, message: "", charged: 0, charge_reason: "", charge_paid: false,
+        standing_delta: 0, standing_why: "",
+    }
+    let slot = curfew_slot(realm, player)
+    if nation == "" || !has_curfew(nation) || !night {
+        if slot >= 0 { realm.curfew = realm.curfew.filter { entry => entry.player != player } }
+        return outcome
+    }
+    outcome.active = true
+    let nation_hash = ic_core.java_hash(nation)
+    let stage: i64 = 0
+    let last: i64 = now - 100000
+    let existing = slot >= 0
+    let same_nation = existing && realm.curfew[slot.to_u64()].nation_hash == nation_hash
+    if same_nation {
+        stage = realm.curfew[slot.to_u64()].stage
+        last = realm.curfew[slot.to_u64()].last
+    }
+    if stage == 0 && now - last > 600 {
+        stage = 1
+        last = now
+        outcome.message = "Curfew in ${nation_name(tables, nation)}. Get indoors or leave, or you will be fined."
+    } else if stage >= 1 && now - last > 1200 {
+        stage = stage + 1
+        last = now
+        let fine = curfew_fine(tables, nation)
+        outcome.charged = fine
+        outcome.charge_reason = "Curfew fine"
+        outcome.charge_paid = market.charge(player, fine, "Curfew fine", day)
+        if outcome.charge_paid {
+            outcome.message = "Curfew fine: $$${fine}."
+        } else {
+            outcome.standing_delta = -2
+            outcome.standing_why = "Broke curfew"
+            let change = realm.add_standing(tables, player, nation, -2, "Broke curfew", day)
+            outcome.message = change.message
+        }
+    }
+    if slot >= 0 && same_nation {
+        realm.curfew[slot.to_u64()].stage = stage
+        realm.curfew[slot.to_u64()].last = last
+    } else if slot >= 0 {
+        realm.curfew[slot.to_u64()] = CurfewEntry {
+            player: player, stage: stage, last: last, nation_hash: nation_hash,
+        }
+    } else {
+        realm.curfew.push(CurfewEntry {
+            player: player, stage: stage, last: last, nation_hash: nation_hash,
+        })
+    }
+    outcome
+}
+
+pub fn Realm.papers_step(mut realm: Realm, tables: Tables, mut market: ic_market.Market,
+    player: u64, nation: str, day: i64, now: i64) -> PaperOutcome {
+    let outcome = PaperOutcome { message: "", charged: 0, charge_reason: "", charge_paid: false }
+    if nation != "tarnfell" { return outcome }
+    let slot: i64 = -1
+    for index in 0..realm.papers.len() {
+        if realm.papers[index].player == player { slot = index.to_i64() }
+    }
+    let last = if slot >= 0 { realm.papers[slot.to_u64()].last } else { now - 100000 }
+    if now - last > 12000 {
+        if slot >= 0 {
+            realm.papers[slot.to_u64()].last = now
+        } else {
+            realm.papers.push(PaperEntry { player: player, last: now })
+        }
+        if realm.standing(tables, player, "tarnfell") < 20 {
+            outcome.charged = 120
+            outcome.charge_reason = "Tarnfell entry papers"
+            outcome.charge_paid = market.charge(player, 120, "Tarnfell entry papers", day)
+            if outcome.charge_paid {
+                outcome.message = "Tarnfell border papers check: $120 entry fee. Higher standing makes it free."
+            } else {
+                outcome.message = "Tarnfell border guards look at your papers for a long time."
+            }
+        } else {
+            outcome.message = "Tarnfell papers check: in order. Welcome."
+        }
+    }
+    outcome
+}

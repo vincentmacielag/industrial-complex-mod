@@ -1,0 +1,95 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// How a fuel pump looks (vehicles2\PumpRenderer.java): the server puts its model and says what this fill came to, the player's side
+// writes the display. The block itself has no model.
+
+/// Its own number, for vehicles count theirs through under the area's.
+const PUMP_PROPS: u8 = 143
+/// Switches of data/mesh/fuel_pump.mesh.
+const PUMP_AIR: u32 = 1u32 << 18
+const NOZZLE_OUT: u32 = 1u32 << 19
+const PUMP_FAR: i64 = 64
+const PUMP_WORDS_FAR: f64 = 32.0
+/// So long after a step of a fill the nozzle is out, then so long it goes back.
+const NOZZLE_STAYS: i64 = 8
+const NOZZLE_BACK: i64 = 14
+/// Looks at a place without a pump before it is forgotten: one just put down does not stand yet.
+const PUMP_MISSED: u8 = 3
+
+fn pump_prop(p: Pump) -> u64 { ic_scene.block_prop_id(PUMP_PROPS, p.dim, p.x.to_i64(), p.y.to_i64(), p.z.to_i64()) }
+
+/// What a pump shows now; `state` is its block's name with all it says.
+fn Pump.look(p: Pump, state: str, now: i64, night: bool) -> ic_scene.Prop {
+    let face = if state.contains("facing=south") { "south" } else if state.contains("facing=west") { "west" } else if state.contains("facing=east") { "east" } else { "north" }
+    let yaw = step_angle(facing_step(face)) / 360.0
+    let out = std.f64.clamp(1.0 - (now - p.rules.last_pump - NOZZLE_STAYS).to_f64() / NOZZLE_BACK.to_f64(), 0.0, 1.0)
+    let flags = (if state.contains("aviation=true") { PUMP_AIR } else { 0u32 }) | (if out > 0.0 { NOZZLE_OUT } else { 0u32 }) | (if night { ic_mesh.MF_HEAD } else { 0u32 })
+    // The litres and the cost of this fill travel in fields the model does not use.
+    ic_scene.Prop { model: ic_scene.model_key("fuel_pump"), look: p.rules.session_cost.to_u32(), flags: flags, dim: p.dim, x: p.x.to_f64() + 0.5, y: p.y.to_f64(), z: p.z.to_f64() + 0.5, yaw: yaw,
+        aim_yaw: if out > 0.0 { p.rules.aim_yaw / 360.0 - yaw } else { 0.0 }, aim_pitch: p.rules.aim_dist * out / 16.0, phase: p.rules.session, far: PUMP_FAR.to_f64() }
+}
+
+/// Pumps are looked at once a second, those near somebody each tick while the nozzle is out. One whose block is gone goes, too.
+fn pumps_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead } {
+    let (now, night) = (g.trade.market.now, g.work.is_night())
+    let k: u64 = 0
+    while k < g.garage.pumps.len() {
+        let p = g.garage.pumps[k]
+        k += 1
+        if (p.away || (p.seen && now - p.rules.last_pump > NOZZLE_STAYS + NOZZLE_BACK + 1)) && (g.clock + k) % 20 != 0 { continue }
+        let near = false
+        for i in 0..c.count { if sees(c, i, p.dim, p.x.to_i64(), p.y.to_i64(), p.z.to_i64(), PUMP_FAR + 16) { near = true } }
+        g.garage.pumps[k - 1].away = !near
+        if !near || !ic_host.is_loaded(p.dim, p.x, p.z) { continue }
+        let state = ic_host.state_name(ic_host.get_block(p.dim, p.x, p.y, p.z))
+        if bare_name(state) == PUMP {
+            g.garage.pumps[k - 1].seen = true
+            g.garage.pumps[k - 1].missed = 0
+            g.scene.put(pump_prop(p), p.look(state, now, night))
+        } else if p.missed + 1 < PUMP_MISSED { g.garage.pumps[k - 1].missed += 1 } else {
+            g.scene.remove(pump_prop(p))
+            k -= 1
+            let _ = g.garage.pumps.swap_remove(k) ?? return
+        }
+    }
+}
+
+/// A pump of the map or of a building; false for any other block.
+fn pump_stands(mut g: Game, x: i32, y: i32, z: i32, state: str) -> bool {
+    if bare_name(state) != PUMP { return false }
+    let _ = g.garage.pump_at(0, x, y, z)
+    true
+}
+
+// ---- the player's side ----
+
+/// The kind of fuel, this fill's litres and cost, and what a litre costs.
+fn pump_texts(p: ic_scene.Prop) -> [str; 4] {
+    let tenths = std.f64.floor(p.phase * 10.0 + 0.5).to_i64()
+    let air = p.flags & PUMP_AIR != 0
+    [if air { "JET A-1" } else { "FUEL" }, "${tenths / 10}.${tenths % 10} L", "$$${p.look}", if air { "$$1.80/L" } else { "$$1.00/L" }]
+}
+
+/// Height of each line, how far it stands out of the pump's middle, both in pixels, the size of its letters and its colour.
+const PUMP_LINES: [(f64, f64, f64, u32); 4] = [(20.3, 4.75, 0.0125, 0xB0FFC8FF), (18.2, 4.75, 0.0145, 0x50FF88FF), (16.0, 4.75, 0.0145, 0xFFD060FF), (13.7, 4.45, 0.0135, 0x202020FF)]
+
+pub fn pumps_draw(stage: ic_scene.Stage, mut words: ic_host.FloatWords, now: f64) needs { marrow.Gpu } {
+    words.clear()
+    let (_dim, cx, cy, cz) = ic_host.camera_at()
+    let model = ic_scene.model_key("fuel_pump")
+    for i in 0..stage.len() {
+        if stage.model(i) != model { continue }
+        let p = stage.at(i, now)
+        let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
+        if dx * dx + dy * dy + dz * dz > PUMP_WORDS_FAR * PUMP_WORDS_FAR { continue }
+        // Yaw turns from south over west; the words begin at the left of whoever reads them.
+        let (sin, cos) = ic_core.sin_cos(p.yaw * 6.283185307179586)
+        let texts = pump_texts(p)
+        for k in 0..4u64 {
+            let (high, ahead, size, color) = PUMP_LINES[k]
+            let (left, out) = (-3.8f64 / 16.0, ahead / 16.0)
+            words.add_left(texts[k], p.x + left * cos - out * sin, p.y + high / 16.0, p.z + left * sin + out * cos, size, p.yaw * -360.0, color)
+        }
+    }
+    words.draw()
+}

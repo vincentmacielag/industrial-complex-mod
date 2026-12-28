@@ -1,0 +1,202 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// A bank loan is store credit with one fee, fixed when borrowed. No interest, no due date, nothing is ever taken
+/// away: it is paid back out of a fifth of pay and sales, and all of dividends and refunds.
+@derive(Copy, bind.Pack)
+pub struct Loan {
+    pub u: u64
+    pub credit: i64 = 0
+    pub owed: i64 = 0
+    /// Loans paid off so far; each makes the next one bigger and cheaper.
+    pub repaid: i64 = 0
+}
+
+/// Something a player has done so many times: "orders" delivered, contracts that "fails".
+@derive(bind.Pack)
+pub struct Fact { pub u: u64, pub key: str, pub n: i64 }
+
+pub fn Market.fact(market: Market, player: u64, key: str) -> i64 {
+    for fact in market.facts { if fact.u == player && fact.key == key { return fact.n } }
+    0
+}
+
+pub fn Market.fact_add(mut market: Market, player: u64, key: str, by: i64) {
+    for fact in mut market.facts {
+        if fact.u == player && fact.key == key {
+            fact.n += by
+            return
+        }
+    }
+    market.facts.push(Fact { u: player, key: key.clone(), n: by })
+}
+
+/// Counts for the player and everybody in their selected company.
+pub fn Market.fact_share(mut market: Market, player: u64, key: str, by: i64) {
+    for person in crew(market, player) { market.fact_add(person, key, by) }
+}
+
+/// The highest count anybody in the player's selected company has, never a sum.
+pub fn Market.fact_best(market: Market, player: u64, key: str) -> i64 {
+    let best = market.fact(player, key)
+    if market.selected(player) is .Some(at) {
+        for member in market.biz.list[at].members { best = std.num.max(best, market.fact(member.u, key)) }
+    }
+    best
+}
+
+pub fn Market.loan(market: Market, player: u64) -> Loan {
+    for loan in market.loans { if loan.u == player { return loan } }
+    Loan { u: player }
+}
+
+priv fn set_loan(mut market: Market, loan: Loan) {
+    market.loans = market.loans.filter { entry => entry.u != loan.u }
+    market.loans.push(loan)
+}
+
+pub fn credit_score(rep: i64, orders: i64, fails: i64, repaid: i64) -> i64 {
+    let score = 550 + std.num.min(120, rep) + 3 * std.num.min(40, orders) - 25 * std.num.min(8, fails)
+    + 40 * std.num.min(3, repaid)
+    std.num.clamp(score, 300, 850)
+}
+
+pub fn loan_limit(tier: u64, score: i64) -> i64 {
+    let caps: Vec<i64> = [ 5000, 15000, 50000, 150000, 400000 ]
+    let share = std.num.clamp((score - 300).to_f64() / 550.0, 0.4, 1.0)
+    if score < 450 { 0 } else { jround(caps[tier].to_f64() * share / 100.0) * 100 }
+}
+
+/// The fee in percent, or -1 when the bank refuses.
+pub fn loan_fee(score: i64) -> i64 {
+    if score >= 750 { 5 } else if score >= 650 { 8 } else if score >= 550 { 12 } else if score >= 450 { 18 } else { -1 }
+}
+
+pub fn Market.score_of(market: Market, player: u64) -> i64 {
+    credit_score(market.rep(player), market.fact_best(player, "orders"), market.fact(player, "fails"),
+        market.loan(player).repaid)
+}
+
+pub fn Market.loan_open(market: Market, player: u64) -> bool {
+    market.fact_best(player, "orders") >= 3 || market.rep(player) >= 12
+}
+
+/// The most this player may borrow now.
+pub fn Market.loan_max(market: Market, player: u64) -> i64 {
+    loan_limit(market.tier_of(market.rep(player)), market.score_of(player))
+}
+
+priv fn fee_for(market: Market, player: u64, amount: i64) -> i64 {
+    jround((amount * loan_fee(market.score_of(player))).to_f64() / 100.0)
+}
+
+/// Why this amount cannot be borrowed, or "".
+priv fn loan_error(market: Market, player: u64, amount: i64) -> str {
+    if market.loan(player).owed > 0 { return "Pay off the loan you have first." }
+    if !market.loan_open(player) { return "The bank lends after 3 delivered orders or 12 reputation." }
+    if amount <= 0 || amount > market.loan_max(player) { return "The bank will not lend that." }
+    ""
+}
+
+/// What the player reads before confirming a loan.
+pub fn Market.loan_ask(market: Market, player: u64, amount: i64) -> str {
+    let wrong = loan_error(market, player, amount)
+    if wrong != "" { return wrong }
+    let fee = fee_for(market, player, amount)
+    "Borrow ${ic_core.money(amount)} store credit, pay back ${ic_core.money(amount + fee)} (one fee ${ic_core.money(
+    fee)}). Press Confirm."
+}
+
+/// Takes the loan. "" or why not.
+pub fn Market.loan_take(mut market: Market, player: u64, amount: i64) -> str {
+    let wrong = loan_error(market, player, amount)
+    if wrong != "" { return wrong }
+    let loan = market.loan(player)
+    loan.credit = amount
+    loan.owed = amount + fee_for(market, player, amount)
+    set_loan(mut market, loan)
+    ""
+}
+
+/// Takes `amount`, which left the player's hands, off the debt.
+priv fn loan_paid(mut market: Market, move loan: Loan, amount: i64) {
+    loan.owed = std.num.max(0, loan.owed - amount)
+    loan.credit = std.num.min(loan.credit, loan.owed)
+    if loan.owed == 0 { loan.repaid += 1 }
+    set_loan(mut market, loan)
+    if loan.owed == 0 { market.tell(loan.u, "Your bank loan is paid off.") }
+}
+
+pub fn Market.loan_repay(mut market: Market, player: u64, want: i64, day: i64) -> str {
+    let loan = market.loan(player)
+    let pay = std.num.min(std.num.min(want, loan.owed), market.personal_balance(player))
+    if pay <= 0 { return "You have no money of your own to pay with." }
+    let left = loan.owed - pay
+    market.add_personal(player, -pay, "Loan repayment", day)
+    loan_paid(mut market, move loan, pay)
+    "Paid ${ic_core.money(pay)}. ${ic_core.money(left)} left."
+}
+
+/// Unused credit goes back and comes off the debt. The fee stays.
+pub fn Market.loan_return(mut market: Market, player: u64) -> str {
+    let loan = market.loan(player)
+    let unused = loan.credit
+    if unused <= 0 { return "There is no unused credit." }
+    loan.credit = 0
+    loan_paid(mut market, move loan, unused)
+    "Returned ${ic_core.money(unused)} of unused credit."
+}
+
+priv fn starts_with_any(reason: str, starts: str) -> bool {
+    for start in parts(starts) { if reason.starts_with(start) { return true } }
+    false
+}
+
+/// Percent of an income that goes to the loan.
+priv fn loan_share(reason: str) -> i64 {
+    if starts_with_any(reason, "Dividends|Property sale|Construction cancelled") { return 100 }
+    let pay = "Contract #|Contract bonus|Export #|Sales by |Shop sale|Exchange sale|Sold |Space: satellite pay"
+    if starts_with_any(reason, pay) || starts_with_any(reason, "Hosting|Ship sale|Project income|Rival income") {
+        return 20
+    }
+    0
+}
+
+/// What is left of an income after the loan took its part.
+priv fn loan_income(mut market: Market, player: u64, amount: i64, reason: str) -> i64 {
+    let loan = market.loan(player)
+    let take = std.num.min(loan.owed, amount * loan_share(reason) / 100)
+    if take <= 0 { return amount }
+    loan_paid(mut market, move loan, take)
+    amount - take
+}
+
+/// Credit pays for supplies, property and land, and through `charge_building` for construction, never for the exchange, shares or
+/// transfers. Returns how much of `amount` it paid.
+priv fn loan_credit(mut market: Market, player: u64, amount: i64, reason: str) -> i64 {
+    let supplies = "Bought |Property: |Land deed|Land claim|Land parcel|Land grant|Automation module"
+    if !starts_with_any(reason, supplies) && !starts_with_any(reason, "Chest for machine") { return 0 }
+    use_credit(mut market, player, amount)
+}
+
+/// A purchase that own money cannot pay the rest of takes nothing.
+priv fn use_credit(mut market: Market, player: u64, amount: i64) -> i64 {
+    let loan = market.loan(player)
+    let use = std.num.min(loan.credit, amount)
+    if use <= 0 || market.personal_balance(player) < amount - use { return 0 }
+    loan.credit -= use
+    let left = loan.credit
+    set_loan(mut market, loan)
+    market.tell(player, "[Bank] ${ic_core.money(use)} paid with loan credit, ${ic_core.money(left)} left.")
+    use
+}
+
+/// Pays a building firm. Credit pays for that whatever the firm is called.
+pub fn Market.charge_building(mut market: Market, player: u64, amount: i64, reason: str, day: i64) -> bool {
+    let credit = if market.payer(player) is .None { use_credit(mut market, player, amount) } else { 0 }
+    market.charge(player, amount - credit, reason, day)
+}
+
+/// What the player can spend on a building now.
+pub fn Market.building_money(market: Market, player: u64) -> i64 {
+    market.balance(player) + if market.payer(player) is .None { market.loan(player).credit } else { 0 }
+}

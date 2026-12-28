@@ -1,0 +1,299 @@
+namespace ic_people
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Paths for everybody. The caller copies one box of blocks into `cells`, one search runs over it, and the
+// smoothed result stays in a shared route that anybody with the same goal can join at any of its points.
+
+pub const WINDOW: u64 = 48
+pub const WINDOW_HEIGHT: u64 = 16
+pub const WINDOW_CELLS: u64 = 36864
+/// The box comes in slabs of this many layers, one per tick.
+pub const SLAB_HEIGHT: u64 = 4
+pub const SLAB_CELLS: u64 = 9216
+pub const SLABS: u64 = 4
+pub const ROUTES: u64 = 256
+pub const ROUTE_POINTS: u64 = 48
+pub const NO_ROUTE: u64 = 65535
+
+// What a block is to somebody on foot.
+pub const CELL_OPEN: u8 = 0
+pub const CELL_SOLID: u8 = 1
+/// A fence or a wall: nobody steps over it.
+pub const CELL_TALL: u8 = 2
+/// Water, lava, fire, cactus: nobody goes in.
+pub const CELL_AVOID: u8 = 3
+
+/// The most places one search looks at. Staff as in the original; its townsfolk stop at 384, but there a search leans more to the
+/// goal, and ours would miss a door 20 blocks along a wall.
+pub const TOWN_PLACES: u32 = 768
+pub const STAFF_PLACES: u32 = 1024
+const MAX_DROP: u32 = 3
+const STRAIGHT_LOOK: u64 = 14
+
+@derive(Copy, bind.Pack)
+pub struct Block {
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+pub fn block(dim: i32, x: i32, y: i32, z: i32) -> Block {
+    Block { dim: dim, x: x, y: y, z: z }
+}
+
+pub fn same_block(a: Block, b: Block) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z && a.dim == b.dim
+}
+
+pub fn block_dist_sqr(a: Block, b: Block) -> f64 {
+    let dx = (a.x - b.x).to_f64()
+    let dy = (a.y - b.y).to_f64()
+    let dz = (a.z - b.z).to_f64()
+    dx * dx + dy * dy + dz * dz
+}
+
+@derive(Copy)
+pub struct Route {
+    pub goal: Block
+    pub len: u32
+    /// The last point is the goal, not only the end of this window.
+    pub whole: bool
+    pub users: u32
+    pub used_at: i64
+    pub made_at: i64
+}
+
+pub struct Walk {
+    pub cells: Vec<u8>
+    pub routes: Vec<Route>
+    pub points: Vec<Block>
+    pub searches: u64
+    /// Places all searches looked at, which is what they cost: some 0.8 microseconds each.
+    pub places: u64
+    pub joins: u64
+    /// Which box `cells` holds, and since when.
+    pub corner: Block
+    pub loaded_at: i64
+    /// How many slabs of it are there.
+    pub slabs: u64
+    shade: Vec<u8>
+    solver: ai.AStar3D
+    found: Vec<ai.BlockPos>
+}
+
+pub fn Walk.new() -> Walk {
+    let nowhere = block(0, 0, 0, 0)
+    let free = Route { goal: nowhere, len: 0, whole: false, users: 0, used_at: -1, made_at: -1 }
+    // room for the longest search there can be: four ways on from every place it looks at
+    let solver = ai.AStar3D.new(WINDOW_CELLS)
+    let queue = STAFF_PLACES.to_u64() * 4 + 1
+    solver.heap_node.reserve(queue)
+    solver.heap_f.reserve(queue)
+    Walk {
+        cells: Vec.filled<u8>(WINDOW_CELLS, CELL_SOLID),
+        routes: Vec.filled<Route>(ROUTES, free),
+        points: Vec.filled<Block>(ROUTES * ROUTE_POINTS, nowhere),
+        searches: 0,
+        places: 0,
+        joins: 0,
+        corner: nowhere,
+        loaded_at: std.i64.MIN / 2,
+        slabs: 0,
+        shade: Vec.filled<u8>(LAYER, 0),
+        solver: solver,
+        found: Vec.with_capacity<ai.BlockPos>(WINDOW_CELLS),
+    }
+}
+
+pub fn Walk.point(walk: Walk, route: u64, leg: u64) -> Block {
+    walk.points[route * ROUTE_POINTS + leg]
+}
+
+fn coarse(at: i32, grid: i32) -> i32 { at - jmod(at.to_i64(), grid.to_i64()).to_i32() }
+
+/// The low corner of the box to copy for a search from `from` to `goal`: it leans toward the goal.
+pub fn window_corner(from: Block, goal: Block) -> Block {
+    let lean = (WINDOW / 2 - 6).to_i32()
+    let half = (WINDOW / 2).to_i32()
+    let dx = std.num.clamp((goal.x - from.x) / 2, -lean, lean)
+    let dz = std.num.clamp((goal.z - from.z) / 2, -lean, lean)
+    let dy = std.num.clamp((goal.y - from.y) / 2, -4, 4)
+    // on a coarse grid, so that neighbours with goals near each other use the same box
+    block(from.dim, coarse(from.x + dx - half, 8), coarse(from.y + dy - (WINDOW_HEIGHT / 2).to_i32(), 4),
+        coarse(from.z + dz - half, 8))
+}
+
+fn cell_index(x: u64, y: u64, z: u64) -> u64 {
+    (y * WINDOW + z) * WINDOW + x
+}
+
+const LAYER: u64 = 2304
+
+/// Starts a new copy of the blocks from `corner` on, which `load` then brings slab by slab.
+pub fn Walk.begin(mut walk: Walk, corner: Block) {
+    walk.corner = corner
+    walk.slabs = 0
+    for column in 0..LAYER { walk.shade[column] = 0 }
+}
+
+/// The next SLAB_HEIGHT layers of the box: x fastest, then z, then y. What a person of two blocks cannot stand in is
+/// closed on the way: the cell under a block, the one over a fence, and those over water up to the bank.
+pub fn Walk.load(mut walk: Walk, kinds: [u8], now: i64) {
+    let at = walk.slabs * SLAB_CELLS
+    let column: u64 = 0
+    for kind in kinds {
+        let shade = walk.shade[column]
+        if kind != CELL_OPEN || shade > 0 {
+            if kind == CELL_OPEN {
+                walk.shade[column] = shade - 1
+                walk.cells[at] = CELL_SOLID
+            } else {
+                walk.shade[column] = if kind == CELL_TALL { 1 } else if kind == CELL_AVOID { 4 } else { 0 }
+                walk.cells[at] = kind
+            }
+            if at >= LAYER && walk.cells[at - LAYER] == CELL_OPEN { walk.cells[at - LAYER] = CELL_SOLID }
+        } else {
+            walk.cells[at] = CELL_OPEN
+        }
+        at += 1
+        column += 1
+        if column == LAYER { column = 0 }
+    }
+    walk.slabs += 1
+    if walk.slabs == SLABS { walk.loaded_at = now }
+}
+
+/// Whether the whole box from `corner` on is in `cells`, no older than two seconds.
+pub fn Walk.loaded(walk: Walk, corner: Block, now: i64) -> bool {
+    walk.slabs == SLABS && same_block(walk.corner, corner) && now - walk.loaded_at < 40
+}
+fn stands(cells: Vec<u8>, corner: Block, x: f64, y: i32, z: f64) -> bool {
+    let cell_x = std.f64.floor(x).to_i32() - corner.x
+    let cell_z = std.f64.floor(z).to_i32() - corner.z
+    let side = WINDOW.to_i32()
+    if cell_x < 0 || cell_z < 0 || cell_x >= side || cell_z >= side { return false }
+    let at = cell_index(cell_x.to_u64(), (y - corner.y).to_u64(), cell_z.to_u64())
+    cells[at] == CELL_OPEN && cells[at - LAYER] != CELL_OPEN
+}
+
+// Whether somebody 0.6 wide can go straight from one block's middle to another's on level ground.
+fn straight(cells: Vec<u8>, corner: Block, from: ai.BlockPos, to: ai.BlockPos) -> bool {
+    if from.y != to.y || from.y <= corner.y { return false }
+    let dx = (to.x - from.x).to_f64()
+    let dz = (to.z - from.z).to_f64()
+    let steps = std.f64.floor(std.num.max(std.f64.abs(dx), std.f64.abs(dz)) * 4.0).to_u64() + 1
+    for step in 0..=steps {
+        let part = step.to_f64() / steps.to_f64()
+        let x = from.x.to_f64() + 0.5 + dx * part
+        let z = from.z.to_f64() + 0.5 + dz * part
+        if !stands(cells, corner, x - 0.3, from.y, z - 0.3) || !stands(cells, corner, x + 0.3, from.y, z - 0.3)
+            || !stands(cells, corner, x - 0.3, from.y, z + 0.3) || !stands(cells, corner, x + 0.3, from.y, z + 0.3) {
+            return false
+        }
+    }
+    true
+}
+
+fn oldest_free(walk: Walk) -> u64 {
+    let best = NO_ROUTE
+    let best_at: i64 = std.i64.MAX
+    for index in 0..ROUTES {
+        let route = walk.routes[index]
+        if route.users == 0 && route.used_at < best_at {
+            best = index
+            best_at = route.used_at
+        }
+    }
+    best
+}
+
+@derive(Copy)
+pub struct Joined {
+    pub route: u64
+    pub leg: u64
+}
+
+/// A route made in the last minute that leads to `goal` and passes `from`.
+pub fn Walk.join(mut walk: Walk, from: Block, goal: Block, now: i64) -> Option<Joined> {
+    for index in 0..ROUTES {
+        let route = walk.routes[index]
+        if route.len == 0 || now - route.made_at > 1200 || !same_block(route.goal, goal) { continue }
+        for leg in 0..route.len.to_u64() - 1 {
+            if same_block(walk.point(index, leg), from) {
+                walk.routes[index].users += 1
+                walk.routes[index].used_at = now
+                walk.joins += 1
+                return .Some(Joined { route: index, leg: leg })
+            }
+        }
+    }
+    .None
+}
+
+/// Searches the loaded box, at most `most` places of it. None: no step brings anybody nearer.
+pub fn Walk.search(mut walk: Walk, from: Block, goal: Block, most: u32, now: i64) -> Option<Joined> {
+    let slot = oldest_free(walk)
+    if slot == NO_ROUTE { return .None }
+    walk.searches += 1
+    let corner = walk.corner
+    // whoever stands in a doorway, on a slab or in a crowd can always start
+    let side = WINDOW.to_u32()
+    let result = walk.solver.find_path(corner.x, corner.y, corner.z, side, WINDOW_HEIGHT.to_u32(), side, walk.cells,
+        ai.block_pos(from.x, from.y, from.z), ai.block_pos(goal.x, goal.y, goal.z), MAX_DROP, most,
+        mut walk.found)
+    walk.places += result.expansions.to_u64()
+    if result.len < 2 { return .None }
+    let last = result.len.to_u64() - 1
+    let written: u64 = 0
+    let at: u64 = 0
+    let base = slot * ROUTE_POINTS
+    loop {
+        let here = walk.found[at]
+        walk.points[base + written] = block(from.dim, here.x, here.y, here.z)
+        written += 1
+        if at == last || written == ROUTE_POINTS { break }
+        let next = at + 1
+        let far = std.num.min(at + STRAIGHT_LOOK, last)
+        while far > next {
+            if straight(walk.cells, corner, here, walk.found[far]) {
+                next = far
+                break
+            }
+            far -= 1
+        }
+        at = next
+    }
+    walk.routes[slot] = Route {
+        goal: goal, len: written.to_u32(), whole: result.reached && at == last, users: 1, used_at: now, made_at: now,
+    }
+    .Some(Joined { route: slot, leg: 0 })
+}
+
+pub fn Walk.leave(mut walk: Walk, route: u64) {
+    if route < ROUTES && walk.routes[route].users > 0 { walk.routes[route].users -= 1 }
+}
+
+/// `made_at` of a route that something was built or broken on.
+const ENDED: i64 = -4611686018427387904
+
+pub fn Walk.ended(walk: Walk, route: u64) -> bool { walk.routes[route].made_at == ENDED }
+
+/// Routes through a changed block are not joined any more, see `Crowd.block_changed` for who is on one.
+pub fn Walk.block_changed(mut walk: Walk, at: Block) {
+    let corner = walk.corner
+    let side = WINDOW.to_i32()
+    if corner.dim == at.dim && at.x >= corner.x && at.x < corner.x + side && at.z >= corner.z && at.z < corner.z + side
+        && at.y >= corner.y && at.y < corner.y + WINDOW_HEIGHT.to_i32() { walk.begin(corner) }
+    for index in 0..ROUTES {
+        let route = walk.routes[index]
+        if route.len == 0 { continue }
+        for leg in 0..route.len.to_u64() {
+            let point = walk.point(index, leg)
+            if point.dim == at.dim && (point.x - at.x).abs() <= 7 && (point.z - at.z).abs() <= 7
+                && (point.y - at.y).abs() <= 3 {
+                walk.routes[index].made_at = ENDED
+                break
+            }
+        }
+    }
+}

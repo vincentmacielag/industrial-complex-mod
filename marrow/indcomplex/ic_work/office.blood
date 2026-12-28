@@ -1,0 +1,318 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The rows of "My Businesses" about work: robot orders, supplies, hired staff, data centers and refineries.
+
+/// Orders made for the account, those that wait for something, and supplies its manager could not buy.
+pub fn Work.order_duties(w: Work, account: str) -> Vec<ic_ui.Duty> {
+    let out: Vec<ic_ui.Duty> = []
+    for o in w.orders {
+        if o.over() || o.payer() != account { continue }
+        let what = w.what(o)
+        let note = if o.note.len() > 0 { " - ${o.note}" } else { "" }
+        out.push(ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "Orders", title: "Order #${o.id}: ${what}",
+            detail: "${if o.pay > 0 { "Pays ${ic_core.money(o.pay)}. " } else { "" }}Robots: ${if o.rests() { "paused" } else { std.text.lower(ORDER_TEXT[o.state.to_u64()]) }}${note}",
+            stir: if o.busy() || !o.rests() && o.state == O_SHIPPING { .Going } else { .Rest } })
+        if o.state != O_BLOCKED || o.rests() { continue }
+        out.push(ic_ui.Duty { tab: ic_ui.OF_NEEDS, head: "Orders", title: "Order #${o.id} waits: ${what}", detail: o.note.clone(),
+            alert: "An order is waiting: ${if o.note.len() > 0 { o.note } else { "open it to see why." }}" })
+    }
+    out
+}
+
+pub fn Work.supply_duties(w: Work, account: str) -> Vec<ic_ui.Duty> {
+    let out: Vec<ic_ui.Duty> = []
+    if w.staff_count(account, RUNS_IT) > 0 {
+        for o in w.orders {
+            if o.over() || o.not_bought.len() == 0 || o.payer() != account { continue }
+            out.push(ic_ui.Duty { tab: ic_ui.OF_NEEDS, head: "Office", title: "Order #${o.id}: supplies not bought", detail: o.not_bought.clone(), alert: o.not_bought.clone() })
+        }
+    }
+    for x in w.office.parcels {
+        if x.account != account { continue }
+        out.push(ic_ui.Duty { tab: ic_ui.OF_MOVES, head: "Supplies", title: "${x.count}x ${w.t.items.name(w.t.item(x.item))}",
+            detail: if x.arrive > w.time { "Arrives in ${minutes(x.arrive - w.time)} min." } else { "Waiting for room in the supply chest." }, stir: .Going })
+    }
+    out
+}
+
+/// What somebody hired for this role is called, and their wage a game day.
+pub fn seat_of(role: u8) -> (str, i64) { (SEATS[role.to_u64()].title.clone(), SEATS[role.to_u64()].wage) }
+
+/// The account's Automatic switch, its hired staff and what they may spend.
+pub fn Work.staff_duties(w: Work, account: str) -> Vec<ic_ui.Duty> {
+    let c = match w.crew_at(account) { .Some(i) => w.office.crews[i].clone(), .None => Crew { account: account.clone() } }
+    let manager = c.has(RUNS_IT) > 0
+    let out: Vec<ic_ui.Duty> = []
+    out.push(duty("Office", ic_ui.OF_JOBS, "Automatic: ${if c.auto { "on" } else { "off" }}",
+        if !c.auto { "No hired person takes or starts new work. Work already running finishes." } else if manager { "Your staff take and run jobs by themselves." } else { "Hire a manager to have jobs accepted for you." }, ""))
+    if c.staff.len() > 0 && w.staff_room(account) <= 0 {
+        out.push(duty("Office", ic_ui.OF_NEEDS, "Staff cannot buy anything more today", "Limit ${ic_core.money(c.limit)} a game day", "Your staff reached today's spending limit."))
+    }
+    for role in HIRED_HERE {
+        let n = c.has(role)
+        if n == 0 && role != RUNS_IT { continue }
+        let seat = SEATS[role.to_u64()]
+        let does = if role != RUNS_IT { "" } else if n > 0 { " While you are away he runs things at 50% speed; all wages are double per work done." } else { " Without a Manager everything stops when you leave." }
+        let d = duty("Office", ic_ui.OF_STAFF, "${seat.title}${if n > 1 { "  x${n}" } else if n == 0 { ": nobody" } else { "" }}", "${ic_core.money(seat.wage)} per game day each.${does}", "")
+        if n > 0 { d.stir = .Going }
+        out.push(d)
+    }
+    out.push(duty("Office", ic_ui.OF_MONEY, "Balance ${ic_core.money(w.balances.lookup_str(account) ?? 0)}", "Wages ${ic_core.money(c.day_wages(false))} per game day. A manager also takes 10% of the pay of jobs accepted for you.", ""))
+    out.push(duty("Office", ic_ui.OF_MONEY, "Staff may spend ${ic_core.money(c.limit)} a game day", "${ic_core.money(c.spent)} spent today", ""))
+    for k in 0..c.log.len() { out.push(duty("Office", ic_ui.OF_MONEY, c.log[c.log.len() - 1 - k].clone(), "Staff", "")) }
+    out
+}
+
+/// A data center: how it does, and the hosting contracts it has or could take.
+pub fn Work.site_duties(w: Work, s: Site) -> Vec<ic_ui.Duty> {
+    let servers = s.have[AI] + s.have[COMPUTE] + s.have[STORAGE]
+    let bad = if s.away { "" } else if servers > 0 && s.backup { "The power is gone: it runs on the UPS battery." }
+        else if servers > 0 && !s.power { "The servers have no power." }
+        else if s.cooled_all() == 0 { "No server is working: check the network switch, broken servers and cooling at the racks." }
+        else if s.hot { "Some servers are not cooled and earn nothing." } else { "" }
+    let earns: ic_ui.Stir = if s.net() > 0.0 { .Going } else { .Rest }
+    let first = site_duty(ic_ui.OF_JOBS, "${servers} servers online", if s.away { "Far away: its generator is not loaded." } else { "You get ${dollars(s.net())} an hour." }, earns)
+    first.alert = bad
+    let out: Vec<ic_ui.Duty> = [first]
+    out.push(site_duty(ic_ui.OF_MONEY, "Hosting ${dollars(s.gross)} an hour", "Power bill ${dollars(s.bill)} an hour", .Rest))
+    for k in 0..OFFERS.len() {
+        let o = OFFERS[k]
+        let running = false
+        for d in w.deals {
+            if d.owner != s.owner || d.offer.to_u64() != k { continue }
+            running = true
+            out.push(site_duty(ic_ui.OF_JOBS, "Hosting contract: ${o.name}", "${dollars(o.per_hour())} bonus an hour, ${d.days} days left, days missed ${d.misses} of ${MAX_MISSES}", .Going))
+        }
+        let short = o.ups && s.ups_kw <= 0.0
+        for n in 0..SERVERS.len() { if s.have[n] < o.need[n] { short = true } }
+        if !running && !short && w.no_deal(s.owner).len() == 0 { out.push(site_duty(ic_ui.OF_JOBS, "Hosting contract: ${o.name}", "${dollars(o.per_hour())} bonus an hour for ${o.days} days", .Offer)) }
+    }
+    out
+}
+
+/// A refinery as its plot's page knows it.
+pub fn Work.plot_duties(w: Work, i: u64) -> Vec<ic_ui.Duty> {
+    let s = w.oil.plots[i]
+    let depot = s.depot_barrels()
+    let name = w.plot_name(i)
+    let tanks = ""
+    for k in 0..PRODUCT_COUNT { if s.stock[k].tank >= BARREL { tanks.push("${PRODUCTS[k].name} ${s.stock[k].tank / BARREL}, ") } }
+    let first = duty("Oil refinery", ic_ui.OF_JOBS, name, if s.ready() { "In tanks (barrels): ${if tanks.len() == 0 { "nothing, " } else { tanks }}depot ${depot}, pumpjacks ${w.gear_have(i, PUMP)}" } else { "No refinery building yet." },
+        if depot >= DEPOT_ROOM { "The barrel depot is full." } else { "" })
+    if s.ready() && s.units.len() > 0 && s.at_work(OPERATOR) { first.stir = .Going }
+    let out: Vec<ic_ui.Duty> = [first]
+    if !s.ready() { out.push(duty("Oil refinery", ic_ui.OF_NEEDS, "Refinery building", if s.ordered { "The builders are at work: ${s.built * 100 / COLUMNS}% built. Stay near the plot." } else { "Order it on the refinery's page: ${ic_core.money(BUILDING_PRICE)}" }, "")) }
+    for g in 0..GEAR_COUNT {
+        let (have, most, due) = (w.gear_have(i, g), w.gear_most(g), w.gear_due(i, g))
+        if due > 0 { out.push(duty("Oil refinery", ic_ui.OF_MOVES, "${due}x ${GEAR[g].title}, paid", "Set up when the building stands and somebody is near.", "")) }
+        if have >= most { continue }
+        let gap = if !s.ready() || have > 0 { "" } else if g == CRUDE_UNIT { "${name}: no Main Refinery Unit yet." } else if g == PUMP { "${name}: no pumpjack feeds the refinery." } else { "" }
+        out.push(duty("Oil refinery", ic_ui.OF_NEEDS, "${GEAR[g].title}: ${have} of ${most}", "Installed for ${ic_core.money(gear_price(g))} each", gap))
+    }
+    if !s.ready() { return out }
+    let (wages, worth) = (0i64, 0i64)
+    for k in 0..POSTS.len() {
+        let c = s.crew[k]
+        if c.hired { wages += POSTS[k].wage }
+        let d = duty("Oil refinery", ic_ui.OF_STAFF, POSTS[k].title.clone(), "${ic_core.money(POSTS[k].wage)} a game day. ${crew_status(w, i, k)}", if c.hired && c.waiting { "${POSTS[k].title} waits for pay." } else { "" })
+        if c.hired { d.stir = .Going }
+        out.push(d)
+    }
+    for k in 0..PRODUCT_COUNT { worth += s.stock[k].depot * price_at(k, 1.0) }
+    out.push(duty("Oil refinery", ic_ui.OF_MONEY, "Wages ${ic_core.money(wages)} a game day", if s.crew[MANAGER].hired { "When you leave the site keeps running: slower, wages doubled" } else { "When you leave the site STOPS: hire a Site Manager" }, ""))
+    out.push(duty("Oil refinery", ic_ui.OF_MONEY, "${depot} barrels in the depot", "About ${ic_core.money(worth)} at usual prices.${if s.last_sale.len() > 0 { " Last load: ${s.last_sale}." } else { "" }}", ""))
+    out
+}
+
+pub fn Work.plot_name(w: Work, i: u64) -> str { plot_title(w.t, w.plot_row(i)) }
+
+priv fn duty(head: str, tab: u32, title: str, detail: str, alert: str) -> ic_ui.Duty {
+    ic_ui.Duty { tab: tab, head: head.clone(), title: title.clone(), detail: detail.clone(), alert: alert.clone() }
+}
+
+priv fn site_duty(tab: u32, title: str, detail: str, stir: ic_ui.Stir) -> ic_ui.Duty {
+    ic_ui.Duty { tab: tab, head: "Data center", title: title.clone(), detail: detail.clone(), stir: stir }
+}
+
+// ---- a machine from the shop floor page ----
+
+pub fn Work.feeds_itself(w: Work, i: u64) -> bool { feeds_itself(w.t, w.machines[i]) }
+
+/// Does a robot of theirs tend this machine?
+pub fn Work.has_robot(w: Work, who: u64, dim: i32, p: Pos) -> bool {
+    for b in w.bots { if !b.packed && b.dim == dim && w.same_side(who, b.owner) && (b.machines.contains(p) || b.covers(p)) { return true } }
+    false
+}
+
+/// The parts this kind of machine makes.
+pub fn jobs_for(t: Tables, kind: u32) -> Vec<u32> { [j for j in t.machines[kind.to_u64()].jobs if runs(t, kind, j)] }
+
+/// Runs so many cycles of a part. False while another part is in work.
+pub fn Work.remote_run(mut w: Work, i: u64, job: u32, cycles: i64) -> bool {
+    let kind = w.machines[i].kind
+    if !runs(w.t, kind, job) || w.machines[i].in_process && w.machines[i].job != job + 1 { return false }
+    w.machines[i].job = job + 1
+    w.machines[i].cycles_left = cycles.to_i32()
+    w.machines[i].repeat = true
+    w.machines[i].running = true
+    w.machines[i].status = ST_WORKING
+    w.machines[i].hand = 1
+    w.machines[i].off_orders = false
+    let _ = w.machines[i].indicated()
+    w.machines[i].dirty = true
+    true
+}
+
+/// `attended` when a hired operator stands there. What they or a robot had started stays off for orders.
+pub fn Work.remote_stop(mut w: Work, i: u64, attended: bool) {
+    let m = w.machines[i]
+    if (attended || m.held_until > w.time) && m.running && m.hand != 1 { w.machines[i].off_orders = true }
+    w.machines[i].running = false
+    w.machines[i].cycles_left = -1
+    w.machines[i].status = ST_IDLE
+    w.machines[i].hand = 0
+    w.machines[i].dirty = true
+}
+
+/// What keeps a machine from working, "" when nothing does.
+pub fn Work.problem(w: Work, i: u64) -> str {
+    let m = w.machines[i]
+    let job = m.job_of(w.t)
+    if m.damaged { return "It is damaged: repair it first" }
+    if m.status == ST_NO_JOB || job == u32.MAX && !is_lab_type(w.t, m.kind) { return "Pick a part to make" }
+    if m.status == ST_NO_INSERT { return "Needs a cutting insert in the insert slot" }
+    if m.status == ST_INSERT_WEAK { return "Insert is too weak for this metal" }
+    if m.status == ST_OUTPUT_FULL { return "Output is full: empty it or add an output chest" }
+    if m.status != ST_NO_INPUT { return if m.status == ST_IDLE || m.status == ST_WORKING { "" } else { status_text(m.status) } }
+    let short: Vec<str> = []
+    if job != u32.MAX { for inp in w.t.jobs[job.to_u64()].inputs {
+        let have = count_input(w.t, m, inp)
+        if have < inp.count && inp.alts.len() > 0 { short.push("${inp.count - have} more ${w.t.items.name(inp.alts[0])}") }
+    } }
+    if short.len() == 0 { "Waiting for stock" } else { "Waiting for stock: ${std.text.join(short, ", ")}" }
+}
+
+/// Everything the machine or furnace that stands there can make.
+pub fn Work.makes(w: Work, c: Cell) -> Vec<u32> {
+    if c.role == .Machine { return [w.t.jobs[j.to_u64()].output for j in jobs_for(w.t, w.machines[c.idx].kind)] }
+    if c.role != .Smelter { return [] }
+    [d.output for d in w.t.smelts if d.kind == w.smelters[c.idx].kind]
+}
+
+const PART_DEPTH: u64 = 6
+
+/// Which of `makes` go into this item, the nearest step first.
+pub fn parts_for(t: Tables, item: u32, makes: Vec<u32>) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let seen: Vec<u32> = [item]
+    let step: Vec<u32> = [item]
+    for _depth in 0..PART_DEPTH {
+        let next: Vec<u32> = []
+        for out in step { for j in t.makers[out.to_u64()] { for inp in t.jobs[j.to_u64()].inputs { for a in inp.alts {
+            if is_forbidden(t, a) || seen.contains(a) { continue }
+            seen.push(a)
+            next.push(a)
+            if makes.contains(a) { found.push(a) }
+        } } } }
+        step = next
+    }
+    found
+}
+
+// ---- how an owner's robots are to work ----
+
+/// What an owner set for all their robot orders: everything halted, and the crate and Export Dock to use when there are several.
+@derive(bind.Pack)
+pub struct Floor { pub who: u64, pub halt: bool = false, pub chat: u8 = CHAT_FEW, pub crate_at: Option<Pos> = .None, pub dock_at: Option<Pos> = .None }
+
+const MAX_SHOWN: u64 = 24
+
+fn Work.floor(w: Work, who: u64) -> Floor {
+    for f in w.office.floors { if f.who == who { return f.clone() } }
+    Floor { who: who }
+}
+
+fn Work.set_floor(mut w: Work, move f: Floor) {
+    let who = f.who
+    w.office.floors.retain({ x => x.who != who })
+    w.office.floors.push(f)
+}
+
+/// Where export docks stand.
+pub fn Work.dock_places(w: Work) -> Vec<(i32, Pos)> {
+    let out: Vec<(i32, Pos)> = []
+    for key in w.docks.keys_view() { out.push((key.dim, key.pos())) }
+    out
+}
+
+/// The crates, or the owner's Export Docks, they may choose from.
+fn Work.exits(w: Work, who: u64, docks: bool) -> Vec<CellKey> {
+    let out: Vec<CellKey> = []
+    if docks { for key in w.docks.keys_view() { if w.docks.lookup(key) == .Some(who) { out.push(key) } } }
+    else { for b in w.containers { if w.t.machines[b.at.kind.to_u64()].kind == "CRATE" && w.may_use(who, b.at.dim, b.at.pos) { out.push(cell_key(b.at.dim, b.at.pos)) } } }
+    if out.len() > MAX_SHOWN { out.slice(0, MAX_SHOWN) } else { out }
+}
+
+/// The crate somebody's goods leave by: the one their robots load, the one they chose, or their only one.
+pub fn Work.leaves_by(w: Work, who: u64) -> Option<CellKey> {
+    if w.view_of(who) is .Some(v) && v.crate_at is .Some(p) { return .Some(cell_key(v.dim, p)) }
+    let all = w.exits(who, false)
+    let chosen = w.floor(who).crate_at
+    for k in all { if chosen == .Some(k.pos()) { return .Some(k) } }
+    if all.len() == 1 { .Some(all[0]) } else { .None }
+}
+
+fn Work.settings_page(w: Work, who: u64, mut p: ic_ui.Page) {
+    let f = w.floor(who)
+    p.button(DO_HALT, 0, 0, if f.halt { "Resume all robot orders" } else { "Pause all robot orders" })
+    p.text(if f.halt { "All your orders are paused. Robots finish what is in their hands." } else { "Your robots work on orders." }, if f.halt { .Warn } else { .Muted })
+    for docks in [false, true] {
+        let used = if docks { f.dock_at } else { f.crate_at }
+        let lines: Vec<ic_ui.Line> = [ic_ui.Line { a: -1, cells: ["Pick by itself"], chosen: used is .None }]
+        let all = w.exits(who, docks)
+        for k in 0..all.len() { lines.push(ic_ui.Line { a: k.to_i64(), cells: [at_text(all[k].pos())], chosen: used == .Some(all[k].pos()) }) }
+        p.widgets.push(.List { verb: if docks { DO_USE_DOCK } else { DO_USE_CRATE }, heads: [if docks { "Export Dock for shipments by sea" } else { "Shipping crate" }], widths: [1], lines: lines, show: 4 })
+    }
+}
+
+fn Work.settings_act(mut w: Work, who: u64, act: ic_ui.Action) -> str {
+    let f = w.floor(who)
+    if act.verb == DO_HALT {
+        f.halt = !f.halt
+        for i in 0..w.orders.len() { if w.orders[i].owner == who { w.orders[i].halted = f.halt } }
+        let said = if f.halt { "All robot orders paused." } else { "Robot orders go on." }
+        w.set_floor(f)
+        return said
+    }
+    let docks = act.verb == DO_USE_DOCK
+    let all = w.exits(who, docks)
+    if act.a >= all.len().to_i64() { return "That is not on this property." }
+    let at: Option<Pos> = if act.a < 0 { .None } else { .Some(all[act.a.to_u64()].pos()) }
+    if docks { f.dock_at = at } else { f.crate_at = at }
+    w.set_floor(f)
+    if at is .Some(p) { "They use the one at ${at_text(p)}." } else { "They pick by themselves." }
+}
+
+/// Takes all of a player's own robots off Auto, or clears them.
+fn Work.robots_off(mut w: Work, who: u64, clear: bool) -> str {
+    let n: u64 = 0
+    for i in 0..w.bots.len() {
+        if w.bots[i].packed || w.bots[i].owner != who || !clear && w.bots[i].auto_at is .None { continue }
+        if clear { w.clear_bot(i) } else { w.stop_auto(i) }
+        n += 1
+    }
+    if clear { return if n == 0 { "You have no robot in the world." } else { "$n ${if n == 1 { "robot" } else { "robots" }} cleared." } }
+    if n == 0 { "None of your robots is on Auto." } else { "$n ${if n == 1 { "robot" } else { "robots" }} switched off Auto: Manual and stopped." }
+}
+
+/// The robots of a player's side, for the crew list.
+pub fn Work.robot_lines(w: Work, who: u64) -> Vec<ic_ui.Line> {
+    let out: Vec<ic_ui.Line> = []
+    for i in 0..w.bots.len() {
+        let b = w.bots[i]
+        if b.packed || !w.same_side(who, b.owner) { continue }
+        out.push(ic_ui.Line { a: -(b.id.to_i64()), cells: ["${w.bot_def(i).display} #${b.id}", "${if b.auto_at is .Some(_) { "Auto" } else { "Manual" }}, battery ${b.battery * 100 / w.bot_def(i).battery_max}%", w.bot_text(i)],
+            tone: if b.state == S_STUCK { .Warn } else { .Good } })
+    }
+    out
+}

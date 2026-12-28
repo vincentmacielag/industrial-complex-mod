@@ -1,0 +1,393 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What fights leave broken of the walls. While a fight goes on, every block that raiders broke is a `Breach`; unless the fight is
+// lost they all go back for nothing. A lost one puts them on the owner's list, where a repair costs less than half of a new
+// block. Who may build there and what stands there now, the caller says. The original's Repair.
+
+pub const DO_WALL: u32 = 52
+pub const DO_WALL_FORGET: u32 = 53
+pub const DO_WALLS_ALL: u32 = 54
+pub const DO_WALLS_LIMIT: u32 = 55
+pub const DO_WALLS_OWN: u32 = 56
+
+const NO_LIMIT: i64 = 9223372036854775807
+/// Bills up to this are paid without asking.
+const LIMITS: [i64; 5] = [0, 500, 2000, 10000, NO_LIMIT]
+const LIST_CHANGED: str = "The list changed. Look again."
+
+@derive(bind.Pack)
+pub struct Breach { pub owner: u64, pub at: Spot, pub state: str }
+
+/// Not paid yet, paid and waiting for the builders, or left alone because the player changed that part.
+@derive(Copy, Eq, bind.Pack)
+pub enum Mending { Open, Paid, Held }
+
+@derive(Eq, bind.Pack)
+pub enum Payer { Nobody, Free, Stock, Person { key: u64 }, Company { id: str } }
+
+@derive(bind.Pack)
+pub struct Broken {
+    pub at: Spot, pub state: str
+    pub fight: u64
+    /// The part of the fort it was in, as the list names it.
+    pub part: str
+    /// It stood on somebody's land.
+    pub on_land: bool
+    pub status: Mending = .Open
+    /// Goes back to the payer when it is not built after all.
+    pub paid: i64 = 0
+    pub payer: Payer = .Nobody
+}
+
+@derive(bind.Pack)
+pub struct Damage {
+    pub owner: u64
+    pub all: Vec<Broken>
+    /// The fights they are from: number and whom against.
+    pub fights: Vec<(u64, str)>
+    pub limit: i64 = 0
+    /// Fort blocks out of the owner's own storage are used first.
+    pub own: bool = false
+}
+
+/// One line of the list: the same part of a fort, broken in the same fight.
+struct WallPart { key: i64, title: str, held: bool, fight: u64, which: Vec<u64> }
+
+// ---- prices ----
+
+/// The name of a block without its state.
+fn block_of(state: str) -> str { state[0..state.find("[") ?? state.len()].clone() }
+
+/// What a new fort block costs.
+pub fn fort_price(state: str) -> i64 {
+    let name = block_of(state)
+    if name.ends_with("_slab") { 6 } else if name.ends_with("_stairs") { 12 } else if name.ends_with("_wall") { 14 } else if name.ends_with("_fence_gate") { 40 }
+        else if name.ends_with("_fence") { 10 } else if name.ends_with("_bars") { 12 } else if name.ends_with("_chain") { 8 } else { 10 }
+}
+
+fn Rules.mend_price(r: Rules, state: str) -> i64 { if r.repair_block == 0 { 0 } else { (fort_price(state) * r.repair_percent + 99) / 100 } }
+
+/// Whether raiders need twice as long to get through.
+pub fn is_hard(state: str) -> bool {
+    let name = block_of(state)
+    if name.contains("smooth_sandstone") || name.ends_with("fort_sandstone_slab") { return true }
+    !["concrete", "sandstone", "oak", "spruce", "terracotta", "hay", "mud_brick"].any({ soft => name.contains(soft) })
+}
+
+// ---- while they fight ----
+
+const PATIENCE: i64 = 4
+
+/// How often in a row a raider has been found in the same place, asked every five seconds.
+pub fn Raid.stuck(mut r: Raid, u: u64, at: Spot) -> i64 {
+    let still = match r.units[u].last { .Some(q) => (q.x - at.x) * (q.x - at.x) + (q.y - at.y) * (q.y - at.y) + (q.z - at.z) * (q.z - at.z) <= 4, .None => false }
+    r.units[u].last = .Some(at)
+    r.units[u].stuck = if still { r.units[u].stuck + 1 } else { 0 }
+    r.units[u].stuck
+}
+
+/// Whether somebody who has waited so long may blow a hole now, through a hard wall or a soft one.
+pub fn Raid.may_breach(r: Raid, waited: i64, hard: bool) -> bool {
+    let site = r.place is .Some(_)
+    let most: i64 = if !site || r.strength <= 16 { 3 } else if r.strength <= 32 { 5 } else { 6 }
+    r.breaches < most && waited >= (if site && hard { PATIENCE * 2 } else { PATIENCE })
+}
+
+pub fn War.broke(mut w: War, owner: u64, at: Spot, state: str) {
+    if w.book.breaches.any({ b => b.at == at }) { return }
+    w.book.breaches.push(Breach { owner: owner, at: at, state: state.clone() })
+}
+
+// ---- after a lost fight ----
+
+pub fn War.damage_of(w: War, owner: u64) -> Option<u64> {
+    for i in 0..w.book.damage.len() { if w.book.damage[i].owner == owner { return .Some(i) } }
+    .None
+}
+
+fn War.damage(mut w: War, owner: u64) -> u64 {
+    if w.damage_of(owner) is .Some(i) { return i }
+    w.book.damage.push(Damage { owner: owner, all: [], fights: [] })
+    w.book.damage.len() - 1
+}
+
+fn side_of(at: Spot, x: i64, z: i64) -> str {
+    let (dx, dz) = (at.x - x, at.z - z)
+    if dx.abs() > dz.abs() { if dx > 0 { "east" } else { "west" } } else if dz > 0 { "south" } else { "north" }
+}
+
+/// "Corner tower, north side".
+fn War.part_name(w: War, at: Spot, land: ic_site.Land) -> str {
+    let name = "Fortified blocks"
+    let cell = Cell { x: at.x >> 3, z: at.z >> 3 }
+    for o in w.book.forts { for i in o.items { if i.cell == cell && i.piece != .Nothing { name = i.piece.label() } } }
+    if land.at(at.x, at.z) is .Owned { deed } {
+        let (x, z) = land.deeds[deed].area.middle()
+        name.push(", ${side_of(at, x, z)} side")
+    }
+    name
+}
+
+/// Puts what was broken in a lost fight on the list, pays for it at once if the owner wants that, and gives the line to
+/// tell them, "" when nothing was broken.
+pub fn War.walls_lost(mut w: War, owner: u64, who: str, land: ic_site.Land, mut market: ic_market.Market, day: i64, stock: Map<str, i64>) -> str {
+    let gone = w.book.breaches.filter { b => b.owner == owner }
+    if gone.is_empty() { return "" }
+    w.book.breaches.retain({ b => b.owner != owner })
+    let d = w.damage(owner)
+    // never listed or paid for twice
+    let spots: Map<Spot, bool> = Map.new()
+    for b in gone { spots.insert(b.at, true) }
+    w.walls_drop(d, { i => spots.contains(i.at) }, mut market, day)
+    w.book.next += 1
+    let fight = w.book.next
+    w.book.damage[d].fights.push((fight, who.clone()))
+    let which: Vec<u64> = []
+    for b in gone {
+        let part = w.part_name(b.at, land)
+        which.push(w.book.damage[d].all.len())
+        w.book.damage[d].all.push(Broken { at: b.at, state: b.state.clone(), fight: fight, part: part, on_land: land.at(b.at.x, b.at.z) is .Owned { .. } })
+    }
+    let cost = w.mend_cost(d, which)
+    let limit = w.book.damage[d].limit
+    let why = if limit > 0 && cost <= limit { w.mend_walls(d, which, owner, land, mut market, day, stock) } else { "later" }
+    let many = count(gone.len().to_i64(), "broken block", "broken blocks")
+    if why == "" { return "$many. The builders fix them by themselves for ${ic_core.money(cost)}." }
+    "$many on the damage list (${ic_core.money(cost)}). War Room, Losses.${if why == "later" { "" } else { " $why" }}"
+}
+
+/// What these would cost now; whatever has been paid for costs nothing.
+fn War.mend_cost(w: War, d: u64, which: Vec<u64>) -> i64 {
+    let sum: i64 = 0
+    for n in which {
+        let i = w.book.damage[d].all[n]
+        if i.status != .Paid && i.paid == 0 && !(i.payer is .Free) { sum += w.t.rules.mend_price(i.state) }
+    }
+    sum
+}
+
+/// Takes the money once and gives the blocks to the builders. "" when done, else why not, and then nothing was taken.
+fn War.mend_walls(mut w: War, d: u64, which: Vec<u64>, by: u64, land: ic_site.Land, mut market: ic_market.Market, day: i64, stock: Map<str, i64>) -> str {
+    let owner = w.book.damage[d].owner
+    let left = stock.clone()
+    for i in w.book.damage[d].all {
+        if i.status != .Paid || !(i.payer is .Stock) { continue }
+        let rest = (left.lookup(block_of(i.state)) ?? 0) - 1
+        left.insert(block_of(i.state), rest)
+    }
+    let pays: Vec<(u64, Payer, i64)> = []
+    let due: Vec<(Payer, i64)> = []
+    for n in which {
+        let i = w.book.damage[d].all[n]
+        if i.status == .Paid || i.paid > 0 || i.payer is .Free { continue }
+        let name = block_of(i.state)
+        let there = left.lookup(name) ?? 0
+        if w.book.damage[d].own && there > 0 {
+            left.insert(name, there - 1)
+            pays.push((n, .Stock, 0))
+            continue
+        }
+        let price = w.t.rules.mend_price(i.state)
+        // the company that holds the land pays, else whoever's list it is
+        let from: Payer = .Person { key: owner }
+        if land.at(i.at.x, i.at.z) is .Owned { deed } { if land.deeds[deed].company != "" { from = .Company { id: land.deeds[deed].company.clone() } } }
+        let known = false
+        for k in 0..due.len() {
+            if due[k].0 != from { continue }
+            due[k].1 += price
+            known = true
+        }
+        if !known { due.push((from.clone(), price)) }
+        pays.push((n, from, price))
+    }
+    for k in 0..due.len() {
+        let why = pay_walls(mut market, by, due[k].0, due[k].1, day)
+        if why == "" { continue }
+        for t in 0..k { walls_refund(mut market, owner, due[t].0, due[t].1, day) }
+        return why
+    }
+    for (n, from, price) in pays {
+        w.book.damage[d].all[n].payer = from.clone()
+        w.book.damage[d].all[n].paid = price
+    }
+    for n in which { w.book.damage[d].all[n].status = .Paid }
+    ""
+}
+
+fn pay_walls(mut market: ic_market.Market, by: u64, from: Payer, amount: i64, day: i64) -> str {
+    if amount == 0 { return "" }
+    match from {
+        .Company { id } => {
+            let .Some(at) = market.biz_find(id) else { return "That company does not exist any more." }
+            market.biz_spend(at, by, amount, "Wall repairs", day)
+        },
+        .Person { key } => if market.charge(key, amount, "Wall repairs", day) { "" } else { "That costs ${ic_core.money(amount)} and you have ${ic_core.money(market.balance(key))}." },
+        _ => "",
+    }
+}
+
+fn walls_refund(mut market: ic_market.Market, owner: u64, from: Payer, amount: i64, day: i64) {
+    if amount <= 0 { return }
+    let why = "Wall repairs not needed"
+    match from {
+        .Company { id } => {
+            // a closed company's money goes to the player
+            if market.biz_find(id) is .Some(at) { market.biz_back(at, amount, why, day) } else { market.deposit(owner, amount, why, day, "") }
+        },
+        .Person { key } => market.deposit(key, amount, why, day, ""),
+        _ => {},
+    }
+}
+
+/// Takes entries off a list without building them; whatever was paid goes back.
+fn War.walls_drop(mut w: War, d: u64, gone: (Broken) -> bool, mut market: ic_market.Market, day: i64) {
+    let owner = w.book.damage[d].owner
+    let keep: Vec<Broken> = []
+    for i in w.book.damage[d].all { if gone(i) { walls_refund(mut market, owner, i.payer, i.paid, day) } else { keep.push(i.clone()) } }
+    if keep.len() == w.book.damage[d].all.len() { return }
+    let fights = w.book.damage[d].fights.filter { f => keep.any({ i => i.fight == f.0 }) }
+    w.book.damage[d].all = keep
+    w.book.damage[d].fights = fights
+}
+
+/// Takes what `gone` names off everybody's list: land that is sold, spots somebody has filled.
+pub fn War.walls_sweep(mut w: War, gone: (u64, Broken) -> bool, mut market: ic_market.Market, day: i64) {
+    for d in 0..w.book.damage.len() {
+        let owner = w.book.damage[d].owner
+        w.walls_drop(d, { i => gone(owner, i) }, mut market, day)
+    }
+}
+
+/// A player broke something here: damage that hangs together with it is theirs to change, until they ask for the repair.
+pub fn War.walls_changed(mut w: War, at: Spot) {
+    for d in 0..w.book.damage.len() {
+        let open: Vec<Spot> = [at]
+        let fight: u64 = 0
+        while open.len() > 0 {
+            let q = open.pop() ?? break
+            for i in 0..w.book.damage[d].all.len() {
+                let b = w.book.damage[d].all[i].at
+                if w.book.damage[d].all[i].status == .Held || (b.x - q.x).abs() + (b.y - q.y).abs() + (b.z - q.z).abs() != 1 { continue }
+                // next to the change anything counts, further on only what broke in the same fight
+                if q != at && w.book.damage[d].all[i].fight != fight { continue }
+                fight = w.book.damage[d].all[i].fight
+                w.book.damage[d].all[i].status = .Held
+                open.push(b)
+            }
+        }
+    }
+}
+
+// ---- building ----
+
+/// The block the builders of a list put back next: paid, the lowest one that `ready` allows.
+pub fn War.next_wall(w: War, d: u64, ready: (Spot) -> bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let low = i64.MAX
+    for n in 0..w.book.damage[d].all.len() {
+        let i = w.book.damage[d].all[n]
+        if i.status != .Paid || i.at.y >= low || !ready(i.at) { continue }
+        best = .Some(n)
+        low = i.at.y
+    }
+    best
+}
+
+pub fn War.walls_paid(w: War, d: u64) -> i64 { w.book.damage[d].all.filter({ i => i.status == .Paid }).len().to_i64() }
+
+/// It stands again. True when that was the last one paid for.
+pub fn War.wall_up(mut w: War, d: u64, n: u64) -> bool {
+    let _ = w.book.damage[d].all.remove(n) ?? return false
+    let fights = w.book.damage[d].fights.filter { f => w.book.damage[d].all.any({ i => i.fight == f.0 }) }
+    w.book.damage[d].fights = fights
+    w.walls_paid(d) == 0
+}
+
+// ---- the list ----
+
+fn War.wall_parts(w: War, d: u64) -> Vec<WallPart> {
+    let out: Vec<WallPart> = []
+    for n in 0..w.book.damage[d].all.len() {
+        let i = w.book.damage[d].all[n]
+        if i.status == .Paid { continue }
+        let held = i.status == .Held
+        let known = false
+        for k in 0..out.len() {
+            if out[k].fight != i.fight || out[k].held != held || out[k].title != i.part { continue }
+            out[k].which.push(n)
+            known = true
+        }
+        if !known { out.push(WallPart { key: spot_key(i.at), title: i.part.clone(), held: held, fight: i.fight, which: [n] }) }
+    }
+    out
+}
+
+/// How many lines of the list wait for the player.
+fn War.walls_wait(w: War, owner: u64) -> u64 { match w.damage_of(owner) { .Some(d) => w.wall_parts(d).len(), .None => 0 } }
+
+fn limit_words(n: i64) -> str { if n == 0 { "off" } else if n == NO_LIMIT { "no limit" } else { ic_core.money(n) } }
+
+fn War.walls_tab(w: War, mut p: ic_ui.Page, owner: u64) {
+    p.heading("Broken walls")
+    let (limit, own, paid) = match w.damage_of(owner) { .Some(d) => (w.book.damage[d].limit, w.book.damage[d].own, w.walls_paid(d)), .None => (0i64, false, 0i64) }
+    if paid > 0 { p.text(if w.raid(owner) is .Some(_) { "Paid: $paid blocks wait until the fight is over." } else { "Paid, building: $paid blocks left." }, .Good) }
+    let parts: Vec<WallPart> = match w.damage_of(owner) { .Some(d) => w.wall_parts(d), .None => [] }
+    if parts.is_empty() { p.text(if paid > 0 { "Nothing else is waiting for you." } else { "No wall is broken." }, .Muted) }
+    if w.damage_of(owner) is .Some(d) && !parts.is_empty() {
+        let lines: Vec<ic_ui.Line> = []
+        let open: Vec<u64> = []
+        for part in parts {
+            let fresh: i64 = 0
+            for n in part.which {
+                fresh += fort_price(w.book.damage[d].all[n].state)
+                if !part.held { open.push(n) }
+            }
+            let who = match w.book.damage[d].fights.find({ f => f.0 == part.fight }) { .Some(f) => f.1.clone(), .None => "" }
+            lines.push(ic_ui.Line { a: part.key, cells: [part.title.clone(), if part.held { "you changed this part" } else { who }, "${part.which.len()} blocks, new ${ic_core.money(fresh)}", ic_core.money(w.mend_cost(d, part.which))],
+                tone: if part.held { .Warn } else { .Plain } })
+        }
+        p.widgets.push(.List { verb: DO_WALL, heads: ["Click to repair", "", "Blocks", "Price"], widths: [5, 4, 4, 2], lines: lines, show: 5 })
+        for part in parts { if part.held { p.button(DO_WALL_FORGET, part.key, 0, "Take off the list: ${part.title}") } }
+        if !open.is_empty() {
+            let total = w.mend_cost(d, open)
+            p.button(DO_WALLS_ALL, total, 0, "Repair all walls: ${ic_core.money(total)}")
+        }
+        p.text("A repair costs less than a new block.", .Muted)
+    }
+    p.button(DO_WALLS_LIMIT, 0, 0, "Repair by itself: ${limit_words(limit)}")
+    p.text("After a lost fight the builders start without asking if the bill is at most this.", .Muted)
+    p.button(DO_WALLS_OWN, 0, 0, "Own blocks: ${if own { "on" } else { "off" }}")
+    p.text("On: matching fort blocks from your inventory or the containers on your land are used first and cost nothing.", .Muted)
+}
+
+/// A click on the list. `stock` is how many fort blocks the owner has at hand.
+pub fn War.walls_click(mut w: War, owner: u64, act: ic_ui.Action, land: ic_site.Land, mut market: ic_market.Market, day: i64, stock: Map<str, i64>) -> str {
+    let d = w.damage(owner)
+    match act.verb {
+        DO_WALL | DO_WALL_FORGET => {
+            let .Some(part) = w.wall_parts(d).find({ q => q.which.any({ n => spot_key(w.book.damage[d].all[n].at) == act.a }) }) else { return LIST_CHANGED }
+            if act.verb == DO_WALL { return w.mend_walls(d, part.which, owner, land, mut market, day, stock) }
+            let spots = part.which.map({ n => w.book.damage[d].all[n].at })
+            w.walls_drop(d, { i => spots.contains(i.at) }, mut market, day)
+            ""
+        },
+        DO_WALLS_ALL => {
+            let open: Vec<u64> = []
+            for n in 0..w.book.damage[d].all.len() { if w.book.damage[d].all[n].status == .Open { open.push(n) } }
+            // never more than the button said
+            if w.mend_cost(d, open) > act.a { return "The price changed. Look again." }
+            w.mend_walls(d, open, owner, land, mut market, day, stock)
+        },
+        DO_WALLS_LIMIT => {
+            let at: u64 = 0
+            for n in 0..LIMITS.len() { if LIMITS[n] == w.book.damage[d].limit { at = n } }
+            w.book.damage[d].limit = LIMITS[(at + 1) % LIMITS.len()]
+            ""
+        },
+        DO_WALLS_OWN => {
+            w.book.damage[d].own = !w.book.damage[d].own
+            ""
+        },
+        _ => "",
+    }
+}

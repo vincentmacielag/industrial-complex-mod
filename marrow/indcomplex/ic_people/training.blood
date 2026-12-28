@@ -1,0 +1,154 @@
+namespace ic_people
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Workers get better by working and by courses, and a skilled one can lead a section as Foreman.
+
+const SECTION_TICKS: i64 = 100
+
+@derive(Copy, bind.Pack)
+pub struct Training {
+    pub units: f64
+    /// The highest course finished.
+    pub course: u8
+    pub learning: u8
+    /// 0: on no course.
+    pub course_end: i64
+    pub foreman: bool
+    /// The foreman who leads them, a crowd id, and when he last had them near.
+    pub leader: u32
+    pub led_at: i64
+}
+
+pub fn Training.new() -> Training {
+    Training { units: 0.0, course: 0, learning: 0, course_end: 0, foreman: false, leader: 0, led_at: std.i64.MIN / 2 }
+}
+
+pub fn trainable(role: str) -> bool {
+    role == "machinist" || role == "loader" || role == "hauler" || role == "salesperson" || role == "welder"
+        || role == "aircraft_tech"
+}
+
+pub fn grade_name(tables: Tables, grade: i64) -> str { tables.grades.text(grade.to_u64(), 0).to_owned() }
+
+pub fn grade_for(tables: Tables, units: f64, course: i64) -> i64 {
+    let grade: i64 = 0
+    while grade < 4 && units >= table_int(tables.grades, grade.to_u64() + 1, 1).to_f64() { grade += 1 }
+    std.num.max(grade, std.num.min(4, course))
+}
+
+pub fn Training.grade(training: Training, tables: Tables) -> i64 {
+    grade_for(tables, training.units, training.course.to_i64())
+}
+
+pub fn Training.led(training: Training, now: i64) -> bool { now - training.led_at < SECTION_TICKS }
+
+/// The grade they work at: one more under a foreman.
+pub fn Training.acting(training: Training, tables: Tables, now: i64) -> i64 {
+    std.num.min(4, training.grade(tables) + if training.led(now) { 1 } else { 0 })
+}
+
+/// Some work done: a trip, a sale, a machine cycle. True when that made them a grade better.
+pub fn Training.work(mut training: Training, tables: Tables, units: i64, now: i64) -> bool {
+    let was = training.grade(tables)
+    training.units += units.to_f64() * if training.led(now) { 1.5 } else { 1.0 }
+    training.grade(tables) > was
+}
+
+/// True when a course has just ended.
+pub fn Training.course_over(mut training: Training, now: i64) -> bool {
+    if training.course_end == 0 || now < training.course_end { return false }
+    training.course = training.learning
+    training.course_end = 0
+    true
+}
+
+/// How many items a loader moves per round.
+pub fn trip_items(grade: i64) -> i64 { 16 + 8 * grade }
+
+/// How many items a seller sells per round.
+pub fn round_items(grade: i64) -> i64 { 64 + 16 * grade }
+
+/// What a machinist of this grade adds to the speed of their machine.
+pub fn machine_bonus(grade: i64) -> f64 { 0.03 * grade.to_f64() }
+
+/// What a hauler of this grade adds to their walk.
+pub fn hauler_bonus(grade: i64) -> f64 { 0.05 * grade.to_f64() }
+
+pub fn wage_mult(training: Training) -> i64 { if training.foreman { 2 } else { 1 } }
+
+pub fn work_message(tables: Tables, name: str, training: Training) -> str {
+    "$name is now ${grade_name(tables, training.grade(tables))}."
+}
+
+pub fn course_message(tables: Tables, name: str, training: Training) -> str {
+    "$name finished the course: ${grade_name(tables, training.grade(tables))}."
+}
+
+pub fn buy_course(tables: Tables, mut training: Training, name: str, mut market: ic_market.Market,
+    player: u64, now: i64, day: i64) -> str {
+    let grade = training.grade(tables)
+    if grade >= 4 { return "$name is already a Master." }
+    if training.course_end > 0 { return "$name is already on a course." }
+    let next = grade + 1
+    let price = table_int(tables.grades, next.to_u64(), 2)
+    if !market.charge(player, price, "Course: $name", day) { return "The course costs ${ic_core.money(price)}." }
+    training.learning = next.to_u8()
+    training.course_end = now + tables.staff_rules.course_ticks
+    "$name starts the ${grade_name(tables, next)} course: 20 minutes, ${ic_core.money(price)}."
+}
+
+/// Makes somebody foreman, or an ordinary worker again. `wage` is what the role earns without that.
+pub fn promote(tables: Tables, mut training: Training, name: str, wage: i64, mut market: ic_market.Market,
+    player: u64, day: i64) -> str {
+    if training.foreman {
+        training.foreman = false
+        return "$name is no longer a foreman (normal wage again)."
+    }
+    let rules = tables.staff_rules
+    if training.grade(tables) < 2 { return "A foreman must be Skilled or better." }
+    if !market.charge(player, rules.foreman_fee, "Foreman: $name", day) {
+        return "Making a foreman costs ${ic_core.money(rules.foreman_fee)}."
+    }
+    training.foreman = true
+    let leads = "leads up to ${rules.section} of your workers within ${rules.section_reach} blocks"
+    "$name is a foreman: $leads. Wage is now ${ic_core.money(2 * wage)} a day."
+}
+
+/// A worker as a foreman sees them, once a second.
+@derive(Copy)
+pub struct Hand {
+    pub id: u32
+    pub owner: u64
+    pub dim: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub trainable: bool
+    pub training: Training
+}
+
+/// Foremen take workers of the same owner near them, and keep those who stay near.
+pub fn lead_sections(rules: StaffRules, mut hands: Vec<Hand>, now: i64) {
+    let reach = rules.section_reach.to_f64()
+    for chief in 0..hands.len() {
+        let boss = hands[chief]
+        if !boss.training.foreman { continue }
+        let size: i64 = 0
+        for hand in hands { if hand.training.led(now) && hand.training.leader == boss.id { size += 1 } }
+        for index in 0..hands.len() {
+            let hand = hands[index]
+            if index == chief || !hand.trainable || hand.training.foreman || hand.owner != boss.owner
+                || hand.dim != boss.dim || std.f64.abs(hand.x - boss.x) > reach
+                || std.f64.abs(hand.y - boss.y) > reach || std.f64.abs(hand.z - boss.z) > reach {
+                continue
+            }
+            let led = hand.training.led(now)
+            if led && hand.training.leader != boss.id { continue }
+            if !led {
+                if size >= rules.section { continue }
+                size += 1
+            }
+            hands[index].training.leader = boss.id
+            hands[index].training.led_at = now
+        }
+    }
+}

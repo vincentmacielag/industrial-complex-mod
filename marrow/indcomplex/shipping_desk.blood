@@ -1,0 +1,361 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The shipping company in the world: its desk, which is also an app on the tablet, and the Loading Bay goods go through.
+// The rules and the page are ic_sea's; money and companies are the market's.
+
+const DISPATCH_DESK: str = "dispatch_desk"
+const LOADING_BAY: str = "loading_bay"
+const ATLAS_FILE: str = "assets/indcomplex/data/sea/atlas.bin"
+/// The kind of a `View` on the shipping company.
+const COMPANY_VIEW: u32 = 2
+/// An open desk is worked out again this often, and after every click.
+const DESK_TICKS: u64 = 40
+/// Slots of the hotbar, which "put all" leaves alone.
+const HOTBAR: u64 = 9
+
+/// The desk of one player, and the page as last worked out.
+struct DeskSeat {
+    key: u64, look: ic_sea.Dispatch, page: Option<ic_ui.Page>, view: View, until: u64
+    /// The airport picked on the page about hangars, and that page as last worked out.
+    airport: str = "", spaces: Option<ic_ui.Page> = .None, spaces_until: u64 = 0
+}
+
+fn Waters.open_atlas(mut w: Waters) needs { marrow.Core, marrow.Assets } {
+    let .Some(data) = read_asset_file(ATLAS_FILE) else {
+        ic_host.warn("the atlas of the shipping company is missing: there is nowhere to send anything")
+        return
+    }
+    let atlas = ic_sea.Atlas.load(move data)
+    let open = atlas.airports().map { p => (p.0, ic_sea.opens_itself(p.1)) }
+    atlas.open_airports(open)
+    // The weather must not be the same in every world.
+    w.company = ic_sea.Cargo.new(move atlas, ic_host.now_ns().to_i64())
+}
+
+fn say_shipping(player: u32, text: str) needs { marrow.WorldWrite } { let _ = ic_host.tell(player, "[Shipping] $text") }
+
+/// Trips go on once a second, whoever is near.
+fn company_tick(mut g: Game) needs { marrow.WorldWrite } {
+    hangars_tick(mut g)
+    lend_trucks(mut g)
+    managers_told(mut g)
+    g.waters.company.tick(mut g.trade.market)
+    cargo_books(mut g)
+    mines_get_back(mut g)
+    forget_landed(mut g)
+    if g.waters.company.words.is_empty() { return }
+    for w in std.mem.take(mut g.waters.company.words) {
+        for key in ic_sea.people_of(g.trade.market, w.account) {
+            if present(g, key) is .Some(player) { say_shipping(player, w.text) } else if w.keep { g.trade.market.tell(key, "[Shipping] ${w.text}") }
+        }
+    }
+}
+
+// ---- the desk ----
+
+fn Waters.counter(mut w: Waters, key: u64) -> u64 {
+    if w.counters.find_index({ c => c.key == key }) is .Some(i) { return i }
+    w.counters.push(DeskSeat { key: key, look: ic_sea.Dispatch.new(key), page: .None, view: View { area: .Sea }, until: 0 })
+    w.counters.len() - 1
+}
+
+/// Which kind of vehicle a stack is, by its place in `RIDES`.
+fn ride_of(bits: u64) -> Option<u64> {
+    for ride in 0..ic_sea.RIDES.len() {
+        let item = ic_sea.RIDES[ride].item
+        if item != "" && is_item(bits, ic_ui.item_id(item)) { return .Some(ride) }
+    }
+    .None
+}
+
+fn outside(g: Game, player: u32, key: u64) -> ic_sea.Outside needs { marrow.WorldRead } {
+    let o = ic_sea.Outside { x: 0, z: 0 }
+    if ic_host.server_player_pose(player) is .Some((dim, x, _y, z, _yaw)) {
+        // From another world no place is within reach.
+        let off: i64 = if dim == SEA_DIM { 0 } else { 1000000 }
+        o.x = cell(x) + off
+        o.z = cell(z) + off
+    }
+    for s in 0..HANDS {
+        let h = ic_host.player_stack_get(player, s.to_u16())
+        if h.count > 0 && ride_of(h.bits) is .Some(ride) { o.bag[ride] = true }
+        if h.count > 0 && is_item(h.bits, ic_ui.item_id("indcomplex:passenger_airliner")) { o.airliner = true }
+    }
+    for i in 0..g.waters.sea.slips.len() {
+        if g.waters.sea.slips[i].for_fleet(g.waters.sea.hulls, key) is .Some(ride) { o.docks.push((i, g.waters.sea.docks[i].name.clone(), ride)) }
+    }
+    o
+}
+
+fn company_page(mut g: Game, player: u32, key: u64, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead } {
+    if key == 0 || v.anchored && !is_block(v.dim, desk_pos(v), DISPATCH_DESK) { return .None }
+    let i = g.waters.counter(key)
+    if g.waters.counters[i].page is .None || g.waters.counters[i].view != v || g.clock >= g.waters.counters[i].until {
+        if ic_sea.role_in(g.trade.market, g.waters.counters[i].look.account, key) < 0 { g.waters.counters[i].look = ic_sea.Dispatch.new(key) }
+        if g.waters.counters[i].look.tab != v.tab {
+            g.waters.counters[i].look.tab = v.tab
+            g.waters.counters[i].look.place = .None
+        }
+        let o = outside(g, player, key)
+        let account = g.waters.counters[i].look.account.clone()
+        o.note = bay_note(mut g, account)
+        o.mines = mine_stores(g, account)
+        o.tight = tight_hangars(g, account)
+        let page = g.waters.company.page(g.trade.market, key, g.waters.counters[i].look, o)
+        g.waters.counters[i].page = .Some(page)
+        g.waters.counters[i].view = v
+        g.waters.counters[i].until = g.clock + DESK_TICKS
+    }
+    g.waters.counters[i].page.clone()
+}
+
+fn company_act(mut g: Game, player: u32, key: u64, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if key == 0 || v.anchored && !is_block(v.dim, desk_pos(v), DISPATCH_DESK) { return "" }
+    let i = g.waters.counter(key)
+    let o = outside(g, player, key)
+    let look = g.waters.counters[i].look.clone()
+    o.mines = mine_stores(g, look.account)
+    o.tight = tight_hangars(g, look.account)
+    let next = g.waters.company.next
+    let errand = g.waters.company.click(mut g.trade.market, key, mut look, o, act)
+    let account = look.account.clone()
+    look.says = park_new_planes(mut g, next, (o.x, o.z), look.says)
+    match errand {
+        .None => {},
+        .Hangars => {
+            g.waters.counters[i].spaces = .None
+            g.go(player, View { kind: HANGAR_PAGE, ..estate_view(0) })
+        },
+        .TakeRide { ride } => take_ride(player, ride),
+        .GiveRide { ride } => g.trade.give(player, ic_market.Gift { item: ic_sea.RIDES[ride].item[11..].clone(), count: 1, piece: ic_market.Piece {} }),
+        .GiveGoods { goods } => give_goods(mut g, player, goods),
+        .Put { place, all } => look.says = put_goods(mut g, player, key, mut look, o, place, all),
+        .Launch { dock } => look.says = take_from_dock(mut g, key, account, dock),
+        .FromMine { vehicle, mine, to } => {
+            let done = truck_to_mine(mut g, key, account, vehicle, mine, to)
+            look.says = done.says.clone()
+            if done.ok { look.way = -1 }
+        },
+    }
+    let says = look.says.clone()
+    g.waters.counters[i].look = look
+    g.waters.counters[i].page = .None
+    says
+}
+
+fn take_ride(player: u32, ride: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for s in 0..HANDS {
+        let h = ic_host.player_stack_get(player, s.to_u16())
+        if h.count == 0 || ride_of(h.bits) != .Some(ride) { continue }
+        let _ = take_stack(player, s, 1)
+        return
+    }
+}
+
+/// What a stack is in a store, `.None` when more is written on it than a store can keep, or when it is a box that goes into no other.
+fn as_goods(mut g: Game, player: u32, slot: u64, h: ic_host.StackInfo) -> Option<ic_sea.Goods> needs { marrow.WorldRead } {
+    let (marks, whole) = ic_host.marks_read(h.meta)
+    let note = if whole { 0 } else { written_on(mut g, h)? }
+    if is_shulker(h.bits) || whole && ic_host.damage_of(player, slot.to_u16()) > 0 { return .None }
+    let most = if g.trade.by_bits.lookup(h.bits) is .Some(n) { g.trade.piles[n] } else { ic_host.max_stack(player, slot.to_u16(), h) }
+    .Some(ic_sea.Goods { item: h.bits, count: h.count, most: std.num.max(1, most), grade: marks.grade, inspected: marks.inspected, wear: marks.wear, paid: marks.paid, brand: marks.brand, build: marks.build, used: marks.used, note: note })
+}
+
+/// The number under which the stores keep all that is written on a stack, .None when it is too much.
+fn written_on(mut g: Game, h: ic_host.StackInfo) -> Option<u32> needs { marrow.WorldRead } {
+    .Some(g.waters.company.note_of(ic_host.meta_text(h.meta)?))
+}
+
+/// Into the player's hands, and at their feet what does not fit.
+fn give_goods(mut g: Game, player: u32, x: ic_sea.Goods) needs { marrow.WorldRead, marrow.WorldWrite } {
+    hand_over(mut g, player, ic_host.StackInfo { bits: x.item, count: x.count, meta: goods_meta(g, x) ?? 0 })
+}
+
+/// What is written on goods of a store, `.None` when the game refuses it.
+fn goods_meta(g: Game, x: ic_sea.Goods) -> Option<u32> needs { marrow.WorldWrite } {
+    if x.note != 0 { return ic_host.meta_from(g.waters.company.note(x.note)) }
+    let t = g.trade
+    let marks = ic_host.Marks { grade: x.grade, inspected: x.inspected, wear: x.wear, paid: x.paid, brand: x.brand, build: x.build, used: x.used }
+    ic_host.marks_write(marks, if x.brand == 0 { "" } else { t.market.branded_name(t.name_of(x.item), t.brand_of(x.brand)) })
+}
+
+/// The stack in the hand, or all outside the hotbar, into a store. What to tell the player.
+fn put_goods(mut g: Game, player: u32, key: u64, mut look: ic_sea.Dispatch, o: ic_sea.Outside, place: u32, all: bool) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (from, to) = if all { (HOTBAR, HANDS) } else { (ic_host.selected_slot(player).to_u64(), ic_host.selected_slot(player).to_u64() + 1) }
+    let (stored, odd): (u32, bool) = (0, false)
+    for s in from..to {
+        let h = ic_host.player_stack_get(player, s.to_u16())
+        if h.count == 0 {
+            if !all { return "Hold the goods you want to store." }
+            continue
+        }
+        let .Some(goods) = as_goods(mut g, player, s, h) else {
+            odd = true
+            continue
+        }
+        let left = g.waters.company.put_by_hand(g.trade.market, key, mut look, o, place, goods)
+        if left == h.count { if all { continue } else { return look.says.clone() } }
+        let rest = some_of(h, left)
+        if ic_host.set_player_stack_meta(player, s.to_u16(), rest.bits, rest.count, rest.meta) { stored += h.count - left }
+    }
+    if odd && !all { return "That cannot be stored in a warehouse." }
+    if !all { return look.says.clone() }
+    if stored > 0 { "Stored $stored items." } else { "Nothing to store: everything outside your hotbar is empty, or it is full there." }
+}
+
+fn take_from_dock(mut g: Game, key: u64, account: str, dock: u64) -> str {
+    if dock >= g.waters.sea.slips.len() { return "" }
+    let ride = g.waters.sea.slips[dock].for_fleet(g.waters.sea.hulls, key)
+    let (.Some(r), .Some(ship)) = (ride, g.waters.sea.slips[dock].ship) else { return "There is no finished coaster or cargo freighter in that dry dock." }
+    let done = g.waters.company.from_dock(mut g.trade.market, account, key, r)
+    if done.ok { g.waters.sea.slips[dock].launch_fleet(g.waters.sea.hulls[ship], account) }
+    done.says
+}
+
+/// A ship for the fleet has left its dock.
+fn fleet_sails(mut g: Game, dock: u64) {
+    let ship = g.waters.sea.slips[dock].ship ?? return
+    let ride = ic_sea.ride_named(if g.waters.sea.hulls[ship].id == "coaster" { "coaster" } else { "freighter" }) ?? return
+    let (x, z) = g.waters.sea.docks[dock].at(0, 0)
+    let account = g.waters.sea.slips[dock].fleet.clone()
+    g.waters.company.launched(g.trade.market, account, ride, x, z)
+}
+
+fn company_view() -> View { View { area: .Sea, kind: COMPANY_VIEW, anchored: false } }
+
+/// From a row of "My Businesses": `id` is the account counted from 1, `x` the vehicle or, among the people, the hand it is about.
+fn company_enter(mut g: Game, player: u32, v: View) -> View needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind != COMPANY_VIEW || v.id < 1 { return v }
+    let key = g.trade.account(player)
+    let all = ic_sea.accounts_of(g.trade.market, key)
+    if v.id.to_u64() > all.len() { return company_view() }
+    let look = ic_sea.Dispatch.new(key)
+    look.account = all[v.id.to_u64() - 1].clone()
+    look.tab = v.tab
+    if v.tab == CREW_TAB { look.hand = v.x.to_u32() } else { look.vehicle = v.x.to_u32() }
+    if v.tab == BOARD_TAB && g.waters.company.vehicle(look.vehicle) is .Some(at) && g.waters.company.best_load(g.trade.market, at, i64.MAX) is .Some(o) { look.offer = .Some(o.load) }
+    let i = g.waters.counter(key)
+    g.waters.counters[i].look = look
+    g.waters.counters[i].page = .None
+    View { tab: v.tab, ..company_view() }
+}
+
+/// Places in `ic_sea.DESK_TABS`.
+const TRIPS_TAB: u32 = 0
+const BOARD_TAB: u32 = 1
+const CREW_TAB: u32 = 4
+
+/// The cargo vehicles of one account and who they lack.
+fn cargo_duties(g: Game, key: u64, account: str, mut out: Vec<Chore>) {
+    let c = g.waters.company
+    let id = g.trade.account_id(key, account) + 1
+    let asked: Vec<str> = []
+    for i in 0..c.vehicles.len() {
+        let v = c.vehicles[i]
+        if v.account != account { continue }
+        let duty = ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "Cargo fleet", title: v.name(), detail: c.vehicle_says(v, g.trade.market.now) }
+        let tab = TRIPS_TAB
+        let does: Vec<Press> = []
+        if c.trip_of(v.id) is .Some(_) { duty.stir = .Going } else if !v.hauls && v.route.is_empty() {
+            tab = BOARD_TAB
+            duty.detail = "No load for it today"
+            if c.best_load(g.trade.market, i, i64.MAX) is .Some(o) {
+                duty.title = "${v.name()}: ${c.load_cargo(o.load)}"
+                duty.detail = "pays ${ic_core.money(o.plan.pay)}, costs ${ic_core.money(o.plan.cost())}"
+                does.push(.Load { account: account.clone(), vehicle: v.id, load: o.load, pay: o.plan.pay })
+            }
+            duty.alert = v.waits.clone()
+        }
+        out.push(Chore { duty: duty, view: .Some(View { id: id, tab: tab, x: v.id.to_i32(), ..company_view() }), does: does })
+        let role = ic_sea.RIDES[v.ride].mode.crew()
+        if asked.contains(role) || c.crew.any({ h => h.account == account && h.role == role }) { continue }
+        asked.push(role.clone())
+        out.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_NEEDS, head: "Cargo fleet", title: "Needs a $role", detail: "Paid per trip, nothing while waiting", alert: "A vehicle has no $role." },
+            view: .Some(View { id: id, tab: CREW_TAB, ..company_view() }), does: [.Hand { account: account.clone(), role: role.clone() }] })
+    }
+    for h in c.crew {
+        if h.account != account { continue }
+        out.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_STAFF, head: "Cargo fleet", title: "${h.name}, ${h.role}", detail: "Cargo crew, paid per trip", stir: if c.trip_with(h.id) is .Some(_) { .Going } else { .Rest } },
+            view: .Some(View { id: id, tab: CREW_TAB, x: h.id.to_i32(), ..company_view() }), does: [.Dismiss { account: account.clone(), hand: h.id, role: h.role.clone() }] })
+    }
+}
+
+fn company_app(mut out: Vec<App>) {
+    out.push(App { order: 43, label: "Shipping co.", item: "indcomplex:$DISPATCH_DESK", color: 0x0E7490FF, badge: 0, view: company_view() })
+}
+
+// ---- the Loading Bay ----
+
+fn sea_place(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.block_hash != our(LOADING_BAY) { return }
+    let key = g.trade.account(ev.player_id)
+    if ev.dim != SEA_DIM {
+        say_shipping(ev.player_id, "Trucks cannot come here: put the Loading Bay in the overworld.")
+        return
+    }
+    if key == 0 { return }
+    g.waters.company.place_bay(ic_sea.player_account(key), ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    say_shipping(ev.player_id, "Loading Bay ready for your own goods. Right-click it with a stack to store it here.")
+}
+
+fn sea_break(mut g: Game, ev: ic_host.Event) {
+    if ev.dim != SEA_DIM { return }
+    let at = ic_sea.Pos { x: ev.x.to_i64(), y: ev.y.to_i64(), z: ev.z.to_i64() }
+    g.waters.company.take_bay(at.x, at.y, at.z)
+    if g.waters.company.port_here(at) is .Some(i) { g.waters.company.close_port(i, "the Port Office was removed") }
+}
+
+/// A Loading Bay that was blown up or torn down with its house serves nobody any more. What lies in its store stays there.
+fn bays_gone(mut g: Game) needs { marrow.WorldRead } {
+    for i in 0..g.waters.company.bays.len() {
+        let p = g.waters.company.atlas.places[g.waters.company.bays[i].1.to_u64()]
+        let at = ic_sea.Pos { x: p.x, y: p.y, z: p.z }
+        if !ic_host.is_loaded(SEA_DIM, at.x.to_i32(), at.z.to_i32()) || is_block(SEA_DIM, at, LOADING_BAY) { continue }
+        g.waters.company.take_bay(at.x, at.y, at.z)
+        return
+    }
+}
+
+/// The stack in the hand into a store. What to tell the player.
+fn store_held(mut g: Game, player: u32, key: u64, account: str, place: u32) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slot = ic_host.selected_slot(player).to_u64()
+    let h = ic_host.player_stack_get(player, slot.to_u16())
+    let .Some(goods) = as_goods(mut g, player, slot, h) else { return "That cannot be stored in a warehouse." }
+    let (says, left) = g.waters.company.put(g.trade.market, account, key, place, goods)
+    let rest = some_of(h, left)
+    if left < h.count { let _ = ic_host.set_player_stack_meta(player, slot.to_u16(), rest.bits, rest.count, rest.meta) }
+    says.says
+}
+
+/// With a stack in the hand it is stored; with an empty hand the bay says whose it is, and sneaking gives it to the next account.
+fn bay_use(mut g: Game, ev: ic_host.Event, key: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (x, y, z) = (ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    let (bay, player) = (g.waters.company.bay_at(x, y, z), ev.player_id)
+    let h = ic_host.player_stack_get(player, ic_host.selected_slot(player))
+    let sneaks = ev.flags & ic_host.FLAG_SNEAK != 0
+    if h.count > 0 && !sneaks {
+        let .Some((account, place)) = bay else {
+            say_shipping(player, "Right-click with an empty hand first to set up this Loading Bay.")
+            return
+        }
+        say_shipping(player, store_held(mut g, player, key, account, place))
+        return
+    }
+    if bay is .Some((account, place)) {
+        let whose = ic_sea.account_name(g.trade.market, account)
+        if ic_sea.role_in(g.trade.market, account, key) < 0 {
+            say_shipping(player, "This Loading Bay belongs to $whose.")
+            return
+        }
+        if !sneaks {
+            let hands = if workers_bay(g, ic_people.block(SEA_DIM, ev.x, ev.y, ev.z)) is .Some(_) { "Hired workers and robots can use it like a chest." } else { "Put it on your own land and hired workers and robots can use it." }
+            say_shipping(player, "${g.waters.company.used(account, place)} of ${g.waters.company.capacity(account, place)} stacks stored for $whose on this island. Send them with a truck from a Dispatch Desk. $hands")
+            return
+        }
+    }
+    let mine = ic_sea.accounts_of(g.trade.market, key).filter { a => ic_sea.may_order(g.trade.market, a, key) == "" }
+    let now: Option<u64> = if bay is .Some((account, _place)) { mine.find_index({ a => a == account }) } else { .None }
+    let next = if now is .Some(i) { mine[(i + 1) % mine.len()].clone() } else { mine[0].clone() }
+    g.waters.company.place_bay(next, x, y, z)
+    say_shipping(player, "This Loading Bay now serves ${ic_sea.account_name(g.trade.market, next)}.")
+}

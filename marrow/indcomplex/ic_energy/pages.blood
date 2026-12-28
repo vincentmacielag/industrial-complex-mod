@@ -1,0 +1,173 @@
+namespace ic_energy
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The apps "Power Plants" and "Town power".
+
+pub const TAB_BUYS: u32 = 0
+pub const TAB_ORDERS: u32 = 1
+pub const TAB_MAP: u32 = 2
+
+pub const PICK_PLANT: u32 = 10
+pub const PICK_GROUP: u32 = 11
+pub const SELL_STACK: u32 = 12
+pub const SUBSCRIBE: u32 = 13
+
+const GROUPS: [(str, u64); 4] = [("All", 0), ("Spares", 1), ("Major", 2), ("Sets", 3)]
+/// The nations from the northernmost plant to the southernmost fit into the map at this width.
+const ALL_WIDE: i64 = 50000
+
+/// A stack in the player's hands that plants may buy.
+pub struct Carried { pub slot: u64, pub item: str, pub count: i64, pub quality: f64, pub certified: bool }
+
+/// What the player looks at in "Power Plants".
+@derive(Copy)
+pub struct PlantLook { pub plant: u64, pub group: u64, pub here: (i64, i64), pub at_desk: bool }
+
+fn far_text(here: (i64, i64), to: ic_work.Pos) -> str {
+    let d = ic_core.hypot((to.x - here.0).to_f64(), (to.z - here.1).to_f64())
+    if d < 1000.0 { "${d.to_i64()} m" } else { "${(d / 1000.0).to_i64()}.${(d / 100.0).to_i64() % 10} km" }
+}
+
+fn Energy.state_text(e: Energy, plant: u64, now: i64) -> (str, ic_ui.Tone) {
+    match e.plants[plant].state {
+        .Running => ("Running", .Good),
+        .Down { until, .. } => ("Shut down, repaired in ${std.num.max(1, (until - now + 1199) / 1200)} min", .Bad),
+    }
+}
+
+pub fn Energy.page_plants(e: Energy, tab: u32, look: PlantLook, held: Vec<Carried>, now: i64) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Power Plants")
+    if e.plants.is_empty() {
+        p.text("There are no power plants in this world. They stand in a world made from the nation map.", .Muted)
+        return p
+    }
+    p.tabs = ["Buys", "Contracts", "Map"]
+    p.tab = tab
+    if tab == TAB_MAP {
+        e.map_tab(mut p, look)
+        return p
+    }
+    let order: Vec<u64> = []
+    for i in 0..e.plants.len() { order.push(i) }
+    order.sort_by() { a, b => far_sqr(look.here, e.t.sites[a].middle).cmp(far_sqr(look.here, e.t.sites[b].middle)) }
+    let lines: Vec<ic_ui.Line> = []
+    for i in order {
+        let s = e.t.sites[i]
+        let open: u64 = 0
+        for o in e.orders { if o.plant == i { open += 1 } }
+        lines.push(ic_ui.Line { a: i.to_i64(), cells: [e.t.kinds[s.kind].title.clone(), ic_site.nation_name(s.nation), far_text(look.here, s.middle), if open > 0 { "$open" } else { "" }],
+            tone: if e.plants[i].state == .Running { .Plain } else { .Bad }, chosen: i == look.plant })
+    }
+    p.widgets.push(.Split { shares: [46, 54] })
+    p.widgets.push(.List { verb: PICK_PLANT, heads: ["Plant", "Country", "Away", "Jobs"], widths: [42, 26, 20, 12], lines: lines, show: 11 })
+    p.widgets.push(.Next)
+    let s = e.t.sites[look.plant]
+    p.heading(s.name)
+    let (state, tone) = e.state_text(look.plant, now)
+    p.row(s.title(e.t), state, tone)
+    if e.need(look.plant) is .Some(need) { p.row("Needs now, pays half more", need.replace("_", " "), .Bad) }
+    if e.t.kinds[s.kind].certified { p.text("Only takes parts inspected as grade A or B.", .Warn) }
+    if tab == TAB_ORDERS { e.orders_tab(mut p, look.plant, now) } else { e.buys_tab(mut p, look, held, now) }
+    p.widgets.push(.End)
+    p
+}
+
+fn far_sqr(here: (i64, i64), to: ic_work.Pos) -> i64 { (to.x - here.0) * (to.x - here.0) + (to.z - here.1) * (to.z - here.1) }
+
+fn Energy.buys_tab(e: Energy, mut p: ic_ui.Page, look: PlantLook, held: Vec<Carried>, now: i64) {
+    if look.at_desk {
+        let any = false
+        for h in held {
+            let .Some((family, size)) = e.t.part(h.item) else { continue }
+            any = true
+            let pays = e.price(look.plant, family, size, h.quality, now)
+            p.button(SELL_STACK, h.slot.to_i64(), h.count, "Sell ${h.count} x ${e.t.part_name(h.item)}, now ${ic_core.money(pays)} each")
+        }
+        if !any { p.text("This is the trade desk. Carry parts for power plants here to sell them.", .Muted) }
+    } else { p.text("Sell at the plant's trade desk.", .Muted) }
+    for (label, group) in GROUPS {
+        p.widgets.push(.Button { verb: PICK_GROUP, a: group.to_i64(), b: 0, label: label.clone(), why: "", ask: false, tone: if group == look.group { .Accent } else { .Plain } })
+    }
+    let lines: Vec<ic_ui.Line> = []
+    for f in e.t.kinds[e.t.sites[look.plant].kind].families {
+        let fam = e.t.families[f]
+        let group: u64 = match fam.group { .Spares => 1, .Major => 2, .Sets => 3 }
+        if look.group != 0 && look.group != group { continue }
+        let urgent = e.is_urgent(look.plant, f)
+        let cells: Vec<str> = [if urgent { "! ${fam.title}" } else { fam.title.clone() }]
+        let tones: Vec<ic_ui.Tone> = [if urgent { .Bad } else { .Plain }]
+        for s in 0..3 {
+            cells.push(ic_core.money(e.price(look.plant, f, s, 1.0, now)))
+            let wants = e.demand(look.plant, f, s, now)
+            tones.push(if wants >= 0.85 { .Good } else if wants >= 0.65 { .Warn } else { .Bad })
+        }
+        lines.push(ic_ui.Line { a: 0, cells: cells, item: ic_ui.item_id("indcomplex:${e.t.item(f, 1)}"), tones: tones })
+    }
+    if lines.is_empty() { p.text("This plant buys nothing in this group.", .Muted) }
+    else { p.widgets.push(.List { verb: 0, heads: ["Buys", "S", "M", "L"], widths: [46, 18, 18, 18], lines: lines, show: 8 }) }
+    p.text("Prices for grade B now. Grade A pays 30% more.", .Muted)
+}
+
+fn Energy.orders_tab(e: Energy, mut p: ic_ui.Page, plant: u64, now: i64) {
+    let any = false
+    for o in e.orders {
+        if o.plant != plant { continue }
+        any = true
+        p.heading("${SCALES[o.scale].name}: ${ic_core.money(o.pays())}")
+        let days = std.num.max(0, (o.expires - now + DAY - 1) / DAY)
+        p.text("$days ${if days == 1 { "day" } else { "days" }} left, ${ic_core.money(o.bonus())} of it when all is there", .Muted)
+        for l in o.lines { p.row("${l.done}/${l.count}  ${e.t.part_name(l.item)}", "${ic_core.money(l.each)} each", if l.done >= l.count { .Good } else { .Plain }) }
+    }
+    if !any { p.text("No open contracts here right now. New ones turn up every day.", .Muted) }
+}
+
+fn Energy.map_tab(e: Energy, mut p: ic_ui.Page, look: PlantLook) {
+    let markers: Vec<ic_ui.Marker> = []
+    for i in 0..e.t.sites.len() {
+        let s = e.t.sites[i]
+        markers.push(ic_ui.Marker { x: s.middle.x.to_f32(), y: s.middle.z.to_f32(), label: s.title(e.t), tone: if e.plants[i].state != .Running { .Bad } else if i == look.plant { .Accent } else { .Good }, a: i.to_i64() })
+    }
+    markers.push(ic_ui.Marker { x: look.here.0.to_f32(), y: look.here.1.to_f32(), label: "You", tone: .Plain, a: -1 })
+    p.widgets.push(.Land { verb: PICK_PLANT, x: 0, z: 0, wide: ALL_WIDE, patches: [], markers: markers })
+}
+
+// ---- town power ----
+
+/// One of the player's properties, for "Town power".
+pub struct Property {
+    pub key: str, pub name: str, pub size: i64, pub fee: i64, pub power: ic_work.TownPower
+    /// Lit by generators of its own, without the town.
+    pub own: bool
+    /// How those generators stand, "" without any.
+    pub site: str
+}
+
+const FUELS: [(str, str); 6] = [("gen_portable", "Coal, wood, jerrycan"), ("gen_diesel", "Gasoline barrel, jerrycan"), ("gen_solar", "Sun and battery banks"),
+    ("gen_wind", "Wind, no fuel"), ("gen_steam", "Water and coal or wood"), ("gen_gas", "Fuel or jet fuel barrel")]
+
+pub fn page_town(t: ic_work.Tables, properties: Vec<Property>) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Town power")
+    p.widgets.push(.Split { shares: [48, 52] })
+    p.heading("Your properties")
+    if properties.is_empty() { p.text("None yet. Buy a lot or claim land: the first 3 days of town power are free.", .Muted) }
+    for i in 0..properties.len() {
+        let q = properties[i]
+        let left = "${q.power.free} free ${if q.power.free == 1 { "day" } else { "days" }} left"
+        p.row(q.name, if q.own { "On, own generators" } else if !q.power.on { "Off" } else if q.power.free > 0 { "On, $left" } else { "On, paid" }, if q.own || q.power.on { .Good } else { .Bad })
+        p.text("${q.size} blocks of land, ${ic_core.money(q.fee)} a day", .Muted)
+        if q.site != "" { p.text(q.site, .Muted) }
+        p.button(SUBSCRIBE, i.to_i64(), if q.power.ordered { 0 } else { 1 }, if q.power.ordered { "Cancel town power" } else { "Order town power" })
+    }
+    p.widgets.push(.Next)
+    p.heading("Generators")
+    let lines: Vec<ic_ui.Line> = []
+    for (id, fuel) in FUELS {
+        let .Some(g) = t.gen_map.lookup_str(id) else { continue }
+        let m = t.machines[t.machine(id).to_u64()]
+        lines.push(ic_ui.Line { a: 0, cells: [m.display.clone(), "${t.gens[g.to_u64()].range}", fuel.clone(), ic_core.money(m.price)], item: ic_ui.item_id("indcomplex:$id") })
+    }
+    p.widgets.push(.List { verb: 0, heads: ["Generator", "Blocks", "Fuel", "Price"], widths: [34, 14, 34, 18], lines: lines, show: 6 })
+    p.text("A running generator powers lights and machines in its range, without wires. Machines with power run 10% faster. A light switch works lights within 12 blocks.", .Muted)
+    p.text("Town power is paid from your bank each day. When it is off nothing is damaged.", .Muted)
+    p.widgets.push(.End)
+    p
+}

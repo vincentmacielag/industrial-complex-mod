@@ -1,0 +1,303 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const PER_OWNER: i64 = 1
+const PER_SERVER: i64 = 2
+
+/// Empty when the site and the rocket on this mount are ready, else one sentence: what is missing and how to get it.
+/// `wanted` is the satellite a government job asks this owner to supply.
+pub fn Space.launch_problem(space: Space, catalog: Catalog, mount: Pos, owner: str, wanted: Option<str>) -> str {
+    if !catalog.rules.open { return catalog.say("space_off", []) }
+    let .Some(i) = space.rocket_at(mount, owner) else {
+        return catalog.say(if space.ship_stands(mount, owner) { "launch_ship_alone" } else { "launch_no_rocket" }, [])
+    }
+    if space.rockets[i].kind == .Anvil { return stack_problem(space, catalog, mount, owner, i) }
+    let rocket = space.rockets[i].kind
+    if space.rockets[i].state is .Flying || space.flying_from(mount) { return catalog.say("launch_running", []) }
+    let service = need_list(catalog.kit(rocket, .Service))
+    let waiting = space.rockets[i].ready_at > 0
+    if space.rockets[i].state is .NeedsService {
+        return if waiting { catalog.say("launch_in_service", []) } else { catalog.say("launch_service", [service]) }
+    }
+    let whole = space.rockets[i].upper_complete(catalog)
+    if space.rockets[i].state is .Building {
+        if waiting { return catalog.say("launch_building", []) }
+        if space.rockets[i].body_complete(catalog) && whole { return catalog.say("launch_build", []) }
+        return catalog.say(if rocket == .Heron { "launch_parts_heron" } else { "launch_parts" }, [])
+    }
+    if !whole { return catalog.say("launch_upper", []) }
+    if mount.y > MOUNT_MAX_Y { return catalog.say("launch_high", []) }
+    for need in space.site.needs(catalog, mount, owner, rocket) {
+        if need.have < need.need { return catalog.say("launch_piece", [need.label.clone(), need.reach.clone()]) }
+    }
+    let stacked = space.rockets[i].satellite()
+    let asked = wanted ?? stacked.clone()
+    if asked != "" && have(space.rockets[i].upper, asked) < 1 {
+        return catalog.say("launch_satellite", [catalog.item_name(asked)])
+    }
+    if stacked != "" && stacked != asked { return catalog.say("launch_no_job", [catalog.item_name(stacked)]) }
+    if !fuelled(space.rockets[i], catalog) { return catalog.say("launch_fuel", [fuel_list(catalog, rocket)]) }
+    ""
+}
+
+priv fn fuelled(rocket: Rocket, catalog: Catalog) -> bool {
+    let kind = catalog.rocket(rocket.kind)
+    rocket.oxygen >= kind.oxygen && rocket.fuel >= kind.fuel
+}
+
+priv fn fuel_list(catalog: Catalog, rocket: Kind) -> str {
+    let kind = catalog.rocket(rocket)
+    "${kind.oxygen} ${catalog.item_name("liquid_oxygen")}, ${kind.fuel} ${catalog.item_name(kind.fuel_item)}"
+}
+
+priv fn stack_problem(space: Space, catalog: Catalog, mount: Pos, owner: str, booster: u64) -> str {
+    if space.flying_from(mount) { return catalog.say("launch_running", []) }
+    let .Some(ship) = space.ship_at(mount, owner) else { return catalog.say("launch_no_ship", []) }
+    if space.rockets[ship].in_orbit { return catalog.say("launch_ship_orbit", []) }
+    for i in [booster, ship] {
+        let name = catalog.rocket(space.rockets[i].kind).name.clone()
+        let waiting = space.rockets[i].ready_at > 0
+        match space.rockets[i].state {
+            .Flying => { return catalog.say("launch_out", [name]) },
+            .NeedsService => {
+                if waiting { return catalog.say("launch_in_service_stack", [name]) }
+                return catalog.say("launch_service_stack", [name, need_list(catalog.kit(.Anvil, .Service))])
+            },
+            .Building => {
+                if waiting { return catalog.say("launch_building_stack", [name]) }
+                let ready = space.rockets[i].body_complete(catalog)
+                return catalog.say(if ready { "launch_build_stack" } else { "launch_parts_stack" }, [name])
+            },
+            .Ready => {},
+        }
+    }
+    if mount.y > MOUNT_MAX_Y { return catalog.say("launch_high", []) }
+    let tower = space.site.tower_problem(catalog, mount, owner)
+    if tower != "" { return tower }
+    for need in space.site.needs(catalog, mount, owner, .Anvil) {
+        if need.have < need.need {
+            return catalog.say("launch_piece_stack", ["${need.need}", need.label.clone(), need.reach.clone(), "${need.have}"])
+        }
+    }
+    if !fuelled(space.rockets[booster], catalog) { return catalog.say("launch_fuel_stack", []) }
+    if !space.rockets[booster].fired { return catalog.say("launch_no_fire", []) }
+    ""
+}
+
+/// One launch or test at a time for an owner, two on the server.
+priv fn limits(space: Space, catalog: Catalog, owner: str) -> str {
+    let mine: i64 = 0
+    let all: i64 = 0
+    for flight in space.flights {
+        if !flight.active() { continue }
+        all += 1
+        if flight.owner == owner { mine += 1 }
+    }
+    if mine >= PER_OWNER { return catalog.say("limit_own", []) }
+    if all >= PER_SERVER { catalog.say("limit_server", []) } else { "" }
+}
+
+/// Everything GO asks for except who presses it.
+pub fn Space.poll(space: Space, catalog: Catalog, mount: Pos, owner: str, wanted: Option<str>) -> str {
+    let problem = space.launch_problem(catalog, mount, owner, wanted)
+    if problem != "" { problem } else { limits(space, catalog, owner) }
+}
+
+/// What the world adds to a launch: the seed of the draw, the weather, research and the pad.
+@derive(Copy)
+pub struct Conditions {
+    pub now: i64
+    pub seed: i64
+    pub thunder: bool = false
+    /// What the owner's research gives: r2, r3 and r3b.
+    pub throttle: bool = false
+    pub legs: bool = false
+    pub shield: bool = false
+}
+
+pub fn Space.odds(space: Space, index: u64, plan: Plan, world: Conditions) -> Odds {
+    let grade = space.rockets[index].grade
+    let returning = plan is .Return
+    if plan is .Ascent {
+        if space.ship_at(space.rockets[index].mount, space.rockets[index].owner) is .Some(ship) {
+            grade = std.num.max(grade, space.rockets[ship].grade)
+        }
+    }
+    Odds {
+        hopper: plan is .Hop,
+        grade,
+        fired: returning || space.rockets[index].fired,
+        serviced: space.rockets[index].serviced,
+        thunder: world.thunder,
+        landings: space.rockets[index].landings,
+        throttle: world.throttle,
+        legs: world.legs && !returning,
+        shield: world.shield && returning,
+    }
+}
+
+/// Puts a flight of these rockets on record; they count as flying from now on.
+priv fn begin(mut space: Space, catalog: Catalog, plan: Plan, indices: Vec<u64>, pad: Pos, by: u64, world: Conditions) -> u64 {
+    let lead = indices[0]
+    let odds = space.odds(lead, plan, world)
+    let returning = plan is .Return
+    let flight = Flight {
+        id: space.next_id,
+        owner: space.rockets[lead].owner.clone(),
+        plan,
+        start: if returning { world.now } else { world.now + COUNTDOWN },
+        mount: space.rockets[lead].mount,
+        pad,
+        launcher: by,
+        kind: space.rockets[lead].kind,
+        rockets: [space.rockets[i].id for i in indices],
+        before: if space.rockets[lead].state is .Flying { .Ready } else { space.rockets[lead].state },
+        odds,
+        fault: odds.draw(catalog, plan, world.seed),
+    }
+    for i in indices {
+        space.rockets[i].state = .Flying
+        space.rockets[i].ready_at = 0
+        space.rockets[i].in_orbit = false
+        if !(plan is .Fire) { space.rockets[i].rest = .None }
+    }
+    space.next_id += 1
+    let id = flight.id
+    space.flights.push(move flight)
+    id
+}
+
+/// Starts the countdown of whatever stands on the mount. Ask `poll` first; the flight's id, or none when it said no.
+pub fn Space.launch(mut space: Space, catalog: Catalog, mount: Pos, owner: str, by: u64, world: Conditions) -> Option<u64> {
+    let .Some(i) = space.rocket_at(mount, owner) else { return .None }
+    let plan: Plan = .Hop
+    let indices: Vec<u64> = [i]
+    let pad = space.site.pad(mount, owner)
+    if space.rockets[i].kind == .Heron { plan = .Orbit }
+    if space.rockets[i].kind == .Anvil {
+        plan = .Ascent
+        let .Some(ship) = space.ship_at(mount, owner) else { return .None }
+        indices.push(ship)
+        pad = if space.site.tower(mount, owner) is .Some(tower) { .Some(tower.base) } else { .None }
+    }
+    let .Some(goal) = pad else { return .None }
+    let id = begin(mut space, catalog, plan, indices, goal, by, world)
+    let last = space.flights.len() - 1
+    space.flights[last].capsule = plan is .Orbit && space.capsule_on(catalog, mount, owner)
+    space.flights[last].prepare(catalog)
+    .Some(id)
+}
+
+// ---- the engine test
+
+/// Empty when the rocket with this id may be test fired at `at`: on its mount, or between two flame deflectors.
+pub fn Space.test_problem(space: Space, catalog: Catalog, id: u64, at: Pos, now: i64) -> str {
+    if !catalog.rules.open { return catalog.say("space_off", []) }
+    let .Some(i) = space.index_by_id(id) else { return catalog.say("fire_pick", []) }
+    let owner = space.rockets[i].owner.clone()
+    let kind = space.rockets[i].kind
+    if kind == .Argosy { return catalog.say("fire_ship", []) }
+    if space.rockets[i].state is .Flying { return catalog.say("fire_flying", []) }
+    let left = (space.rockets[i].ready_at - now + 19) / 20
+    if left > 0 { return catalog.say("fire_crew", [clock(left)]) }
+    if !space.rockets[i].built { return catalog.say("fire_unfinished", []) }
+    let need = catalog.rocket(kind)
+    let short: Vec<str> = []
+    let oxygen = need.oxygen - space.rockets[i].oxygen
+    let fuel = need.fuel - space.rockets[i].fuel
+    if oxygen > 0 { short.push("$oxygen ${catalog.item_name("liquid_oxygen")}") }
+    if fuel > 0 { short.push("$fuel ${catalog.item_name(need.fuel_item)}") }
+    if !short.is_empty() { return catalog.say("fire_fuel", [std.text.join(short, " and ")]) }
+    let on_mount = at == space.rockets[i].mount && space.site.is(at, .Mount, owner)
+    if !on_mount {
+        let deflectors = space.site.count(at, owner, .Deflector, 0, TEST_TANK)
+        if deflectors < 2 || space.site.count(at, owner, .Tank, 0, TEST_TANK) < 1 { return catalog.say("fire_site", []) }
+    }
+    if space.flying_from(at) { return catalog.say("fire_running", []) }
+    limits(space, catalog, owner)
+}
+
+priv fn clock(seconds: i64) -> str {
+    if seconds >= 60 { "${seconds / 60} min ${seconds % 60} s" } else { "$seconds s" }
+}
+
+/// Starts a static fire. Ask `test_problem` first.
+pub fn Space.test_fire(mut space: Space, catalog: Catalog, id: u64, at: Pos, world: Conditions) {
+    let .Some(i) = space.index_by_id(id) else { return }
+    let owner = space.rockets[i].owner.clone()
+    let on_mount = at == space.rockets[i].mount && space.site.is(at, .Mount, owner)
+    let stacked = space.rockets[i].kind == .Heron && space.rockets[i].upper_complete(catalog)
+    let yaw: f32 = 0.0
+    if space.rockets[i].kind == .Anvil && on_mount {
+        stacked = if space.ship_at(at, owner) is .Some(ship) { space.rockets[ship].state is .Ready | .NeedsService } else { false }
+        if space.site.tower(at, owner) is .Some(tower) {
+            yaw = heading((at.x - tower.base.x).to_f64(), (at.z - tower.base.z).to_f64())
+        }
+    }
+    let _ = begin(mut space, catalog, .Fire, [i], at, 0, world)
+    let last = space.flights.len() - 1
+    space.flights[last].mount = at
+    space.flights[last].on_mount = on_mount
+    space.flights[last].stacked = stacked
+    space.flights[last].yaw = yaw
+    space.flights[last].prepare(catalog)
+}
+
+pub fn Space.index_by_id(space: Space, id: u64) -> Option<u64> {
+    for i in 0..space.rockets.len() {
+        if space.rockets[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Stops a countdown. Empty when it is stopped, else why not.
+pub fn Space.abort(mut space: Space, catalog: Catalog, mount: Pos, now: i64) -> str {
+    for i in 0..space.flights.len() {
+        if space.flights[i].mount != mount || !space.flights[i].active() { continue }
+        if now >= space.flights[i].start { return catalog.say("abort_late", []) }
+        space.flights[i].stand_down(mut space.rockets)
+        return ""
+    }
+    catalog.say("abort_none", [])
+}
+
+// ---- bringing the ship home
+
+/// The owner's ship in orbit that may come to this mount: homed here, or its own mount is gone.
+pub fn Space.ship_in_orbit(space: Space, mount: Pos, owner: str) -> Option<u64> {
+    let stray: Option<u64> = .None
+    for i in 0..space.rockets.len() {
+        if !space.rockets[i].in_orbit || space.rockets[i].owner != owner { continue }
+        if space.rockets[i].mount == mount { return .Some(i) }
+        if !space.site.is(space.rockets[i].mount, .Mount, owner) { stray = .Some(i) }
+    }
+    stray
+}
+
+/// Empty when the ship can come home to this mount now.
+pub fn Space.return_problem(space: Space, catalog: Catalog, mount: Pos, owner: str) -> str {
+    if !space.site.is(mount, .Mount, owner) { return catalog.say("home_mount", []) }
+    let tower = space.site.tower_problem(catalog, mount, owner)
+    if space.site.tower(mount, owner) is .Some(found) && found.bent { return tower }
+    let .Some(ship) = space.ship_in_orbit(mount, owner) else { return catalog.say("home_none", []) }
+    if space.crew_aboard(space.rockets[ship].id) { return catalog.say("home_crew", []) }
+    if space.rocket_at(mount, owner) is .Some(here) {
+        if space.rockets[here].kind != .Anvil { return catalog.say("home_other", []) }
+        if !space.rockets[here].built { return catalog.say("home_half", []) }
+    }
+    if space.ship_at(mount, owner) is .Some(other) && other != ship { return catalog.say("home_second", []) }
+    if tower != "" { return catalog.say("home_tower", []) }
+    if space.flying_from(mount) { return catalog.say("home_busy", []) }
+    limits(space, catalog, owner)
+}
+
+/// The deorbit burn starts at once and cannot be called back. Ask `return_problem` first.
+pub fn Space.bring_home(mut space: Space, catalog: Catalog, mount: Pos, owner: str, world: Conditions) {
+    let .Some(ship) = space.ship_in_orbit(mount, owner) else { return }
+    let .Some(tower) = space.site.tower(mount, owner) else { return }
+    let onto = if space.rocket_at(mount, owner) is .Some(here) { space.rockets[here].built } else { false }
+    space.rockets[ship].mount = mount
+    let _ = begin(mut space, catalog, .Return, [ship], tower.base, 0, world)
+    let last = space.flights.len() - 1
+    space.flights[last].onto_booster = onto
+    space.flights[last].prepare(catalog)
+}

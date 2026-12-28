@@ -1,0 +1,796 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Police in the world. Realm says who is chased and with what (`police_orders`), ic_fight how an officer, a car and a
+// helicopter behave; here they meet blocks, players and props. Officers walk as part of the cast of people, cars and
+// helicopters are props with a body of the garage. Nothing of it is saved but barriers, which have to go again.
+
+/// A station is manned while a player is within these many blocks, and empties further out.
+const YARD_NEAR: f64 = 110.0
+const YARD_FAR: f64 = 190.0
+const YARD_TICKS: i64 = 600
+const PARKED_NEAR: f64 = 170.0
+const PAD_NEAR: f64 = 900.0
+const STUN_TICKS: i32 = 60
+const OFFICER_EYES: f64 = 1.74
+
+/// What police cars take for a road.
+const ROADS: [str; 18] = ["gravel", "cobblestone", "polished_andesite", "stone_bricks", "mossy_cobblestone", "coarse_dirt", "dirt_path", "spruce_planks",
+    "cobblestone_slab", "stone_brick_slab", "spruce_slab", "smooth_sandstone", "cut_sandstone", "black_concrete", "gray_concrete", "light_gray_concrete", "stone", "andesite"]
+
+struct Cop {
+    key: u64, o: ic_fight.Officer, from: ic_people.Block, order: ic_people.Order, age: i64 = 0
+    /// Whose roadblock they stand at, 0 for none, and which station's desk.
+    block: u32 = 0, station: i64 = -1
+}
+
+/// The entity types that take the clicks and hits on them; a van has that of a car.
+const POLICE_CAR: str = "police_car"
+const POLICE_HELICOPTER: str = "police_helicopter"
+
+struct Patrol {
+    id: u64, c: ic_fight.Cruiser
+    /// Whom it is after, 0 for nobody; `block` when it stands across the road.
+    after: u32 = 0, block: bool = false, station: i64 = -1, bay: i64 = -1, phase: f64 = 0.0
+    /// Its engine is heard.
+    loud: bool = false
+}
+
+struct Copter { id: u64, h: ic_fight.Chopper, after: u32 = 0, station: i64 = -1, phase: f64 = 0.0
+    /// The block its searchlight lights.
+    lit: Option<[i32; 3]> = .None
+}
+
+/// A station somebody is near to, and when missing vehicles come back.
+@derive(Copy)
+struct Yard { id: i64, next: i64 }
+
+/// In `Barrier.by`: a block of light under a helicopter, which has to go again like a barrier.
+const SEARCHLIGHT: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+struct Barrier { by: u32, x: i32, y: i32, z: i32 }
+
+pub struct Police {
+    cops: Vec<Cop>
+    cars: Vec<Patrol>
+    copters: Vec<Copter>
+    yards: Vec<Yard>
+    barriers: Vec<Barrier>
+    stunned: Vec<(u32, ic_realm.Tased)>
+    ground: Map<u32, ic_fight.Footing>
+    next: u64
+    rng: ic_core.Rng
+    /// The list of officers changed since the cast heard it.
+    news: bool
+    shown: bool
+}
+
+pub fn Police.new() -> Police {
+    Police { cops: [], cars: [], copters: [], yards: [], barriers: [], stunned: [], ground: Map.new(), next: 1, rng: ic_core.Rng.new(911), news: false, shown: false }
+}
+
+/// A player as the police see them this tick.
+struct Sought { player: u32, s: ic_fight.Suspect, eye: [f64; 3], rides: bool }
+
+fn patrol_prop(id: u64) -> u64 { ic_scene.prop_id(Area.Fight.number(), 1u64 << 54 | id) }
+
+/// One block as a police car takes it.
+fn police_ground(mut known: Map<u32, ic_fight.Footing>, x: i32, y: i32, z: i32) -> ic_fight.Footing needs { marrow.WorldRead } {
+    let state = ic_host.get_block(0, x, y, z)
+    if state == ic_host.BLOCK_MISSING { return .Unknown }
+    if known.lookup(state) is .Some(f) { return f }
+    let name = ic_host.state_name(state)
+    let f: ic_fight.Footing = match ic_host.footing(state) {
+        .Open => .Open,
+        .Avoid => if name.contains("water") || name.contains("lava") { .Wet } else { .Ground },
+        _ => if is_road(name) { .Road } else { .Ground },
+    }
+    known.insert(state, f)
+    f
+}
+
+fn is_road(name: str) -> bool {
+    for r in ROADS { if name == "minecraft:$r" || name.starts_with("minecraft:$r[") { return true } }
+    false
+}
+
+fn block_near(at: ic_fight.Vec3) -> ic_people.Block { ic_people.block(0, std.f64.floor(at.x).to_i32(), std.f64.floor(at.y + 0.01).to_i32(), std.f64.floor(at.z).to_i32()) }
+fn spot_top(x: i64, y: i64, z: i64) -> ic_fight.Vec3 { ic_fight.vec3(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5) }
+
+// ---- units come and go ----
+
+fn Police.name_one(mut p: Police) -> u64 {
+    p.next += 1
+    p.next - 1
+}
+
+fn Police.add_cop(mut p: Police, role: ic_fight.Role, at: ic_fight.Vec3) -> u64 {
+    let from = block_near(at)
+    p.cops.push(Cop { key: p.name_one(), o: ic_fight.Officer.new(role), from: from,
+        order: ic_people.Order { role: ic_people.STEADY, place: from, goal: .Guard, speed: ic_people.walk_speed(ic_fight.OFFICER_SPEED, 1.0) } })
+    p.news = true
+    p.cops.len() - 1
+}
+
+fn Police.units(p: Police, player: u32) -> PoliceUnits {
+    let u = PoliceUnits { all: (p.cops.len() + p.cars.len() + p.copters.len()).to_i64() }
+    for c in p.cars {
+        if c.after != player { continue }
+        if c.block { u.block_cars += 1 } else if c.c.drive == .Respond {
+            u.cars += 1
+            if c.c.van { u.vans += 1 }
+        }
+    }
+    for h in p.copters { if h.after == player { u.heli = true } }
+    u
+}
+
+/// Calls cars or the helicopter off; they drive or fly away and are gone.
+fn Police.call_off(mut p: Police, player: u32, cars: bool, now: i64) {
+    if cars { for c in mut p.cars { if c.after == player && !c.block { c.c.retire(now); c.after = 0 } } }
+    for h in mut p.copters { if h.after == player { h.h.retire(now); h.after = 0 } }
+}
+
+fn Police.clear_block(mut p: Police, player: u32, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for c in mut p.cars { if c.after == player && c.block { c.block = false; c.after = 0; c.c.retire(now) } }
+    p.cops.retain({ c => c.block != player })
+    p.news = true
+    // whatever lies on land nobody loads is taken away once somebody does
+    for b in mut p.barriers { if b.by == player { b.by = 0 } }
+    p.sweep()
+}
+
+/// Takes away barriers that belong to no roadblock any more.
+fn Police.sweep(mut p: Police) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = p.barriers.len()
+    while i > 0 {
+        i -= 1
+        let b = p.barriers[i]
+        if b.by != 0 || !ic_host.is_loaded(0, b.x, b.z) { continue }
+        let name = ic_host.block_name(0, b.x, b.y, b.z)
+        if name.starts_with("indcomplex:police_barrier") || name.starts_with("minecraft:light[") { ic_host.set_block(0, b.x, b.y, b.z, 0) }
+        let _ = p.barriers.swap_remove(i) ?? return
+    }
+}
+
+/// Moves the light of a helicopter to `to`, or puts it out.
+fn Police.shine(mut p: Police, i: u64, to: Option<[i32; 3]>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if p.copters[i].lit == to { return }
+    if p.copters[i].lit is .Some(old) {
+        for b in mut p.barriers { if b.by == SEARCHLIGHT && [b.x, b.y, b.z] == old { b.by = 0 } }
+        p.copters[i].lit = .None
+        p.sweep()
+    }
+    let .Some(at) = to else { return }
+    if ic_host.get_block(0, at[0], at[1], at[2]) != 0 || !ic_host.set_named_block(0, at[0], at[1], at[2], "minecraft:light[level=13]") { return }
+    p.barriers.push(Barrier { by: SEARCHLIGHT, x: at[0], y: at[1], z: at[2] })
+    p.copters[i].lit = to
+}
+
+/// Where the searchlight falls on a player: above the feet, and only where it is dark.
+fn lit_spot(at: ic_fight.Vec3) -> Option<[i32; 3]> needs { marrow.WorldRead } {
+    let b = block_near(at)
+    let day = ic_host.time_of_day(0) ?? 0
+    if ic_host.light_at(0, b.x, b.y, b.z).1 >= 15 && (day <= 12500 || day >= 23500) { return .None }
+    let y = std.f64.floor(at.y + 1.5).to_i32()
+    .Some([b.x, if ic_host.get_block(0, b.x, y, b.z) == 0 { y } else { y + 1 }, b.z])
+}
+
+fn Police.send_car(mut p: Police, player: u32, van: bool, at: ic_fight.Vec3, now: i64) needs { marrow.WorldRead } {
+    let best: Option<u64> = .None
+    let least = PARKED_NEAR * PARKED_NEAR
+    for i in 0..p.cars.len() {
+        let d = ic_fight.vec_dist_sqr(p.cars[i].c.at, at)
+        if p.cars[i].c.drive == .Parked && d < least {
+            least = d
+            best = .Some(i)
+        }
+    }
+    if best is .None {
+        let known = std.mem.replace(mut p.ground, Map.new())
+        let spot = ic_fight.arrival(at, 62.0, 100.0, 18, mut p.rng, { x, y, z => police_ground(mut known, x, y, z) })
+        p.ground = known
+        let .Some(from) = spot else { return }
+        p.cars.push(Patrol { id: p.name_one(), c: ic_fight.Cruiser.new(van, .Respond, from, ic_fight.way_yaw(at.x - from.x, at.z - from.z)) })
+        best = .Some(p.cars.len() - 1)
+    }
+    let .Some(i) = best else { return }
+    p.cars[i].after = player
+    p.cars[i].c.dispatch(now)
+}
+
+fn Police.send_copter(mut p: Police, player: u32, at: ic_fight.Vec3, now: i64) {
+    let best: Option<u64> = .None
+    let least = PAD_NEAR * PAD_NEAR
+    for i in 0..p.copters.len() {
+        let d = ic_fight.vec_dist_sqr(p.copters[i].h.at, at)
+        if !p.copters[i].h.flying && d < least {
+            least = d
+            best = .Some(i)
+        }
+    }
+    if best is .None {
+        let turn = p.rng.next_f64() * 360.0
+        let way = ic_fight.yaw_way(turn)
+        p.copters.push(Copter { id: p.name_one(), h: ic_fight.Chopper.new(ic_fight.vec_add3(at, way.x * 120.0, 45.0, way.z * 120.0), turn + 180.0, true) })
+        best = .Some(p.copters.len() - 1)
+    }
+    let .Some(i) = best else { return }
+    p.copters[i].after = player
+    p.copters[i].h.dispatch(now)
+}
+
+/// Two cars across the way the player goes: on `road` when there is one ahead, else 82 to 100 blocks straight on. False when there is no ground for it.
+fn Police.build_block(mut p: Police, player: u32, at: ic_fight.Vec3, yaw: f64, road: Option<(i64, i64, i64)>) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let way = ic_fight.yaw_way(yaw)
+    let known = std.mem.replace(mut p.ground, Map.new())
+    let plan: Option<ic_fight.Roadblock> = .None
+    if road is .Some((x, y, z)) {
+        if ic_fight.ground_from(x.to_i32(), z.to_i32(), y.to_i32() + 8, 80, { a, b, c => police_ground(mut known, a, b, c) }) is .Some((top, _f)) {
+            plan = ic_fight.roadblock(spot_top(x, top.to_i64() + 1, z), yaw, { a, b, c => police_ground(mut known, a, b, c) })
+        }
+    }
+    for k in 0..4 {
+        if plan is .Some(_) { break }
+        let far = 82.0 + 6.0 * k.to_f64()
+        let x = std.f64.floor(at.x + way.x * far).to_i32()
+        let z = std.f64.floor(at.z + way.z * far).to_i32()
+        let .Some((y, f)) = ic_fight.ground_from(x, z, std.f64.floor(at.y).to_i32() + 24, 80, { a, b, c => police_ground(mut known, a, b, c) }) else { continue }
+        if f == .Wet { continue }
+        plan = ic_fight.roadblock(ic_fight.vec3(x.to_f64() + 0.5, y.to_f64() + 1.0, z.to_f64() + 0.5), yaw, { a, b, c => police_ground(mut known, a, b, c) })
+        break
+    }
+    p.ground = known
+    let .Some(b) = plan else { return false }
+    for (spot, turn) in b.cars { p.cars.push(Patrol { id: p.name_one(), c: ic_fight.Cruiser.new(false, .Block, spot, turn), after: player, block: true }) }
+    let quarter = std.f64.floor((yaw + 90.0) / 90.0 + 0.5).to_i64()
+    let face = match (quarter % 4 + 4) % 4 { 0 => "south", 1 => "west", 2 => "north", _ => "east" }
+    for spot in b.barriers {
+        let (x, y, z) = (spot.x.to_i32(), spot.y.to_i32(), spot.z.to_i32())
+        if ic_host.set_named_block(0, x, y, z, "indcomplex:police_barrier[facing=$face]") { p.barriers.push(Barrier { by: player, x: x, y: y, z: z }) }
+    }
+    for spot in b.officers {
+        let i = p.add_cop(.Patrol, spot)
+        p.cops[i].block = player
+    }
+    true
+}
+
+// ---- stations ----
+
+/// Puts the officer at the desk and vehicles into empty bays of stations a player is near, and takes them from the others.
+fn police_yards(mut g: Game, mut p: Police, now: i64, seen: [Sought]) {
+    for n in 0..g.lands.realm.police.stations.len() {
+        let (id, door) = (g.lands.realm.police.stations[n].id, g.lands.realm.police.stations[n].front)
+        let front = spot_top(door.x, door.y, door.z)
+        let near: f64 = 1.0e18
+        for w in seen { near = std.num.min(near, ic_fight.vec_dist_sqr(w.s.at, front)) }
+        let yard: Option<u64> = .None
+        for i in 0..p.yards.len() { if p.yards[i].id == id { yard = .Some(i) } }
+        if yard is .None && near > YARD_NEAR * YARD_NEAR { continue }
+        let s = g.lands.realm.police.stations[n].clone()
+        // a cell put up in the field has no desk and no vehicles
+        let .Some(desk) = s.desk else { continue }
+        if yard is .Some(i) && near > YARD_FAR * YARD_FAR {
+            let _ = p.yards.swap_remove(i) ?? return
+            p.cops.retain({ c => c.station != s.id })
+            p.news = true
+            for c in p.cars { if c.station == s.id && c.c.drive == .Parked { g.scene.remove(patrol_prop(c.id)) } }
+            for h in p.copters { if h.station == s.id && !h.h.flying { g.scene.remove(patrol_prop(h.id)) } }
+            p.cars.retain({ c => c.station != s.id || c.c.drive != .Parked })
+            p.copters.retain({ h => h.station != s.id || h.h.flying })
+            continue
+        }
+        if near > YARD_NEAR * YARD_NEAR { continue }
+        // full at first sight, later two vehicles every 30 seconds
+        let room = 2u64
+        if yard is .Some(i) {
+            if now < p.yards[i].next { continue }
+            p.yards[i].next = now + YARD_TICKS
+        } else {
+            p.yards.push(Yard { id: s.id, next: now + YARD_TICKS })
+            room = 99
+        }
+        let manned = false
+        for c in p.cops { if c.station == s.id { manned = true } }
+        if !manned && unit_back(mut g, desk, yard is .None) {
+            let i = p.add_cop(.Desk, spot_top(desk.x, desk.y, desk.z))
+            p.cops[i].station = s.id
+        }
+        for b in 0..s.bays.len() {
+            let there = false
+            for c in p.cars { if c.station == s.id && c.bay == b.to_i64() { there = true } }
+            if there || room == 0 || !unit_back(mut g, s.bays[b].at, yard is .None) { continue }
+            room -= 1
+            let at = spot_top(s.bays[b].at.x, s.bays[b].at.y, s.bays[b].at.z)
+            p.cars.push(Patrol { id: p.name_one(), c: ic_fight.Cruiser.new(b + 1 == s.bays.len(), .Parked, at, s.bays[b].yaw.to_f64()), station: s.id, bay: b.to_i64() })
+        }
+        let flies = false
+        for h in p.copters { if h.station == s.id { flies = true } }
+        if s.pad is .Some(pad) && !flies && room > 0 && unit_back(mut g, pad.at, yard is .None) {
+            p.copters.push(Copter { id: p.name_one(), h: ic_fight.Chopper.new(spot_top(pad.at.x, pad.at.y, pad.at.z), pad.yaw.to_f64(), false), station: s.id })
+        }
+    }
+}
+
+/// Whether an officer or a vehicle may stand at an empty place: ten minutes after it was missed. `first` is when a player
+/// has just come near, so nobody could have missed it yet.
+fn unit_back(mut g: Game, at: ic_realm.Spot3, first: bool) -> bool {
+    let now = g.lands.realm.now
+    if !first { g.lands.realm.rule_note_loss(g.lands.t, "police", at.x, at.y, at.z, now) }
+    g.lands.realm.rule_respawn_ready(g.lands.t, "police", at.x, at.y, at.z, now)
+}
+
+// ---- what they do to players ----
+
+/// Police hurt a player, unless the law makes it an arrest.
+fn police_blow(mut g: Game, player: u32, amount: f32, rifle: bool) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if police_hit(mut g, player, amount, rifle) == .Hurts { g.desk.blows.push(Blow { player: player, kind: "minecraft:mob_attack", amount: amount, from: .Police, who: "Police Officer" }) }
+}
+
+fn Police.stun_of(p: Police, player: u32) -> ic_realm.Tased {
+    for s in p.stunned { if s.0 == player { return s.1 } }
+    ic_realm.Tased { until: 0, free: 0 }
+}
+
+fn Police.stun(mut p: Police, player: u32, at: ic_fight.Vec3, now: i64) needs { marrow.WorldWrite } {
+    let old = p.stun_of(player)
+    let new = ic_realm.tase(old, now)
+    if new.until == old.until { return }
+    p.stunned.retain({ s => s.0 != player && s.1.free > now })
+    p.stunned.push((player, new))
+    ic_host.effect_of(player, "minecraft:slowness", STUN_TICKS, 3, false)
+    ic_host.effect_of(player, "minecraft:mining_fatigue", STUN_TICKS, 3, false)
+    ic_host.effect_of(player, "minecraft:nausea", 40, 0, false)
+    ic_host.seat_leave(player)
+    ic_host.puff("minecraft:electric_spark", 0, (at.x, at.y + 1.0, at.z), (0.35, 0.8, 0.35), 0.3, 24)
+    ic_host.say_bar(player, "TASED")
+}
+
+fn police_beam(c: Combat, who: Crowd, players: [u32], from: ic_fight.Vec3, to: ic_fight.Vec3) needs { marrow.Net } {
+    let gun = 0u64
+    for i in 0..c.rules.t.sentry_kinds.len() { if c.rules.t.sentry_kinds[i].id == "sentry_rifle" { gun = i } }
+    tell_near(who, players, 0, at3(from), 0, .Turret { gun: gun.to_u8(), what: 0, x: from.x, y: from.y, z: from.z, tx: to.x, ty: to.y, tz: to.z })
+}
+
+// ---- every tick ----
+
+/// Whether a unit is after that player.
+fn Police.hunts(p: Police, player: u32) -> bool {
+    p.cops.any({ c => c.o.target == player.to_u64() }) || p.cars.any({ c => c.after == player }) || p.copters.any({ h => h.after == player })
+}
+
+/// The players in the overworld and alive: `all`, or only those that make a difference to a unit this tick. That is whom one
+/// is after, and who is so near to an officer or a driving car that it counts; a desk officer and a parked car look at nobody.
+fn police_view(g: Game, p: Police, now: i64, who: Crowd, all: bool) -> Vec<Sought> needs { marrow.WorldRead } {
+    let out: Vec<Sought> = []
+    let posts: Vec<(i64, i64)> = []
+    if !all {
+        for c in p.cars { if c.c.drive != .Parked { posts.push((cell(c.c.at.x), cell(c.c.at.z))) } }
+        for c in p.cops {
+            if c.o.role == .Desk { continue }
+            if g.folk.cast.body_of(g.folk.crowd, Area.Fight.number(), c.key) is .Some(b) { posts.push((cell(g.folk.crowd.bodies[b].x), cell(g.folk.crowd.bodies[b].z))) }
+        }
+    }
+    // nothing asks for anybody further away than this; one more because these are whole blocks
+    let reach = ic_fight.ALONE_REACH.to_i64() + 1
+    for i in 0..who.count {
+        let player = who.ids[i]
+        if who.dims[i] != 0 { continue }
+        let (px, pz) = (who.xs[i], who.zs[i])
+        if !all && !posts.any({ o => (o.0 - px).abs() <= reach && (o.1 - pz).abs() <= reach }) && !p.hunts(player) { continue }
+        let .Some(key) = g.trade.accounts.lookup(player) else { continue }
+        let .Some(a) = ic_host.aim(player) else { continue }
+        let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { continue }
+        if dim != 0 || !a.alive { continue }
+        let seen: i64 = -9999
+        for s in g.lands.realm.police.seen { if s.player == key { seen = s.tick } }
+        out.push(Sought { player: player, eye: a.eye, rides: a.vehicle != 0, s: ic_fight.Suspect { player: player.to_u64(), at: ic_fight.vec3(x, y, z),
+            stars: g.lands.realm.stars(key).to_i32(), fair: ic_host.plays_along(player) && g.lands.realm.jail_of(key) is .None && !g.lands.realm.rule_is_spared(key, now),
+            tased: p.stun_of(player).until > now, seen: seen } })
+    }
+    out
+}
+
+fn sought(seen: [Sought], player: u32) -> Option<u64> {
+    for i in 0..seen.len() { if seen[i].player == player { return .Some(i) } }
+    .None
+}
+
+fn eyes_meet(from: ic_fight.Vec3, eye: [f64; 3]) -> bool needs { marrow.WorldRead } { !clip_blocks(0, from, v3(eye)).hit }
+
+fn police_tick(mut g: Game, who: Crowd, players: [u32]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let now = g.lands.realm.now
+    let second = now % 20 == 3
+    let p = std.mem.replace(mut g.combat.police, Police.new())
+    let busy = p.cops.len() + p.cars.len() + p.copters.len() > 0
+    if second || busy {
+        let seen = police_view(g, p, now, who, second)
+        if second { police_second(mut g, mut p, now, seen, players) }
+        cops_step(mut g, mut p, now, seen, who, players)
+        cars_step(mut g, mut p, now, seen)
+        copters_step(mut g, mut p, now, seen, who, players)
+    }
+    g.combat.police = move p
+    if g.combat.police.news { show_fighters(mut g) }
+}
+
+fn plays_here(players: [u32], who: u32) -> bool {
+    for p in players { if p == who { return true } }
+    false
+}
+
+fn police_second(mut g: Game, mut p: Police, now: i64, seen: [Sought], players: [u32]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    police_yards(mut g, mut p, now, seen)
+    if now % 200 == 3 { p.sweep() }
+    // whose player left goes too
+    for c in mut p.cars { if c.after != 0 && !plays_here(players, c.after) { c.c.retire(now); c.after = 0; c.block = false } }
+    for h in mut p.copters { if h.after != 0 && !plays_here(players, h.after) { h.h.retire(now); h.after = 0 } }
+    for player in players {
+        for order in police_orders(mut g, player, p.units(player)) {
+            let .Some(i) = sought(seen, player) else {
+                p.call_off(player, true, now)
+                continue
+            }
+            let at = seen[i].s.at
+            match order {
+                .Car { van } => p.send_car(player, van, at, now),
+                .Heli => p.send_copter(player, at, now),
+                .HeliLeave => p.call_off(player, false, now),
+                .Roadblock => {
+                    let yaw = match ic_host.body(ic_host.player_body(player)) {
+                        .Some(b) => if b.speed[0] * b.speed[0] + b.speed[2] * b.speed[2] > 1.0e-4 { ic_fight.way_yaw(b.speed[0], b.speed[2]) } else { player_yaw(player) },
+                        .None => player_yaw(player),
+                    }
+                    let built = p.build_block(player, at, yaw, g.streets.roads.ahead(at.x, at.z, yaw.to_f32(), 90.0))
+                    police_roadblock(mut g, player, built)
+                },
+                .RoadblockLeave => p.clear_block(player, now),
+                .AllLeave => {
+                    p.call_off(player, true, now)
+                    p.clear_block(player, now)
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+fn player_yaw(player: u32) -> f64 needs { marrow.WorldRead } { match ic_host.aim(player) { .Some(a) => a.yaw.to_f64(), .None => 0.0 } }
+
+fn cops_step(mut g: Game, mut p: Police, now: i64, seen: [Sought], who: Crowd, players: [u32]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let near: Vec<ic_fight.Suspect> = []
+    for w in seen { near.push(w.s) }
+    let cuffs = ic_fight.Cuffs { steps: ic_realm.CUFF_STEPS.to_i32(), reach_sqr: ic_realm.CUFF_REACH_SQ }
+    let i = p.cops.len()
+    while i > 0 {
+        i -= 1
+        let key = p.cops[i].key
+        let .Some(b) = g.folk.cast.body_of(g.folk.crowd, Area.Fight.number(), key) else { continue }
+        let body = g.folk.crowd.bodies[b]
+        let at = ic_fight.vec3(body.x, body.y, body.z)
+        let eyes = ic_fight.vec_add3(at, 0.0, OFFICER_EYES, 0.0)
+        p.cops[i].age += 1
+        let t = p.cops[i].o.step(at, near, cuffs, body.act == .Doing || body.act == .Stuck, p.cops[i].age, now, mut p.rng,
+            { s => match sought(seen, s.player.to_u32()) { .Some(k) => eyes_meet(eyes, seen[k].eye), .None => false } })
+        g.folk.cast.aim(Area.Fight.number(), key, t.aims)
+        if t.leaves {
+            let _ = p.cops.swap_remove(i) ?? return
+            p.news = true
+            continue
+        }
+        match t.errand {
+            .Keep => {},
+            .Stop => send_cop(mut g, mut p, i, ic_people.body_block(body), 1.0),
+            .Go { to, pace } => {
+                // a new way only when the player has gone on a little, not for every step
+                let place = p.place_beside(i, block_near(to))
+                let far = ic_people.block_dist_sqr(place, p.cops[i].order.place)
+                if far > 6.0 || far > 0.0 && p.cops[i].age % 10 == 0 { send_cop(mut g, mut p, i, place, pace) }
+            },
+        }
+        let player = t.player.to_u32()
+        if player == 0 { continue }
+        if t.saw { police_saw(mut g, player) }
+        match t.deed {
+            .Nothing => {},
+            .Cuff { say } => { if say { ic_host.say_bar(player, "BEING CUFFED!") } },
+            .Arrest => { let _ = arrest_player(mut g, player) },
+            .Tase { hit } => {
+                if sought(seen, player) is .Some(k) { police_beam(g.combat, who, players, eyes, ic_fight.vec_add3(seen[k].s.at, 0.0, 1.0, 0.0)) }
+                ic_host.sound(ic_host.hash_of("indcomplex:law_taser"), 0, at3(eyes), if hit { 1.0 } else { 0.8 }, if hit { 1.0 } else { 1.4 }, .Hostile)
+                if hit && sought(seen, player) is .Some(k) { p.stun(player, seen[k].s.at, now) }
+            },
+            .Baton => {
+                ic_host.sound(ic_host.hash_of("minecraft:entity.player.attack.knockback"), 0, at3(eyes), 0.8, 1.1, .Hostile)
+                police_blow(mut g, player, ic_fight.BATON_DAMAGE, false)
+            },
+            .Rifle { to, hit } => {
+                police_beam(g.combat, who, players, eyes, to)
+                ic_host.sound(ic_host.hash_of("indcomplex:gun_rifle"), 0, at3(eyes), 1.3, 1.0, .Hostile)
+                if hit { police_blow(mut g, player, ic_fight.RIFLE_DAMAGE, true) }
+            },
+        }
+    }
+}
+
+/// That block, or a free one next to it when another officer is on the way there, so that they do not stand in each other.
+fn Police.place_beside(p: Police, i: u64, place: ic_people.Block) -> ic_people.Block needs { marrow.WorldRead } {
+    for (x, z) in [(0i32, 0i32), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let b = ic_people.block(place.dim, place.x + x, place.y, place.z + z)
+        let taken = false
+        for j in 0..p.cops.len() { taken = taken || (j != i && ic_people.same_block(p.cops[j].order.place, b)) }
+        if !taken && (x == 0 && z == 0 || stands_free(b.dim, b.x, b.y, b.z)) { return b }
+    }
+    place
+}
+
+fn send_cop(mut g: Game, mut p: Police, i: u64, place: ic_people.Block, pace: f64) {
+    if ic_people.same_block(p.cops[i].order.place, place) { return }
+    p.cops[i].order = ic_people.Order { place: place, speed: ic_people.walk_speed(ic_fight.OFFICER_SPEED, pace), ..p.cops[i].order }
+    if g.folk.cast.id_of(Area.Fight.number(), p.cops[i].key) is .Some(id) { let _ = g.folk.crowd.give(id, p.cops[i].order, g.folk.now) }
+}
+
+fn nearest_seen(seen: [Sought], at: ic_fight.Vec3) -> Option<ic_fight.Vec3> {
+    let best: Option<ic_fight.Vec3> = .None
+    let least: f64 = 1.0e18
+    for w in seen {
+        let d = ic_fight.vec_dist_sqr(w.s.at, at)
+        if d < least {
+            least = d
+            best = .Some(w.s.at)
+        }
+    }
+    best
+}
+
+/// The player a unit is after, while the law still wants them from `stars` on.
+fn quarry_of(seen: [Sought], player: u32, stars: i32) -> Option<ic_fight.Quarry> {
+    let .Some(i) = sought(seen, player) else { return .None }
+    let s = seen[i].s
+    if player == 0 || !s.fair || s.stars < stars { return .None }
+    .Some(ic_fight.Quarry { at: s.at, seen: s.seen, rides: seen[i].rides, stars: s.stars })
+}
+
+/// The engine of a police car, louder and higher the faster it drives; quiet once it is parked or `gone`.
+fn Patrol.engine(mut a: Patrol, gone: bool) needs { marrow.WorldWrite } {
+    let runs = !gone && a.c.drive != .Parked
+    if !runs && !a.loud { return }
+    let fast = std.num.clamp(a.c.speed / 0.9, 0.0, 1.2)
+    ic_host.hum(ic_host.hash_of("indcomplex:law_engine_loop"), patrol_prop(a.id), 0, a.c.at.x, a.c.at.y, a.c.at.z, 0.6 + fast * 0.84, 0.6 + fast * 0.8, !runs)
+    a.loud = runs
+}
+
+/// A badly hit car smokes, and then burns.
+fn Patrol.smoke(a: Patrol, mut rng: ic_core.Rng) needs { marrow.WorldWrite } {
+    if a.c.health >= 45.0 { return }
+    let (x, z) = (a.c.at.x + rng.next_f64() - 0.5, a.c.at.z + rng.next_f64() - 0.5)
+    // no count: the spread is its speed
+    if rng.next_int(3) == 0 { ic_host.puff("minecraft:smoke", 0, (x, a.c.at.y + 1.4, z), (0.0, 0.05, 0.0), 1.0, 0) }
+    if a.c.health < 22.0 && rng.next_int(2) == 0 { ic_host.puff("minecraft:flame", 0, (x, a.c.at.y + 1.2, z), (0.0, 0.03, 0.0), 1.0, 0) }
+}
+
+fn cars_step(mut g: Game, mut p: Police, now: i64, seen: [Sought]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let known = std.mem.replace(mut p.ground, Map.new())
+    let i = p.cars.len()
+    while i > 0 {
+        i -= 1
+        p.cars[i].smoke(mut p.rng)
+        if p.cars[i].c.drive == .Parked && (now + i.to_i64()) % 20 != 0 { continue }
+        let player = p.cars[i].after
+        let from = ic_fight.vec_add3(p.cars[i].c.at, 0.0, 1.3, 0.0)
+        let watched = match nearest_seen(seen, from) { .Some(q) => std.f64.sqrt(ic_fight.vec_dist_sqr(q, from)), .None => 1.0e9 }
+        let after = quarry_of(seen, player, 3)
+        let r = p.cars[i].c.step(after, watched, now, mut p.rng, { x, y, z => police_ground(mut known, x, y, z) },
+            { => match sought(seen, player) { .Some(k) => eyes_meet(from, seen[k].eye), .None => false } })
+        let id = patrol_prop(p.cars[i].id)
+        p.cars[i].engine(r.gone)
+        if r.gone {
+            g.scene.remove(id)
+            let _ = p.cars.swap_remove(i) ?? return
+            continue
+        }
+        if r.saw { police_saw(mut g, player) }
+        if r.rams {
+            if ic_host.body(ic_host.player_body(player)) is .Some(b) {
+                let way = ic_fight.yaw_way(p.cars[i].c.yaw)
+                ic_host.push(b, [way.x * 0.9, 0.35, way.z * 0.9])
+            }
+            police_blow(mut g, player, ic_fight.RAM_DAMAGE, false)
+        }
+        if r.deploys && after is .Some(q) {
+            let (count, role) = ic_fight.car_crew(p.cars[i].c.van, q.stars)
+            for n in 0..count {
+                let door = ic_fight.car_door(p.cars[i].c.at, p.cars[i].c.yaw, n)
+                let y = match ic_fight.ground_from(std.f64.floor(door.x).to_i32(), std.f64.floor(door.z).to_i32(), std.f64.floor(door.y).to_i32() + 2, 12, { a, b, c => police_ground(mut known, a, b, c) }) {
+                    .Some((top, _f)) => top.to_f64() + 1.0,
+                    .None => door.y,
+                }
+                let _ = p.add_cop(role, ic_fight.vec3(door.x, y, door.z))
+            }
+            ic_host.sound(ic_host.hash_of("minecraft:block.iron_door.open"), 0, at3(from), 0.9, 1.0, .Hostile)
+            ic_host.sound(ic_host.hash_of("indcomplex:law_radio"), 0, at3(from), 0.8, 1.0, .Hostile)
+        }
+        let c = p.cars[i].c
+        // a wheel is 0.35 blocks in radius
+        p.cars[i].phase += c.speed / 2.2
+        let siren = c.drive != .Parked
+        if siren && now % 60 == 0 && watched < 90.0 { ic_host.sound(ic_host.hash_of("indcomplex:law_siren"), 0, at3(from), 2.0, 1.0, .Neutral) }
+        let kind = if c.van { "police_van" } else { "car_police" }
+        g.scene.put(id, ic_scene.Prop { model: ic_scene.model_key(kind), flags: (if siren { ic_mesh.MF_ENGINE | ic_mesh.MF_HEAD | ic_mesh.MF_DRIVER | ic_mesh.MF_SIREN } else { 0 }) | (if c.health < 22.0 { ic_mesh.MF_BURN } else { 0 }),
+            x: c.at.x, y: c.at.y, z: c.at.z, yaw: c.yaw / 360.0, aim_yaw: c.wheel / 360.0, phase: p.cars[i].phase, spin: c.speed * 20.0 / 2.2, far: 160.0 })
+        g.garage.long_bench(id, POLICE_CAR, LongBench {})
+    }
+    p.ground = known
+}
+
+fn copters_step(mut g: Game, mut p: Police, now: i64, seen: [Sought], who: Crowd, players: [u32]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let i = p.copters.len()
+    while i > 0 {
+        i -= 1
+        if p.copters[i].h.health < 60.0 && p.rng.next_int(3) == 0 {
+            let at = p.copters[i].h.at
+            ic_host.puff("minecraft:large_smoke", 0, (at.x, at.y + 1.2, at.z), (0.0, 0.02, 0.0), 1.0, 0)
+        }
+        if !p.copters[i].h.flying && (now + i.to_i64()) % 20 != 0 { continue }
+        let player = p.copters[i].after
+        let from = ic_fight.vec_add3(p.copters[i].h.at, 0.0, -1.0, 0.0)
+        let after = quarry_of(seen, player, 4)
+        if after is .None { p.copters[i].h.retire(now) }
+        // one that leaves flies away from the nearest of all players, however far
+        let nearest: Option<ic_fight.Vec3> = if after is .None && p.copters[i].h.flying { nearest_seen(police_view(g, p, now, who, true), from) } else { .None }
+        let r = p.copters[i].h.step(after, nearest, now, mut p.rng,
+            { x, z => if ic_host.is_loaded(0, x, z) { .Some(land_height(0, x, z).to_i32()) } else { .None } },
+            { => match sought(seen, player) { .Some(k) => eyes_meet(from, seen[k].eye), .None => false } })
+        let id = patrol_prop(p.copters[i].id)
+        if r.gone || r.light is .None { p.shine(i, .None) }
+        else if after is .Some(q) && now % 6 == 0 { p.shine(i, lit_spot(q.at)) }
+        if r.gone {
+            g.scene.remove(id)
+            let _ = p.copters.swap_remove(i) ?? return
+            continue
+        }
+        if r.saw { police_saw(mut g, player) }
+        if r.shot is .Some((to, hit)) {
+            police_beam(g.combat, who, players, from, to)
+            ic_host.sound(ic_host.hash_of("indcomplex:gun_rifle"), 0, at3(to), 1.2, 1.2, .Hostile)
+            if hit { police_blow(mut g, player, ic_fight.CHOPPER_DAMAGE, true) }
+        }
+        let h = p.copters[i].h
+        if h.flying {
+            p.copters[i].phase += 2.0 / 18.0
+            if now % 40 == 0 { ic_host.sound(ic_host.hash_of("indcomplex:law_heli_loop"), 0, at3(h.at), 3.0, 1.0, .Neutral) }
+        }
+        let way = ic_fight.yaw_way(h.yaw)
+        let ahead = h.speed.x * way.x + h.speed.z * way.z
+        let prop = ic_scene.Prop { model: ic_scene.model_key("police_helicopter"), flags: if h.flying { ic_mesh.MF_ENGINE | ic_mesh.MF_FLYING | ic_mesh.MF_DRIVER | ic_mesh.MF_SIREN } else { 0 }, x: h.at.x, y: h.at.y, z: h.at.z,
+            yaw: h.yaw / 360.0, pitch: std.num.clamp(ahead * 18.0, -12.0, 12.0) / 360.0, phase: p.copters[i].phase, spin: if h.flying { 40.0 / 18.0 } else { 0.0 }, far: 256.0 }
+        if r.light is .Some(l) {
+            let d = ic_fight.vec_sub(l, h.at)
+            prop.aim_yaw = ic_fight.way_yaw(d.x, d.z) / 360.0
+            prop.aim_pitch = -std.f64.atan2(d.y, ic_fight.vec_horiz_len(d)) / 6.283185307179586
+            prop.flags |= ic_mesh.MF_HEAD
+        }
+        g.scene.put(id, prop)
+        g.garage.long_bench(id, POLICE_HELICOPTER, LongBench {})
+    }
+}
+
+/// Tells the cast which officers and reinforcements there are.
+fn show_fighters(mut g: Game) {
+    g.combat.police.news = false
+    g.folk.cast.fallen.retain({ f => f.area != Area.Fight.number() })
+    let parts: Vec<ic_people.Part> = []
+    for c in g.combat.police.cops {
+        let kit = c.o.role.kit()
+        parts.push(ic_people.Part { key: c.key, name: kit.name, look: if c.o.role == .Swat { "riot" } else { "police" }, law: true, from: c.from, order: c.order, safe: false,
+            health: kit.health.to_f64(), armor: kit.armor.to_f64(), held: held_look(kit.held) })
+    }
+    g.combat.guards.parts(mut parts)
+    g.folk.show(.Fight, parts)
+}
+
+fn held_look(item: str) -> str { if item == "guard_rifle" { "carbine" } else { item.clone() } }
+
+// ---- what players do to them ----
+
+/// A hit on a police car, helicopter or officer. True when the unit takes it itself.
+fn police_struck(mut g: Game, h: ic_host.Hurt) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    hired_see(mut g, h)
+    if g.combat.police.cars.len() + g.combat.police.copters.len() == 0 { return false }
+    let .Some(prop) = g.garage.prop_under(h.target) else { return false }
+    patrol_struck(mut g, prop, h.amount.to_f32(), h.player)
+}
+
+/// Who is wanted for more already gets no warning.
+fn law_strayed(mut g: Game, player: u32, at: ic_fight.Vec3, whom: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite } { g.lands.realm.stars(g.trade.account(player)) < 2 && stray_shot(mut g, player, 0, at, whom) }
+
+/// `amount` of damage by `player` to the car or helicopter shown as `prop`; false when it is neither.
+fn patrol_struck(mut g: Game, prop: u64, amount: f32, player: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    for i in 0..g.combat.police.cars.len() {
+        if patrol_prop(g.combat.police.cars[i].id) != prop { continue }
+        let at = g.combat.police.cars[i].c.at
+        g.combat.police.cars[i].c.health -= amount
+        ic_host.sound(ic_host.hash_of("minecraft:block.anvil.land"), 0, at3(at), 0.4, 1.6, .Hostile)
+        let lost = g.combat.police.cars[i].c.health <= 0.0
+        if player != 0 && (lost || !law_strayed(mut g, player, at, "a police car")) {
+            if g.combat.police.cars[i].c.drive == .Parked && !lost {
+                g.combat.police.cars[i].after = player
+                g.combat.police.cars[i].c.dispatch(now)
+            }
+            police_attacked(mut g, player, .Car, lost)
+        }
+        if lost {
+            ic_host.sound(ic_host.hash_of("minecraft:entity.generic.explode"), 0, at3(at), 1.0, 1.0, .Hostile)
+            ic_host.puff("minecraft:explosion", 0, (at.x, at.y + 1.0, at.z), (0.8, 0.4, 0.8), 0.0, 2)
+            ic_host.puff("minecraft:large_smoke", 0, (at.x, at.y + 1.0, at.z), (1.0, 0.6, 1.0), 0.05, 24)
+            g.scene.remove(prop)
+            g.combat.police.cars[i].engine(true)
+            let _ = g.combat.police.cars.swap_remove(i) ?? return true
+        }
+        return true
+    }
+    for i in 0..g.combat.police.copters.len() {
+        if patrol_prop(g.combat.police.copters[i].id) != prop { continue }
+        let at = g.combat.police.copters[i].h.at
+        g.combat.police.copters[i].h.health -= amount
+        let lost = g.combat.police.copters[i].h.health <= 0.0
+        if player != 0 {
+            if !g.combat.police.copters[i].h.flying && !lost {
+                g.combat.police.copters[i].after = player
+                g.combat.police.copters[i].h.dispatch(now)
+            }
+            police_attacked(mut g, player, .Heli, lost)
+        }
+        if lost {
+            ic_host.sound(ic_host.hash_of("minecraft:entity.generic.explode"), 0, at3(at), 4.0, 0.7, .Hostile)
+            ic_host.puff("minecraft:explosion", 0, (at.x, at.y, at.z), (0.0, 0.0, 0.0), 0.0, 1)
+            ic_host.puff("minecraft:large_smoke", 0, (at.x, at.y, at.z), (2.0, 1.0, 2.0), 0.05, 40)
+            g.combat.police.shine(i, .None)
+            g.scene.remove(prop)
+            let _ = g.combat.police.copters.swap_remove(i) ?? return true
+        }
+        return true
+    }
+    false
+}
+
+/// A hit on somebody of the cast, or the last one. Officers and guards take it up with whoever did it.
+fn fighter_struck(mut g: Game, m: u64, player: u32, died: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if thug_struck(mut g, m, player) { return }
+    if crook_struck(mut g, m, player, died) { return }
+    let (area, key) = (g.folk.cast.members[m].area, g.folk.cast.members[m].key)
+    if g.folk.cast.members[m].guard { guard_struck(mut g, m, player, died) }
+    else if area == Area.Fight.number() { officer_struck(mut g, key, player, died) }
+    if player != 0 { for a in AREAS { if a.number() == area { area_struck(mut g, a, key, player, died) } } }
+}
+
+/// `key` is the officer's number in the cast.
+fn officer_struck(mut g: Game, key: u64, player: u32, died: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.combat.police.cops.len() {
+        if g.combat.police.cops[i].key != key { continue }
+        let at = match g.folk.cast.body_of(g.folk.crowd, Area.Fight.number(), key) { .Some(b) => body_at(g.folk.crowd.bodies[b]), .None => spot_top(g.combat.police.cops[i].from.x.to_i64(), g.combat.police.cops[i].from.y.to_i64(), g.combat.police.cops[i].from.z.to_i64()) }
+        if player != 0 && (died || !law_strayed(mut g, player, at, "a police officer")) {
+            g.combat.police.cops[i].o.attacked(player.to_u64(), g.lands.realm.now)
+            police_attacked(mut g, player, .Officer, died)
+        }
+        if died {
+            let _ = g.combat.police.cops.swap_remove(i) ?? return
+            g.combat.police.news = true
+        }
+        return
+    }
+}
+
+// ---- save ----
+
+pub fn Police.save(p: Police, mut out: Vec<u8>) {
+    let barriers: Vec<(i32, i32, i32)> = [(b.x, b.y, b.z) for b in p.barriers]
+    bind.Pack.pack(barriers, mut out.items)
+}
+
+pub fn Police.load(mut p: Police, bytes: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    let barriers: Vec<(i32, i32, i32)> = bind.Pack.unpack(bytes, mut r)?
+    p.barriers = [Barrier { by: 0, x: b.0, y: b.1, z: b.2 } for b in barriers]
+}

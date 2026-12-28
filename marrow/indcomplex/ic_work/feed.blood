@@ -1,0 +1,641 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Things that move items on their own: machines with a feeder, conveyor belts and robot arms.
+
+// Belts, arms and hoppers stop at this many cycles' worth of each ingredient.
+const FEED_CYCLES: u32 = 8
+
+pub const TRAY: u32 = 4
+const TRAY_GAP: f64 = 0.27
+const BELT_STEP: f64 = 0.06
+
+// Where a tray lands on a belt that is fed from the side or from above.
+pub const FROM_SIDE: f64 = 0.45
+
+pub const ARM_REACH: f64 = 4.2
+const ARM_GRAB: i32 = 16
+const ARM_PLACE: i32 = 46
+const ARM_CYCLE: i32 = 64
+const ARM_WAIT: i32 = 12
+
+@overflow(wrap)
+// Minecraft's own hash of a block position, which spreads slow work over the ticks.
+fn block_hash(pos: Pos) -> i64 {
+    ((pos.y + pos.z * 31) * 31 + pos.x)
+}
+
+// ---- into machines ----
+
+// The ingredient of the chosen part that `st` counts for; the last one when several take it.
+fn ingredient(t: Tables, m: Machine, st: Stack) -> Option<u64> {
+    let job = m.job_of(t)
+    let found: Option<u64> = .None
+    if job != u32.MAX && !m.moved(t) {
+        let inputs = t.jobs[job.to_u64()].inputs
+        for k in 0..inputs.len() {
+            if matches_input(t, inputs[k], st) {
+                found = .Some(k)
+            }
+        }
+    }
+    found
+}
+
+/// How many more of `st` so many cycles need, counting what is in stock.
+pub fn short_of(t: Tables, m: Machine, st: Stack, cycles: u32) -> u32 {
+    let .Some(mine) = ingredient(t, m, st) else { return 0 }
+    let inputs = t.jobs[m.job_of(t).to_u64()].inputs
+    let per: u32 = 0
+    for input in inputs {
+        if matches_input(t, input, st) {
+            per += input.count
+        }
+    }
+    let batch = brand_batch_for(t.brands[m.brand.to_u64()], t.machines[m.kind.to_u64()].batch.to_u32())
+    let need = per * cycles * max_u32(1, batch)
+    let have = count_input(t, m, inputs[mine])
+    if need > have { need - have } else { 0 }
+}
+
+// May `st` start one more slot, after `more` of it went into `opened` new ones? Yes while the job has none of
+// it, or while enough empty slots stay free: short of a full set for what is not here at all, else for all it is short of.
+fn may_open(t: Tables, m: Machine, st: Stack, more: u32, opened: u32) -> bool {
+    let empty: u32 = 0
+    for k in 0..12 {
+        if m.slots[stock_slot(k)].is_empty() {
+            empty += 1
+        }
+    }
+    if empty <= opened {
+        return false
+    }
+    let .Some(mine) = ingredient(t, m, st) else { return true }
+    let inputs = t.jobs[m.job_of(t).to_u64()].inputs
+    let reserved: u32 = 0
+    let lacks = count_input(t, m, inputs[mine]) + more < inputs[mine].count
+    for k in 0..inputs.len() {
+        let have = count_input(t, m, inputs[k])
+        if matches_input(t, inputs[k], st) && have + more == 0 {
+            return true
+        }
+        if k != mine && have < inputs[k].count && !(lacks && have > 0) {
+            let most = if inputs[k].alts.len() > 0 { t.items.max_stack[inputs[k].alts[0].to_u64()] } else { 64 }
+            reserved += (inputs[k].count - have + most - 1) / most
+        }
+    }
+    empty - opened > reserved
+}
+
+// How many of `st` fit into the stock without taking slots the job needs for something else.
+fn stock_room(t: Tables, m: Machine, st: Stack) -> u32 {
+    let most = t.items.max_stack[st.id.to_u64()]
+    let room: u32 = 0
+    for k in 0..12 {
+        let cur = m.slots[stock_slot(k)]
+        if !cur.is_empty() && cur.same(st) && cur.count < most {
+            room += most - cur.count
+        }
+    }
+    let opened: u32 = 0
+    while room < st.count && may_open(t, m, st, room, opened) {
+        room += most
+        opened += 1
+    }
+    std.num.min(room, st.count)
+}
+
+// No slot is left for `st` and the job still lacks a full set, so it would wait for ever: which stack of the same item
+// it joins, and how many of it.
+fn mixes(t: Tables, m: Machine, st: Stack) -> Option<(u64, u32)> {
+    if ingredient(t, m, st) is .None { return .None }
+    for inp in t.jobs[m.job_of(t).to_u64()].inputs {
+        let have = count_input(t, m, inp)
+        if have >= inp.count || !matches_input(t, inp, st) { continue }
+        for k in 0..12 {
+            let cur = m.slots[stock_slot(k)]
+            let most = t.items.max_stack[st.id.to_u64()]
+            if cur.is_empty() || cur.id != st.id || cur.wear != st.wear || cur.count >= most || !matches_input(t, inp, worse_of(cur, st)) { continue }
+            return .Some((stock_slot(k), std.num.min(std.num.min(inp.count - have, st.count), most - cur.count)))
+        }
+    }
+    .None
+}
+
+/// Two stacks of one item together count as the worse grade; no grade is the worst.
+fn worse_of(a: Stack, b: Stack) -> Stack {
+    let worse = if a.grade < 0 || b.grade >= 0 && a.grade >= b.grade { a } else { b }
+    Stack { inspected: a.inspected && b.inspected, ..worse }
+}
+
+/// How many of `st` go into the stock, if need be onto another grade.
+pub fn room_for(t: Tables, m: Machine, st: Stack) -> u32 {
+    let n = stock_room(t, m, st)
+    if n > 0 { return n }
+    match mixes(t, m, st) { .Some(x) => x.1, .None => 0u32 }
+}
+
+fn machine_takes(t: Tables, m: Machine, st: Stack) -> u32 {
+    let id = st.id.to_u64()
+    if t.items.is_insert[id] {
+        return if m.slots[6].is_empty() { std.num.min(st.count, t.items.max_stack[id]) } else { 0 }
+    }
+    if is_lab_type(t, m.kind) {
+        return if st.grade >= 0 && !st.inspected && !t.items.unmeasured[id] { stock_room(t, m, st) } else { 0 }
+    }
+    let n = std.num.min(st.count, short_of(t, m, st, FEED_CYCLES))
+    if n == 0 { 0 } else { room_for(t, m, st.with_count(n)) }
+}
+
+pub fn machine_feed(t: Tables, mut m: Machine, st: Stack) {
+    if t.items.is_insert[st.id.to_u64()] {
+        m.slots[6] = st
+        m.resting = 0
+    } else if stock_room(t, m, st) == 0 && mixes(t, m, st) is .Some(x) {
+        m.slots[x.0] = worse_of(m.slots[x.0], st).with_count(m.slots[x.0].count + st.count)
+        m.resting = 0
+    } else {
+        let _ = m.add_stock(t, st)
+    }
+    m.dirty = true
+}
+
+fn feeds_itself(t: Tables, m: Machine) -> bool {
+    t.machines[m.kind.to_u64()].feed || m.has_upgrade(t, UP_AUTOMATION)
+}
+
+/// Where a machine stands and in which tick of twenty it feeds itself: read for all of them each tick, so apart from the rest.
+@derive(Copy)
+pub struct Round { pos: Pos, dim: i32, feeds_at: i64, asks_at: i64, clean: bool }
+
+fn Work.know_rounds(mut w: Work) {
+    if w.rounds_ver == w.floor_ver && w.rounds.len() == w.machines.len() { return }
+    w.rounds_ver = w.floor_ver
+    w.rounds.clear()
+    w.free_beside.clear()
+    w.with_chest.clear()
+    for _m in w.machines {
+        w.free_beside.push([])
+        w.with_chest.push(true)
+    }
+    for m in w.machines { w.rounds.push(Round { pos: m.pos, dim: m.dim, feeds_at: block_hash(m.pos) & 15, asks_at: (block_hash(m.pos) >> 4) & 3, clean: w.t.machines[m.kind.to_u64()].clean }) }
+}
+
+/// What stands against a machine and holds items, looked up again only after something was put down or taken away.
+pub struct Beside {
+    pub ver: u32,
+    pub cells: Vec<Cell>
+}
+
+fn Work.beside_at(mut w: Work, me: Cell, i: u64) -> Option<Cell> {
+    let at = w.place_of(me)
+    let key = cell_key(at.dim, at.pos)
+    if w.beside.get_view(key) is .Some(known) && known.ver == w.floor_ver {
+        return if i < known.cells.len() { .Some(known.cells[i]) } else { .None }
+    }
+    let found: Vec<Cell> = []
+    for p in neighbors(w.t.machines[at.kind.to_u64()], at.pos, at.face) {
+        if w.cell_at(at.dim, p) is .Some(c) && !found.contains(c) && w.chest_of(c) is .None {
+            let (from, to) = w.outlets(c)
+            if to > from {
+                found.push(c)
+            }
+        }
+    }
+    let first: Option<Cell> = if i < found.len() { .Some(found[i]) } else { .None }
+    w.beside.insert(key, Beside { ver: w.floor_ver, cells: found })
+    first
+}
+
+// A machine with a feeder hands its parts to what stands beside it and takes its stock from there.
+fn feed_machine(mut w: Work, i: u64) {
+    let k: u64 = 0
+    while w.beside_at(Cell { role: .Machine, idx: i }, k) is .Some(c) {
+        k += 1
+        feed_from(mut w, i, c)
+    }
+    let chests = w.chests_beside(i)
+    if !chests.is_empty() { w.with_chest[i] = true }
+    for c in chests { feed_from(mut w, i, c) }
+}
+
+fn feed_from(mut w: Work, i: u64, c: Cell) {
+    for s in 10..16 {
+        let made = w.machines[i].slots[s]
+        if !made.is_empty() {
+            let left = w.give(c, made, 0.0)
+            w.machines[i].slots[s] = left
+            w.machines[i].resting = 0
+        }
+    }
+    let (from, to) = w.outlets(c)
+    if w.machines[i].slots[6].is_empty() {
+        for s in from..to {
+            let offer = w.on_offer(c, s)
+            if !offer.is_empty() && w.t.items.is_insert[offer.id.to_u64()] {
+                w.machines[i].slots[6] = w.draw(c, s, 1)
+                w.machines[i].resting = 0
+                break
+            }
+        }
+    }
+    fresh_insert(mut w, i, c)
+    stock_from(mut w, i, c, w.sets_kept(i))
+}
+
+/// Changes a missing or too weak insert for one that is good enough; the old one goes back to where the new one lay.
+fn fresh_insert(mut w: Work, i: u64, c: Cell) {
+    if w.machines[i].moved(w.t) || !w.machines[i].wants_better(w.t) { return }
+    let old = w.machines[i].slots[6]
+    if !old.is_empty() && c.role != .Store { return }
+    let need = w.t.jobs[w.machines[i].job_of(w.t).to_u64()].insert_level
+    let (from, to) = w.outlets(c)
+    for s in from..to {
+        let offer = w.on_offer(c, s)
+        if offer.is_empty() || !w.t.items.is_insert[offer.id.to_u64()] || w.t.items.ins_lvl[offer.id.to_u64()] < need { continue }
+        let got = w.draw(c, s, 1)
+        if !old.is_empty() && !w.give(c, old, 0.0).is_empty() {
+            // no room for the old one: nothing changes
+            w.set_slot(c, s, offer)
+            return
+        }
+        w.machines[i].slots[6] = got
+        w.machines[i].resting = 0
+        w.machines[i].dirty = true
+        return
+    }
+}
+
+/// So many sets of ingredients a machine takes from what stands beside it.
+fn Work.sets_kept(w: Work, i: u64) -> u32 { max_u32(4, w.t.machines[w.machines[i].kind.to_u64()].batch.to_u32() * 2) }
+
+/// The chests of the game from which a foreman may fill the insert slot of machine `i`.
+pub fn Work.insert_chests(w: Work, i: u64) -> Vec<Pos> {
+    let out: Vec<Pos> = []
+    if !w.wants_insert(i) { return out }
+    let m = w.machines[i]
+    for key in w.game_chests.keys_view() { if key.dim == m.dim && by_machine(m.pos, key.pos()) { out.push(key.pos()) } }
+    out
+}
+
+fn by_machine(m: Pos, p: Pos) -> bool {
+    let (x, y, z) = (p.x - m.x, p.y - m.y, p.z - m.z)
+    x >= -4 && x <= 4 && y >= -1 && y <= 2 && z >= -4 && z <= 4
+}
+
+pub fn Work.wants_insert(w: Work, i: u64) -> bool {
+    let job = w.machines[i].job_of(w.t)
+    job != u32.MAX && w.t.jobs[job.to_u64()].insert_level > 0 && w.machines[i].slots[6].is_empty()
+}
+
+/// A foreman puts one insert from a store by the machine into its empty slot, never from somebody else's.
+pub fn Work.fill_insert(mut w: Work, who: u64, i: u64) -> bool {
+    if !w.wants_insert(i) { return false }
+    let (dim, pos) = (w.machines[i].dim, w.machines[i].pos)
+    for k in 0..w.containers.len() {
+        let at = w.containers[k].at
+        if at.dim != dim || !by_machine(pos, at.pos) || !w.may_take(who, dim, at.pos) { continue }
+        let c = Cell { role: .Store, idx: k }
+        let (from, to) = w.outlets(c)
+        for s in from..to {
+            let offer = w.on_offer(c, s)
+            if offer.is_empty() || !w.t.items.is_insert[offer.id.to_u64()] { continue }
+            w.machines[i].slots[6] = w.draw(c, s, 1)
+            w.machines[i].resting = 0
+            return true
+        }
+    }
+    false
+}
+
+/// Stocks machine `i` for its part: one full set of every ingredient first, only then up to `sets` sets.
+pub fn stock_from(mut w: Work, i: u64, c: Cell, sets: u32) {
+    let job = w.machines[i].job_of(w.t)
+    if job == u32.MAX || w.machines[i].moved(w.t) {
+        return
+    }
+    let (from, to) = w.outlets(c)
+    for rounds in [1u32, sets] {
+        for k in 0..w.t.jobs[job.to_u64()].inputs.len() {
+            let want = w.t.jobs[job.to_u64()].inputs[k].count * rounds
+            for s in from..to {
+                let have = count_input(w.t, w.machines[i], w.t.jobs[job.to_u64()].inputs[k])
+                if have >= want {
+                    break
+                }
+                let offer = w.on_offer(c, s)
+                if matches_input(w.t, w.t.jobs[job.to_u64()].inputs[k], offer) {
+                    let some = offer.with_count(std.num.min(offer.count, want - have))
+                    let n = room_for(w.t, w.machines[i], some)
+                    if n > 0 {
+                        let got = w.draw(c, s, n)
+                        machine_feed(w.t, mut w.machines[i], got)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- belts ----
+
+pub const SLOPE_FLAT: u8 = 0
+pub const SLOPE_UP: u8 = 1
+pub const SLOPE_DOWN: u8 = 2
+
+@derive(bind.Pack)
+pub struct Conveyor {
+    pub at: Place,
+    pub slope: u8,
+    /// The furthest first.
+    pub items: Vec<Tray>
+}
+
+@derive(Copy, bind.Pack)
+pub struct Tray {
+    pub stack: Stack,
+    pub at: f64
+}
+
+pub fn Conveyor.new(at: Place) -> Conveyor {
+    Conveyor { at: at, slope: SLOPE_FLAT, items: Vec.with_capacity<Tray>(4) }
+}
+
+pub fn Conveyor.free_at(c: Conveyor, start: f64) -> bool {
+    if c.items.len() >= 4 {
+        return false
+    }
+    for tray in c.items {
+        if std.f64.abs(tray.at - start) < TRAY_GAP {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Conveyor.lay(mut c: Conveyor, stack: Stack, start: f64) {
+    let i = c.items.len()
+    c.items.push(Tray { stack: stack, at: start })
+    while i > 0 && c.items[i - 1].at < c.items[i].at {
+        c.items.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+/// Moves every tray on by one tick; they keep their distance and stop at the end.
+pub fn Conveyor.step(mut c: Conveyor) {
+    for i in 0..c.items.len() {
+        let limit = if i == 0 { 1.0 } else { c.items[i - 1].at - TRAY_GAP }
+        let next = std.num.min(c.items[i].at + BELT_STEP, limit)
+        if next > c.items[i].at {
+            c.items[i].at = next
+        }
+    }
+}
+
+/// The belts of one chunk: its corner, and the lowest and highest of them.
+@derive(Copy)
+pub struct BeltArea { pub dim: i32, pub x: i64, pub z: i64, pub low: i64, pub high: i64 }
+
+/// Where the host looks for things lying on belts; worked out again when belts came or went.
+pub fn Work.know_belt_areas(mut w: Work) {
+    if w.belts_known == w.belts.len() && w.time % 200 != 0 { return }
+    w.belts_known = w.belts.len()
+    w.belt_areas.clear()
+    let at: Map<CellKey, u64> = Map.new()
+    for b in w.belts {
+        let p = b.at.pos
+        let key = cell_key(b.at.dim, Pos.new(p.x >> 4, 0, p.z >> 4))
+        if at.lookup(key) is .Some(i) {
+            w.belt_areas[i].low = std.num.min(w.belt_areas[i].low, p.y)
+            w.belt_areas[i].high = std.num.max(w.belt_areas[i].high, p.y)
+        } else {
+            at.insert(key, w.belt_areas.len())
+            w.belt_areas.push(BeltArea { dim: b.at.dim, x: (p.x >> 4) << 4, z: (p.z >> 4) << 4, low: p.y, high: p.y })
+        }
+    }
+}
+
+/// The belt on which a thing at that point lies, and where along it, if there is room for a tray.
+pub fn Work.belt_under(w: Work, dim: i32, at: [f64; 3]) -> Option<(u64, f64)> {
+    for down in [0.0f64, 0.45] {
+        let p = Pos.new(std.f64.floor(at[0]).to_i64(), std.f64.floor(at[1] - down).to_i64(), std.f64.floor(at[2]).to_i64())
+        let .Some(c) = w.cell_at(dim, p) else { continue }
+        if c.role != .Belt { continue }
+        let d = dir_vec(w.belts[c.idx].at.face)
+        let along = (at[0] - p.x.to_f64() - 0.5) * d.x.to_f64() + (at[2] - p.z.to_f64() - 0.5) * d.z.to_f64()
+        let start = std.f64.clamp(along + 0.5, 0.05, 0.9)
+        return if w.belts[c.idx].free_at(start) && w.belts[c.idx].free_at(0.5) { .Some((c.idx, start)) } else { .None }
+    }
+    .None
+}
+
+/// Something that fell off the end of a belt and has to be put into the world.
+pub struct Dropped {
+    pub dim: i32,
+    pub pos: Pos,
+    pub stack: Stack
+}
+
+fn beyond(pos: Pos, face: u8, up: i64) -> Pos {
+    let d = dir_vec(face)
+    Pos { x: pos.x + d.x, y: pos.y + up, z: pos.z + d.z }
+}
+
+fn tick_belt_at(mut w: Work, i: u64, clear: (i32, Pos) -> bool) {
+    if w.belts[i].items.len() > 0 {
+        w.belts[i].step()
+    }
+    let t = w.time + block_hash(w.belts[i].at.pos)
+    if t % 4 == 0 && w.belts[i].items.len() > 0 && w.belts[i].items[0].at >= 0.999 {
+        belt_out(mut w, i, clear)
+    }
+    if t % 6 == 0 && w.belts[i].free_at(0.0) {
+        belt_pull(mut w, i)
+    }
+}
+
+// Hands the first tray to what is ahead: one step up for a rising belt, or down onto a falling one.
+fn belt_out(mut w: Work, i: u64, clear: (i32, Pos) -> bool) {
+    let at = w.belts[i].at
+    let ahead = beyond(at.pos, at.face, if w.belts[i].slope == SLOPE_UP { 1 } else { 0 })
+    let blocked = false
+    for down in 0i64..2 {
+        let target = Pos { y: ahead.y - down, ..ahead }
+        let .Some(c) = w.cell_at(at.dim, target) else { continue }
+        let start = 0.0
+        if c.role == .Belt {
+            if down == 1 && w.belts[c.idx].slope != SLOPE_DOWN {
+                continue
+            }
+            if w.belts[c.idx].at.face == face_opposite(at.face) {
+                blocked = true
+                continue
+            }
+            start = if w.belts[c.idx].at.face == at.face { 0.0 } else { FROM_SIDE }
+        } else if down == 1 {
+            continue
+        }
+        let (from, to) = w.outlets(c)
+        if to == from {
+            continue
+        }
+        blocked = true
+        let tray = w.belts[i].items[0].stack
+        let left = w.give(c, tray, start)
+        if left.count < tray.count {
+            if left.is_empty() {
+                let _ = w.belts[i].items.try_remove(0)
+            } else {
+                w.belts[i].items[0].stack = left
+            }
+            return
+        }
+        if w.belts[i].slope != SLOPE_FLAT {
+            break
+        }
+    }
+    if !blocked && clear(at.dim, ahead) {
+        w.dropped.push(Dropped { dim: at.dim, pos: ahead, stack: w.belts[i].items[0].stack })
+        let _ = w.belts[i].items.try_remove(0)
+    }
+}
+
+// Takes a tray out of the machine or store behind it.
+fn belt_pull(mut w: Work, i: u64) {
+    let at = w.belts[i].at
+    let .Some(c) = w.cell_at(at.dim, beyond(at.pos, face_opposite(at.face), 0)) else { return }
+    if c.role == .Belt {
+        return
+    }
+    let (from, to) = w.outlets(c)
+    for s in from..to {
+        if !w.on_offer(c, s).is_empty() {
+            let some = w.draw(c, s, TRAY)
+            w.belts[i].lay(some, 0.0)
+            return
+        }
+    }
+}
+
+// ---- arms ----
+
+@derive(bind.Pack)
+pub struct Arm {
+    pub at: Place,
+    pub src: Option<Pos>,
+    pub tgt: Option<Pos>,
+    /// Moves only this; anything when empty.
+    pub filter: Stack,
+    pub held: Stack,
+    /// Ticks into the swing, -1 at rest.
+    pub t: i32,
+    pub wait: i32,
+    pub from_slot: u64,
+    pub count: u32,
+}
+
+pub fn Arm.new(at: Place) -> Arm {
+    Arm { at: at, src: .None, tgt: .None, filter: Stack.empty(), held: Stack.empty(), t: -1, wait: 0, from_slot: 0, count: 0 }
+}
+
+fn Work.arm_end(w: Work, i: u64, end: Option<Pos>) -> Option<Cell> {
+    match end {
+        .Some(pos) => w.cell_at(w.arms[i].at.dim, pos),
+        .None => .None,
+    }
+}
+
+fn tick_arm_at(mut w: Work, i: u64) {
+    if w.arms[i].t < 0 {
+        w.arms[i].wait -= 1
+        if w.arms[i].wait <= 0 {
+            w.arms[i].wait = ARM_WAIT
+            if w.arms[i].held.is_empty() {
+                arm_start(mut w, i)
+            } else {
+                arm_place(mut w, i)
+            }
+        }
+        return
+    }
+    w.arms[i].t += 1
+    if w.arms[i].t == ARM_GRAB {
+        let got = match w.arm_end(i, w.arms[i].src) {
+            .Some(c) => w.draw(c, w.arms[i].from_slot, w.arms[i].count),
+            .None => Stack.empty(),
+        }
+        w.arms[i].held = got
+        if got.is_empty() {
+            w.arms[i].t = ARM_CYCLE - 1
+        } else {
+            w.noise(w.arms[i].at.dim, w.arms[i].at.pos, .Grab, 0.35, 1.6)
+        }
+    } else if w.arms[i].t == ARM_PLACE {
+        arm_place(mut w, i)
+    }
+    if w.arms[i].t >= ARM_CYCLE {
+        w.arms[i].t = -1
+        w.arms[i].wait = 0
+    }
+}
+
+fn arm_start(mut w: Work, i: u64) {
+    let .Some(from) = w.arm_end(i, w.arms[i].src) else { return }
+    let .Some(to) = w.arm_end(i, w.arms[i].tgt) else { return }
+    let filter = w.arms[i].filter
+    let (first, end) = w.outlets(from)
+    for s in first..end {
+        let offer = w.on_offer(from, s)
+        if offer.is_empty() || !filter.is_empty() && !offer.same(filter) {
+            continue
+        }
+        let n = w.takes(to, offer.with_count(std.num.min(offer.count, 64)), FROM_SIDE)
+        if n > 0 {
+            w.arms[i].from_slot = s
+            w.arms[i].count = n
+            w.arms[i].t = 0
+            return
+        }
+    }
+}
+
+// What the target has no room for goes back; what neither takes stays in the gripper for the next try.
+fn arm_place(mut w: Work, i: u64) {
+    for end in [w.arms[i].tgt, w.arms[i].src] {
+        let held = w.arms[i].held
+        if !held.is_empty() && w.arm_end(i, end) is .Some(c) {
+            w.arms[i].held = w.give(c, held, FROM_SIDE)
+            if w.arms[i].held.is_empty() { w.noise(w.arms[i].at.dim, w.arms[i].at.pos, .Reach, 0.3, 1.8) }
+        }
+    }
+}
+
+/// The blocks an arm reaches.
+pub fn Work.arm_reach(w: Work, i: u64) -> Vec<Pos> {
+    let out: Vec<Pos> = []
+    let at = w.arms[i].at.pos
+    let far = ARM_REACH.to_i64()
+    for dy in -far..far + 1 {
+        for dz in -far..far + 1 {
+            for dx in -far..far + 1 {
+                if (dx * dx + dy * dy + dz * dz).to_f64() <= ARM_REACH * ARM_REACH { out.push(at.offset(dx, dy, dz)) }
+            }
+        }
+    }
+    out
+}
+
+/// Everything within an arm's reach that it could take from or put into.
+pub fn Work.arm_choices(w: Work, i: u64) -> Vec<Pos> {
+    let out: Vec<Pos> = []
+    let seen: Vec<Cell> = []
+    for p in w.arm_reach(i) {
+        let .Some(c) = w.cell_at(w.arms[i].at.dim, p) else { continue }
+        let (from, to) = w.outlets(c)
+        if to > from && !seen.contains(c) {
+            seen.push(c)
+            out.push(p)
+        }
+    }
+    out
+}

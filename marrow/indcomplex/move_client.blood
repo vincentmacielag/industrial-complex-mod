@@ -1,0 +1,295 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The driver's half of vehicles: the extra keys and the instruments.
+
+/// What the instruments show. Shares are in thousandths.
+@derive(Eq, bind.Pack)
+pub struct Dash {
+    /// Which vehicle, and its kind.
+    pub uid: u32
+    pub profile: u32
+    pub fuel_name: str
+    pub litres: i32
+    pub fuel: u16
+    pub hull: u16
+    /// Kilometres an hour.
+    pub speed: u16
+    /// In percent, 255 for what has none.
+    pub throttle: u8
+    pub takes_fuel: bool
+    /// Broken parts, one bit each: engine, engine dead, left track, right track, tail rotor, main rotor.
+    pub dmg: u8
+    pub burning: bool
+    /// Where whoever gets this sits, 0 for the driver.
+    pub seat: u8
+    /// Whether that seat fires a gun, and what is loaded, "" for a vehicle without magazines.
+    pub armed: bool
+    pub ammo: str
+}
+
+const DASH_VERSION: u8 = 4
+
+pub fn dash_pack(d: Dash) -> Vec<u8> {
+    let out = std.buf.new<u8>()
+    DASH_VERSION.pack(mut out)
+    d.pack(mut out)
+    out.view_of().to_vec()
+}
+
+/// `.None` for what is no dashboard, which is logged.
+pub fn dash_unpack(raw: [u8]) -> Option<Dash> needs { marrow.Core } {
+    try {
+        let r = bind.reader(raw)?
+        bind.expect_header(raw, mut r, [], DASH_VERSION)?
+        let d: Dash = bind.Pack.unpack(raw, mut r)?
+        bind.finished(raw, r)?
+        .Some(d)
+    } catch {
+        _ => {
+            ic_host.warn("dropped a bad dashboard packet of ${raw.len()} bytes")
+            .None
+        },
+    }
+}
+
+pub struct DriveView {
+    pub dash: Option<Dash>
+    pub ahead: Ahead
+    ticks: u64
+    /// Where the last frame wanted the camera, and how it drew the vehicle.
+    eye: Option<(f64, f64, f64)>
+    drawn: ic_scene.Prop
+    /// Which way the vehicle of the last frame pointed, in degrees: what it turns, the view turns too.
+    facing: Option<f64>
+    /// The gunner's buttons as the server last heard of them.
+    gripped: u8
+    riders: Vec<(u32, f64, f64, f64)>
+    /// Players in tanks and APCs, whom the armour hides.
+    crew: Vec<u32>
+    /// The player holds the trigger of a boat's gun.
+    firing: bool
+}
+
+pub fn DriveView.new() -> DriveView { DriveView { dash: .None, ahead: Ahead.new(), ticks: 0, eye: .None, drawn: ic_scene.Prop {}, facing: .None, gripped: 0, riders: [], crew: [], firing: false } }
+
+/// One tick: the controls to send, when the player drives.
+pub fn DriveView.tick(mut d: DriveView, busy: bool, now: f64) -> Option<Frame> needs { marrow.WorldRead, marrow.Input } {
+    d.ticks += 1
+    if !ic_host.riding() {
+        d.dash = .None
+        d.ahead.stop()
+    }
+    if !d.ahead.driving() { return .None }
+    let (fwd, left, flags): (i8, i8, u8) = if busy { (0, 0, 0) } else { ic_host.vehicle_stick(d.ahead.is_ship()) }
+    let (yaw, pitch) = ic_host.view_angles()
+    .Some(d.ahead.drive(fwd, left, flags, yaw, pitch, now))
+}
+
+const EYES: f64 = 1.62
+
+/// Once a tick: who sits under armour. As in the original nobody sees them, they would stick out of the hull.
+pub fn DriveView.find_crews(mut d: DriveView, stage: ic_scene.Stage, now: f64) needs { marrow.WorldRead } {
+    d.crew.clear()
+    ic_host.riders_here(mut d.riders)
+    if d.riders.len() == 0 { return }
+    let t = d.ahead.m.t
+    for id in ["tank", "apc"] {
+        let model = ic_scene.model_key(id)
+        let profile = t.profile_id(id)
+        for i in 0..stage.len() {
+            let p = stage.at(i, now)
+            if p.model != model { continue }
+            for r in d.riders { if ic_core.hypot(p.x - r.1, p.z - r.3) < 8.0 && sits_in(t, profile, p, r.1, r.2, r.3) { d.crew.push(r.0) } }
+        }
+    }
+}
+
+/// Whether somebody with their feet there has a seat of this vehicle. Drawing and game may be a few ticks apart.
+fn sits_in(t: ic_move.Tables, profile: u32, p: ic_scene.Prop, x: f64, y: f64, z: f64) -> bool {
+    for k in 0..t.seats[profile.to_u64()] {
+        let (sx, sy, sz) = eyes_at(p, ic_move.seat_local(t, profile, k))
+        if ic_core.hypot(sx - x, sz - z) < 2.0 && ic_move.abs_f64(sy - EYES - y) < 2.0 { return true }
+    }
+    false
+}
+
+/// Every frame, before the game draws its players.
+pub fn DriveView.hide_crews(d: DriveView) needs { marrow.Gpu } { for id in d.crew { ic_host.sink_figure(id) } }
+
+/// The short way round from one direction to another.
+pub fn degrees_between(from: f64, to: f64) -> f64 { to - from - 360.0 * std.f64.floor((to - from) / 360.0 + 0.5) }
+
+/// The vehicle around someone in it: `eyes` are theirs, `seat` is where their feet are. The game keeps its riders a little
+/// behind, so their own vehicle goes where they are. `.None` when they are nowhere near.
+fn around(p: ic_scene.Prop, seat: (f64, f64, f64), eyes: [f64; 3]) -> Option<ic_scene.Prop> {
+    let (ex, ey, ez) = eyes_at(p, seat)
+    let (dx, dy, dz) = (eyes[0] - ex, eyes[1] - ey, eyes[2] - ez)
+    if dx * dx + dy * dy + dz * dz > 1600.0 { return .None }
+    .Some(ic_scene.Prop { x: p.x + dx, y: p.y + dy, z: p.z + dz, ..p })
+}
+
+/// What is left of the vehicle for who looks out of it. A closed body would stand in the way: of that only the dashboard
+/// and the pillars of the windscreen stay, which lean half as much.
+fn from_inside(t: ic_move.Tables, profile: u32, own: ic_scene.Prop, eyes: [f64; 3]) -> ic_scene.Prop {
+    let hot = t.hot[profile.to_u64()]
+    if hot.kind > 3 || hot.kart || hot.ride != 0 { return own }
+    // The frame was made for eyes 0.6 lower.
+    let up = if ic_move.transport_seat_cushion(t, profile) { ic_move.transport_seat_lift(t, profile) + 0.6 } else { 0.0 }
+    ic_scene.Prop { model: ic_scene.model_key("cockpit_frame"), look: 0, x: eyes[0], y: eyes[1] - EYES + up, z: eyes[2], pitch: own.pitch * 0.5, roll: own.roll * 0.5, ..own }
+}
+
+fn eyes_at(p: ic_scene.Prop, seat: (f64, f64, f64)) -> (f64, f64, f64) {
+    let (sin, cos) = ic_core.sin_cos(p.yaw * 6.283185307179586)
+    (p.x + seat.0 * cos - seat.2 * sin, p.y + seat.1 + EYES, p.z + seat.0 * sin + seat.2 * cos)
+}
+
+/// How far behind the helm a ship is looked at from: it grows with the ship.
+fn ship_view(t: ic_move.Tables, profile: u32) -> f64 {
+    let p = profile.to_u64()
+    let more = if t.ids[p] == "gunboat" || t.ids[p] == "warship" { 6.0 } else { 1.5 }
+    std.num.min(60.0, 4.0 + (t.width[p] / 2.0 + t.hot[p].half_length + more) * 0.35)
+}
+
+fn far_apart(a: [f64; 3], b: [f64; 3]) -> f64 { ic_move.abs_f64(a[0] - b[0]) + ic_move.abs_f64(a[1] - b[1]) + ic_move.abs_f64(a[2] - b[2]) }
+
+/// Before a frame is drawn: puts the player's own vehicle where they sit, `eyes` being theirs, and the camera behind it. Until
+/// the player asks for another view that is the view, as in the original; the next one is from the seat, the last from in front.
+pub fn DriveView.look(mut d: DriveView, mut stage: ic_scene.Stage, eyes: [f64; 3], now: f64) needs { marrow.WorldRead, marrow.Input, marrow.InputWrite, marrow.Gpu } {
+    stage.as_told()
+    let at: Option<u64> = if d.dash is .Some(s) { stage.find(prop_of_uid(s.uid)) } else { .None }
+    let .Some(i) = at else {
+        if d.eye is .Some(_) { ic_host.camera_free() }
+        d.eye = .None
+        d.facing = .None
+        return
+    }
+    let id = stage.id(i)
+    let told = stage.at(i, now)
+    // Where it is the driver knows first; its turret, forks, load and shots only the server does.
+    let p = if d.ahead.leads() { as_known(ic_scene.on_the_way(d.ahead.from, d.ahead.to, d.ahead.when, TICK_SECONDS, now), told) } else { told }
+    let (profile, place) = match d.dash { .Some(s) => (s.profile, s.seat.to_u32()), .None => (0u32, 0u32) }
+    let t = d.ahead.m.t
+    if profile.to_u64() >= t.ids.len() { return }
+    let hot = t.hot[profile.to_u64()]
+    // Aircraft turn to where the pilot looks: a view that turns with them would never let them come to rest.
+    let facing = p.yaw * 360.0
+    if d.facing is .Some(was) && hot.kind != 2 && hot.kind != 3 { ic_host.turn_view(degrees_between(was, facing).to_f32(), 0.0) }
+    d.facing = .Some(facing)
+    let seat = ic_move.seat_local(t, profile, place)
+    let view = ic_host.camera_kind()
+    let (cx, cy, cz) = ic_host.camera_now()
+    let camera: [f64; 3] = [cx, cy, cz]
+    let own = around(p, seat, eyes) ?? p
+    let inside = far_apart(camera, eyes) < 1.0
+    // The game draws the player from outside, except when it thinks it looks out of their eyes.
+    let drawn = if view == 0 { ic_scene.Prop { flags: p.flags | ic_mesh.MF_DRIVER, ..p } } else { own }
+    if view == 1 && !d.ahead.driving() {
+        // From a passenger's seat the game's own camera will do.
+        if d.eye is .Some(_) { ic_host.camera_free() }
+        d.eye = .None
+        stage.show(id, own)
+        return
+    }
+    let (yaw, pitch) = ic_host.view_angles()
+    let (vyaw, vpitch) = (yaw.to_f64(), pitch.to_f64())
+    let (ex, ey, ez) = (drawn.x, drawn.y, drawn.z)
+    if view == 1 {
+        let (x, y, z) = eyes_at(own, seat)
+        ex = x
+        ey = y
+        ez = z
+    } else {
+        if view == 2 {
+            vyaw += 180.0
+            vpitch = -vpitch
+        }
+        let far = std.num.max(if hot.kind == 4 { ship_view(t, profile) } else { t.chase_distance[profile.to_u64()] }, 4.0)
+        if hot.kind == 4 {
+            let (x, y, z) = eyes_at(drawn, seat)
+            ex = x
+            ey = y
+            ez = z
+        } else { ey += t.height[profile.to_u64()] + 0.6 + std.num.min(6.0, far * 0.2) }
+        let (sin, cos) = ic_core.sin_cos(vyaw * 0.017453292519943295)
+        let (up, flat) = ic_core.sin_cos(vpitch * 0.017453292519943295)
+        let (dx, dy, dz) = (sin * flat, up, -cos * flat)
+        let room = std.num.max(0.5, ic_host.room_along(p.dim, ex, ey, ez, dx, dy, dz, far + 0.4) - 0.4)
+        ex += dx * room
+        ey += dy * room
+        ez += dz * room
+    }
+    ic_host.camera_put(ex, ey, ez, vyaw, vpitch)
+    // A camera asked for now may count from the next frame on. Then this one shows the vehicle as the camera has it.
+    let shown = if d.eye is .Some((ox, oy, oz)) && far_apart(camera, [ox, oy, oz]) < 0.001 && view != 1 { d.drawn }
+        else if inside { from_inside(t, profile, around(p, seat, camera) ?? own, camera) } else { own }
+    stage.show(id, shown)
+    d.eye = .Some((ex, ey, ez))
+    d.drawn = drawn
+}
+
+pub fn dash_warnings(d: Dash) -> Vec<str> {
+    let out: Vec<str> = []
+    if d.burning { out.push("ON FIRE - BAIL OUT") }
+    if d.dmg & 2 != 0 { out.push("ENGINE OUT") } else if d.dmg & 1 != 0 { out.push("ENGINE DAMAGED") }
+    if d.dmg & 4 != 0 { out.push("LEFT TRACK THROWN") }
+    if d.dmg & 8 != 0 { out.push("RIGHT TRACK THROWN") }
+    if d.dmg & 16 != 0 { out.push("TAIL ROTOR DAMAGED") }
+    if d.dmg & 32 != 0 { out.push("MAIN ROTOR DAMAGED") }
+    if d.fuel_name.len() > 0 && d.litres == 0 && d.fuel == 0 { out.push(if d.takes_fuel { "OUT OF FUEL" } else { "BATTERY EMPTY" }) }
+    out
+}
+
+const WHITE: u32 = 0xFFFFFFFF
+const GREY: u32 = 0xB8C0C8FF
+const RED: u32 = 0xFF5040FF
+
+fn gauge(x: f32, y: f32, w: f32, label: str, value: str, part: u16, label_color: u32, value_color: u32, color: u32) needs { marrow.Ui } {
+    ic_host.glyph("", label, x, y, label_color)
+    ic_host.glyph("dash.${label}", value, x + w - ic_host.measure(value), y, value_color)
+    ic_host.fill(ic_host.box(x, y + 10.0, w, 4.0), 0x22242AFF)
+    ic_host.fill(ic_host.box(x, y + 10.0, w * part.to_f32() / 1000.0, 4.0), color)
+}
+
+pub fn DriveView.draw(d: DriveView) needs { marrow.Ui } {
+    let .Some(s) = d.dash else { return }
+    let warn = dash_warnings(s)
+    let blink = d.ticks / 7 % 2 == 0
+    let w: f32 = 132.0
+    // Boats run on nothing.
+    let burns = s.fuel_name.len() > 0
+    let h = 32.0 + (if burns { 18.0 } else { 0.0 }) + (if s.throttle != 255 { 18.0 } else { 0.0 }) + (if s.ammo.len() > 0 { 12.0 } else { 0.0 }) + 11.0 * warn.len().to_f32()
+    let (vw, vh) = ic_host.viewport()
+    // Passengers have their hands free, which the game draws at the lower right.
+    let x = if d.ahead.driving() { vw - w - 12.0 } else { 12.0 }
+    let y = if d.ahead.driving() { vh - h - 30.0 } else { 12.0 }
+    ic_host.fill(ic_host.box(x - 5.0, y - 5.0, w + 10.0, h + 6.0), 0x000000A0)
+    ic_host.fill(ic_host.box(x - 5.0, y - 5.0, w + 10.0, 1.0), 0xB08A20FF)
+    ic_host.glyph("dash.speed", "${s.speed} km/h", x, y, WHITE)
+    y += 14.0
+    if burns {
+        let low = s.fuel < 150
+        let percent = "${(s.fuel.to_u32() + 5) / 10}%"
+        gauge(x, y, w, s.fuel_name, if s.takes_fuel { "${s.litres} L  ${percent}" } else { percent.clone() }, s.fuel, if low && blink { RED } else { 0xE8B030FF },
+            if low && blink { RED } else { WHITE }, if low { 0xE03020FF } else if s.fuel < 350 { 0xE0A020FF } else { 0x40B848FF })
+        y += 18.0
+    }
+    gauge(x, y, w, "HULL", "${(s.hull.to_u32() + 5) / 10}%", s.hull, GREY, WHITE, if s.hull < 200 { 0xE03020FF } else if s.hull < 500 { 0xE0A020FF } else { 0x7898B0FF })
+    y += 18.0
+    if s.throttle != 255 {
+        gauge(x, y, w, "THROTTLE", "${s.throttle}%", s.throttle.to_u16() * 10, GREY, WHITE, 0xB08A20FF)
+        y += 18.0
+    }
+    if s.ammo.len() > 0 {
+        ic_host.glyph("dash.ammo", s.ammo, x, y, 0xFFD060FF)
+        y += 12.0
+    }
+    for line in warn {
+        ic_host.glyph("", line, x, y, if blink { 0xFF4030FF } else { 0xFFB030FF })
+        y += 11.0
+    }
+}
+
+/// The driver's own guess with what only the server tells.
+fn as_known(guess: ic_scene.Prop, told: ic_scene.Prop) -> ic_scene.Prop {
+    ic_scene.Prop { look: told.look, flags: guess.flags & (0xFFFF_FFFF ^ ic_mesh.MF_FIRE) | told.flags & ic_mesh.MF_FIRE, aim_yaw: told.aim_yaw, aim_pitch: told.aim_pitch, ..guess }
+}

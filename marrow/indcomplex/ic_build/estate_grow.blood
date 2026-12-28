@@ -1,0 +1,173 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// More land for a site: a strip or a square plot on one side, or the ring round it up to the next size.
+
+/// Sides are numbered as a building is turned: south, west, north, east.
+pub const SIDE_WORDS: [str; 4] = ["South", "West", "North", "East"]
+/// How deep a strip along the whole edge is, or below 0 the side of a square plot.
+pub const DEPTHS: [i64; 5] = [48, 96, 192, -96, -192]
+/// The order sides are named in.
+const side_order: [u64; 4] = [2, 3, 0, 1]
+
+@derive(Copy, Eq)
+pub enum Ask { Beside { side: u64, depth: i64 }, Bigger }
+
+/// A new rectangle, which becomes a deed of its own.
+pub struct NewLand { pub area: ic_site.Area, pub size: ic_site.Size, pub price: i64, pub nation: str }
+
+/// `no` says why there is none, "" when it can be bought.
+pub struct GrowOffer { pub ask: Ask, pub parts: Vec<NewLand>, pub price: i64, pub after: Fits, pub no: str }
+
+fn no_offer(ask: Ask, why: str) -> GrowOffer { GrowOffer { ask: ask, parts: [], price: 0, after: Fits { small: 0, medium: 0, big: 0 }, no: why.clone() } }
+
+/// The land on offer, for the caller to look through; `refuse` tells what was found there.
+pub fn SiteLook.pieces(look: SiteLook) -> Vec<ic_site.Area> { if look.offer is .Some(o) { o.parts.map { p => p.area } } else { [] } }
+pub fn SiteLook.refuse(mut look: SiteLook, why: str) {
+    let ask = if look.offer is .Some(o) { o.ask } else { return }
+    look.offer = .Some(no_offer(ask, why))
+}
+
+/// What is left of an area once every piece of `minus` is cut out, as rectangles that do not overlap.
+fn cut_out(a: ic_site.Area, minus: Vec<ic_site.Area>) -> Vec<ic_site.Area> {
+    let left = [a].to_vec()
+    for m in minus {
+        let next: Vec<ic_site.Area> = []
+        for r in left {
+            if !r.meets(m) {
+                next.push(r)
+                continue
+            }
+            if r.z0 < m.z0 { next.push(ic_site.Area { z1: m.z0 - 1, ..r }) }
+            if r.z1 > m.z1 { next.push(ic_site.Area { z0: m.z1 + 1, ..r }) }
+            let (z0, z1) = (std.num.max(r.z0, m.z0), std.num.min(r.z1, m.z1))
+            if r.x0 < m.x0 { next.push(ic_site.Area { x0: r.x0, z0: z0, x1: m.x0 - 1, z1: z1 }) }
+            if r.x1 > m.x1 { next.push(ic_site.Area { x0: m.x1 + 1, z0: z0, x1: r.x1, z1: z1 }) }
+        }
+        left = next
+    }
+    left
+}
+
+fn to_chunk(v: i64) -> i64 { ((v + 8) >> 4) << 4 }
+
+fn beside_land(b: ic_site.Area, side: u64, depth: i64) -> ic_site.Area {
+    let d = std.i64.abs(depth)
+    let along_x = side % 2 == 0
+    let (from, len) = if along_x { (b.x0, b.width()) } else { (b.z0, b.depth()) }
+    if depth < 0 {
+        from = to_chunk(from + len / 2 - d / 2)
+        len = d
+    }
+    match side {
+        0 => ic_site.Area { x0: from, z0: b.z1 + 1, x1: from + len - 1, z1: b.z1 + d },
+        1 => ic_site.Area { x0: b.x0 - d, z0: from, x1: b.x0 - 1, z1: from + len - 1 },
+        2 => ic_site.Area { x0: from, z0: b.z0 - d, x1: from + len - 1, z1: b.z0 - 1 },
+        _ => ic_site.Area { x0: b.x1 + 1, z0: from, x1: b.x1 + d, z1: from + len - 1 },
+    }
+}
+
+/// The size whose price counts for a piece: the largest that is not bigger in area.
+fn size_for(a: ic_site.Area) -> ic_site.Size {
+    let out = ic_site.Size.S
+    for s in ic_site.SIZES { if s.side() * s.side() <= a.size() { out = s } }
+    out
+}
+
+/// The next size that holds the whole site and is bigger than it.
+pub fn next_size(land: Vec<ic_site.Area>) -> Option<ic_site.Size> {
+    let b = bounds(land)
+    let have: i64 = 0
+    for a in land { have += a.size() }
+    for s in ic_site.SIZES { if s.side() >= std.num.max(b.width(), b.depth()) && s.side() * s.side() > have { return .Some(s) } }
+    .None
+}
+
+/// Why this player may not buy land for the site, "" when they may: one site has one owner and one payer.
+fn Site.grow_refused(s: Site, land: ic_site.Land, who: ic_site.Who) -> str {
+    let deeds = s.deeds(land)
+    if deeds.is_empty() { return "That site has no land." }
+    let first = land.deeds[deeds[0]]
+    if first.owner.key != who.key { return "Only ${first.owner.name}, who owns this land, may add to it." }
+    if first.company == who.company { return "" }
+    if first.company == "" { return "This is your own land. Switch paying to your own money in the Tablet, then try again." }
+    "This land belongs to ${land.owner_label(first)}. Switch paying to it in the Tablet, then try again."
+}
+
+/// Prices and checks the pieces; the first one that is refused ends it.
+fn price_pieces(ask: Ask, have: Vec<ic_site.Area>, taken: Vec<ic_site.Area>, land: ic_site.Land, mut map: ic_site.NatMap, who: ic_site.Who, pieces: Vec<ic_site.Area>, whole: Option<ic_site.Size>) -> GrowOffer {
+    let out = no_offer(ask, "")
+    let all = have.clone()
+    for a in pieces {
+        let size = whole ?? size_for(a)
+        let q = land.quote_piece(mut map, who, size, a)
+        if !q.no.is_empty() { return no_offer(ask, q.no[0]) }
+        out.price += q.price
+        out.parts.push(NewLand { area: a, size: size, price: q.price, nation: q.nation.clone() })
+        for left in cut_out(a, all) { all.push(left) }
+    }
+    out.after = count_room(all, taken)
+    out
+}
+
+/// Adds which sides are still free for a strip to what is in the way.
+fn blocked(ask: Ask, have: Vec<ic_site.Area>, land: ic_site.Land, mut map: ic_site.NatMap, who: ic_site.Who, why: str, tried: Option<u64>, depth: i64) -> GrowOffer {
+    let free: Vec<str> = []
+    for side in side_order {
+        if tried == .Some(side) { continue }
+        let a = beside_land(bounds(have), side, depth)
+        if !have.any({ l => attached(l, a) }) || !land.quote_piece(mut map, who, size_for(a), a).no.is_empty() { continue }
+        free.push(if free.is_empty() { SIDE_WORDS[side].clone() } else { SIDE_WORDS[side].lower() })
+    }
+    let head = if tried is .Some(side) { "${SIDE_WORDS[side]} is blocked. $why" } else { why.clone() }
+    if !head.ends_with(".") { head.push(".") }
+    let tail = if free.is_empty() { if tried is .None { "No side is free for a strip either." } else { "No other side is free." } }
+        else { "${in_words(free)} ${if free.len() == 1 { "is" } else { "are" }} free${if tried is .None { ": use Add land there." } else { "." }}" }
+    no_offer(ask, "$head $tail")
+}
+
+/// What adding land costs, and what fits then.
+pub fn Site.offer(s: Site, land: ic_site.Land, mut map: ic_site.NatMap, who: ic_site.Who, jobs: Vec<Job>, ask: Ask) -> GrowOffer {
+    let no = s.grow_refused(land, who)
+    if no != "" { return no_offer(ask, no) }
+    let have = s.land(land)
+    let taken = lots_on(have, jobs)
+    let b = bounds(have)
+    match ask {
+        .Beside { side, depth } => {
+            if side > 3 || !DEPTHS.any({ d => d == depth }) { return no_offer(ask, "Land is added 48, 96 or 192 blocks deep.") }
+            let a = beside_land(b, side, depth)
+            if !have.any({ l => attached(l, a) }) { return no_offer(ask, "Nothing of your site reaches that edge. Pick another side or a longer strip.") }
+            let o = price_pieces(ask, have, taken, land, mut map, who, [a], .None)
+            if o.no == "" { o } else { blocked(ask, have, land, mut map, who, o.no, .Some(side), depth) }
+        },
+        .Bigger => {
+            let .Some(to) = next_size(have) else { return no_offer(ask, "There is no bigger size. Use Add land.") }
+            let side = to.side()
+            // Around the middle first, then with the site against one edge or in a corner.
+            let xs = [to_chunk(b.x0 + b.width() / 2 - side / 2), b.x0, b.x1 + 1 - side]
+            let zs = [to_chunk(b.z0 + b.depth() / 2 - side / 2), b.z0, b.z1 + 1 - side]
+            let why = ""
+            for (i, j) in [(0u64, 0u64), (1, 0), (2, 0), (0, 1), (0, 2), (1, 1), (2, 1), (1, 2), (2, 2)] {
+                let square = ic_site.Area { x0: xs[i], z0: zs[j], x1: xs[i] + side - 1, z1: zs[j] + side - 1 }
+                if !b.inside(square) { continue }
+                let o = price_pieces(ask, have, taken, land, mut map, who, cut_out(square, have), .Some(to))
+                if o.no == "" { return o }
+                if why == "" { why = o.no.clone() }
+            }
+            blocked(ask, have, land, mut map, who, if why == "" { "No place for it around your land." } else { why }, .None, 48)
+        },
+    }
+}
+
+/// `seen` is the offer on the player's screen. Everything is worked out again before any money moves; true when it was bought.
+pub fn Estates.buy(mut e: Estates, i: u64, mut land: ic_site.Land, mut map: ic_site.NatMap, who: ic_site.Who, jobs: Vec<Job>, seen: GrowOffer, payer: str, balance: i64, pay: (i64, str) -> bool) -> (bool, str) {
+    let now = e.sites[i].offer(land, mut map, who, jobs, seen.ask)
+    if now.no != "" { return (false, now.no.clone()) }
+    if now.parts.map({ p => p.area }) != seen.parts.map({ p => p.area }) { return (false, "The land on offer has changed. Check it on the plan and press Buy again.") }
+    let cost = ic_core.money(now.price)
+    if now.price != seen.price { return (false, "The price is now $cost. Press Buy again.") }
+    if balance < now.price { return (false, "This land costs $cost and $payer has ${ic_core.money(balance)}.") }
+    if !pay(now.price, "Land parcel") { return (false, "This land costs $cost and it could not be paid.") }
+    for p in now.parts { e.sites[i].plots.push(land.sign(who, .Parcel { size: p.size, nation: p.nation.clone() }, p.area, p.price)) }
+    (true, "You added land to your site for $cost. ${now.after.say()}")
+}

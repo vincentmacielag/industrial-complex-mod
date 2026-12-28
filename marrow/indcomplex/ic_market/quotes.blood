@@ -1,0 +1,564 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+pub struct Event { pub typ: u64, pub arg: str }
+
+@overflow(wrap)
+pub fn rnd(day: i64, first: str, second: str) -> f64 {
+    let seed = day * 1000003 + ic_core.java_hash(first) * 31 + ic_core.java_hash(second)
+    let rng = ic_core.Rng.new(seed)
+    let _ = rng.next_f64()
+    rng.next_f64()
+}
+
+pub fn fluct(day: i64, supplier: str, item: str) -> f64 {
+    0.85 + 0.3 * rnd(day, supplier, item_key(item))
+}
+
+priv fn oil_mult(day: i64) -> f64 {
+    let multiplier = 1.0 + (rnd(day, "oil", "noise") - 0.5) * 0.16
+    for offset_day in day - 2..=day {
+        let shock = rnd(offset_day, "oil", "shock")
+        if shock < 0.12 { return multiplier * 1.45 }
+        if shock > 0.92 { return multiplier * 0.75 }
+    }
+    multiplier
+}
+
+priv fn oil_barrel(market: Market, day: i64) -> f64 { 100.0 * oil_mult(day) * market.war_fuel }
+
+/// The nations at war and what that makes of the price of fuel. A change counts at once, so the prices kept for the day go.
+pub fn Market.set_war(mut market: Market, move fighting: Vec<str>, fuel: f64) {
+    if market.war_fuel == fuel && market.fighting == fighting { return }
+    market.fighting = fighting
+    market.war_fuel = fuel
+    market.top_day = -999999
+    market.cheap_day = -999999
+    market.floor_day = -999999
+    market.tally.changes += 1
+}
+
+@overflow(wrap)
+priv fn dust_h(item: str, day: i64, salt: i64) -> i64 {
+    let day_hash: i32 = ic_core.java_hash(item).to_i32()
+    let value: i32 = day_hash * 31 + day.to_i32() * 7919 + salt.to_i32() * 104729
+    (value & 0x7fffffff).to_i64()
+}
+
+pub fn bulk(qty: i64) -> f64 {
+    if qty >= 64 { 0.88 } else if qty >= 16 { 0.95 } else { 1.0 }
+}
+
+pub fn starting_on(price_data: PriceData, day: i64) -> Option<Event> {
+    if day < 1 { return .None }
+    let rng = ic_core.Rng.new(day * 7753 + 11)
+    if rng.next_f64() > 0.45 { return .None }
+    let event_type = rng.next_int(5)
+    let event_arg = ""
+    if event_type == 4
+    && price_data.suppliers.len() > 0 {
+        event_arg = price_data.co_id[price_data.suppliers[rng.next_int(price_data.suppliers.len())]].clone()
+    }
+    .Some(Event { typ: event_type, arg: event_arg })
+}
+
+pub fn event_active(market: Market, day: i64, event_type: u64) -> bool {
+    if starting_on(market.p, day) is .Some(event) { if event.typ == event_type { return true } }
+    if starting_on(market.p, day - 1) is .Some(event) { if event.typ == event_type { return true } }
+    false
+}
+
+pub fn sale_supplier(market: Market, day: i64) -> str {
+    if starting_on(market.p, day) is .Some(event) { if event.typ == 4 { return event.arg.clone() } }
+    if starting_on(market.p, day - 1) is .Some(event) { if event.typ == 4 { return event.arg.clone() } }
+    ""
+}
+
+pub fn Market.event_title(market: Market, day: i64) -> str {
+    if starting_on(market.p, day) is .Some(event) { return title_for(market, event) }
+    if starting_on(market.p, day - 1) is .Some(event) { return title_for(market, event) }
+    ""
+}
+
+pub fn event_title_for(market: Market, event: Event) -> str { title_for(market, event) }
+
+priv fn title_for(market: Market, event: Event) -> str {
+    if event.typ >= market.p.event_titles.len() { return "" }
+    let title = market.p.event_titles[event.typ]
+    if event.typ == 4 {
+        if event.arg == "" { return "Supplier sale" }
+        let company_name = market.p.co_name[market.p.co_idx.get(event.arg) ?? 0]
+        return title.replace("{company}", company_name)
+    }
+    title.clone()
+}
+
+pub fn Market.metal(market: Market, item: str) -> str { if market.good(item) is .Some(at) { market.p.goods[at].metal.clone() } else { "" } }
+
+pub fn asks_mult(market: Market, supplier: str, item: str, day: i64) -> f64 {
+    let value: f64 = 1.0
+    if event_active(market, day, 0) && market.metal(item) == "steel" { value *= 1.35 }
+    if supplier == sale_supplier(market, day) { value *= 0.8 }
+    value
+}
+
+pub fn bids_mult(market: Market, company_index: u64, item: str, day: i64) -> f64 {
+    let value: f64 = 1.0
+    if event_active(market, day, 0) && market.metal(item) == "steel" { value *= 1.25 }
+    if event_active(market, day, 3) {
+        let company_id = market.p.co_id[company_index]
+        for company in market.p.defense { if company == company_id { value *= 1.2 } }
+    }
+    value
+}
+
+priv fn rusty_update(mut market: Market, day: i64) {
+    if market.rusty_day == day { return }
+    market.rusty_day = day
+    let pool: Vec<str> = []
+    for item_path in market.p.rusty_pool { if market.priced(item_path) { pool.push(item_path.clone()) } }
+    let pool_size = pool.len()
+    let order: Vec<u64> = []
+    for index in 0..pool_size { order.push(index) }
+    let rng = ic_core.Rng.new(day * 7919 + 13)
+    let remaining = pool_size
+    while remaining > 1 {
+        remaining -= 1
+        let swap_index = rng.next_int(remaining + 1)
+        let temp = order[remaining]
+        order[remaining] = order[swap_index]
+        order[swap_index] = temp
+    }
+    market.rusty = []
+    let index = 0
+    while index < pool_size && index < 8 {
+        market.rusty.push(pool[order[index]].clone())
+        index += 1
+    }
+    let machine = false
+    for item_path in market.rusty { if market.category(item_path) == "MACHINE" { machine = true } }
+    if !machine {
+        for fallback_index in 0..pool_size {
+            let item_path = pool[order[fallback_index]]
+            if market.category(item_path) == "MACHINE" {
+                market.rusty.push(item_path.clone())
+                return
+            }
+        }
+    }
+}
+
+priv fn has_any(item_path: str, keywords: str) -> bool {
+    for keyword in keywords.split(",") { if keyword != "" && item_path.contains(keyword) { return true } }
+    false
+}
+
+priv fn faction_nation_idx(market: Market, nation: str) -> i64 {
+    for row_index in 0..market.t.faction_nations.len() {
+        if market.t.faction_nations.text(row_index, 0) == nation { return row_index.to_i64() }
+    }
+    -1
+}
+
+priv fn faction_of(market: Market, id: str) -> (str, str) {
+    for row_index in 0..market.t.faction_nations.len() {
+        let nation = market.t.faction_nations.text(row_index, 0).to_owned()
+        if id == nation { return (nation, "") }
+        if id.starts_with("${nation}_") {
+            let shop_suffix = owned(id[nation.len() + 1..])
+            return (nation, shop_suffix)
+        }
+    }
+    ("", "")
+}
+
+priv fn faction_wob(day: i64, hash: i64, amp: f64, scale: f64, cosine: bool) -> f64 {
+    let phase = day.to_f64() * scale + hash.to_f64()
+    let wave = if cosine { ic_core.cos(phase) } else { ic_core.sin(phase) }
+    1.0 + amp * wave
+}
+
+priv fn faction_sell(market: Market, nation: str, item: str, day: i64) -> f64 {
+    let nation_index = faction_nation_idx(market, nation)
+    if nation_index < 0 { return 0.0 }
+    let row = nation_index.to_u64()
+    let nations_table = market.t.faction_nations
+    if !has_any(path_of(item), nations_table.text(row, 1)) { return 0.0 }
+    let factor = nations_table.num(row, 2)
+    if factor <= 0.0 { return 0.0 }
+    factor * faction_wob(day, ic_core.java_hash(nation), 0.06, 1.3, false) * (1.0 + nations_table.num(row, 7))
+}
+
+priv fn nation_buy_raw(market: Market, nation: str, item: str, day: i64) -> f64 {
+    let nation_index = faction_nation_idx(market, nation)
+    if nation_index < 0 { return 0.0 }
+    let row = nation_index.to_u64()
+    let nations_table = market.t.faction_nations
+    let path = path_of(item)
+    let wobble = faction_wob(day, ic_core.java_hash(nation), 0.05, 0.9, true)
+    for row_index in 0..market.t.nation_buys.len() {
+        if market.t.nation_buys.text(row_index, 0) == path {
+            return market.t.nation_buys.num(row_index, 1) * wobble * (if market.fighting.contains(nation) { 1.15 } else { 1.0 })
+        }
+    }
+    if has_any(path, nations_table.text(row, 3)) { return nations_table.num(row, 4) * wobble }
+    if has_any(path, nations_table.text(row, 5)) { return nations_table.num(row, 6) * wobble }
+    0.0
+}
+
+priv fn faction_buy(market: Market, nation: str, item: str, day: i64) -> f64 {
+    let factor = nation_buy_raw(market, nation, item, day)
+    if factor > 1.15 { 1.15 } else { factor }
+}
+
+priv fn faction_shop(market: Market, nation: str, shop: str, item: str, day: i64, sell: bool) -> f64 {
+    let nation_index = faction_nation_idx(market, nation)
+    if nation_index < 0 { return 0.0 }
+    let side = if sell { "sell" } else { "buy" }
+    let keywords = ""
+    for row_index in 0..market.t.faction_shops.len() {
+        if market.t.faction_shops.text(row_index, 0) == shop && market.t.faction_shops.text(row_index, 1) == side {
+            keywords = market.t.faction_shops.text(row_index, 2).to_owned()
+            break
+        }
+    }
+    if keywords == "" || !has_any(path_of(item), keywords) { return 0.0 }
+    let row = nation_index.to_u64()
+    let nations_table = market.t.faction_nations
+    let multiplier = nations_table.num(row, 8)
+    let buy_multiplier = nations_table.num(row, 9)
+    let base = if sell {
+        (if shop == "scrap" { 0.6 } else { 1.0 }) * multiplier
+    } else {
+        let shop_multiplier = if shop == "fence" { 1.6 } else if shop == "arms" { 1.5 } else if shop == "ore" {
+            1.3
+        } else {
+            1.15
+        }
+        shop_multiplier * buy_multiplier
+    }
+    let factor = base * faction_wob(day, ic_core.java_hash("$nation$shop"), 0.05, 1.1, false)
+    if sell { factor * (1.0 + nations_table.num(row, 7)) } else if factor > 1.15 { 1.15 } else { factor }
+}
+
+priv fn faction_sell_value(market: Market, id: str, item: str, day: i64) -> f64 {
+    let (nation, shop) = faction_of(market, id)
+    if nation == "" { return 0.0 }
+    if shop == "" {
+        faction_sell(market, nation, item, day)
+    } else { faction_shop(market, nation, shop, item, day, true) }
+}
+
+priv fn faction_buy_value(market: Market, id: str, item: str, day: i64) -> f64 {
+    let (nation, shop) = faction_of(market, id)
+    if nation == "" { return 0.0 }
+    if shop == "" {
+        faction_buy(market, nation, item, day)
+    } else { faction_shop(market, nation, shop, item, day, false) }
+}
+
+/// What an order adds for the big machines and docks its item needs. Nothing for what a shop sells.
+pub fn Market.order_bonus(market: Market, item: str) -> i64 {
+    if market.good(item) is .Some(at) { market.p.goods[at].bonus } else { 0 }
+}
+
+pub fn Market.ship_floor(market: Market, item: str, qty: i64) -> i64 {
+    if market.good(item) is .Some(at) { market.p.goods[at].ship_floor * qty } else { 0 }
+}
+
+pub fn Market.order_group(market: Market, item: str) -> str {
+    if market.good(item) is .Some(at) { market.p.goods[at].group.clone() } else { "" }
+}
+
+pub fn Market.order_special(market: Market, item: str) -> bool {
+    if market.good(item) is .Some(at) { market.p.goods[at].special } else { false }
+}
+
+priv fn slot_deliverable(good: Good) -> bool {
+    if good.group == "SHIPS" { good.ship } else if good.group == "AIRCRAFT" { !good.sold } else { true }
+}
+priv fn shelf_ready(mut market: Market, day: i64) {
+    if market.dust_day != day {
+        market.dust_day = day
+        market.dust_sold = []
+    }
+}
+
+priv fn shelf_sold(market: Market, cache_key: str) -> i64 {
+    for entry in market.dust_sold { if entry.key == cache_key { return entry.n } }
+    0
+}
+
+/// Counts a sale from a shelf that only holds so many a day; other shops never run out.
+pub fn Market.shelf_record(mut market: Market, supplier: str, item: str, quantity: i64, day: i64) {
+    let key = key2(supplier, item)
+    let daily = if market.good(item) is .Some(at) { market.p.goods[at].daily } else { 0 }
+    if !market.p.shelf.contains(key) && !(supplier == "aerolite_composites" && daily > 0) { return }
+    shelf_ready(mut market, day)
+    for entry in mut market.dust_sold {
+        if entry.key == key {
+            entry.n += quantity
+            return
+        }
+    }
+    market.dust_sold.push(DustSold { key: key, n: quantity })
+}
+/// Share of the base price a seller asks today, 0 = not sold. Fixed offers come from the table of sellers; the shops
+/// below change theirs by the day. A full shelf counts what the day already sold as still there.
+pub fn Market.markup(mut market: Market, supplier: str, item: str, day: i64) -> f64 {
+    shelf_markup(mut market, supplier, item, day, false)
+}
+
+priv fn shelf_markup(mut market: Market, supplier: str, item: str, day: i64, full: bool) -> f64 {
+    let .Some(at) = market.good(item) else { return 0.0 }
+    if supplier == "rustys_salvage" {
+        rusty_update(mut market, day)
+        return if market.rusty.contains(item) { 0.6 } else { 0.0 }
+    }
+    if supplier == "aerolite_composites" {
+        let daily = market.p.goods[at].daily
+        if daily > 0 {
+            shelf_ready(mut market, day)
+            if shelf_sold(market, key2(supplier, item)) >= daily { return 0.0 }
+        }
+    }
+    if supplier.starts_with("dust_") {
+        shelf_ready(mut market, day)
+        let key = key2(supplier, item)
+        let stock = market.p.shelf.get(key) ?? 0
+        if stock == 0 || (!full && shelf_sold(market, key) >= stock) || market.p.never_sold.contains(item) {
+            return 0.0
+        }
+        let id = item_key(item)
+        let roll = dust_h(id, day, 2)
+        if supplier == "dust_tea" { return 0.8 + (roll % 15).to_f64() / 100.0 }
+        return if dust_h(id, day, 1) % 100 >= 62 { 0.0 } else { 0.55 + (roll % 26).to_f64() / 100.0 }
+    }
+    if supplier == "ridgeway_fuel" && item == "fuel_barrel" { return 1.1 * oil_barrel(market, day) / 100.0 }
+    let company = market.co_index(supplier)
+    if company >= 0 && market.p.co_kind[company.to_u64()] == "FACTION" {
+        return if market.p.never_sold.contains(item) { 0.0 } else { faction_sell_value(market, supplier, item, day) }
+    }
+    market.p.sells.get(key2(supplier, item)) ?? 0.0
+}
+pub fn Market.sells(mut market: Market, supplier: str, item: str, day: i64) -> bool {
+    market.markup(supplier, item, day) > 0.0
+}
+
+pub fn Market.buy_factor(market: Market, company_index: u64, item: str, day: i64) -> f64 {
+    let company_id = market.p.co_id[company_index]
+    if market.p.co_kind[company_index] == "FACTION" { return faction_buy_value(market, company_id, item, day) }
+    if company_id == "pioneer_petroleum" && parts("fuel_barrel|jet_fuel_barrel|refined_oil_barrel|diesel_barrel").contains(item) {
+        return 0.92 * oil_barrel(market, day) / 100.0
+    }
+    if company_id == "ridgeway_fuel" && item == "fuel_barrel" { return 0.85 * oil_barrel(market, day) / 100.0 }
+    if company_id == "dust_fence" && market.p.stolen.contains(item) {
+        return 1.4 + (dust_h(item_key(item), day, 3) % 11).to_f64() / 100.0
+    }
+    market.p.buys.get(key2(company_id, item)) ?? 0.0
+}
+pub fn day_mult(market: Market, company_index: u64, item: str, day: i64) -> f64 {
+    let company_id = market.p.co_id[company_index]
+    (0.92 + 0.16 * rnd(day, "bid$company_id",
+        item_key(item))) * bids_mult(market, company_index, item, day)
+}
+
+pub fn Market.top_bid(mut market: Market, item: str, day: i64) -> f64 {
+    if market.top_day != day {
+        market.top_day = day
+        market.top = Map.new()
+    }
+    if market.top.lookup(item) is .Some(value) { return value }
+    let .Some(at) = market.good(item) else { return 0.0 }
+    let base_value = market.p.goods[at].worth()
+    let best_bid: f64 = 0.0
+    if market.p.goods[at].protect {
+        for company_index in 0..market.p.co_id.len() {
+            if market.p.in_person[company_index] { continue }
+            let factor = market.buy_factor(company_index, item, day)
+            if factor > 0.0 {
+                let value = base_value * factor * day_mult(market, company_index, item, day)
+                if value > best_bid { best_bid = value }
+            }
+        }
+    }
+    market.top.insert(item.clone(), best_bid)
+    best_bid
+}
+
+priv fn nation_shop(market: Market, supplier: str) -> bool {
+    for nation in market.p.nations {
+        if supplier == nation || supplier.starts_with("${nation}_") { return true }
+    }
+    false
+}
+
+pub fn Market.unit(mut market: Market, supplier: str, item: str, day: i64, qty: i64) -> i64 {
+    shelf_unit(mut market, supplier, item, day, qty, false)
+}
+
+priv fn shelf_unit(mut market: Market, supplier: str, item: str, day: i64, qty: i64, full: bool) -> i64 {
+    if !item.starts_with("minecraft:") && item.ends_with("_nugget") { return 0 }
+    let markup = shelf_markup(mut market, supplier, item, day, full)
+    if markup <= 0.0 { return 0 }
+    let .Some(at) = market.good(item) else { return 0 }
+    let good = market.p.goods[at]
+    if good.fixed > 0 { return good.fixed }
+    let ask = if good.ask > 0 { good.ask } else {
+        jround(good.base.to_f64() * markup * fluct(day, supplier, item) * bulk(qty) * asks_mult(market, supplier,
+            item, day))
+    }
+    let least = ceil_i(market.top_bid(item, day) * (if nation_shop(market, supplier) { 1.16 } else { 1.06 }))
+    std.num.max(std.num.max(ask, 1), least)
+}
+
+/// The cheapest a supplier asks for one today in bulk, 0 when none sells it.
+pub fn Market.cheapest_supplier(mut market: Market, item: str, day: i64) -> i64 {
+    let best: i64 = 0
+    for index in 0..market.p.suppliers.len() {
+        let supplier = market.p.co_id[market.p.suppliers[index]].clone()
+        let price = market.unit(supplier, item, day, 64)
+        if price > 0 && (best == 0 || price < best) { best = price }
+    }
+    best
+}
+
+/// The cheapest any shop asks for one today in bulk; 0 = no shop sells it. What the day already sold still counts.
+pub fn Market.cheapest(mut market: Market, item: str, day: i64) -> i64 {
+    if market.cheap_day != day {
+        market.cheap_day = day
+        market.cheap = Map.new()
+    }
+    if market.cheap.lookup(item) is .Some(price) { return price }
+    let best: i64 = 0
+    for index in 0..market.p.shops.len() {
+        let shop = market.p.co_id[market.p.shops[index]].clone()
+        let price = shelf_unit(mut market, shop, item, day, 64, true)
+        if price > 0 && (best == 0 || price < best) { best = price }
+    }
+    if market.good(item) is .Some(at) {
+        if market.p.goods[at].daily > 0 {
+            let shelf = market.p.goods[at].base.to_f64() * fluct(day, "aerolite_composites", item) * bulk(64)
+            let price = std.num.max(1, jround(shelf))
+            if best == 0 || price < best { best = price }
+        }
+    }
+    market.cheap.insert(item.clone(), best)
+    best
+}
+priv fn Market.floor_build(mut market: Market, day: i64) {
+    let minimum_costs: Map<str, f64> = Map.new()
+    for supplier_index in 0..market.p.suppliers.len() {
+        let supplier = market.p.co_id[market.p.suppliers[supplier_index]]
+        for item_index in 0..market.p.goods.len() {
+            let item = market.p.goods[item_index].id.clone()
+            let unit_price = market.unit(supplier, item, day, 64)
+            if unit_price > 0 {
+                let value = unit_price.to_f64() * 0.95
+                let previous = minimum_costs.lookup(item)
+                if previous is .Some(other) {
+                    if value < other { minimum_costs.insert(item.clone(), value) }
+                } else {
+                    minimum_costs.insert(item.clone(), value)
+                }
+            }
+        }
+    }
+    let infinity_max = 1.7976931348623157e308
+    for _pass in 0..8 {
+        let changed = false
+        for recipe_index in 0..market.p.recipes.len() {
+            let recipe = market.p.recipes[recipe_index]
+            let total: f64 = 0.0
+            let complete = true
+            for alt_index in 0..recipe.alts.len() {
+                if !complete { continue }
+                let alternatives = recipe.alts[alt_index]
+                let best_option: f64 = infinity_max
+                for option_index in 0..alternatives.len() {
+                    if minimum_costs.lookup(alternatives[option_index]) is .Some(value) {
+                        if value < best_option {
+                            best_option = value
+                        }
+                    }
+                }
+                if best_option == infinity_max { complete = false } else { total += best_option }
+            }
+            if complete {
+                let per_unit = total / recipe.count.to_f64()
+                let previous = minimum_costs.lookup(recipe.out) ?? infinity_max
+                if per_unit < previous - 0.000001 {
+                    minimum_costs.insert(recipe.out.clone(), per_unit)
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+    market.floor = minimum_costs
+    market.floor_day = day
+}
+
+/// What one costs at the cheapest: bought, or crafted by hand from bought things. 0 for metal and what machines make.
+pub fn Market.cost_floor(mut market: Market, item: str, day: i64) -> f64 {
+    let .Some(at) = market.good(item) else { return 0.0 }
+    if market.p.goods[at].category == "METAL" || market.p.goods[at].made { return 0.0 }
+    if market.floor_day != day { market.floor_build(day) }
+    market.floor.get(item) ?? 0.0
+}
+pub fn wear_factor(damage: i64, max_damage: i64) -> f64 {
+    if max_damage > 0 && damage > 0 {
+        let value = 1.0 - damage.to_f64() / max_damage.to_f64()
+        if value < 0.1 { 0.1 } else { value }
+    } else {
+        1.0
+    }
+}
+
+priv fn sat_reset(mut market: Market, day: i64) {
+    if market.sat_day != day {
+        market.sat_day = day
+        market.sat = []
+    }
+}
+
+priv fn sat_sold(market: Market, item: str) -> i64 {
+    for entry in market.sat { if entry.item == item { return entry.n } }
+    0
+}
+
+priv fn sat_drop(base: i64) -> f64 {
+    let base_value: f64 = if base < 1 { 1.0 } else { base.to_f64() }
+    let ratio = base_value / 30.0
+    let drop = 0.001 * ic_core.pow(ratio, 0.7)
+    if drop < 0.25 { drop } else { 0.25 }
+}
+
+priv fn sat_at(units: i64, drop: f64) -> f64 {
+    let value = 1.0 - units.to_f64() * drop
+    if value < 0.5 { 0.5 } else { value }
+}
+
+pub fn Market.sat_mult(mut market: Market, item: str, day: i64, base: i64) -> f64 {
+    sat_reset(mut market, day)
+    sat_at(sat_sold(market, item), sat_drop(base))
+}
+
+pub fn Market.sat_batch(mut market: Market, item: str, day: i64, base: i64, quantity: i64) -> f64 {
+    sat_reset(mut market, day)
+    let unit_price = sat_sold(market, item)
+    let drop = sat_drop(base)
+    let total: f64 = 0.0
+    for i in 0..quantity { total += sat_at(unit_price + i, drop) }
+    total / (if quantity < 1 { 1 } else { quantity }).to_f64()
+}
+
+pub fn Market.sat_record(mut market: Market, item: str, day: i64, quantity: i64) {
+    sat_reset(mut market, day)
+    for entry in mut market.sat {
+        if entry.item == item {
+            entry.n += quantity
+            return
+        }
+    }
+    market.sat.push(Sat { item: item.clone(), n: quantity })
+}

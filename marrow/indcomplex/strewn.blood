@@ -1,0 +1,111 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What stands by itself in an ordinary world: works, markets, bases (ic_site.Strewn) and outposts of the armies (realm/outposts.blood).
+// A spot is decided long before its chunks are made, so mostly the place comes with them. Each spot is asked about once after a start; what
+// stands is saved with the twins.
+
+const STREWN_NEAR: i64 = 512
+/// So far apart that no chunk has the land round two of them.
+const STREWN_APART: i64 = 2 * ic_site.RING + 16
+
+/// A spot where something may stand: what it is a copy of, and what decides about its ground, none for an outpost.
+struct Try { x: i64, z: i64, turn: i64, apart: i64, like: Pattern, kind: Option<u64> }
+
+pub struct Wild {
+    kinds: Vec<ic_site.Strewn>
+    tries: Vec<Try>
+    asked: Set<(i64, i64)>
+    /// The squares of 64 blocks the players were in at the last look.
+    stood: Vec<(i64, i64)>
+}
+
+/// Ports have rules of their own (wild_ports.blood).
+pub fn Wild.new(kinds: [ic_site.Strewn]) -> Wild { Wild { kinds: kinds.to_vec().filter { k => k.kind != "port" }, tries: [], asked: Set.new(), stood: [] } }
+
+fn square_in(w: ic_people.Watcher) -> (i64, i64) { (w.x.to_i64() >> 6, w.z.to_i64() >> 6) }
+
+/// Whether somebody came into another square since the last look.
+fn Wild.moved(mut w: Wild, watchers: [ic_people.Watcher]) -> bool {
+    let same = w.stood.len() == watchers.len()
+    for i in 0..watchers.len() { if same && w.stood[i] != square_in(watchers[i]) { same = false } }
+    if !same { w.stood = watchers.to_vec().map { p => square_in(p) } }
+    !same
+}
+
+/// Collects the spots near players that nobody asked about yet, the nearest first.
+fn look_round(mut g: Game) needs { marrow.Data, marrow.WorldRead } {
+    let town = (g.lands.realm.planning.x, g.lands.realm.planning.z)
+    let found: Vec<Try> = []
+    let posts: Vec<ic_realm.OutpostTry> = []
+    for w in g.folk.watchers {
+        if w.dim != 0 { continue }
+        let (x, z) = (w.x.to_i64(), w.z.to_i64())
+        for k in 0..g.towns.wild.kinds.len() {
+            for (tx, tz, turn) in g.towns.wild.kinds[k].tries(g.lands.realm.planning.seed, town, x, z, STREWN_NEAR) {
+                if !g.towns.wild.asked.insert((tx, tz)) { continue }
+                let s = g.towns.wild.kinds[k].clone()
+                found.push(Try { x: tx, z: tz, turn: turn, apart: (tx - x).abs() + (tz - z).abs(), kind: .Some(k), like: Pattern { name: s.kind, boxes: [s.land], ground: s.y, middle: s.land.middle() } })
+            }
+        }
+        for o in ic_realm.outpost_tries(town, x, z, STREWN_NEAR) { if g.towns.wild.asked.insert((o.x, o.z)) { posts.push(o.clone()) } }
+    }
+    let biomes = g.towns.biomes(found.map { t => (t.x, t.z) })
+    for i in 0..found.len() { if found[i].kind is .Some(k) && g.towns.wild.kinds[k].likes(biomes[i]) { g.towns.wild.tries.push(found[i].clone()) } }
+    let lands = g.towns.biomes(posts.map { o => (o.x, o.z) })
+    for i in 0..posts.len() {
+        let (x, z) = (posts[i].x, posts[i].z)
+        let owner = nation_at(mut g, 0, x, z)
+        let army: Option<str> = if owner == "" { ic_realm.nation_of_biome(lands[i]) } else { .Some(owner) }
+        let .Some(nation) = army else { continue }
+        let like: Option<ic_realm.ArmyCamp> = if g.towns.map is .Some(map) { ic_realm.outpost_like(map.camps, nation, posts[i].tier) } else { .None }
+        let .Some(c) = like else { continue }
+        let (cx, cz) = (c.at.0.to_i64(), c.at.2.to_i64())
+        let land = ic_site.Area { x0: cx - c.wide / 2, z0: cz - c.deep / 2, x1: cx - c.wide / 2 + c.wide - 1, z1: cz - c.deep / 2 + c.deep - 1 }
+        let turn = (ic_realm.outpost_turn(x, z) - ic_realm.outpost_turn(cx, cz)) & 3
+        g.towns.wild.tries.push(Try { x: x, z: z, turn: turn, apart: STREWN_NEAR, kind: .None, like: Pattern { name: "outpost", boxes: [land], ground: c.at.1.to_i64(), middle: (cx, cz) } })
+    }
+    g.towns.wild.tries.sort_by { a, b => a.apart.cmp(b.apart) }
+}
+
+/// Whether nothing else stands or is planned there: no other place, no player's land, no railway, no road between the nations' places.
+fn Game.has_land(g: Game, a: ic_site.Area) -> bool {
+    let (x, z) = a.middle()
+    let wide = a.grow(STREWN_APART)
+    !g.built.twins.any({ t => t.boxes.any({ b => b.meets(wide) }) }) && !g.realty.land.deeds.any({ d => d.area.meets(a) }) && !g.rails.net.lines.any({ l => passes(l.track, a) })
+        && g.realty.map.line_at(x, z, std.num.max(a.width(), a.depth()) / 2 + 16) is .None
+}
+
+/// Whether another place of an army is too near.
+fn Game.army_near(g: Game, x: i64, z: i64) -> bool {
+    g.regions.camps.any { c => {
+        let (dx, dz) = (c.at.0.to_i64() - x, c.at.2.to_i64() - z)
+        dx * dx + dz * dz <= ic_realm.ARMY_APART * ic_realm.ARMY_APART
+    } }
+}
+
+/// Decides about the spots near players, one look at the land after the other.
+fn strewn_tick(mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead } {
+    if g.towns.wild.tries.is_empty() {
+        if g.clock % 20 != 9 || !g.towns.wild.moved(g.folk.watchers) { return }
+        look_round(mut g)
+    }
+    if g.towns.wild.tries.is_empty() || !g.land_turn() { return }
+    let t = g.towns.wild.tries[0].clone()
+    let land = t.like.at((t.x, t.z), t.like.ground, t.turn).boxes[0]
+    if g.has_land(land) && !(t.kind is .None && g.army_near(t.x, t.z)) {
+        let .Some(heights) = g.towns.look(land.grid(), ic_host.now_ns() + PLAN_NS) else { return }
+        g.towns.heights.clear()
+        let ground: Option<(i64, i64)> = match t.kind {
+            .Some(k) => g.towns.wild.kinds[k].ground(t.turn, heights, g.towns.sea),
+            .None => match ic_realm.outpost_ground(heights, g.towns.sea) { .Some(y) => .Some((y, t.turn)), .None => .None },
+        }
+        if ground is .Some(found) {
+            let twin = t.like.at((t.x, t.z), found.0, found.1)
+            twin.wild = true
+            if t.kind is .Some(k) && g.towns.wild.kinds[k].basin is .Some(b) { twin.basin = .Some(twin.over(b)) }
+            g.built.twins.push(twin)
+            g.built.call_up(g.built.twins.len() - 1)
+        }
+    }
+    let _ = try g.towns.wild.tries.remove(0)
+}

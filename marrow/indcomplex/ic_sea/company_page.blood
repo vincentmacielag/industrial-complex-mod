@@ -1,0 +1,800 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The Dispatch Desk, which is also the tablet's "Shipping co." app: what it shows, and what a click on it does.
+
+pub const DESK_TABS: [str; 9] = ["Trips", "Board", "Fleet", "Buy", "People", "Routes", "Goods", "Ports", "Map"]
+/// Goods are moved by hand within this many blocks of a store.
+pub const REACH: f64 = 48.0
+
+pub const DO_ACCOUNT: u32 = 10
+pub const DO_VEHICLE: u32 = 11
+pub const DO_OFFER: u32 = 12
+pub const DO_BOOK: u32 = 13
+pub const DO_TURN: u32 = 14
+pub const DO_REDIRECT: u32 = 15
+pub const DO_REPAIR: u32 = 16
+pub const DO_MENDS: u32 = 17
+pub const DO_HAULS: u32 = 18
+pub const DO_WITHDRAW: u32 = 19
+pub const DO_PLACE: u32 = 20
+pub const DO_MOVE: u32 = 21
+pub const DO_BUY: u32 = 22
+pub const DO_REGISTER: u32 = 23
+pub const DO_DOCK: u32 = 24
+pub const DO_HIRE: u32 = 25
+pub const DO_HAND: u32 = 26
+pub const DO_FIRE: u32 = 27
+pub const DO_STOP: u32 = 28
+pub const DO_CLEAR: u32 = 29
+pub const DO_EMPTY: u32 = 30
+pub const DO_ROUTE: u32 = 31
+pub const DO_ROUTE_OFF: u32 = 32
+pub const DO_STORE: u32 = 33
+pub const DO_PUT: u32 = 34
+pub const DO_PUT_ALL: u32 = 35
+pub const DO_WAY: u32 = 36
+pub const DO_SEND: u32 = 37
+pub const DO_BERTH: u32 = 38
+pub const DO_TRIP: u32 = 39
+pub const DO_HANGARS: u32 = 40
+
+/// What one player has picked at the desk.
+pub struct Dispatch {
+    pub account: str
+    pub tab: u32 = 0
+    pub vehicle: u32 = 0
+    pub offer: Option<Load> = .None
+    pub place: Option<u32> = .None
+    pub store: Option<u32> = .None
+    pub way: i64 = -1
+    pub hand: u32 = 0
+    /// The waiting trip that is sent on.
+    pub trip: u32 = 0
+    pub stops: Vec<u32> = []
+    pub empty: bool = true
+    pub says: str = ""
+}
+
+/// The account's part of a mine's warehouse, in stacks. Without site access (`open`) nothing is fetched there.
+pub struct MineStore { pub place: u32, pub goods: Vec<Goods>, pub used: u64, pub room: u64, pub open: bool }
+
+/// What the desk must know of the world: where the player is, which vehicles they carry as an item, the ships that lie
+/// finished in a dock of theirs, by dock and kind, what the account has at mines, which planes find no hangar,
+/// and whether they carry the airliner that is no cargo jet.
+pub struct Outside { pub x: i64, pub z: i64, pub bag: [bool; 6] = [false; 6], pub docks: Vec<(u64, str, u64)> = [], pub note: str = "", pub mines: Vec<MineStore> = [], pub tight: Vec<(u64, str)> = [], pub airliner: bool = false }
+
+/// Why a kind of vehicle has no space in a hangar, "" when it has one or needs none.
+fn Outside.no_space(w: Outside, ride: u64) -> str {
+    for x in w.tight { if x.0 == ride { return x.1.clone() } }
+    ""
+}
+
+fn Outside.mine(w: Outside, p: u32) -> Option<u64> { w.mines.find_index({ x => x.place == p }) }
+
+/// A mine keeps its own goods: its page is where they are moved by hand.
+const AT_THE_MINE: str = "By hand: open the mine's warehouse at its ore counter."
+/// Of a mine's goods the desk shows what the largest truck takes.
+const MINE_SHOWN: u64 = 108
+
+/// What is left for the world to do after a click.
+pub enum Errand {
+    None
+    /// The first vehicle of this kind leaves the player's bag.
+    TakeRide { ride: u64 }
+    GiveRide { ride: u64 }
+    GiveGoods { goods: Goods }
+    /// The stack in the hand goes to this place, or with `all` everything outside the hotbar.
+    Put { place: u32, all: bool }
+    Launch { dock: u64 }
+    /// A truck fetches goods at a mine: the one with this number, or for 0 one of the haulage firm.
+    FromMine { vehicle: u32, mine: u32, to: u32 }
+    /// The page about hangars.
+    Hangars
+}
+
+pub fn Dispatch.new(who: u64) -> Dispatch { Dispatch { account: player_account(who) } }
+
+// ---- words ----
+
+fn km(k: f64) -> str {
+    let t = whole(k * 10.0)
+    "${t / 10}.${t % 10} km"
+}
+
+fn mins(m: f64) -> str { if m < 1.0 { "under a minute" } else { "${whole(m)} min" } }
+
+pub fn Vehicle.name(v: Vehicle) -> str { "${RIDES[v.ride].label} ${v.id}" }
+
+pub fn Cargo.vehicle_says(c: Cargo, v: Vehicle, now: i64) -> str {
+    if c.trip_of(v.id) is .Some(i) { return c.sentence(c.trips[i], now) }
+    if c.lent.contains(v.id) { return "Out with a hired driver." }
+    if v.waits != "" { return v.waits.clone() }
+    "Waiting at ${c.name(v.place)}: pick a load or ${if RIDES[v.ride].mode == .Truck { "switch on keep hauling." } else { "set a route." }}"
+}
+
+/// How the next bigger kind is got.
+fn price_words(ride: u64) -> str {
+    let r = RIDES[ride]
+    let (buy, fit) = (ic_core.money(r.price), ic_core.money(r.fit_out))
+    match r.id {
+        "box_truck" => "about ${ic_core.money(26000 + r.fit_out)} (truck plus $fit fit-out)",
+        "semi" => buy,
+        "coaster" => "$buy, or $fit if your dry dock builds it",
+        "turboprop" => "$buy, or $fit fit-out on your own transport aircraft",
+        "freighter" => "$buy, or $fit to register your own freighter",
+        _ => "$buy, or $fit to convert your own Narrowbody Airliner (not the flyable Passenger Airliner)",
+    }
+}
+
+/// The kinds of vehicle, cheapest first.
+const LADDER: [u64; 6] = [0, 1, 4, 2, 5, 3]
+
+fn Cargo.rung(c: Cargo, account: str) -> str {
+    let (next, owned): (u64, u64) = (0, 0)
+    for i in 0..LADDER.len() {
+        if c.vehicles.any({ v => v.account == account && v.ride == LADDER[i] }) {
+            next = i + 1
+            owned += 1
+        }
+    }
+    if next == LADDER.len() { return "Ladder: you have reached the top, the jet freighter. $owned of 6 kinds are in your fleet." }
+    let ride = LADDER[next]
+    "Ladder $next of 6. Next: ${lower(ride)}, ${price_words(ride)}. Earns about ${ic_core.money(RIDES[ride].hourly)} a busy hour, limit +${ic_core.money(RIDES[ride].cap)}."
+}
+
+fn Cargo.next_step(c: Cargo, account: str, may: bool) -> str {
+    if !may { return "Now: you are an employee here, so only an owner or partner can buy and send." }
+    let idle = c.vehicles.filter { v => v.account == account && c.trip_of(v.id) is .None }
+    if idle.is_empty() {
+        if !c.vehicles.any({ v => v.account == account }) { return "Now: buy a Box Truck at a car dealer (or build one), carry it and hand it in on the Buy tab." }
+        return "Now: your vehicles are busy. Earn toward the next one."
+    }
+    for v in idle {
+        let role = RIDES[v.ride].mode.crew()
+        if !c.crew.any({ h => h.account == account && h.role == role }) { return "Now: hire a $role on the People tab, or your ${lower(v.ride)} stands still." }
+        if v.condition <= 0 { return "Now: repair your ${v.name()} on the Fleet tab." }
+    }
+    for v in idle {
+        if v.hauls || !v.route.is_empty() { continue }
+        return "Now: ${v.name()} is free. Book a load on the Board or ${if RIDES[v.ride].mode == .Truck { "switch on keep hauling." } else { "set a route." }}"
+    }
+    "Now: your vehicles are busy. Earn toward the next one."
+}
+
+// ---- what is there ----
+
+/// The accounts a player belongs to, their own first.
+pub fn accounts_of(m: ic_market.Market, who: u64) -> Vec<str> {
+    let out = [player_account(who)]
+    for b in m.biz.list { if b.role(who) >= 0 { out.push("b:${b.id}") } }
+    out
+}
+
+fn Cargo.of_account(c: Cargo, account: str) -> Vec<u64> { [i for i in 0..c.vehicles.len() if c.vehicles[i].account == account] }
+
+/// The vehicle the desk is about: the one picked, else the first.
+fn Cargo.picked(c: Cargo, d: Dispatch) -> Option<u64> {
+    if c.mine(d.account, d.vehicle) is .Some(at) { return .Some(at) }
+    c.vehicles.find_index({ v => v.account == d.account })
+}
+
+/// Landings are only listed for who has a Loading Bay, goods or a vehicle there.
+fn Cargo.listed(c: Cargo, account: str) -> Vec<u32> {
+    let bays = c.bays_of(account)
+    let out = bays.clone()
+    for i in 0..c.atlas.places.len() {
+        let p = i.to_u32()
+        if c.atlas.places[i].kind == .Bay || c.atlas.places[i].kind == .Mine { continue }
+        if c.atlas.places[i].hub is .Some(_) && !bays.any({ b => c.land(b) == c.land(p) }) && c.used(account, p) == 0 && !c.vehicles.any({ v => v.account == account && v.place == p }) { continue }
+        out.push(p)
+    }
+    out
+}
+
+fn Cargo.near(c: Cargo, p: u32, w: Outside) -> bool { ic_core.hypot((c.atlas.places[p.to_u64()].x - w.x).to_f64(), (c.atlas.places[p.to_u64()].z - w.z).to_f64()) <= REACH }
+
+/// Whether the player stands at a store; any of the Loading Bays that share it will do.
+fn Cargo.at_store(c: Cargo, account: str, p: u32, w: Outside) -> bool {
+    if !c.is_bay(p) { return c.near(p, w) }
+    c.bays_of(account).any({ b => c.shares(b, p) && c.near(b, w) })
+}
+
+/// The stores to show: one for each island with a Loading Bay, those at mines, everywhere goods lie, and where the player stands.
+fn Cargo.stores_of(c: Cargo, account: str, w: Outside) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for b in c.bays_of(account) { if !out.any({ p => c.shares(p, b) }) { out.push(b) } }
+    for x in w.mines { out.push(x.place) }
+    for s in c.stores { if s.account == account && !out.any({ p => c.shares(p, s.place) }) && s.slots.any({ g => g.count > 0 }) { out.push(s.place) } }
+    for i in 0..c.atlas.places.len() {
+        let p = i.to_u32()
+        if (c.atlas.is(p, .Port) || c.atlas.is(p, .Airport)) && c.near(p, w) && !out.contains(p) { out.push(p) }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+enum By { Truck, Vessel, Line, Airfirm, Haulier }
+
+/// One way to send the goods of a store.
+struct Sending { by: By, vehicle: u32, to: u32, fee: i64, minutes: f64, says: str, why: str }
+
+fn Sending.code(w: Sending) -> i64 { (match w.by { .Truck => 0i64, .Vessel => 1, .Line => 2, .Airfirm => 3, .Haulier => 4 }) << 40 | w.to.to_i64() }
+
+/// Every way there is from a store, for the picked vehicle, the free ships and planes, and the firms.
+fn Cargo.ways(c: Cargo, d: Dispatch, from: u32) -> Vec<Sending> {
+    let out: Vec<Sending> = []
+    let (account, bay, there) = (d.account.clone(), c.is_bay(from), c.used(d.account, from))
+    let places = c.listed(account).filter { p => c.atlas.takes(account, p) }
+    let truck = c.picked(d)
+    if truck is .Some(at) { if RIDES[c.vehicles[at].ride].mode != .Truck { truck = .None } }
+    if truck is .Some(at) {
+        let why = if c.land(c.vehicles[at].place) != c.land(from) { "It is on another land mass." } else { c.cannot(at, true) }
+        for p in places {
+            if c.land(p) != c.land(from) || c.is_bay(p) == bay || !c.is_bay(p) && !c.atlas.is(p, .Port) && !c.atlas.is(p, .Airport) { continue }
+            if !bay && c.bay_for(account, from) != .Some(p) { continue }
+            let plan = c.plan(c.vehicles[at], from, p, false, false)
+            out.push(Sending { by: .Truck, vehicle: c.vehicles[at].id, to: p, fee: plan.cost(), minutes: plan.minutes(), says: "On your ${c.vehicles[at].name()}.", why: why.clone() })
+        }
+    }
+    for at in c.of_account(account) {
+        let mode = RIDES[c.vehicles[at].ride].mode
+        if mode == .Truck || !c.fits(mode, from) || c.trip_of(c.vehicles[at].id) is .Some(_) || out.any({ w => w.by == .Vessel }) { continue }
+        for p in places {
+            if p == from || !c.fits(mode, p) { continue }
+            let plan = c.plan(c.vehicles[at], from, p, false, false)
+            out.push(Sending { by: .Vessel, vehicle: c.vehicles[at].id, to: p, fee: plan.cost(), minutes: plan.minutes(), says: "On your own ${c.vehicles[at].name()}.", why: c.cannot(at, false) })
+        }
+    }
+    for firm in [Carrier.Line, Carrier.Airfirm] {
+        if !bay && !c.atlas.is(from, firm.kind()) { continue }
+        let by: By = if firm == .Line { .Line } else { .Airfirm }
+        for p in places {
+            if c.shares(p, from) || !c.is_bay(p) && !c.atlas.is(p, firm.kind()) { continue }
+            if bay && !c.is_bay(p) && truck is .Some(at) {
+                let stacks = std.num.min(there, RIDES[c.vehicles[at].ride].stacks)
+                if c.hub(from, firm, .Some(p)) is .Some(hub) {
+                    let plan = c.plan(c.vehicles[at], from, hub, false, false)
+                    let (fee, ticks) = c.firm_plan(firm, hub, p, stacks)
+                    let why = if c.land(c.vehicles[at].place) != c.land(from) { "It is on another land mass." } else { c.cannot(at, true) }
+                    out.push(Sending { by: by, vehicle: c.vehicles[at].id, to: p, fee: plan.cost() + fee, minutes: plan.minutes() + (2 * LOAD_TICKS + ticks).to_f64() / 1200.0, says: "Your ${c.vehicles[at].name()} takes them to ${c.name(hub)}, the ${firm.label()} from there.", why: why })
+                }
+                continue
+            }
+            let route = c.door_route(account, from, p, firm, std.num.min(there, FIRM_STACKS))
+            out.push(Sending { by: by, vehicle: 0, to: p, fee: route.fee, minutes: route.minutes(), says: route.way.clone(), why: route.why.clone() })
+        }
+    }
+    out
+}
+
+/// Where the picked truck and the haulage firm can take the goods of a mine.
+fn Cargo.mine_ways(c: Cargo, d: Dispatch, x: MineStore) -> Vec<Sending> {
+    let out: Vec<Sending> = []
+    let truck = c.picked(d)
+    if truck is .Some(at) { if RIDES[c.vehicles[at].ride].mode != .Truck { truck = .None } }
+    let shut = if x.open { "" } else { "Buy access to this mine first." }
+    let bay = c.bay_for(d.account, x.place)
+    for p in c.listed(d.account) {
+        if !c.atlas.takes(d.account, p) || c.land(p) != c.land(x.place) { continue }
+        if c.is_bay(p) { if bay != .Some(p) { continue } } else if !c.atlas.is(p, .Port) && !c.atlas.is(p, .Airport) { continue }
+        if truck is .Some(at) {
+            let why = if shut != "" { shut.clone() } else if c.land(c.vehicles[at].place) != c.land(x.place) { "It is on another land mass." } else { c.cannot(at, c.is_bay(p)) }
+            let plan = c.plan(c.vehicles[at], x.place, p, false, false)
+            out.push(Sending { by: .Truck, vehicle: c.vehicles[at].id, to: p, fee: plan.cost(), minutes: plan.minutes(), says: "On your ${c.vehicles[at].name()}.", why: why })
+        }
+        let (fee, ticks) = c.haul_plan(x.place, p, x.goods.len())
+        out.push(Sending { by: .Haulier, vehicle: 0, to: p, fee: fee, minutes: (2 * LOAD_TICKS + ticks).to_f64() / 1200.0, says: "With the haulage firm: no truck and no crew of your own.", why: shut.clone() })
+    }
+    out
+}
+
+fn load_code(l: Load) -> i64 { l.from.to_i64() << 24 | l.to.to_i64() << 4 | l.n.to_i64() }
+
+// ---- the page ----
+
+/// A button that spends money: the first click only asks.
+fn sure(mut p: ic_ui.Page, verb: u32, a: i64, label: str, why: str) {
+    p.widgets.push(.Button { verb: verb, a: a, b: 0, label: label.clone(), why: why.clone(), ask: true, tone: .Accent })
+}
+
+fn table(mut p: ic_ui.Page, verb: u32, heads: Vec<str>, widths: Vec<u8>, move lines: Vec<ic_ui.Line>, show: u8) {
+    p.widgets.push(.List { verb: verb, heads: heads.clone(), widths: widths.clone(), lines: lines, show: show })
+}
+
+pub fn Cargo.page(c: Cargo, m: ic_market.Market, who: u64, d: Dispatch, w: Outside) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Shipping company")
+    p.tabs = DESK_TABS.to_vec()
+    p.tab = d.tab
+    let may = role_in(m, d.account, who) >= ic_market.PARTNER
+    let boss = person_of(m, d.account, who)
+    if d.tab != 8 {
+        let (cap, used, later) = (c.cap_for(m, boss), c.earned_now(m, boss), c.waiting(boss))
+        let all = accounts_of(m, who)
+        if all.len() > 1 { p.button(DO_ACCOUNT, 0, 0, "${account_name(m, d.account)}: ${ic_core.money(account_balance(m, d.account))} (change)") } else { p.row(account_name(m, d.account), ic_core.money(account_balance(m, d.account)), .Good) }
+        p.text(c.rung(d.account), .Accent)
+        p.text(c.next_step(d.account, may), .Plain)
+        let more = if later > 0 { ", ${ic_core.money(later)} waits for later hours." } else { "." }
+        p.text("Hired crews this hour: ${ic_core.money(used)} of ${ic_core.money(cap)} used$more", if used >= cap { .Warn } else { .Muted })
+        if w.note != "" { p.text(w.note, .Warn) }
+    }
+    match d.tab {
+        0 => c.page_trips(m, d, mut p),
+        1 => c.page_board(m, d, mut p),
+        2 => c.page_fleet(m, d, mut p),
+        3 => c.page_buy(m, d, w, may, boss, mut p),
+        4 => c.page_people(d, mut p),
+        5 => c.page_routes(m, d, mut p),
+        6 => c.page_goods(d, w, mut p),
+        7 => c.page_ports(d, w, mut p),
+        _ => c.page_map(d, w, m.now, mut p),
+    }
+    p
+}
+
+/// The account's vehicles to pick from; those that `fit`.
+fn Cargo.picker(c: Cargo, m: ic_market.Market, d: Dispatch, mut p: ic_ui.Page, fit: |Vehicle| -> bool) {
+    let lines: Vec<ic_ui.Line> = []
+    let picked = c.picked(d)
+    for at in c.of_account(d.account) {
+        let v = c.vehicles[at]
+        if !fit(v) { continue }
+        let busy = c.is_out(v.id)
+        lines.push(ic_ui.Line { a: v.id.to_i64(), item: icon(ride_icon(v.ride)), chosen: picked == .Some(at), tone: if v.condition < 50 { .Warn } else if busy { .Accent } else { .Plain },
+            cells: [v.name(), if busy { "on a trip" } else { c.name(v.place) }, "${v.condition}%"] })
+    }
+    let show = std.num.min(5, lines.len()).to_u8()
+    table(mut p, DO_VEHICLE, ["Vehicle", "Where", "Condition"], [4, 5, 2], move lines, show)
+}
+
+fn ride_icon(ride: u64) -> str {
+    match RIDES[ride].id { "semi" => "minecraft:chest_minecart", "coaster" => "minecraft:oak_chest_boat", _ => RIDES[ride].item.clone() }
+}
+
+fn Cargo.page_trips(c: Cargo, m: ic_market.Market, d: Dispatch, mut p: ic_ui.Page) {
+    let any = false
+    for t in c.trips {
+        if t.account != d.account { continue }
+        any = true
+        let by = if c.vehicle(t.vehicle) is .Some(at) { c.vehicles[at].name() } else { "Goods with the ${(t.carrier ?? .Line).label()}" }
+        p.heading("$by: ${c.name(t.from)} to ${c.name(t.to)}")
+        if t.step == .Wait { p.text(c.sentence(t, m.now), .Warn) } else { p.bar(c.sentence(t, m.now), m.now - t.start, std.num.max(1, t.end - t.start), .Accent) }
+        let what = if t.loads > 0 { "${t.loads} loads of ${t.cargo}" } else if !t.aboard.is_empty() { "${t.aboard.len()} stacks of your goods" } else { "Running empty" }
+        let pays = if t.pay > 0 { ", pays ${ic_core.money(t.pay)}" } else { "" }
+        let when = if t.arrives > m.now { ", arrives in ${mins((t.arrives - m.now).to_f64() / 1200.0)}" } else { "" }
+        p.text("$what$pays, costs ${ic_core.money(t.cost)}$when.", .Muted)
+        if t.may_turn() { p.button_ask(DO_TURN, t.id.to_i64(), 0, "Turn back", "") }
+        if t.step != .Wait { continue }
+        p.button(DO_TRIP, t.id.to_i64(), 0, "Send elsewhere")
+        if d.trip != t.id { continue }
+        let mode: Mode = if c.vehicle(t.vehicle) is .Some(at) { RIDES[c.vehicles[at].ride].mode } else { (t.carrier ?? .Line).mode() }
+        let lines: Vec<ic_ui.Line> = []
+        for q in c.listed(d.account) {
+            let fits = if mode == .Truck { !c.atlas.is(q, .Yard) && c.land(q) == c.land(t.ends()) } else { c.fits(mode, q) }
+            if fits && q != t.ends() && c.atlas.takes(d.account, q) { lines.push(ic_ui.Line { a: q.to_i64(), cells: [c.name(q), "${c.used(d.account, q)} of ${c.capacity(d.account, q)} stacks"] }) }
+        }
+        table(mut p, DO_REDIRECT, ["Send it on to", "There now"], [5, 3], move lines, 6)
+    }
+    if !any { p.text("No trips are running. Book one on the Board, or send your goods from the Goods tab.", .Muted) }
+    for v in c.vehicles { if v.account == d.account && c.trip_of(v.id) is .None { p.text("${v.name()}: ${c.vehicle_says(v, m.now)}", .Muted) } }
+}
+
+fn Cargo.page_board(c: Cargo, m: ic_market.Market, d: Dispatch, mut p: ic_ui.Page) {
+    let .Some(at) = c.picked(d) else {
+        p.text("The board shows loads for your own vehicle. Get one on the Buy tab first.", .Muted)
+        return
+    }
+    let v = c.vehicles[at]
+    c.picker(m, d, mut p) { _v => true }
+    let offers = c.offers(m, at, 40)
+    if offers.is_empty() {
+        p.text(if RIDES[v.ride].mode == .Truck { "No loads on this land mass today. New ones appear each game day." } else { "No loads left today. New ones appear each game day." }, .Muted)
+        return
+    }
+    let lines: Vec<ic_ui.Line> = []
+    for o in offers {
+        let keeps = o.plan.pay - o.plan.cost()
+        lines.push(ic_ui.Line { a: load_code(o.load), chosen: d.offer == .Some(o.load), tone: if keeps > 0 { .Plain } else { .Bad },
+            cells: [c.name(o.load.from), c.name(o.load.to), mins(o.plan.minutes()), ic_core.money(keeps)] })
+    }
+    table(mut p, DO_OFFER, ["From", "To", "Takes", "You keep"], [5, 5, 2, 3], move lines, 7)
+    for o in offers {
+        if d.offer != .Some(o.load) { continue }
+        p.heading("${RIDES[v.ride].loads} loads of ${c.load_cargo(o.load)} for ${c.load_issuer(m, o.load)}")
+        p.row("Pays", ic_core.money(o.plan.pay), .Good)
+        p.row("Costs", ic_core.money(o.plan.cost()), .Plain)
+        p.row("Way", if o.plan.empty_km > 0.0 { "${km(o.plan.km)}, and ${km(o.plan.empty_km)} empty to get there" } else { km(o.plan.km) }, .Plain)
+        let why = c.cannot(at, false)
+        p.button_if(DO_BOOK, 0, 0, "Book", why)
+        p.button_if(DO_BOOK, 1, 0, "Book, then come back empty", why)
+    }
+}
+
+fn Cargo.page_fleet(c: Cargo, m: ic_market.Market, d: Dispatch, mut p: ic_ui.Page) {
+    let .Some(at) = c.picked(d) else {
+        p.text("No vehicles yet. The Buy tab sells them and takes yours in.", .Muted)
+        return
+    }
+    c.picker(m, d, mut p) { _v => true }
+    let v = c.vehicles[at]
+    let r = RIDES[v.ride]
+    let (free, id) = (!c.is_out(v.id), v.id.to_i64())
+    p.heading("${v.name()} at ${c.name(v.place)}")
+    p.text("${r.loads} company loads or ${r.stacks} stacks of your goods. ${c.vehicle_says(v, m.now)}", .Muted)
+    p.bar("Condition", v.condition, 100, if v.condition < 50 { .Warn } else { .Good })
+    if v.condition < 100 && free { p.button(DO_REPAIR, id, 0, "Repair for ${ic_core.money(v.mending())}") }
+    p.button(DO_MENDS, id, if v.mends { 0 } else { 1 }, "Repair after each trip: ${if v.mends { "on" } else { "off" }}")
+    if r.mode == .Truck { p.button(DO_HAULS, id, if v.hauls { 0 } else { 1 }, "Keep hauling: ${if v.hauls { "on" } else { "off" }}") }
+    if free { p.button_ask(DO_WITHDRAW, id, 0, if v.own { "Take it back" } else { "Sell for ${ic_core.money(v.worth())}" }, "") }
+    if r.mode != .Truck || !free { return }
+    p.heading("Send it to another place, empty")
+    let lines: Vec<ic_ui.Line> = []
+    for q in c.listed(d.account) {
+        if q == v.place { continue }
+        let route = c.move_route(v, q)
+        if route.why == "" { lines.push(ic_ui.Line { a: q.to_i64(), chosen: d.place == .Some(q), cells: [c.name(q), mins(route.travel.to_f64() / 1200.0), ic_core.money(route.fee)] }) }
+    }
+    table(mut p, DO_PLACE, ["Place", "Takes", "Costs"], [6, 2, 2], move lines, 6)
+    if d.place is .Some(q) {
+        let route = c.move_route(v, q)
+        p.text(if route.why == "" { route.way } else { route.why }, .Muted)
+        sure(mut p, DO_MOVE, q.to_i64(), "Send it to ${c.name(q)} for ${ic_core.money(route.fee)}", route.why)
+    }
+}
+
+fn Cargo.page_buy(c: Cargo, m: ic_market.Market, d: Dispatch, w: Outside, may: bool, boss: u64, mut p: ic_ui.Page) {
+    p.text("Trucks stay on their own land mass. Own planes and ships take paid jobs abroad. Before that, the Goods tab sends your goods abroad with a shipping line or an air cargo firm.", .Muted)
+    p.text("A cargo plane needs a free hangar space at a major airport before you can buy or hand it in.", .Accent)
+    p.button(DO_HANGARS, 0, 0, "Hangars")
+    let have = account_balance(m, d.account)
+    for (dock, name, ride) in w.docks {
+        p.heading("Your ${lower(ride)} is ready in ${name}")
+        p.text("Launches her into your shipping fleet. The price is the cargo registration.", .Muted)
+        sure(mut p, DO_DOCK, dock.to_i64(), "Take her for ${ic_core.money(RIDES[ride].fit_out)}", afford(may, have, RIDES[ride].fit_out))
+    }
+    for ride in LADDER {
+        let r = RIDES[ride]
+        p.heading(r.label)
+        p.text("${r.loads} loads, ${r.stacks} stacks. About ${ic_core.money(r.hourly)} a busy hour with hired crew, limit +${ic_core.money(r.cap)}.", .Muted)
+        let warn = c.cap_warning(m, boss, ride)
+        if warn != "" { p.text(warn, .Warn) }
+        if r.price > 0 { sure(mut p, DO_BUY, ride.to_i64(), "Buy for ${ic_core.money(r.price)}", afford(may, have, r.price)) }
+        if r.item == "" { continue }
+        let fit = c.fit_out(d.account, ride)
+        let why = if w.bag[ride] { afford(may, have, fit) } else if w.airliner && r.item == JET_ITEM { NOT_THE_JET } else { "Carry it with you to hand it in." }
+        sure(mut p, DO_REGISTER, ride.to_i64(), if fit > 0 { "Hand in your own, fit-out ${ic_core.money(fit)}" } else { "Hand in your own" }, why)
+    }
+}
+
+/// What the cargo jet is made of, and what to say to somebody with the other airliner in their hands.
+const JET_ITEM: str = "indcomplex:airliner"
+const NOT_THE_JET: str = "That is the airliner you fly. The cargo jet is converted from the Narrowbody Airliner."
+
+fn afford(may: bool, have: i64, price: i64) -> str {
+    if !may { "Only an owner or partner can buy." } else if have < price { "Waiting for money: ${ic_core.money(price - have)} short." } else { "" }
+}
+
+fn Cargo.page_people(c: Cargo, d: Dispatch, mut p: ic_ui.Page) {
+    p.text("Nothing moves without people. They are paid per trip out of the trip costs and cost nothing while they wait.", .Muted)
+    p.text("Driver: one for each truck on the road, ${ic_core.money(RIDES[0].wage)} a trip plus ${ic_core.money(RIDES[0].wage_min)} a minute on a box truck. Loader: ${ic_core.money(LOADER_WAGE)} each time your Loading Bay loads or unloads. Captain: ships. Pilot: planes.", .Muted)
+    for i in 0..ROLES.len() { p.button(DO_HIRE, i.to_i64(), 0, "Hire a ${ROLES[i]}") }
+    let lines: Vec<ic_ui.Line> = []
+    for h in c.crew {
+        if h.account != d.account { continue }
+        let on = c.trip_with(h.id)
+        lines.push(ic_ui.Line { a: h.id.to_i64(), chosen: d.hand == h.id, tone: if on is .None { .Plain } else { .Accent }, cells: [h.name.clone(), h.role.clone(), if on is .None { "free" } else { "on a trip" }] })
+    }
+    if lines.is_empty() {
+        p.text("Nobody works for you yet. Start with a driver.", .Muted)
+        return
+    }
+    table(mut p, DO_HAND, ["Name", "Work", "Now"], [3, 3, 3], move lines, 8)
+    for h in c.crew { if h.account == d.account && h.id == d.hand { p.button_ask(DO_FIRE, h.id.to_i64(), 0, "Let ${h.name} go", if c.trip_with(h.id) is .None { "" } else { "${h.name} is on a trip." }) } }
+}
+
+fn Cargo.stop_names(c: Cargo, stops: Vec<u32>) -> str { std.text.join(stops.map { q => c.name(q) }, " > ") }
+
+fn Cargo.page_routes(c: Cargo, m: ic_market.Market, d: Dispatch, mut p: ic_ui.Page) {
+    p.text("A route sends a ship or plane round 2 to 4 stops by itself. Trucks use keep hauling instead (Fleet tab).", .Muted)
+    if !c.vehicles.any({ v => v.account == d.account && RIDES[v.ride].mode != .Truck }) {
+        p.text("You have no ship or plane yet. The Buy tab shows what they cost.", .Warn)
+        return
+    }
+    c.picker(m, d, mut p) { v => RIDES[v.ride].mode != .Truck }
+    let .Some(at) = c.picked(d) else { return }
+    let v = c.vehicles[at]
+    let mode = RIDES[v.ride].mode
+    if mode == .Truck { return }
+    if v.route.is_empty() { p.row(v.name(), "no route", .Muted) } else {
+        p.row(v.name(), "${c.stop_names(v.route)}${if v.empty { ", goes on empty if there is no cargo" } else { ", waits for cargo" }}", .Accent)
+        p.text(c.vehicle_says(v, m.now), .Muted)
+        p.button(DO_ROUTE_OFF, v.id.to_i64(), 0, "End this route")
+    }
+    p.heading("Make a route: click its stops in order")
+    let lines: Vec<ic_ui.Line> = []
+    for q in c.listed(d.account) { if c.fits(mode, q) && c.atlas.takes(d.account, q) { lines.push(ic_ui.Line { a: q.to_i64(), chosen: d.stops.contains(q), cells: [c.name(q), nation_name(c.atlas.places[q.to_u64()].nation)] }) } }
+    table(mut p, DO_STOP, [if mode == .Sea { "Port" } else { "Airport" }, "Nation"], [6, 3], move lines, 7)
+    p.row("Stops", if d.stops.is_empty() { "none yet" } else { c.stop_names(d.stops) }, .Accent)
+    p.button(DO_EMPTY, 0, 0, "If no cargo: ${if d.empty { "go on empty" } else { "wait" }}")
+    if !d.stops.is_empty() { p.button(DO_CLEAR, 0, 0, "Clear the stops") }
+    p.button_if(DO_ROUTE, v.id.to_i64(), 0, "Set route", if d.stops.len() < 2 { "A route has 2 to 4 stops." } else { "" })
+}
+
+fn nation_name(id: str) -> str { std.text.join(id.split("_").map { w => if w.len() == 0 { "" } else { "${w[0..1].upper()}${w[1..w.len()]}" } }, " ") }
+
+fn Cargo.page_goods(c: Cargo, d: Dispatch, w: Outside, mut p: ic_ui.Page) {
+    p.text("Your goods: Loading Bay, warehouses abroad and at your mines. Stand within 48 blocks to put in or take out. Click an item to take it.", .Muted)
+    let stores = c.stores_of(d.account, w)
+    if stores.is_empty() {
+        p.text("Nothing stored. Place a Loading Bay (sold by Harbor Supply Co.) and fill it, or go to a port.", .Warn)
+        return
+    }
+    let from = c.open_store(d, w) ?? stores[0]
+    let lines = stores.map { q => ic_ui.Line { a: q.to_i64(), chosen: q == from, cells: [c.atlas.store_name(q), "${c.holds(d.account, q, w).0} of ${c.holds(d.account, q, w).1} stacks", if c.at_store(d.account, q, w) { "you are here" } else { "" }] } }
+    let rows = std.num.min(4, lines.len()).to_u8()
+    table(mut p, DO_STORE, ["Store", "Holds", ""], [6, 3, 3], move lines, rows)
+    if w.mine(from) is .Some(i) {
+        let there = w.mines[i].goods.map { g => ic_ui.Stack { item: g.item, count: g.count, grade: g.grade, wear: g.wear, inspected: g.inspected } }
+        there.truncate(MINE_SHOWN)
+        p.text(AT_THE_MINE, .Muted)
+        if there.is_empty() { return }
+        p.grid(c.atlas.store_name(from), 0, 12, move there)
+        c.page_ways(d, c.mine_ways(d, w.mines[i]), "No Loading Bay of yours, port or airport can be reached by road from here.", mut p)
+        return
+    }
+    if c.store(d.account, from) is .Some(s) {
+        let stacks = c.stores[s].slots.map { g => ic_ui.Stack { item: g.item, count: g.count, grade: g.grade, wear: g.wear, inspected: g.inspected } }
+        if !stacks.is_empty() { p.grid(c.atlas.store_name(from), 0, 12, move stacks) }
+    }
+    let away = if c.at_store(d.account, from, w) { "" } else { "Go there to move goods by hand." }
+    p.button_if(DO_PUT, from.to_i64(), 0, "Put held stack", away)
+    p.button_if(DO_PUT_ALL, from.to_i64(), 0, "Put all but hotbar", away)
+    if c.used(d.account, from) == 0 { return }
+    c.page_ways(d, c.ways(d, from), "No shipping line or air cargo firm can take these from here.", mut p)
+}
+
+/// Stacks in a store and the most it holds, also for one at a mine.
+fn Cargo.holds(c: Cargo, account: str, p: u32, w: Outside) -> (u64, u64) {
+    if w.mine(p) is .Some(i) { (w.mines[i].used, w.mines[i].room) } else { (c.used(account, p), c.capacity(account, p)) }
+}
+
+/// The ways to send what lies in a store, or why there is `none`.
+fn Cargo.page_ways(c: Cargo, d: Dispatch, ways: Vec<Sending>, none: str, mut p: ic_ui.Page) {
+    p.heading("Send these goods")
+    if ways.is_empty() {
+        p.text(none, .Muted)
+        return
+    }
+    let list = ways.map { x => ic_ui.Line { a: x.code(), chosen: x.code() == d.way, tone: if x.why == "" { .Plain } else { .Muted },
+        cells: [c.atlas.store_name(x.to), match x.by { .Truck => "own truck", .Vessel => "own vessel", .Line => "shipping line", .Airfirm => "air cargo", .Haulier => "haulage firm" }, if x.why == "" { mins(x.minutes) } else { "" }, if x.why == "" { ic_core.money(x.fee) } else { "-" }] } }
+    table(mut p, DO_WAY, ["To", "With", "Takes", "Costs"], [5, 3, 2, 3], move list, 7)
+    for x in ways {
+        if x.code() != d.way { continue }
+        if x.says != "" { p.text(x.says, .Muted) }
+        if x.why != "" { p.text(x.why, .Warn) }
+        sure(mut p, DO_SEND, x.code(), "Send to ${c.name(x.to)} for ${ic_core.money(x.fee)}", x.why)
+    }
+}
+
+/// The store the Goods tab is on.
+fn Cargo.open_store(c: Cargo, d: Dispatch, w: Outside) -> Option<u32> {
+    let all = c.stores_of(d.account, w)
+    if d.store is .Some(p) && all.contains(p) { return .Some(p) }
+    for p in all { if c.at_store(d.account, p, w) { return .Some(p) } }
+    if all.is_empty() { .None } else { .Some(all[0]) }
+}
+
+fn Cargo.page_ports(c: Cargo, d: Dispatch, w: Outside, mut p: ic_ui.Page) {
+    p.text("A rented warehouse costs a fee each call. A bought berth or stand holds more and has no fee.", .Muted)
+    if c.bays_of(d.account).is_empty() { p.text("You have no Loading Bay. Buy one from Harbor Supply Co. and place it where your trucks should start.", .Warn) }
+    let lines: Vec<ic_ui.Line> = []
+    for q in c.listed(d.account) {
+        if c.atlas.is(q, .Yard) { continue }
+        let kind = c.place_kind(d.account, q)
+        lines.push(ic_ui.Line { a: q.to_i64(), chosen: d.place == .Some(q), tone: if kind == "closed" || kind == "not open" { .Muted } else if c.owns(d.account, q) { .Good } else if c.near(q, w) { .Accent } else { .Plain },
+            cells: [c.atlas.store_name(q), nation_name(c.atlas.places[q.to_u64()].nation), kind, "${c.used(d.account, q)} of ${c.capacity(d.account, q)}"] })
+    }
+    table(mut p, DO_PLACE, ["Place", "Nation", "", "Stacks"], [5, 3, 2, 2], move lines, 9)
+    let .Some(q) = d.place else { return }
+    if c.atlas.unopened(q) {
+        p.text("This airport is not open on this server yet, so planes cannot use it.", .Warn)
+        return
+    }
+    if c.atlas.places[q.to_u64()].closed { p.text("Closed: nothing new goes there. What lies there can still be taken out.", .Warn) }
+    if c.owns(d.account, q) || c.atlas.private(q) || !c.atlas.is(q, .Port) && !c.atlas.is(q, .Airport) { return }
+    let port = c.atlas.is(q, .Port)
+    sure(mut p, DO_BERTH, q.to_i64(), if port { "Buy a berth at ${c.name(q)} for ${ic_core.money(BERTH)}" } else { "Buy a stand at ${c.name(q)} for ${ic_core.money(STAND)}" }, "")
+}
+
+fn Cargo.place_kind(c: Cargo, account: str, q: u32) -> str {
+    if c.is_bay(q) { return "yours" }
+    if c.atlas.unopened(q) { return "not open" }
+    if c.atlas.places[q.to_u64()].closed { return "closed" }
+    if c.atlas.private(q) { return if c.owns(account, q) { "own port" } else { "private" } }
+    if c.owns(account, q) { "own berth" } else if c.atlas.is(q, .Port) { "port" } else { "airport" }
+}
+
+fn spot(x: f64, z: f64, label: str, tone: ic_ui.Tone) -> ic_ui.Marker { ic_ui.Marker { x: x.to_f32(), y: z.to_f32(), label: label.clone(), tone: tone, a: 0 } }
+
+fn Cargo.page_map(c: Cargo, d: Dispatch, w: Outside, now: i64, mut p: ic_ui.Page) {
+    let marks: Vec<ic_ui.Marker> = []
+    for q in c.listed(d.account) {
+        let at = c.atlas.places[q.to_u64()]
+        let tone: ic_ui.Tone = match at.kind { .Port => .Accent, .Airport => .Plain, .Bay => .Good, _ => .Muted }
+        marks.push(spot(at.x.to_f64(), at.z.to_f64(), at.name, tone))
+    }
+    for x in w.mines {
+        let at = c.atlas.places[x.place.to_u64()]
+        marks.push(spot(at.x.to_f64(), at.z.to_f64(), at.name, .Muted))
+    }
+    for v in c.vehicles {
+        if v.account != d.account { continue }
+        let at = c.atlas.places[v.place.to_u64()]
+        if c.trip_of(v.id) is .None { marks.push(spot(at.x.to_f64(), at.z.to_f64(), v.name(), .Warn)) }
+    }
+    for t in c.trips {
+        if t.account != d.account { continue }
+        let (x, z) = c.whereabouts(t, now)
+        marks.push(spot(x, z, if c.vehicle(t.vehicle) is .Some(at) { c.vehicles[at].name() } else { "Your goods" }, .Warn))
+    }
+    marks.push(spot(w.x.to_f64(), w.z.to_f64(), "You", .Bad))
+    p.widgets.push(.Land { verb: 0, x: 0, z: 0, wide: 2 * ISLE_EDGE, patches: [], markers: marks })
+    p.text("Yellow: your vehicles and goods. Blue: ports. White: airports. Grey: pickup yards and your mines. Green: Loading Bays. Red: you.", .Muted)
+}
+
+/// Where a trip is now; what a vehicle did before it set out does not count.
+pub fn Cargo.whereabouts(c: Cargo, t: Trip, now: i64) -> (f64, f64) {
+    let part = if t.end <= t.start { 1.0 } else { (now - t.start).to_f64() / (t.end - t.start).to_f64() }
+    let (from, to) = match t.step {
+        .Position => (if c.vehicle(t.vehicle) is .Some(at) { c.vehicles[at].place } else { t.from }, t.from),
+        .Load => (t.from, t.from),
+        .Travel => (t.from, t.to),
+        .Return => (t.to, if t.turned { t.from } else { t.home ?? t.from }),
+        _ => (t.ends(), t.ends()),
+    }
+    way_point(c.atlas.way(from, to), part)
+}
+
+// ---- clicks ----
+
+/// Carries out a click. What it answers stands on the page; the errand is for the caller.
+pub fn Cargo.click(mut c: Cargo, mut m: ic_market.Market, who: u64, mut d: Dispatch, w: Outside, act: ic_ui.Action) -> Errand {
+    let (account, id) = (d.account.clone(), if act.a < 0 || act.a > 0xFFFF_FFFF { 0u32 } else { act.a.to_u32() })
+    if role_in(m, account, who) < 0 {
+        d = Dispatch.new(who)
+        d.says = "That is not your account."
+        return .None
+    }
+    let errand: Errand = .None
+    let done = yes("")
+    match act.verb {
+        ic_ui.VERB_TAB => {
+            d.tab = std.num.min(id, DESK_TABS.len().to_u32() - 1)
+            d.place = .None
+        },
+        ic_ui.VERB_SLOT => {
+            let .Some(p) = c.open_store(d, w) else { return .None }
+            if w.mine(p) is .Some(_) { done = no(AT_THE_MINE) } else if !c.at_store(account, p, w) { done = no("Go there to move goods by hand (within 48 blocks of ${c.atlas.store_name(p)}).") } else {
+                let (says, goods) = c.take(m, account, who, p, id.to_u64())
+                done = says
+                if goods.count > 0 { errand = .GiveGoods { goods: goods } }
+            }
+        },
+        DO_ACCOUNT => {
+            let all = accounts_of(m, who)
+            let at = all.find_index({ a => a == account }) ?? 0
+            let tab = d.tab
+            d = Dispatch.new(who)
+            d.account = all[(at + 1) % all.len()].clone()
+            d.tab = tab
+            done = yes("Now showing ${account_name(m, d.account)}.")
+        },
+        DO_VEHICLE => {
+            d.vehicle = id
+            d.offer = .None
+            d.place = .None
+            d.stops = []
+        },
+        DO_OFFER => {
+            let .Some(at) = c.picked(d) else { return .None }
+            d.offer = .Some(Load { mode: RIDES[c.vehicles[at].ride].mode, from: (act.a >> 24 & 0xFFFFF).to_u32(), to: (act.a >> 4 & 0xFFFFF).to_u32(), n: (act.a & 15).to_u32(), day: m.now / DAY })
+        },
+        DO_BOOK => {
+            let (at, load) = (c.picked(d), d.offer)
+            if at is .Some(v) && load is .Some(l) {
+                done = c.book(mut m, account, who, c.vehicles[v].id, l, act.a == 1)
+                if done.ok { d.offer = .None }
+            } else { done = no("Pick a load first.") }
+        },
+        DO_TURN => done = c.turn_back(mut m, account, who, id),
+        DO_TRIP => d.trip = if d.trip == id { 0 } else { id },
+        DO_REDIRECT => {
+            done = c.redirect(mut m, account, who, d.trip, id)
+            if done.ok { d.trip = 0 }
+        },
+        DO_REPAIR => done = c.repair(mut m, account, who, id),
+        DO_MENDS => done = c.set_mends(m, account, who, id, act.b == 1),
+        DO_HAULS => done = c.set_hauls(m, account, who, id, act.b == 1),
+        DO_WITHDRAW => {
+            let (says, back) = c.withdraw(mut m, account, who, id)
+            done = says
+            if back is .Some(ride) { errand = .GiveRide { ride: ride } }
+        },
+        DO_PLACE => d.place = if c.known(id) { .Some(id) } else { .None },
+        DO_MOVE => {
+            let .Some(at) = c.picked(d) else { return .None }
+            done = c.move_truck(mut m, account, who, c.vehicles[at].id, id)
+            if done.ok { d.place = .None }
+        },
+        DO_HANGARS => return .Hangars,
+        DO_BUY => {
+            let space = w.no_space(id.to_u64())
+            done = if space != "" && may_order(m, account, who) == "" && c.full(account) == "" { no(space) } else { c.buy(mut m, account, who, id.to_u64(), w.x, w.z) }
+        },
+        DO_REGISTER => {
+            let ride = id.to_u64()
+            if ride >= RIDES.len() || !w.bag[ride] { done = no("You are not carrying that.") }
+            else if w.no_space(ride) != "" && may_order(m, account, who) == "" && c.full(account) == "" { done = no(w.no_space(ride)) } else {
+                done = c.register(mut m, account, who, ride, w.x, w.z)
+                if done.ok { errand = .TakeRide { ride: ride } }
+            }
+        },
+        DO_DOCK => errand = .Launch { dock: id.to_u64() },
+        DO_HIRE => done = c.hire(m, account, who, if id.to_u64() < ROLES.len() { ROLES[id.to_u64()] } else { "" }),
+        DO_HAND => d.hand = id,
+        DO_FIRE => done = c.fire(m, account, who, id),
+        DO_STOP => if d.stops.len() < 4 && (d.stops.is_empty() || d.stops[d.stops.len() - 1] != id) { d.stops.push(id) },
+        DO_CLEAR => d.stops = [],
+        DO_EMPTY => d.empty = !d.empty,
+        DO_ROUTE => {
+            done = c.set_route(m, account, who, id, d.stops, d.empty)
+            if done.ok { d.stops = [] }
+        },
+        DO_ROUTE_OFF => done = c.end_route(m, account, who, id),
+        DO_STORE => {
+            d.store = if c.known(id) { .Some(id) } else { .None }
+            d.way = -1
+        },
+        DO_PUT => return .Put { place: id, all: false },
+        DO_PUT_ALL => return .Put { place: id, all: true },
+        DO_WAY => d.way = act.a,
+        DO_SEND => {
+            let from = c.open_store(d, w)
+            done = no("That way is gone.")
+            if from is .Some(p) && w.mine(p) is .Some(i) {
+                for x in c.mine_ways(d, w.mines[i]) { if x.code() == act.a { return .FromMine { vehicle: x.vehicle, mine: p, to: x.to } } }
+            } else if from is .Some(p) {
+                for x in c.ways(d, p) {
+                    if x.code() != act.a { continue }
+                    done = match x.by {
+                        .Truck => c.bring(mut m, account, who, x.vehicle, if c.is_bay(p) { x.to } else { p }, !c.is_bay(p)),
+                        .Vessel => c.transfer(mut m, account, who, x.vehicle, p, x.to),
+                        .Line => c.ship(mut m, account, who, p, x.to, .Line, x.vehicle),
+                        .Airfirm => c.ship(mut m, account, who, p, x.to, .Airfirm, x.vehicle),
+                        .Haulier => no("That way is gone."),
+                    }
+                    break
+                }
+            }
+            if done.ok { d.way = -1 }
+        },
+        DO_BERTH => done = c.buy_berth(mut m, account, who, id),
+        _ => {},
+    }
+    d.says = done.says
+    errand
+}
+
+/// Puts a stack from the hand into a store, if the player may do that from where they stand. What is left of it.
+pub fn Cargo.put_by_hand(mut c: Cargo, m: ic_market.Market, who: u64, mut d: Dispatch, w: Outside, p: u32, goods: Goods) -> u32 {
+    if !c.known(p) || !c.is_bay(p) && !c.atlas.is(p, .Port) && !c.atlas.is(p, .Airport) {
+        d.says = "Pick a port, an airport or the Loading Bay."
+        return goods.count
+    }
+    if !c.at_store(d.account, p, w) {
+        d.says = "Go there to move goods by hand (within 48 blocks of ${c.atlas.store_name(p)})."
+        return goods.count
+    }
+    let (says, left) = c.put(m, d.account, who, p, goods)
+    d.says = says.says
+    left
+}

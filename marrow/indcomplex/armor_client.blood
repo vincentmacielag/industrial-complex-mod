@@ -1,0 +1,120 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Worn armor in three dimensions, on everybody near who wears it: item models on the limbs.
+// From farther away the game's own flat layer is enough.
+
+const ARMOR_NEAR: f64 = 48.0
+const ARMOR_TICKS: u64 = 5
+/// Tactical armor in its camos comes last.
+const ARMOR_LOOKS: [str; 8] = ["ballistic", "eod", "exo", "tactical_black", "tactical_tan", "tactical_woodland", "tactical_desert", "tactical_arctic"]
+const LOOK_EOD: u64 = 1
+const LOOK_EXO: u64 = 2
+const LOOK_TACTICAL: u64 = 3
+const ARMOR_CAMOS: [str; 5] = ["black", "tan", "woodland", "desert", "arctic"]
+const LIMB_NAMES: [str; 7] = ["", "head", "body", "right_arm", "left_arm", "right_leg", "left_leg"]
+
+/// What shows of one body. `looks` by slot, feet first: 0 for nothing of ours, or a place in `ARMOR_LOOKS` plus 1.
+@derive(Copy, Eq)
+struct Dress { looks: [u8; 4], night: bool, power: bool, mods: u8, sleeves: bool }
+
+/// One model of a dress: `lit` shines by itself, `sleeve` is only for the wearer's own view.
+struct DressPart { name: str, limb: u8, lit: bool = false, sleeve: bool = false }
+
+struct Dressed { body: u64, dress: Dress, seen: u64 }
+
+pub struct ArmorView { pieces: Map<u64, u8>, worn: Vec<Dressed>, bodies: Vec<ic_host.Body>, ticks: u64 }
+
+pub fn ArmorView.new(t: ic_fight.Tables) -> ArmorView {
+    let v = ArmorView { pieces: Map.new(), worn: [], bodies: [], ticks: 0 }
+    for p in t.armor_pieces {
+        if p.tier < 0 { continue }
+        let tier = t.armor_tiers[p.tier.to_u64()].id
+        for i in 0..LOOK_TACTICAL + 1 { if ARMOR_LOOKS[i].starts_with(tier) { for k in item_keys("indcomplex:${p.id}") { v.pieces.insert(k, i.to_u8() + 1) } } }
+    }
+    v
+}
+
+fn dress_of(v: ArmorView, body: u64) -> Dress needs { marrow.WorldRead } {
+    let d = Dress { looks: [0, 0, 0, 0], night: false, power: false, mods: 0, sleeves: false }
+    for s in 0..4u8 {
+        let st = ic_host.worn_by(body, s)
+        if st.count == 0 { continue }
+        let look = v.pieces.lookup(st.bits) ?? continue
+        if look.to_u64() == LOOK_TACTICAL + 1 { for c in 1..ARMOR_CAMOS.len() { if ic_host.item_says(st.meta, "minecraft:custom_model_data", ARMOR_CAMOS[c]) { look += c.to_u8() } } }
+        d.looks[s.to_u64()] = look
+        if s == 3 { d.night = (ic_host.item_word(st.meta, KEY_NVG) ?? 0) != 0 }
+        if s == 2 && look.to_u64() == LOOK_EXO + 1 {
+            d.power = (ic_host.item_word(st.meta, KEY_ENERGY) ?? FULL_CHARGE / 2) > 0
+            d.mods = (ic_host.item_word(st.meta, KEY_MODS) ?? 0).to_u8()
+        }
+    }
+    d
+}
+
+fn dress_parts(d: Dress) -> Vec<DressPart> {
+    let out: Vec<DressPart> = []
+    for s in 0..4u64 {
+        if d.looks[s] == 0 { continue }
+        let look = d.looks[s].to_u64() - 1
+        let limbs: [u8; 3] = match s { 0 => [5, 6, 0], 1 => [2, 5, 6], 2 => [2, 3, 4], _ => [1, 0, 0] }
+        let slot = match s { 0 => "feet", 1 => "legs", 2 => "chest", _ => "head" }
+        for limb in limbs {
+            if limb == 0 { continue }
+            let name = "${ARMOR_LOOKS[look]}_${slot}_${LIMB_NAMES[limb.to_u64()]}"
+            out.push(DressPart { name: name.clone(), limb: limb })
+            let glows = look == LOOK_EXO && d.power || look == LOOK_EOD && s == 3 || look >= LOOK_TACTICAL && s == 2 && limb == 2
+            if glows { out.push(DressPart { name: "${name}_glow", limb: limb, lit: true }) }
+            if s == 3 && look >= LOOK_TACTICAL && d.night { out.push(DressPart { name: "${name}_night", limb: limb, lit: true }) }
+            if s == 2 && look == LOOK_EXO && limb == 3 && d.mods & ic_fight.SUIT_MINIGUN != 0 { out.push(DressPart { name: "${name}_minigun", limb: limb }) }
+            if s == 2 && look == LOOK_EXO && limb == 4 && d.mods & ic_fight.SUIT_LAUNCHER != 0 { out.push(DressPart { name: "${name}_launcher", limb: limb }) }
+            if s == 2 && d.sleeves && limb != 2 {
+                let sleeve = "${ARMOR_LOOKS[look]}_sleeve_${LIMB_NAMES[limb.to_u64()]}"
+                out.push(DressPart { name: sleeve.clone(), limb: limb, sleeve: true })
+                if look == LOOK_EXO && d.power { out.push(DressPart { name: "${sleeve}_glow", limb: limb, lit: true, sleeve: true }) }
+            }
+        }
+    }
+    out
+}
+
+/// One tick of the player's client. In their own view, where the body is not drawn, the player sees sleeves on the arms.
+pub fn ArmorView.tick(mut v: ArmorView) needs { marrow.WorldRead, marrow.Ui, marrow.Gpu } {
+    v.ticks += 1
+    if v.ticks % ARMOR_TICKS != 0 { return }
+    let me = ic_host.my_eyes()
+    ic_host.bodies(ic_host.my_dim(), [me[0] - ARMOR_NEAR, me[1] - ARMOR_NEAR, me[2] - ARMOR_NEAR], [me[0] + ARMOR_NEAR, me[1] + ARMOR_NEAR, me[2] + ARMOR_NEAR], mut v.bodies)
+    let own_view = ic_host.lens(1.0).first_person && ic_host.screen_id() == 0
+    for i in 0..v.bodies.len() {
+        let b = v.bodies[i]
+        let d = dress_of(v, b.id)
+        let at = v.worn.len()
+        for k in 0..v.worn.len() { if v.worn[k].body == b.id { at = k } }
+        if d.looks == [0u8, 0, 0, 0] { continue }
+        d.sleeves = own_view && d.looks[2] != 0 && std.f64.abs(b.at[0] - me[0]) + std.f64.abs(b.at[2] - me[2]) < 0.3 && me[1] - b.at[1] > 0.0 && me[1] - b.at[1] < 2.0
+        if at < v.worn.len() && v.worn[at].dress == d {
+            v.worn[at].seen = v.ticks
+            continue
+        }
+        if !put_on(b.id, d) { continue }
+        if at < v.worn.len() { v.worn[at] = Dressed { body: b.id, dress: d, seen: v.ticks } } else { v.worn.push(Dressed { body: b.id, dress: d, seen: v.ticks }) }
+    }
+    let i: u64 = 0
+    while i < v.worn.len() {
+        if v.worn[i].seen == v.ticks {
+            i += 1
+            continue
+        }
+        let gone = v.worn.swap_remove(i) ?? return
+        ic_host.bare(gone.body)
+    }
+}
+
+fn put_on(body: u64, d: Dress) -> bool needs { marrow.Ui, marrow.Gpu } {
+    let list: Vec<ic_host.WornModel> = []
+    // Any item will do: the component says what it looks like.
+    let item = content.id_hash("indcomplex", "exo_chestplate")
+    for p in dress_parts(d) { list.push(ic_host.WornModel { limb: p.limb, item: item, meta: part_meta("indcomplex:armor/${p.name}"), lit: p.lit, on_hand: p.sleeve }) }
+    let known = ic_host.wear_models(body, list)
+    if known { for s in 0..4u8 { ic_host.hide_worn(body, s, d.looks[s.to_u64()] != 0) } }
+    known
+}

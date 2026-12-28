@@ -1,0 +1,178 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What the order board needs to know every two seconds, kept as numbers: how many orders are open, which places
+// belong to which group, and when the next order runs out. Never saved; `Market.recount` works it out from the board.
+
+/// Which list of held places a group has, see `slot_hold`.
+@derive(Copy, Eq)
+pub enum Waits { No, Ship, Air, Fab, Drug }
+
+/// A group of goods with order places of its own. What may stand in them depends only on the tables.
+pub struct Slot { pub group: str, pub want: i64, pub pool: Vec<u64>, pub waits: Waits, pub open: i64 }
+
+@derive(Copy)
+pub struct BoardRules {
+    pub bids: i64
+    pub quick: i64
+    pub quick_a_day: i64
+    pub exports: i64
+    pub cleanup: i64
+    pub close: i64
+    pub rush: i64
+}
+
+pub struct Tally {
+    pub rules: BoardRules
+    pub slots: Vec<Slot>
+    /// Open orders: sealed bids, quick jobs and exports.
+    pub bids: i64 = 0
+    pub quick: i64 = 0
+    pub exports: i64 = 0
+    /// Open orders of customers, and the `changes` at which no more could be found.
+    pub clients: i64 = 0
+    pub client_dry: i64 = -1
+    /// Quick jobs that came onto the board on `quick_day`.
+    pub quick_day: i64 = -1
+    pub quick_new: i64 = 0
+    /// No order needs a look before this tick.
+    pub due: i64 = 0
+    /// An order changed hands or state, so company orders have to follow.
+    pub sync: bool = true
+    /// Goes up with every order that opens, changes state or leaves the board.
+    pub changes: i64 = 0
+    /// The day, changes, makeable goods and held places at which the board found no order to add.
+    pub fruitless: [i64; 4] = [-1, 0, 0, 0]
+}
+
+pub fn Tally.new(tables: Tables, data: PriceData) -> Tally {
+    let rules = tables.rules
+    let slots: Vec<Slot> = []
+    for row in 0..tables.slots.len() {
+        let group = tables.slots.text(row, 0).to_owned()
+        let waits: Waits = if group == "SHIPS" { .Ship } else if group == "AIRCRAFT" { .Air } else if group == "FAB" { .Fab }
+            else if group == "PHARMA_PRODUCT" { .Drug } else { .No }
+        slots.push(Slot { group: group, want: tables.slots.int(row, 1), pool: [], waits: waits, open: 0 })
+    }
+    for slot in mut slots { slot.pool = slot_pool(data, slot.group) }
+    Tally {
+        rules: BoardRules {
+            bids: rule_i(rules, "contract_open_bids_target"), quick: rule_i(rules, "contract_quick_fill_target"),
+            quick_a_day: rule_i(rules, "contract_quick_per_day"), exports: rule_i(rules, "contract_export_fill_target"),
+            cleanup: rule_i(rules, "contract_cleanup_ticks"), close: rule_i(rules, "contract_close_ticks"),
+            rush: rule_i(rules, "contract_rush_close_ticks"),
+        },
+        slots: slots,
+    }
+}
+
+/// The pool rows of the goods that may stand in the places of a group, each good once.
+priv fn slot_pool(data: PriceData, group: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for index in 0..data.pools.len() {
+        let row = data.pools[index]
+        if row.pool != 0u8 { continue }
+        let .Some(at) = data.at.lookup(row.item) else { continue }
+        if data.goods[at].group != group || data.goods[at].base <= 0 || !slot_deliverable(data.goods[at]) { continue }
+        let seen = false
+        for other in out { if data.pools[other].item == row.item { seen = true } }
+        if !seen { out.push(index) }
+    }
+    out
+}
+
+/// An open bid order of the ordinary board: no quick job, export or certified order.
+priv fn board_order(contract: Contract) -> bool {
+    contract.state == 0 && contract.kind != 1 && contract.kind != 3 && contract.mark == "" && !contract.client
+}
+
+/// Counts an open order in (`by` 1) or out (-1). Certified orders have no part in what the board wants to hold.
+priv fn count_open(mut market: Market, at: u64, by: i64) {
+    let kind = market.board.contracts[at].kind
+    if kind == 3 {
+        market.tally.exports += by
+        return
+    }
+    if market.board.contracts[at].mark != "" { return }
+    if market.board.contracts[at].client {
+        market.tally.clients += by
+        return
+    }
+    if kind == 1 {
+        market.tally.quick += by
+        return
+    }
+    market.tally.bids += by
+    let .Some(good) = market.good(market.board.contracts[at].item) else { return }
+    for slot in mut market.tally.slots { if slot.group == market.p.goods[good].group { slot.open += by } }
+}
+
+/// The day a quick job came onto the board.
+priv fn quick_made(rules: BoardRules, contract: Contract) -> i64 {
+    (contract.close_at - if contract.rush { rules.rush } else { rules.close }) / 24000
+}
+
+/// Quick jobs that came onto the board on this day, open or not.
+priv fn quick_today(mut market: Market, day: i64) -> i64 {
+    if market.tally.quick_day != day {
+        market.tally.quick_day = day
+        market.tally.quick_new = 0
+        for c in market.board.contracts { if c.kind == 1 && quick_made(market.tally.rules, c) == day { market.tally.quick_new += 1 } }
+    }
+    market.tally.quick_new
+}
+
+/// Puts a new order on the board. Nothing else may add one.
+pub fn Market.open_order(mut market: Market, move contract: Contract) {
+    if contract.kind == 1 && quick_made(market.tally.rules, contract) == market.tally.quick_day { market.tally.quick_new += 1 }
+    market.tally.due = std.num.min(market.tally.due, next_due(contract, market.tally.rules.cleanup))
+    market.tally.changes += 1
+    let open = contract.state == 0
+    if !open { market.tally.sync = true }
+    market.board.contracts.push(contract)
+    if open { count_open(mut market, market.board.contracts.len() - 1, 1) }
+}
+
+/// Moves an order on to another state. Nothing else may change one.
+pub fn Market.set_state(mut market: Market, at: u64, state: u64) {
+    let was = market.board.contracts[at].state
+    if was == 0 && state != 0 { count_open(mut market, at, -1) }
+    if was != 0 && state == 0 { count_open(mut market, at, 1) }
+    market.board.contracts[at].state = state
+    // Its times change with it, so the whole board is looked at once more.
+    market.tally.due = 0
+    market.tally.sync = true
+    market.tally.changes += 1
+}
+
+/// The tick at which this order needs a look.
+priv fn next_due(contract: Contract, cleanup: i64) -> i64 {
+    if contract.ended_at > 0 { return contract.ended_at + cleanup + 1 }
+    if contract.state == 0 || contract.state == 6 { contract.close_at }
+    else if contract.state == 1 { contract.deliver_by + 1 } else { 9223372036854775807 }
+}
+
+/// Is a group short of open orders, counting only what this world can deliver?
+priv fn slots_short(mut market: Market, now: i64) -> bool {
+    for row in 0..market.tally.slots.len() {
+        let want = market.tally.slots[row].want
+        let items = market.tally.slots[row].pool.len().to_i64()
+        let each = if items == 0 { 0 } else { (want + items - 1) / items }
+        let free = want - slot_waiting(mut market.board, market.tally.slots[row].waits, now)
+        if market.tally.slots[row].open < std.num.min(free, items * each) { return true }
+    }
+    false
+}
+
+/// Works the numbers out from the board, after loading a world.
+pub fn Market.recount(mut market: Market) {
+    market.tally.bids = 0
+    market.tally.quick = 0
+    market.tally.exports = 0
+    market.tally.clients = 0
+    for slot in mut market.tally.slots { slot.open = 0 }
+    for at in 0..market.board.contracts.len() { if market.board.contracts[at].state == 0 { count_open(mut market, at, 1) } }
+    market.tally.quick_day = -1
+    market.tally.due = 0
+    market.tally.sync = true
+    market.tally.changes += 1
+}

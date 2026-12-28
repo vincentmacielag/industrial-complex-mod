@@ -1,0 +1,445 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What the builder firms sell and how it looks block by block. The plans are the original's own,
+// packed; walls are laid here out of their pieces.
+
+pub const PLANS_FILE: str = "assets/indcomplex/data/build/plans.bin"
+/// No block of the plan here.
+pub const NOTHING: u16 = 65535
+const max_kinds: u64 = 32768
+/// How far above and below its ground a wall piece may reach.
+const wall_low: i64 = -4
+const wall_high: i64 = 16
+
+pub struct Firm {
+    pub id: str, pub name: str, pub blurb: str
+    pub mult: f64, pub speed: f64
+    /// Sells buildings; sells fortifications and walls.
+    pub buildings: bool, pub forts: bool
+}
+
+pub struct Piece {
+    pub id: str, pub label: str, pub group: str, pub fort: bool
+    pub tiers: Vec<str>, pub base: Vec<i64>
+    /// The nations whose style there is, and the numbers of all looks: these first, then 100 and up.
+    pub styles: Vec<str>, pub looks: Vec<i64>
+}
+
+pub struct Wall { pub id: str, pub label: str, pub tiers: Vec<str>, pub per_cell: Vec<i64>, pub heights: Vec<i64> }
+
+/// The price list and every plan on it.
+pub struct Book {
+    pub firms: Vec<Firm>, pub pieces: Vec<Piece>, pub walls: Vec<Wall>
+    pack: ic_site.Pack
+    notes: ic_core.Table
+}
+
+fn numbers(text: str, by: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for part in text.split(by) { if part.len() > 0 { out.push(std.num.parse_i64(part) ?? 0) } }
+    out
+}
+
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.len() > 0 { for part in text.split("|") { out.push(part.clone()) } }
+    out
+}
+
+pub fn Book.empty() -> Book { Book.read([]) }
+
+/// Out of the bytes of PLANS_FILE; empty when they are none.
+pub fn Book.read(move data: Vec<u8>) -> Book {
+    let pack = ic_site.Pack.parse(move data)
+    let t = ic_core.Table.parse(pack.text("catalogue") ?? "")
+    let notes = ic_core.Table.parse(pack.text("notes") ?? "")
+    let book = Book { firms: [], pieces: [], walls: [], pack: pack, notes: notes }
+    for r in 0..t.len() {
+        let kind = t.text(r, 0)
+        let id = t.text(r, 1).to_owned()
+        let label = t.text(r, 2).to_owned()
+        let group = t.text(r, 3).to_owned()
+        let fort = t.int(r, 4) == 1
+        if kind == "firm" {
+            book.firms.push(Firm { id: id, name: label, blurb: t.text(r, 5).to_owned(), mult: t.num(r, 6), speed: t.num(r, 7), buildings: t.int(r, 8) == 1, forts: fort })
+        } else if kind == "wall" {
+            book.walls.push(Wall { id: id, label: label, tiers: words(t.text(r, 5).to_owned()), per_cell: numbers(t.text(r, 6).to_owned(), "|"),
+                heights: numbers(t.text(r, 7).to_owned(), "|") })
+        } else {
+            book.pieces.push(Piece { id: id, label: label, group: group, fort: fort, tiers: words(t.text(r, 5).to_owned()),
+                base: numbers(t.text(r, 6).to_owned(), "|"), styles: words(t.text(r, 7).to_owned()), looks: numbers(t.text(r, 8).to_owned(), ",") })
+        }
+    }
+    book
+}
+
+pub fn Book.firm(b: Book, id: str) -> Option<u64> { index_by(b.firms, { f => f.id == id }) }
+pub fn Book.piece(b: Book, id: str) -> Option<u64> { index_by(b.pieces, { p => p.id == id }) }
+pub fn Book.wall(b: Book, id: str) -> Option<u64> { index_by(b.walls, { w => w.id == id }) }
+
+// ---- one plan ----
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Place { pub x: i64, pub y: i64, pub z: i64 }
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Column { pub x: i64, pub z: i64 }
+
+/// A box of the world with a kind of block, or NOTHING, for every place in it.
+pub struct Plan {
+    pub low: Place
+    pub wide: i64, pub tall: i64, pub deep: i64
+    pub cells: Vec<u16>
+    pub palette: Vec<str>
+    /// The height of the ground it stands on.
+    pub floor: i64
+    /// Cells that open and shut as a gate, and where the ammo dump, command post or barracks block goes.
+    pub gates: Vec<Place>
+    pub marks: Vec<(str, Place)>
+    /// Of a wall: the ground under each column of its middle line, so an upgrade does not measure its own wall.
+    pub grounds: Vec<Place>
+}
+
+pub fn Plan.room(low: Place, high: Place) -> Plan {
+    let (w, h, d) = (high.x - low.x + 1, high.y - low.y + 1, high.z - low.z + 1)
+    Plan { low: low, wide: w, tall: h, deep: d, cells: Vec.filled<u16>((w * h * d).to_u64(), NOTHING), palette: [], floor: 0, gates: [], marks: [], grounds: [] }
+}
+
+pub fn Plan.high(p: Plan) -> Place { Place { x: p.low.x + p.wide - 1, y: p.low.y + p.tall - 1, z: p.low.z + p.deep - 1 } }
+
+pub fn Plan.index(p: Plan, at: Place) -> Option<u64> {
+    let (x, y, z) = (at.x - p.low.x, at.y - p.low.y, at.z - p.low.z)
+    if x < 0 || y < 0 || z < 0 || x >= p.wide || y >= p.tall || z >= p.deep { return .None }
+    .Some(((y * p.deep + z) * p.wide + x).to_u64())
+}
+
+pub fn Plan.place(p: Plan, i: u64) -> Place {
+    let n = i.to_i64()
+    Place { x: p.low.x + n % p.wide, y: p.low.y + n / (p.wide * p.deep), z: p.low.z + n / p.wide % p.deep }
+}
+
+pub fn Plan.at(p: Plan, at: Place) -> u16 { if p.index(at) is .Some(i) { p.cells[i] } else { NOTHING } }
+
+pub fn Plan.put(mut p: Plan, at: Place, kind: u16) { if p.index(at) is .Some(i) { p.cells[i] = kind } }
+
+/// The number of a block state in the plan's palette, added when it is new.
+pub fn Plan.kind(mut p: Plan, state: str) -> u16 {
+    if index_by(p.palette, { s => s == state }) is .Some(i) { return i.to_u16() }
+    if p.palette.len() >= max_kinds { return NOTHING }
+    p.palette.push(state.clone())
+    (p.palette.len() - 1).to_u16()
+}
+
+pub fn is_air(state: str) -> bool { state == "minecraft:air" }
+
+pub fn Plan.airs(p: Plan) -> Vec<bool> { p.palette.map { s => is_air(s) } }
+
+pub fn Plan.area(p: Plan) -> ic_site.Area { ic_site.Area { x0: p.low.x, z0: p.low.z, x1: p.low.x + p.wide - 1, z1: p.low.z + p.deep - 1 } }
+
+// ---- buildings ----
+
+/// "command_post,3,1,4|barracks,6,1,1" and "3,1,0|4,1,0" as names with places.
+fn spots(text: str, named: bool) -> Vec<(str, Place)> {
+    let out: Vec<(str, Place)> = []
+    for part in words(text) {
+        let f = part.split(",")
+        let skip: u64 = if named { 1 } else { 0 }
+        if f.len() != skip + 3 { continue }
+        let n: [i64; 3] = [0; 3]
+        for i in 0..3 { n[i] = std.num.parse_i64(f[skip + i]) ?? 0 }
+        out.push((if named { f[0].clone() } else { "" }, Place { x: n[0], y: n[1], z: n[2] }))
+    }
+    out
+}
+
+pub fn plan_key(kind: str, id: str, tier: i64, look: i64) -> str { "$kind/$id/$tier/$look" }
+
+/// Width, depth and height of a building as the price list shows them, before it is turned.
+pub fn Book.size(b: Book, id: str, tier: i64, look: i64) -> Option<(i64, i64, i64)> {
+    let r = b.notes.row(plan_key("piece", id, tier, look))?
+    .Some((b.notes.int(r, 1), b.notes.int(r, 2), b.notes.int(r, 3)))
+}
+
+/// The middle one of the ground heights under a w by d building centred here, measured every third block.
+pub fn footing_height(x0: i64, z0: i64, w: i64, d: i64, ground: (i64, i64) -> i64) -> i64 {
+    let heights: Vec<i64> = []
+    let x = x0
+    while x < x0 + w {
+        let z = z0
+        while z < z0 + d {
+            heights.push(ground(x, z))
+            z += 3
+        }
+        x += 3
+    }
+    heights.sort()
+    heights[heights.len() / 2]
+}
+
+/// A building centred on (cx, cz) and turned clockwise `rot` times. `floor` of an older one is kept, else the ground decides.
+pub fn Book.building(b: Book, id: str, tier: i64, look: i64, rot: i64, cx: i64, cz: i64, floor: Option<i64>, ground: (i64, i64) -> i64) -> Option<Plan> {
+    let key = plan_key("piece", id, tier, look)
+    let raw = b.pack.load(key)?
+    let turn = (rot & 3).to_u8()
+    let (w, d) = ic_site.rot_dims(raw.w, raw.d, turn)
+    let (p, kinds) = b.blank_plan(key, raw, turn, cx, cz, floor ?? footing_height(cx - w / 2, cz - d / 2, w, d, ground))
+    p.fill(raw, kinds, turn, 0, raw.pos.len())
+    .Some(p)
+}
+
+/// The plan without its blocks, and the numbers its palette has there. `on` is the height of the ground.
+fn Book.blank_plan(b: Book, key: str, raw: ic_site.Packed, turn: u8, cx: i64, cz: i64, on: i64) -> (Plan, Vec<u16>) {
+    let (w, d) = ic_site.rot_dims(raw.w, raw.d, turn)
+    let (x0, z0) = (cx - w / 2, cz - d / 2)
+    // ground_y counts from the lowest layer up to the plan's ground
+    let p = Plan { low: Place { x: x0, y: on - raw.ground_y, z: z0 }, wide: w, tall: raw.h, deep: d, cells: Vec.filled<u16>((w * raw.h * d).to_u64(), NOTHING),
+        palette: [], floor: on, gates: [], marks: [], grounds: [] }
+    let kinds: Vec<u16> = []
+    for state in raw.pal { kinds.push(p.kind(ic_site.rotate_state(state, turn))) }
+    let from = Place { x: x0, y: on, z: z0 }
+    if b.notes.row(key) is .Some(r) {
+        for (_, q) in spots(b.notes.text(r, 4).to_owned(), false) { p.gates.push(turned(q, from, raw, turn)) }
+        for (name, q) in spots(b.notes.text(r, 5).to_owned(), true) { p.marks.push((name.clone(), turned(q, from, raw, turn))) }
+    }
+    (p, kinds)
+}
+
+/// Puts some of its blocks in.
+fn Plan.fill(mut p: Plan, raw: ic_site.Packed, kinds: Vec<u16>, turn: u8, from: u64, to: u64) {
+    let (w, d) = (raw.w.to_u64(), raw.d.to_u64())
+    for i in from..to {
+        let n = raw.pos[i]
+        let (x, z) = ic_site.rot_xy((n % w).to_i64(), (n / w % d).to_i64(), raw.w, raw.d, turn)
+        p.cells[(((n / (w * d)).to_i64() * p.deep + z) * p.wide + x).to_u64()] = kinds[raw.idx[i].to_u64()]
+    }
+}
+
+/// Whether special blocks go into this building once it stands.
+pub fn Book.has_marks(b: Book, j: Job) -> bool {
+    if b.notes.row(plan_key("piece", j.what, j.tier, j.look)) is .Some(r) { b.notes.text(r, 5) != "" } else { false }
+}
+
+fn turned(q: Place, from: Place, raw: ic_site.Packed, turn: u8) -> Place {
+    let (x, z) = ic_site.rot_xy(q.x, q.z, raw.w, raw.d, turn)
+    Place { x: from.x + x, y: from.y + q.y, z: from.z + z }
+}
+
+// ---- walls ----
+
+/// A piece of wall: x along the wall, z across it with the outside to the south, y 0 is the ground.
+struct Panelling { w: i64, d: i64, x0: i64, z0: i64, body: ic_site.Packed, solid: Vec<u16>, gates: Vec<Place> }
+
+fn Book.panelling(b: Book, part: str, wall: str, tier: i64) -> Option<Panelling> {
+    let key = plan_key(part, wall, tier, 0)
+    let body = b.pack.load(key)?
+    let r = b.notes.row(key)?
+    let solid = Vec.filled<u16>((body.w * body.h * body.d).to_u64(), NOTHING)
+    for i in 0..body.pos.len() { solid[body.pos[i]] = body.idx[i] }
+    let gates = spots(b.notes.text(r, 4).to_owned(), false).map { g => g.1 }
+    .Some(Panelling { w: b.notes.int(r, 6), d: b.notes.int(r, 7), x0: b.notes.int(r, 8), z0: b.notes.int(r, 9), body: body, solid: solid, gates: gates })
+}
+
+fn Panelling.at(t: Panelling, x: i64, y: i64, z: i64) -> u16 {
+    let (a, b, c) = (x - t.x0, y + t.body.ground_y, z - t.z0)
+    if a < 0 || b < 0 || c < 0 || a >= t.body.w || b >= t.body.h || c >= t.body.d { return NOTHING }
+    t.solid[((b * t.body.d + c) * t.body.w + a).to_u64()]
+}
+
+/// How a piece is laid on a run: mirrored along it, across it, and turned for runs along z.
+@derive(Copy)
+struct Lay { along_x: bool, flip_x: bool, flip_z: bool }
+
+/// The plan's numbers for the states of a piece laid like this.
+fn Plan.learn(mut p: Plan, t: Panelling, lay: Lay) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for state in t.body.pal {
+        let s = state.clone()
+        if lay.flip_x { s = ic_site.mirror_state(s, ic_site.MIRROR_LR) }
+        if lay.flip_z { s = ic_site.mirror_state(s, ic_site.MIRROR_FB) }
+        if !lay.along_x { s = ic_site.rotate_state(s, 1) }
+        out.push(p.kind(s))
+    }
+    out
+}
+
+@derive(Copy)
+struct Stretch { x: i64, z: i64, dx: i64, dz: i64, len: i64 }
+
+fn Stretch.spot(s: Stretch, i: i64) -> (i64, i64) { (s.x + s.dx * i, s.z + s.dz * i) }
+
+/// A block of a wall. Air of a piece, `shy`, leaves what is there.
+@derive(Copy)
+struct Bit { at: Place, kind: u16, shy: bool }
+
+/// Gives the plan a box just as large as these blocks and puts them in.
+fn Plan.hold(mut p: Plan, bits: Vec<Bit>) {
+    if bits.is_empty() { return }
+    let (low, high) = (bits[0].at, bits[0].at)
+    for b in bits {
+        low = Place { x: std.num.min(low.x, b.at.x), y: std.num.min(low.y, b.at.y), z: std.num.min(low.z, b.at.z) }
+        high = Place { x: std.num.max(high.x, b.at.x), y: std.num.max(high.y, b.at.y), z: std.num.max(high.z, b.at.z) }
+    }
+    let box = Plan.room(low, high)
+    p.low = low
+    p.wide = box.wide
+    p.tall = box.tall
+    p.deep = box.deep
+    p.cells = box.cells
+    for b in bits { if !b.shy || p.at(b.at) == NOTHING { p.put(b.at, b.kind) } }
+}
+
+/// Column `tx` of the piece at step `i` of the stretch.
+fn Plan.column(mut p: Plan, mut bits: Vec<Bit>, s: Stretch, i: i64, t: Panelling, kinds: Vec<u16>, tx: i64, lay: Lay, ground: i64) {
+    let (x, z) = s.spot(i)
+    let air = index_by(p.palette, { n => is_air(n) })
+    for dz in 0..t.d {
+        let off = (if lay.flip_z { t.d - 1 - dz } else { dz }) - t.d / 2
+        for y in wall_low..wall_high + 1 {
+            let at = if lay.along_x { Place { x: x, y: ground + y, z: z + off } } else { Place { x: x - off, y: ground + y, z: z } }
+            let n = t.at(tx, y, dz)
+            if n != NOTHING {
+                let kind = kinds[n.to_u64()]
+                bits.push(Bit { at: at, kind: kind, shy: air == .Some(kind.to_u64()) })
+            }
+            if t.gates.any({ g => g.x + t.x0 == tx && g.y == y && g.z + t.z0 == dz }) { p.gates.push(at) }
+        }
+    }
+}
+
+/// What a wall is ordered by: from one corner along x, then along z to the other, with its gate nearest to `gate`.
+@derive(Copy, Eq, bind.Pack)
+pub struct WallRun { pub x1: i64, pub z1: i64, pub x2: i64, pub z2: i64, pub gate: Option<Column>, pub no_gate: bool = false }
+
+pub fn WallRun.length(r: WallRun) -> i64 { std.i64.abs(r.x2 - r.x1) + std.i64.abs(r.z2 - r.z1) + 1 }
+
+fn sign(n: i64) -> i64 { if n > 0 { 1 } else if n < 0 { -1 } else { 0 } }
+
+/// The wall block by block. `ground` gives the height of the ground, without walls that stand there.
+pub fn Book.wall_plan(b: Book, id: str, tier: i64, r: WallRun, ground: (i64, i64) -> i64) -> Option<Plan> {
+    let seg = b.panelling("segment", id, tier)?
+    let gate = b.panelling("gate", id, tier)?
+    let end = b.panelling("end", id, tier)
+    let corner = b.panelling("corner", id, tier)
+    let runs: Vec<Stretch> = []
+    let (long_x, long_z) = (std.i64.abs(r.x2 - r.x1) + 1, std.i64.abs(r.z2 - r.z1) + 1)
+    if long_x > 1 { runs.push(Stretch { x: r.x1, z: r.z1, dx: sign(r.x2 - r.x1), dz: 0, len: long_x }) }
+    if long_z > 1 { runs.push(Stretch { x: r.x2, z: r.z1, dx: 0, dz: sign(r.z2 - r.z1), len: long_z }) }
+    if runs.len() == 0 { return .None }
+    let bent = runs.len() > 1
+
+    // the ground under the middle line
+    let grounds: Vec<Place> = []
+    for s in runs { for i in 0..s.len {
+        let (x, z) = s.spot(i)
+        let g = ground(x, z)
+        if !grounds.any({ k => k.x == x && k.z == z }) { grounds.push(Place { x: x, y: g, z: z }) }
+    } }
+    let bits: Vec<Bit> = []
+    let start = Place { x: r.x1, y: ground(r.x1, r.z1), z: r.z1 }
+    let p = Plan.room(start, start)
+    p.floor = start.y
+    p.grounds = grounds
+
+    // where the gate goes: on the longer run, or the one nearest to the wish
+    let on: u64 = if bent && runs[1].len > runs[0].len { 1 } else { 0 }
+    let first: i64 = 0
+    if !r.no_gate {
+        if r.gate is .Some(wish) {
+            let best = std.i64.MAX
+            for k in 0..runs.len() { for i in 0..runs[k].len {
+                let (x, z) = runs[k].spot(i)
+                let far = (wish.x - x) * (wish.x - x) + (wish.z - z) * (wish.z - z)
+                if far < best {
+                    best = far
+                    on = k
+                    first = i
+                }
+            } }
+            first -= gate.w / 2
+        } else { first = (runs[on].len - gate.w) / 2 }
+    }
+    let half = seg.d / 2
+    let fits = !r.no_gate && runs[on].len >= gate.w + (if bent { half + 1 } else { 0 })
+    let from = if bent && on == 1 { half + 1 } else { 0 }
+    let to = runs[on].len - gate.w - (if bent && on == 0 { half + 1 } else { 0 })
+    first = std.num.max(from, std.num.min(first, to))
+
+    for k in 0..runs.len() {
+        let s = runs[k]
+        let here = fits && k == on
+        // on a bent wall the outside of each run faces away from the other run
+        let flip_z = bent && (if k == 0 { r.z2 > r.z1 } else { r.x2 > r.x1 })
+        let back = s.dx + s.dz < 0
+        let lay = Lay { along_x: s.dx != 0, flip_x: back, flip_z: flip_z }
+        let other = Lay { flip_x: !back, ..lay }
+        let seg_kinds = p.learn(seg, lay)
+        let gate_kinds = p.learn(gate, lay)
+        let far_kinds: Vec<u16> = if end is .Some(e) { p.learn(e, lay) } else { [] }
+        let near_kinds: Vec<u16> = if end is .Some(e) { p.learn(e, other) } else { [] }
+        for i in 0..s.len {
+            if here && i >= first && i < first + gate.w { continue }
+            if corner is .Some(c) && bent && (if k == 0 { i >= s.len - 1 - c.w / 2 } else { i <= c.w / 2 }) { continue }
+            let (x, z) = s.spot(i)
+            let g = ground(x, z)
+            if end is .Some(e) {
+                if (!bent || k == 1) && i >= s.len - e.w && !(here && s.len - e.w < first + gate.w) {
+                    p.column(mut bits, s, i, e, far_kinds, i - (s.len - e.w), lay, g)
+                    continue
+                }
+                if (!bent || k == 0) && i < e.w && !(here && first < e.w) {
+                    p.column(mut bits, s, i, e, near_kinds, e.w - 1 - i, other, g)
+                    continue
+                }
+            }
+            p.column(mut bits, s, i, seg, seg_kinds, i % seg.w, lay, g)
+        }
+        if here {
+            let (x, z) = s.spot(first + gate.w / 2)
+            let g = ground(x, z)
+            for i in 0..gate.w { p.column(mut bits, s, first + i, gate, gate_kinds, i, lay, g) }
+        }
+    }
+    if bent {
+        let g = ground(r.x2, r.z1)
+        if corner is .Some(c) { p.corner(mut bits, c, r, g) } else {
+            let s = runs[0]
+            let lay = Lay { along_x: true, flip_x: s.dx < 0, flip_z: false }
+            let kinds = p.learn(seg, lay)
+            for i in s.len..s.len + half { p.column(mut bits, s, i, seg, kinds, i % seg.w, lay, g) }
+        }
+    }
+    p.hold(bits)
+    .Some(p)
+}
+
+/// The corner piece joins runs from the west and the north; it is turned to meet these two.
+fn Plan.corner(mut p: Plan, mut bits: Vec<Bit>, c: Panelling, r: WallRun, ground: i64) {
+    // south, west, north, east are 0 to 3, a turn to the right adds one
+    let a: i64 = if r.x2 > r.x1 { 1 } else { 3 }
+    let b: i64 = if r.z2 > r.z1 { 0 } else { 2 }
+    let turn: u8 = 0
+    for t in 0i64..4i64 {
+        let (west, north) = ((1 + t) & 3, (2 + t) & 3)
+        if (west == a && north == b) || (west == b && north == a) { turn = t.to_u8() }
+    }
+    let (mx, mz) = turned_about(c.w / 2, c.d / 2, turn)
+    let kinds: Vec<u16> = []
+    for state in c.body.pal { kinds.push(p.kind(ic_site.rotate_state(state, turn))) }
+    for i in 0..c.solid.len() {
+        if c.solid[i] == NOTHING { continue }
+        let n = i.to_i64()
+        let (x, z) = turned_about(n % c.body.w + c.x0, n / c.body.w % c.body.d + c.z0, turn)
+        let y = n / (c.body.w * c.body.d) - c.body.ground_y
+        bits.push(Bit { at: Place { x: r.x2 - mx + x, y: ground + y, z: r.z1 - mz + z }, kind: kinds[c.solid[i].to_u64()], shy: false })
+    }
+}
+
+/// A place turned clockwise about the origin.
+fn turned_about(x: i64, z: i64, turn: u8) -> (i64, i64) {
+    match turn & 3 {
+        0 => (x, z),
+        1 => (-z, x),
+        2 => (-x, -z),
+        _ => (z, -x),
+    }
+}

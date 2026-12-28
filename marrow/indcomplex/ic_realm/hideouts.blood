@@ -1,0 +1,218 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Hideouts: where the crime groups may put up their stash houses, warehouses and compounds, how big these are, who
+// stands guard there, and which houses of the syndicate a player knows. The ground itself is looked at in `mod`.
+
+/// Ticks from one try for a new spot to the next.
+pub const HIDEOUT_SCAN: i64 = 200
+/// Nobody gets more of them than this within that many blocks.
+const HIDEOUTS_NEAR: u64 = 4
+const NEAR: i64 = 450
+/// Blocks between two sites, and from a site to the front of a syndicate house.
+const SITES_APART: i64 = 220
+/// From the middle of the spawn town to its edge.
+const SPAWN_TOWN: f64 = 120.0
+const FRONTS_APART: i64 = 100
+const MAX_POSTS: u64 = 6
+/// A syndicate house is known to whoever comes closer than this.
+const FRONT_SEEN: i64 = 16
+const DESERT_GANG: str = "dust_reckoning"
+
+/// The building of a group: `w` by `d` blocks, its front to the south. In its capture it starts at `left`, `ground`, `back`.
+pub struct HideoutHouse {
+    pub gang: str, pub tier: i64
+    pub w: i64, pub d: i64, pub left: i64, pub ground: i64, pub back: i64
+    /// Where guards stand, from the lowest corner; y from the ground.
+    pub posts: Vec<Spot3>
+}
+
+/// A building on its way into the world. x and z are its lowest corner, y the ground it stands on.
+@derive(bind.Pack)
+pub struct Raising {
+    pub site: i64, pub gang: str, pub tier: i64
+    pub x: i64, pub y: i64, pub z: i64
+    /// Pieces of ground cleared so far, then blocks put down.
+    pub cleared: i64, pub done: i64
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub struct GuardPost { pub site: i64, pub at: Spot3 }
+
+/// The front of a house of the crime syndicate, and the players who know it.
+@derive(bind.Pack)
+pub struct SyndicateHouse { pub front: Spot3, pub nation: str, pub known: Vec<u64> }
+
+@derive(bind.Pack)
+pub struct HideoutState { pub raising: Vec<Raising>, pub posts: Vec<GuardPost>, pub houses: Vec<SyndicateHouse>, pub camps: Vec<Camp>, pub ledger: LedgerBook, pub grades: Vec<Grade> }
+
+pub fn HideoutState.new() -> HideoutState { HideoutState { raising: [], posts: [], houses: [], camps: [], ledger: LedgerBook.new(), grades: [] } }
+
+pub fn hideout_house(tables: Tables, gang: str, tier: i64) -> Option<HideoutHouse> {
+    let t = tables.hideouts
+    for r in 0..t.len() {
+        if t.text(r, 0) != gang || table_int(t, r, 1) != tier { continue }
+        let posts: Vec<Spot3> = []
+        for post in t.text(r, 7).to_owned().split("|") {
+            let at = post.split(",")
+            posts.push(Spot3 { x: std.num.parse_i64(at[0]) ?? 0, y: std.num.parse_i64(at[1]) ?? 0, z: std.num.parse_i64(at[2]) ?? 0 })
+        }
+        return .Some(HideoutHouse { gang: gang.clone(), tier: tier, w: table_int(t, r, 2), d: table_int(t, r, 3),
+            left: table_int(t, r, 4), ground: table_int(t, r, 5), back: table_int(t, r, 6), posts: posts })
+    }
+    .None
+}
+
+/// How far from its middle a site still counts as theirs.
+pub fn HideoutHouse.radius(h: HideoutHouse) -> i64 {
+    let least = if h.tier == 1 { 9 } else if h.tier == 2 { 15 } else { 19 }
+    std.num.max(least, std.num.max(h.w, h.d) / 2 + 2)
+}
+
+/// How far a spot in an ordinary world is from the edge of the spawn town and of all places in the nations' plan, also of
+/// those that are not built yet.
+pub fn Realm.settled_edge(realm: Realm, x: i64, z: i64) -> f64 {
+    let best = far_between((x, z), (realm.planning.x, realm.planning.z)) - SPAWN_TOWN
+    for p in realm.planning.places { if !is_lot(p.kind) { best = std.num.min(best, far_between((x, z), (p.x, p.z)) - footprint(p.kind).to_f64() / 2.0) } }
+    best
+}
+
+/// What a spot this far from the edge of the nearest town is good for: the tier, and whether it belongs to the town.
+pub fn hideout_tier(edge: f64, mut rng: ic_core.Rng) -> Option<(i64, bool)> {
+    if edge >= 70.0 && edge <= 240.0 { return .Some((1, true)) }
+    if edge > 330.0 { return .Some((if rng.next_int(10) < 7 { 2 } else { 3 }, false)) }
+    .None
+}
+
+/// One of the groups at home in this nation; where none is, any but the desert's.
+pub fn hideout_gang(tables: Tables, nation: str, mut rng: ic_core.Rng) -> str {
+    let home: Vec<str> = []
+    let any: Vec<str> = []
+    for r in 0..tables.gangs.len() {
+        let id = tables.gangs.text(r, 0).to_owned()
+        if nation != "" && gang_list(tables, id, 5).contains(nation) { home.push(id.clone()) }
+        if id != DESERT_GANG { any.push(id) }
+    }
+    let from = if home.is_empty() { any } else { home }
+    if from.is_empty() { "" } else { from[rng.next_int(from.len())].clone() }
+}
+
+/// The height to build at, from the ground at points all over the lot; `.None` when it is too steep.
+pub fn hideout_level(tier: i64, move heights: Vec<i64>) -> Option<i64> {
+    if heights.is_empty() { return .None }
+    heights.sort()
+    let slope = heights[heights.len() - 1] - heights[0]
+    if slope > (if tier == 1 { 3 } else { 4 }) { .None } else { .Some(heights[heights.len() / 2]) }
+}
+
+fn far2(a: Spot3, x: i64, z: i64) -> i64 { (a.x - x) * (a.x - x) + (a.z - z) * (a.z - z) }
+
+/// Whether this player has as many sites around them as anybody gets.
+pub fn Realm.hideouts_enough(realm: Realm, x: i64, z: i64) -> bool {
+    realm.crime.sites.filter { s => far2(Spot3 { x: s.x, y: 0, z: s.z }, x, z) < NEAR * NEAR }.len() >= HIDEOUTS_NEAR
+}
+
+/// Whether another criminal place is too close to this spot.
+pub fn Realm.hideouts_crowd(realm: Realm, x: i64, z: i64) -> bool {
+    for s in realm.crime.sites { if far2(Spot3 { x: s.x, y: 0, z: s.z }, x, z) < SITES_APART * SITES_APART { return true } }
+    for h in realm.hideouts.houses { if (h.front.x - x).abs() < FRONTS_APART && (h.front.z - z).abs() < FRONTS_APART { return true } }
+    false
+}
+
+/// Registers a site whose lowest corner is x, z on ground of height y, and has it built. `crates` hold money or goods.
+pub fn Realm.raise_hideout(mut realm: Realm, tables: Tables, h: HideoutHouse, city: bool, x: i64, y: i64, z: i64, crates: Vec<(Spot3, bool)>, mut rng: ic_core.Rng) -> i64 {
+    let middle = Spot3 { x: x + h.w / 2, y: y + 1, z: z + h.d / 2 }
+    let id = realm.add_stash(tables, h.gang, h.tier, city, middle, h.radius(), std.num.min(h.posts.len(), MAX_POSTS).to_i64(), crates, mut rng)
+    for p in h.posts { realm.hideouts.posts.push(GuardPost { site: id, at: Spot3 { x: x + p.x, y: y + p.y, z: z + p.z } }) }
+    realm.hideouts.raising.push(Raising { site: id, gang: h.gang.clone(), tier: h.tier, x: x, y: y, z: z, cleared: 0, done: 0 })
+    id
+}
+
+/// The building of a site is finished.
+pub fn Realm.hideout_done(mut realm: Realm, site: i64) { realm.hideouts.raising = realm.hideouts.raising.filter { r => r.site != site } }
+
+/// Forgets a site that will not be built.
+pub fn Realm.drop_hideout(mut realm: Realm, site: i64) {
+    realm.hideout_done(site)
+    realm.hideouts.posts = realm.hideouts.posts.filter { p => p.site != site }
+    realm.hideouts.camps = realm.hideouts.camps.filter { c => c.site != site }
+    realm.crime.sites = realm.crime.sites.filter { s => s.id != site }
+    realm.crime.known = realm.crime.known.filter { k => k.site_id != site }
+}
+
+/// Whether the building of a site stands: until then nobody guards it.
+pub fn Realm.hideout_stands(realm: Realm, site: i64) -> bool { !realm.hideouts.raising.any({ r => r.site == site }) }
+
+pub fn Realm.posts_of(realm: Realm, site: i64) -> Vec<Spot3> { realm.hideouts.posts.filter({ p => p.site == site }).map { p => p.at } }
+
+// ---- houses of the syndicate ----
+
+/// Tells of a house of the syndicate; its front is where one stands before the door.
+pub fn Realm.add_syndicate(mut realm: Realm, front: Spot3, nation: str) {
+    if realm.hideouts.houses.any({ h => h.front == front }) { return }
+    realm.hideouts.houses.push(SyndicateHouse { front: front, nation: nation.clone(), known: [] })
+}
+
+/// The player learns of the house in this row; the line to tell them, or "" when they knew.
+pub fn Realm.learn_syndicate(mut realm: Realm, player: u64, i: u64) -> str {
+    if realm.hideouts.houses[i].known.contains(player) { return "" }
+    realm.hideouts.houses[i].known.push(player)
+    let f = realm.hideouts.houses[i].front
+    "You learned of a syndicate hideout at ${f.x} ${f.z}. They buy stolen goods and sell guns. Type /hideouts to list them."
+}
+
+/// What a player hears who stands here.
+pub fn Realm.syndicate_walk(mut realm: Realm, player: u64, at: Spot3) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..realm.hideouts.houses.len() {
+        let f = realm.hideouts.houses[i].front
+        if far2(f, at.x, at.z) + (f.y - at.y) * (f.y - at.y) >= FRONT_SEEN * FRONT_SEEN { continue }
+        let line = realm.learn_syndicate(player, i)
+        if line != "" { out.push(line) }
+    }
+    out
+}
+
+/// Inside the walls of a house of the syndicate. What lies there is the crooks' own.
+pub fn Realm.in_syndicate_house(realm: Realm, at: Spot3) -> bool {
+    realm.hideouts.houses.any({ h => (at.x - h.front.x).abs() <= 7 && at.z - h.front.z >= -14 && at.z - h.front.z <= -2 && at.y - h.front.y >= -1 && at.y - h.front.y <= 10 })
+}
+
+/// The nearest house this player does not know, for a tip-off.
+pub fn Realm.unknown_syndicate(realm: Realm, player: u64, at: Spot3) -> Option<u64> {
+    let best: Option<(u64, i64)> = .None
+    for i in 0..realm.hideouts.houses.len() {
+        let h = realm.hideouts.houses[i]
+        let far = far2(h.front, at.x, at.z) + (h.front.y - at.y) * (h.front.y - at.y)
+        if h.known.contains(player) || (best is .Some(b) && b.1 <= far) { continue }
+        best = .Some((i, far))
+    }
+    if best is .Some(b) { .Some(b.0) } else { .None }
+}
+
+/// The answer to /hideouts.
+pub fn Realm.hideouts_text(realm: Realm, player: u64) -> str {
+    let out = "Syndicate hideouts you know:"
+    let none = true
+    for h in realm.hideouts.houses {
+        if !h.known.contains(player) { continue }
+        out.push(" [${h.front.x} ${h.front.z}]")
+        none = false
+    }
+    if none { out.push(" none yet. Ask a Black Ledger contact for a tip-off.") }
+    out
+}
+
+/// A place a player knows, for a map: its name, where it is, and the group it belongs to or "" for the syndicate.
+pub struct HideoutPin { pub name: str, pub x: i64, pub z: i64, pub gang: str }
+
+pub fn Realm.hideout_pins(realm: Realm, tables: Tables, player: u64) -> Vec<HideoutPin> {
+    let out: Vec<HideoutPin> = []
+    for s in realm.crime.sites { if realm.knows_stash(player, s.id) { out.push(HideoutPin { name: gang_name(tables, s.faction), x: s.x, z: s.z, gang: s.faction.clone() }) } }
+    let n: i64 = 1
+    for h in realm.hideouts.houses {
+        if !h.known.contains(player) { continue }
+        out.push(HideoutPin { name: "Syndicate hideout $n", x: h.front.x, z: h.front.z, gang: "" })
+        n += 1
+    }
+    out
+}

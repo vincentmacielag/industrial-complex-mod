@@ -1,0 +1,358 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What vehicles cost: fuel at the pump and a race car for hire. The money is that of the player's account in the market.
+
+const PUMP: str = "indcomplex:fuel_pump"
+const BARREL: u32 = 200
+const HIRE_TICKS: i64 = 6000
+const HIRE_PRICES: [i64; 5] = [0, 50, 100, 250, 500]
+
+/// A fuel pump somebody placed or just used.
+@derive(Copy)
+struct Pump {
+    dim: i32
+    x: i32
+    y: i32
+    z: i32
+    rules: ic_move.FuelPump
+    /// Its model stands, and how often in a row its block was not there.
+    seen: bool = false
+    missed: u8 = 0
+    /// Nobody was near at the last look.
+    away: bool = false
+}
+
+/// A race car its owner offers for hire, and who has it.
+@derive(Copy, bind.Pack)
+struct Hire {
+    uid: u32
+    price: i64 = 0
+    renter: u64 = 0
+    /// Ticks the renter still has.
+    left: i64 = 0
+    /// Who was told the price, and for how long a second click pays it.
+    asked: u64 = 0
+    asking: i64 = 0
+}
+
+/// Whether a block of ours stands around x, y, z: a Charging Station, or else a fuel barrel or tank.
+fn any_near(dim: i32, x: i64, y: i64, z: i64, side: i64, down: i64, up: i64, station: bool) -> bool needs { marrow.WorldRead } {
+    let (wide, tall) = ((side * 2 + 1).to_u64(), (down + up + 1).to_u64())
+    let near = Vec.filled<u32>(wide * wide * tall, 0)
+    if !ic_host.blocks(dim, x - side, y - down, z - side, wide, tall, wide, mut near[0..near.len()]) { return false }
+    let last: u32 = 0
+    for state in near {
+        if state == last || state == ic_host.UNLOADED { continue }
+        last = state
+        if state != 0 && (if station { ic_host.state_name(state).starts_with("indcomplex:charging_station") } else { holds_fuel(state) }) { return true }
+    }
+    false
+}
+
+fn holds_fuel(state: u32) -> bool needs { marrow.WorldRead } {
+    let name = ic_host.state_name(state)
+    name.starts_with("indcomplex:") && (name.contains("fuel_tank") || name == "indcomplex:fuel_barrel" || name.starts_with("indcomplex:fuel_barrel["))
+}
+
+// ---- pumps ----
+
+fn Garage.pump_at(mut g: Garage, dim: i32, x: i32, y: i32, z: i32) -> u64 {
+    for k in 0..g.pumps.len() { if g.pumps[k].dim == dim && g.pumps[k].x == x && g.pumps[k].y == y && g.pumps[k].z == z { return k } }
+    g.pumps.push(Pump { dim: dim, x: x, y: y, z: z, rules: ic_move.FuelPump.new() })
+    g.pumps.len() - 1
+}
+
+fn move_place(mut g: Game, ev: ic_host.Event) {
+    if ev.block_hash != content.canonical_parse_hash(PUMP) { return }
+    let k = g.garage.pump_at(ev.dim, ev.x, ev.y, ev.z)
+    // One of a town or of builders gives nothing away.
+    if ev.player_id != 0 { g.garage.pumps[k].rules.placed_by_player = true }
+}
+
+fn move_break(mut g: Game, ev: ic_host.Event) {
+    for p in g.garage.pumps { if p.dim == ev.dim && p.x == ev.x && p.y == ev.y && p.z == ev.z { g.scene.remove(pump_prop(p)) } }
+    g.garage.pumps = g.garage.pumps.filter { p => p.dim != ev.dim || p.x != ev.x || p.y != ev.y || p.z != ev.z }
+}
+
+/// A right click on a pump; always ours.
+fn move_use(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.flags & OFF_HAND_USE != 0 { return true }
+    let .Some(r) = ic_host.rider(ev.player_id) else { return true }
+    if ev.block_hash == content.canonical_parse_hash(AMMO_CRATE) {
+        g.rearm(ev, r)
+        return true
+    }
+    let k = g.garage.pump_at(ev.dim, ev.x, ev.y, ev.z)
+    let held = ic_host.player_stack_get(r.id, r.slot)
+    if held.count > 0 && is_item(held.bits, g.garage.tools.can) { g.fill_can(k, r, held) } else { g.fill_tank(k, r) }
+    true
+}
+
+/// Next to a barrel or tank of their own, players pump for nothing.
+fn Pump.free(p: Pump, r: ic_host.Rider) -> bool needs { marrow.WorldRead } {
+    r.creative || (p.rules.placed_by_player && any_near(p.dim, p.x.to_i64(), p.y.to_i64(), p.z.to_i64(), 3, 1, 2, false))
+}
+
+fn Game.pays(mut g: Game, r: ic_host.Rider, cost: i64, why: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let account = g.trade.account(r.id)
+    cost == 0 || (account != 0 && g.trade.market.charge(account, cost, why, g.trade.market.now / 24000))
+}
+
+/// One step of filling the nearest vehicle; the game repeats the click while the button is held.
+fn Game.fill_tank(mut g: Game, k: u64, r: ic_host.Rider) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let p = g.garage.pumps[k]
+    let now = g.trade.market.now
+    let air = ic_host.state_name(ic_host.get_block(p.dim, p.x, p.y, p.z)).contains("aviation=true")
+    let found = g.garage.to_fill(p, air)
+    let i = found ?? 0
+    let (fuel, cap, dx, dz) = if found is .None { (0.0f64, 0.0f64, 0.0f64, 0.0f64) } else {
+        (g.garage.m.v[i].fuel, g.garage.m.t.fuel_cap[g.garage.m.v[i].profile.to_u64()], g.garage.m.v[i].x - p.x.to_f64() - 0.5, g.garage.m.v[i].z - p.z.to_f64() - 0.5)
+    }
+    let (free, price) = (p.free(r), if air { 1.8 } else { 1.0f64 })
+    // First as if they could pay, to know the price.
+    let after = p.rules
+    let o = ic_move.fuel_pump_pump(mut after, fuel, cap, now, r.creative, free, price, true, dx, dz, found is .Some(_), air)
+    if o.cost > 0 && !g.pays(r, o.cost, if air { "Aviation fuel" } else { "Fuel" }) {
+        after = p.rules
+        o = ic_move.fuel_pump_pump(mut after, fuel, cap, now, r.creative, free, price, false, dx, dz, true, air)
+    }
+    g.garage.pumps[k].rules = after
+    if o.pumped > 0.0 { ic_move.vehicle_set_fuel(mut g.garage.m, i, o.fuel_out) }
+    if o.sound_fill { g.garage.pump_sound(k, "minecraft:item.bucket.fill", 0.35, 0.5 + 0.2 * o.fuel_out / cap) }
+    if o.sound_note { g.garage.pump_sound(k, "minecraft:block.note_block.bit", 0.6, 1.6) }
+    if o.msg.len() > 0 { ic_host.say_bar(r.id, o.msg) }
+}
+
+fn Game.fill_can(mut g: Game, k: u64, r: ic_host.Rider, can: ic_host.StackInfo) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let p = g.garage.pumps[k]
+    let (have, now, free) = (litres_in(can), g.trade.market.now, p.free(r))
+    let after = p.rules
+    let (litres, o) = ic_move.fuel_pump_fill_can(mut after, have, now, r.creative, free, 1.0, true, r.yaw.to_f64())
+    let paid = g.pays(r, o.cost, "Jerrycan fuel")
+    if paid {
+        g.garage.pumps[k].rules = after
+        if litres != have { set_litres(r, r.slot, can, litres) }
+        if o.sound_fill { g.garage.pump_sound(k, "minecraft:item.bucket.fill", 0.7, 0.7) }
+    }
+    if o.msg.len() > 0 { ic_host.say_bar(r.id, if paid { o.msg } else { "Not enough money: ${o.cost}" }) }
+}
+
+fn Garage.pump_sound(g: Garage, k: u64, name: str, volume: f64, pitch: f64) needs { marrow.WorldWrite } {
+    let p = g.pumps[k]
+    ic_host.noise(name, p.dim, p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5, volume, pitch)
+}
+
+/// The nearest vehicle the pump reaches that burns its kind of fuel.
+fn Garage.to_fill(g: Garage, p: Pump, air: bool) -> Option<u64> {
+    let (x, y, z) = (p.x.to_f64(), p.y.to_f64(), p.z.to_f64())
+    let reach = ic_move.Solid { lo: [x - 6.0, y - 3.0, z - 6.0], hi: [x + 7.0, y + 4.0, z + 7.0] }
+    let best = 6.5 * 6.5
+    let out: Option<u64> = .None
+    for i in 0..g.m.len() {
+        let kind = g.m.t.hot[g.m.v[i].profile.to_u64()].kind
+        if g.m.v[i].dim != p.dim || (kind == 2 || kind == 3) != air || !g.m.t.takes_fuel[g.m.v[i].profile.to_u64()] || g.m.v[i].flags & 64 != 0 { continue }
+        let (dx, dy, dz) = (g.m.v[i].x - x - 0.5, g.m.v[i].y - y - 0.5, g.m.v[i].z - z - 0.5)
+        let far = dx * dx + dy * dy + dz * dz
+        if far < best && g.m.body(i).meets(reach) {
+            best = far
+            out = .Some(i)
+        }
+    }
+    out
+}
+
+/// The aviation pump is the same block in another state, so its item is put down here.
+fn Garage.place_air_pump(mut g: Garage, r: ic_host.Rider, u: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if u.at is .None { return false }
+    let (x, y, z) = (u.x + (if u.face == 5 { 1 } else if u.face == 4 { -1 } else { 0 }), u.y + (if u.face == 1 { 1 } else if u.face == 0 { -1 } else { 0 }),
+        u.z + (if u.face == 3 { 1 } else if u.face == 2 { -1 } else { 0 }))
+    // It faces the player.
+    let facing = ["north", "east", "south", "west"][(std.f64.floor(r.yaw.to_f64() / 90.0 + 0.5).to_i64() & 3).to_u64()]
+    let .Some(state) = ic_host.state_id("$PUMP[aviation=true,facing=$facing]") else { return false }
+    if ic_host.get_block(r.dim, x, y, z) != 0 || !has_one(r, u.item_hash, true) { return true }
+    ic_host.set_block(r.dim, x, y, z, state)
+    let k = g.pump_at(r.dim, x, y, z)
+    g.pumps[k].rules.placed_by_player = true
+    g.pump_sound(k, "minecraft:block.metal.place", 1.0, 0.8)
+    true
+}
+
+// ---- jerrycans ----
+
+fn litres_in(can: ic_host.StackInfo) -> u32 needs { marrow.WorldRead } { match ic_host.stack_meta_read(can.meta) { .Some((_grade, _seen, l)) => l.to_u32(), .None => 0 } }
+fn set_litres(r: ic_host.Rider, slot: u16, can: ic_host.StackInfo, litres: u32) needs { marrow.WorldWrite } {
+    let _ = ic_host.set_player_stack_meta(r.id, slot, can.bits, can.count, ic_host.stack_meta_write(-1, false, litres.to_u16()))
+}
+
+/// A jerrycan used on a fuel barrel or tank is filled for nothing; anywhere else a barrel out of the bag fills all cans.
+fn Garage.use_can(g: Garage, r: ic_host.Rider, u: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slot: u16 = if u.flags & OFF_HAND_USE != 0 { 40 } else { r.slot }
+    let held = ic_host.player_stack_get(r.id, slot)
+    if held.count == 0 || !is_item(held.bits, g.tools.can) { return false }
+    let (full, msg) = ic_move.jerrycan_fill_from_barrel(litres_in(held))
+    if u.at is .Some(_) && holds_fuel(ic_host.get_block(u.dim, u.x, u.y, u.z)) {
+        if msg.len() == 0 { return true }
+        set_litres(r, slot, held, full)
+        ic_host.noise("minecraft:item.bucket.fill", r.dim, u.x.to_f64() + 0.5, u.y.to_f64() + 0.5, u.z.to_f64() + 0.5, 0.8, 0.7)
+        ic_host.say_bar(r.id, msg)
+        return true
+    }
+    if msg.len() == 0 || !has_one(ic_host.Rider { creative: false, ..r }, our("fuel_barrel"), !r.creative) { return false }
+    let slots: Vec<u16> = []
+    let had: Vec<u32> = []
+    for k in 0..41u16 {
+        let s = ic_host.player_stack_get(r.id, k)
+        if s.count > 0 && is_item(s.bits, g.tools.can) {
+            slots.push(k)
+            had.push(litres_in(s))
+        }
+    }
+    let (now, _left, cans) = ic_move.jerrycan_decant_barrel(had, BARREL)
+    for k in 0..slots.len() { if now[k] != had[k] { set_litres(r, slots[k], ic_host.player_stack_get(r.id, slots[k]), now[k]) } }
+    ic_host.noise("minecraft:item.bucket.fill", r.dim, r.x, r.y, r.z, 0.8, 0.6, .Players)
+    ic_host.say_bar(r.id, "Decanted a barrel into $cans can(s)")
+    true
+}
+
+// ---- charging ----
+
+/// Once a second: an electric kart or a submarine that stands still next to a Charging Station fills its battery.
+fn Garage.charge(mut g: Garage, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let p = g.m.v[i].profile.to_u64()
+    let sub = g.m.t.hot[p].kind == SUB
+    if !sub && (!g.m.t.kart[p] || g.m.t.takes_fuel[p]) { return }
+    let (x, y, z) = (g.m.v[i].x, g.m.v[i].y, g.m.v[i].z)
+    let was = g.stands[i].spot
+    g.stands[i].spot = .Some((x, y, z))
+    let .Some((ox, oy, oz)) = was else { return }
+    let moved = (x - ox) * (x - ox) + (y - oy) * (y - oy) + (z - oz) * (z - oz)
+    if moved >= (if sub { 0.04 } else { 0.01 }) || g.m.v[i].fuel >= g.m.t.fuel_cap[p] - 0.01 || g.m.v[i].flags & 64 != 0 { return }
+    let (side, down, up) = if sub { (6i64, 2i64, 4i64) } else { (2i64, 1i64, 1i64) }
+    if !any_near(g.m.v[i].dim, cell(x), cell(y), cell(z), side, down, up, true) { return }
+    let say = ic_move.charge_step(mut g.m, i, if sub { 120.0 } else { ic_move.KART_CHARGE_DIVISOR })
+    // The submarine's sonar line tells its charge.
+    if !sub { g.tell_riders(i, say) }
+}
+
+// ---- a race car for hire ----
+
+fn Garage.hire_of(g: Garage, i: u64) -> Hire {
+    for h in g.hires { if h.uid == g.m.v[i].uid { return h } }
+    Hire { uid: g.m.v[i].uid }
+}
+
+fn Garage.set_hire(mut g: Garage, h: Hire) {
+    for k in 0..g.hires.len() {
+        if g.hires[k].uid == h.uid {
+            g.hires[k] = h
+            return
+        }
+    }
+    g.hires.push(h)
+}
+
+fn Garage.owns(g: Garage, i: u64, r: ic_host.Rider) -> bool needs { marrow.WorldRead } {
+    g.m.v[i].extra.owner == 0 || g.m.v[i].extra.owner == r.key || ic_host.operator(r.id)
+}
+
+/// Somebody else has paid and still has time.
+fn Garage.paid_for(g: Garage, i: u64) -> bool {
+    let h = g.hire_of(i)
+    h.renter != 0 && h.renter != g.m.v[i].extra.owner && h.left > 0
+}
+
+/// A click on a race car that is about its hire; false leaves the click to everything else.
+fn Game.hire_click(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(r) = ic_host.rider(ev.player_id) else { return false }
+    let .Some(i) = g.garage.stand_of(ev.entity) else { return false }
+    if g.garage.m.t.hot[g.garage.m.v[i].profile.to_u64()].ride != ic_move.RACE_CAR || ev.flags & OFF_HAND_USE != 0 || r.watching { return false }
+    let h = g.garage.hire_of(i)
+    let mine = g.garage.owns(i, r)
+    let no = ""
+    if ev.flags & SNEAKING_USE != 0 {
+        if ev.item_hash == g.garage.tools.gold { no = g.garage.next_price(i, mine) }
+        else if ev.item_hash == 0 && g.garage.paid_for(i) { no = "It is hired: you can take it when the time is up." }
+        else if ev.item_hash == 0 && h.price > 0 && !mine { no = "This car is its owner's hire car." }
+    } else if h.price > 0 && !mine && !g.garage.is_tool(ev.item_hash) {
+        no = g.hire(i, r)
+    }
+    if no.len() > 0 { ic_host.say_bar(r.id, no) }
+    no.len() > 0
+}
+
+fn Garage.is_tool(g: Garage, item: u64) -> bool {
+    for t in [g.tools.wrench, g.tools.can, g.tools.steel, g.tools.titanium, g.tools.paint, g.tools.tyre] { if item == t { return true } }
+    false
+}
+
+fn Garage.next_price(mut g: Garage, i: u64, mine: bool) -> str {
+    if g.m.v[i].extra.owner == 0 { return "Pick this car up and set it down again to make it yours first." }
+    if !mine { return "Only the owner sets the hire price." }
+    let h = g.hire_of(i)
+    let k: u64 = 0
+    while k < HIRE_PRICES.len() - 1 && HIRE_PRICES[k] != h.price { k += 1 }
+    h.price = HIRE_PRICES[(k + 1) % HIRE_PRICES.len()]
+    g.set_hire(h)
+    if h.price == 0 { "Not for hire." } else { "For hire: ${ic_core.money(h.price)} for ${HIRE_TICKS / 1200} minutes. Others right-click it to pay." }
+}
+
+/// "" when the car is theirs for now, else what to tell them.
+fn Game.hire(mut g: Game, i: u64, r: ic_host.Rider) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let h = g.garage.hire_of(i)
+    if h.renter != 0 && h.left > 0 { return if h.renter == r.key { "" } else { "Someone else has hired this car." } }
+    if g.garage.m.v[i].extra.passengers.len() > 0 { return "Someone is in this car." }
+    let price = ic_core.money(h.price)
+    if h.asked != r.key || h.asking <= 0 {
+        h.asked = r.key
+        h.asking = 201
+        g.garage.set_hire(h)
+        return "Hire this car: $price for ${HIRE_TICKS / 1200} minutes. Right-click again to pay."
+    }
+    let day = g.trade.market.now / 24000
+    let account = g.trade.account(r.id)
+    if account == 0 || !g.trade.market.charge(account, h.price, "Race car hire", day) { return "You need $price to hire this car." }
+    g.trade.market.pay(g.garage.m.v[i].extra.owner, h.price, "Your race car was hired", day)
+    g.garage.set_hire(Hire { uid: h.uid, price: h.price, renter: r.key, left: HIRE_TICKS })
+    g.garage.m.v[i].extra.ride.held = false
+    ""
+}
+
+fn Garage.tick_hires(mut g: Garage) needs { marrow.WorldWrite } {
+    for k in 0..g.hires.len() {
+        g.hires[k].asking -= 1
+        if g.hires[k].renter == 0 { continue }
+        g.hires[k].left -= 1
+        let h = g.hires[k]
+        if h.left > 600 || (h.left > 0 && h.left % 200 != 0) { continue }
+        for i in 0..g.m.len() { if g.m.v[i].uid == h.uid { g.hire_ends(k, i) } }
+    }
+}
+
+/// The last half minute of a hire: warns, then stops the car and lets the driver out.
+fn Garage.hire_ends(mut g: Garage, k: u64, i: u64) needs { marrow.WorldWrite } {
+    let h = g.hires[k]
+    let in_it = g.m.v[i].extra.passengers.len() > 0 && g.m.v[i].extra.passengers[0] == h.renter
+    if h.left > 0 {
+        if in_it { g.tell_riders(i, "Hire ends in ${h.left / 20} seconds.") }
+        return
+    }
+    let pit = g.m.v[i].extra.ride.pit > 0
+    if in_it && g.m.v[i].server_speed >= 0.08 {
+        if !pit { g.m.v[i].extra.ride.held = true }
+        return
+    }
+    if in_it {
+        g.tell_riders(i, "Your hire is over.")
+        if g.rider_of(h.renter) is .Some(r) { ic_host.seat_leave(r.id) }
+    }
+    g.hires[k].renter = 0
+    g.m.v[i].extra.ride.held = pit
+}
+
+/// A car for hire is not hurt by others, nor by any player while somebody has paid for it.
+fn Garage.shielded(g: Garage, i: u64, by: u32) -> bool needs { marrow.WorldRead } {
+    let h = g.hire_of(i)
+    if h.price == 0 && h.renter == 0 { return false }
+    let mine = by != 0 && ic_host.rider(by) is .Some(r) && g.owns(i, r)
+    (h.price > 0 && !mine) || (by != 0 && g.paid_for(i))
+}

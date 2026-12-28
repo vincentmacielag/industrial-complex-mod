@@ -1,0 +1,133 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const RADIANS: f64 = 0.017453292519943295
+const DEGREES: f64 = 57.29577951308232
+
+@derive(Copy, bind.Pack, std.Json)
+pub struct Key {
+    pub tick: f64
+    pub value: f64
+    pub slope: Option<f64>
+}
+
+/// A smooth curve through its keys: cubic, never past a key's value, no jumps in speed.
+@derive(bind.Pack, std.Json)
+pub struct Curve { priv keys: Vec<Key> }
+
+pub fn Curve.new(move keys: Vec<Key>) -> Curve {
+    let last = keys.len() - 1
+    for i in 0..keys.len() {
+        if keys[i].slope is .Some(_) { continue }
+        let slope = if i == 0 || i == last { 0.0 } else { middle_slope(keys[i - 1], keys[i], keys[i + 1]) }
+        keys[i].slope = .Some(slope)
+    }
+    Curve { keys }
+}
+
+priv fn middle_slope(before: Key, key: Key, after: Key) -> f64 {
+    let behind = key.tick - before.tick
+    let ahead = after.tick - key.tick
+    let rate_in = (key.value - before.value) / behind
+    let rate_out = (after.value - key.value) / ahead
+    if rate_in * rate_out <= 0.0 { return 0.0 }
+    let weight_in = 2.0 * ahead + behind
+    let weight_out = ahead + 2.0 * behind
+    (weight_in + weight_out) / (weight_in / rate_in + weight_out / rate_out)
+}
+
+pub fn Curve.at(curve: Curve, tick: f64) -> f64 {
+    let last = curve.keys.len() - 1
+    if tick <= curve.keys[0].tick { return curve.keys[0].value }
+    if tick >= curve.keys[last].tick { return curve.keys[last].value }
+    let i: u64 = 0
+    while tick > curve.keys[i + 1].tick { i += 1 }
+    let a = curve.keys[i]
+    let b = curve.keys[i + 1]
+    let span = b.tick - a.tick
+    let u = (tick - a.tick) / span
+    let u2 = u * u
+    let u3 = u2 * u
+    a.value * (2.0 * u3 - 3.0 * u2 + 1.0) + (a.slope ?? 0.0) * span * (u3 - 2.0 * u2 + u)
+        + b.value * (-2.0 * u3 + 3.0 * u2) + (b.slope ?? 0.0) * span * (u3 - u2)
+}
+
+pub fn Curve.rate(curve: Curve, tick: f64) -> f64 {
+    curve.at(tick + 0.5) - curve.at(tick - 0.5)
+}
+
+/// The key that carries on from this curve at a tick, moved by `offset`.
+pub fn Curve.leave(curve: Curve, tick: f64, offset: f64) -> Key {
+    Key { tick, value: curve.at(tick) + offset, slope: .Some(curve.rate(tick)) }
+}
+
+/// Keys as text, `tick:value[:slope]`; a value that starts with c or d is measured from `caught` or `down`.
+priv fn read_keys(text: str, caught: f64, down: f64, mut keys: Vec<Key>) {
+    for word in text.split(" ") {
+        let part = word.split(":")
+        let base = if part[1].starts_with("c") { caught } else if part[1].starts_with("d") { down } else { 0.0 }
+        let number = part[1].replace("c", "").replace("d", "")
+        keys.push(Key {
+            tick: number_of(part[0]),
+            value: base + number_of(number),
+            slope: if part.len() > 2 { .Some(number_of(part[2])) } else { .None },
+        })
+    }
+}
+
+priv fn number_of(text: str) -> f64 {
+    std.num.parse_f64(text) ?? 0.0
+}
+
+pub fn smooth(x: f64) -> f64 {
+    let k = clamp01(x)
+    k * k * (3.0 - 2.0 * k)
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn sin_deg(degrees: f64) -> f64 { ic_core.sin(degrees * RADIANS) }
+
+priv fn cos_deg(degrees: f64) -> f64 { ic_core.cos(degrees * RADIANS) }
+
+const LN2_HI: f64 = 6.93147180369123816490e-01
+const LN2_LO: f64 = 1.90821492927058770002e-10
+
+/// Java's log(1 + x) for x >= 0, bit for bit.
+pub fn log1p(x: f64) -> f64 {
+    if x < 1.862645149230957e-9 { return if x < 5.551115123125783e-17 { x } else { x - x * x * 0.5 } }
+    let f = x
+    let k: i64 = 0
+    let lost = 0.0
+    let high: u64 = 1
+    if std.f64.to_bits(x) >> 32 >= 0x3fda_827a {
+        let sum = 1.0 + x
+        let bits = std.f64.to_bits(sum)
+        k = (bits >> 52).to_i64() - 1023
+        lost = (if k > 0 { 1.0 - (sum - x) } else { x - (sum - 1.0) }) / sum
+        high = (bits >> 32) & 0xf_ffff
+        let fraction = bits & 0xf_ffff_ffff_ffff
+        if high < 0x6_a09e {
+            f = std.f64.from_bits(fraction | 0x3ff0_0000_0000_0000) - 1.0
+        } else {
+            k += 1
+            f = std.f64.from_bits(fraction | 0x3fe0_0000_0000_0000) - 1.0
+            high = (0x10_0000 - high) >> 2
+        }
+    }
+    let scale = k.to_f64()
+    let half = 0.5 * f * f
+    if high == 0 {
+        if f == 0.0 { return scale * LN2_HI + (lost + scale * LN2_LO) }
+        let r = half * (1.0 - 0.66666666666666666 * f)
+        return if k == 0 { f - r } else { scale * LN2_HI - ((r - (scale * LN2_LO + lost)) - f) }
+    }
+    let s = f / (2.0 + f)
+    let z = s * s
+    let r = z * (6.666666666666735130e-01 + z * (3.999999999940941908e-01 + z * (2.857142874366239149e-01
+        + z * (2.222219843214978396e-01 + z * (1.818357216161805012e-01
+        + z * (1.531383769920937332e-01 + z * 1.479819860511658591e-01))))))
+    if k == 0 { return f - (half - s * (half + r)) }
+    scale * LN2_HI - ((half - (s * (half + r) + (scale * LN2_LO + lost))) - f)
+}

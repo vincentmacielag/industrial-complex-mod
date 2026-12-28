@@ -1,0 +1,242 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Hangar spaces at the big airports: a cargo plane takes one or two, rented by the day or bought. The fleet belongs to the
+// cargo rules; here a plane is only its number, its account and what it needs.
+
+pub const HANGAR_AT: u32 = 60
+pub const HANGAR_RENT: u32 = 61
+pub const HANGAR_BUY: u32 = 62
+pub const HANGAR_PAY: u32 = 63
+pub const HANGAR_GIVE: u32 = 64
+
+pub struct HangarKind { pub label: str, pub spaces: i64, pub price: i64, pub rent: i64 }
+pub const HANGAR_KINDS: [HangarKind; 3] = [
+    HangarKind { label: "Small hangar", spaces: 2, price: 2_800_000, rent: 14_000 },
+    HangarKind { label: "Medium hangar", spaces: 4, price: 5_000_000, rent: 25_000 },
+    HangarKind { label: "Large hangar", spaces: 8, price: 9_000_000, rent: 45_000 },
+]
+const airport_spaces: i64 = 40
+const account_spaces: i64 = 16
+const most_owed: i64 = 7
+const hangar_back: i64 = 50
+/// Spaces of an airport lot with a hangar on it.
+pub const LOT_SPACES: i64 = 2
+/// Keys from here on are deeds of such lots.
+pub const LOT_KEY: i64 = 1 << 40
+
+@derive(bind.Pack)
+pub struct Hangar { pub id: i64, pub account: str, pub airport: str, pub kind: u64, pub rented: bool, pub paid: i64, pub day: i64, pub owed: i64 }
+
+pub fn Hangar.debt(h: Hangar) -> i64 { h.owed * HANGAR_KINDS[h.kind].rent }
+
+@derive(bind.Pack)
+pub struct Parked { pub plane: u32, pub slot: i64 }
+
+@derive(bind.Pack)
+pub struct Hangars { pub next: i64, pub all: Vec<Hangar>, pub parked: Vec<Parked> }
+
+/// A place aircraft can stand: a hangar, or an airport lot the account owns.
+pub struct PlaneSpot { pub key: i64, pub account: str, pub airport: str, pub spaces: i64 }
+pub struct Plane { pub id: u32, pub account: str, pub label: str, pub spaces: i64 }
+pub struct Airfield { pub id: str, pub name: str, pub x: i64, pub z: i64, pub open: bool }
+
+pub fn Hangars.new() -> Hangars { Hangars { next: 1, all: [], parked: [] } }
+
+fn Hangars.at(s: Hangars, id: i64) -> Option<u64> { s.all.find_index { h => h.id == id } }
+
+/// `lots` are the airport lots of everybody.
+pub fn Hangars.slots(s: Hangars, account: str, lots: Vec<PlaneSpot>) -> Vec<PlaneSpot> {
+    let out: Vec<PlaneSpot> = []
+    for h in s.all { if h.account == account { out.push(PlaneSpot { key: h.id, account: account.clone(), airport: h.airport.clone(), spaces: HANGAR_KINDS[h.kind].spaces }) } }
+    for l in lots { if l.account == account { out.push(l.clone()) } }
+    out
+}
+
+fn Hangars.planes_in(s: Hangars, slot: PlaneSpot, fleet: Vec<Plane>) -> Vec<Plane> {
+    fleet.filter { p => p.account == slot.account && s.parked.any({ k => k.plane == p.id && k.slot == slot.key }) }
+}
+
+fn Hangars.used(s: Hangars, slot: PlaneSpot, fleet: Vec<Plane>) -> i64 {
+    let n: i64 = 0
+    for p in s.planes_in(slot, fleet) { n += p.spaces }
+    n
+}
+
+/// A slot with this many free spaces, at the preferred airport if there is one.
+pub fn Hangars.free(s: Hangars, account: str, need: i64, lots: Vec<PlaneSpot>, fleet: Vec<Plane>, preferred: str) -> Option<PlaneSpot> {
+    let best: Option<PlaneSpot> = .None
+    for slot in s.slots(account, lots) {
+        if slot.spaces - s.used(slot, fleet) < need { continue }
+        if slot.airport == preferred { return .Some(slot.clone()) }
+        if best is .None { best = .Some(slot.clone()) }
+    }
+    best
+}
+
+/// Why this account can not have one more such plane, "" when it can.
+pub fn Hangars.refusal(s: Hangars, account: str, need: i64, lots: Vec<PlaneSpot>, fleet: Vec<Plane>) -> str {
+    if need == 0 || s.free(account, need, lots, fleet, "") is .Some(_) { return "" }
+    "No free hangar space for that aircraft (needs $need). Press Hangars on the Buy tab and rent or buy one at a major airport."
+}
+
+pub fn Hangars.park(mut s: Hangars, plane: u32, slot: i64) {
+    s.parked.retain { k => k.plane != plane }
+    s.parked.push(Parked { plane: plane, slot: slot })
+}
+
+/// Why this plane may not fly, "" when it may. One that never had a hangar always may.
+pub fn Hangars.grounded(s: Hangars, p: Plane, lots: Vec<PlaneSpot>) -> str {
+    let k = s.parked.find_index({ k => k.plane == p.id }) ?? return ""
+    let key = s.parked[k].slot
+    if p.spaces == 0 { return "" }
+    if !s.slots(p.account, lots).any({ slot => slot.key == key }) { return "Its hangar is gone: rent or buy a hangar to fly it again." }
+    if s.at(key) is .Some(i) && s.all[i].owed > 0 { return "Hangar rent unpaid (${ic_core.money(s.all[i].debt())}): pay it to fly." }
+    ""
+}
+
+/// What a closed company held goes to its heir.
+pub fn Hangars.inherit(mut s: Hangars, account: str, heir: str) {
+    for h in mut s.all { if h.account == account { h.account = heir.clone() } }
+}
+
+/// Planes whose hangar is gone move into a free space, and planes that left the fleet free theirs.
+pub fn Hangars.tidy(mut s: Hangars, fleet: Vec<Plane>, lots: Vec<PlaneSpot>) {
+    s.parked.retain { k => fleet.any({ p => p.id == k.plane }) }
+    for p in fleet {
+        let k = s.parked.find_index({ k => k.plane == p.id }) ?? continue
+        let key = s.parked[k].slot
+        if s.slots(p.account, lots).any({ slot => slot.key == key }) { continue }
+        if s.free(p.account, p.spaces, lots, fleet, "") is .Some(slot) { s.parked[k].slot = slot.key }
+    }
+}
+
+/// Spaces held at an airport by an account, by everybody for "".
+pub fn Hangars.held(s: Hangars, account: str, airport: str) -> i64 {
+    let n: i64 = 0
+    for h in s.all { if h.airport == airport && (account == "" || h.account == account) { n += HANGAR_KINDS[h.kind].spaces } }
+    n
+}
+
+pub fn Hangars.take_refusal(s: Hangars, account: str, airport: str, kind: u64) -> str {
+    let more = HANGAR_KINDS[kind].spaces
+    if s.held("", airport) + more > airport_spaces { return "That airport has no $more free spaces left." }
+    if s.held(account, airport) + more > account_spaces { return "One account may hold $account_spaces spaces per airport." }
+    ""
+}
+
+/// `pay` takes money from the account and says why it could not, "" when it did.
+pub fn Hangars.take(mut s: Hangars, account: str, at: Airfield, kind: u64, rent: bool, day: i64, pay: (i64, str) -> str) -> str {
+    if kind >= HANGAR_KINDS.len() { return "" }
+    let no = s.take_refusal(account, at.id, kind)
+    if no != "" { return no }
+    let k = HANGAR_KINDS[kind]
+    let price = if rent { k.rent } else { k.price }
+    let why = pay(price, "${if rent { "Hangar rent at" } else { "Bought a hangar at" }} ${at.name}")
+    if why != "" { return why }
+    s.all.push(Hangar { id: s.next, account: account.clone(), airport: at.id.clone(), kind: kind, rented: rent, paid: if rent { 0 } else { price }, day: day, owed: 0 })
+    s.next += 1
+    "${k.label} ${if rent { "rented" } else { "bought" }} at ${at.name} for ${ic_core.money(price)}${if rent { " a game day. Today is paid." } else { "." }}"
+}
+
+/// Counts the days that went by and takes the rent if it is there.
+pub fn Hangars.charge(mut s: Hangars, today: i64, pay: (str, i64, str) -> str) {
+    for h in mut s.all {
+        if !h.rented || today <= h.day { continue }
+        h.owed = std.num.min(most_owed, h.owed + today - h.day)
+        h.day = today
+        if pay(h.account, h.debt(), "Hangar rent") == "" { h.owed = 0 }
+    }
+}
+
+pub fn Hangars.pay_debt(mut s: Hangars, account: str, id: i64, pay: (i64, str) -> str) -> str {
+    let i = s.at(id) ?? return "Nothing is owed there."
+    if s.all[i].account != account || s.all[i].owed == 0 { return "Nothing is owed there." }
+    let owed = s.all[i].debt()
+    let why = pay(owed, "Hangar rent owed")
+    if why != "" { return why }
+    s.all[i].owed = 0
+    "Paid ${ic_core.money(owed)} rent. Its aircraft may fly again."
+}
+
+/// Sells a bought hangar or ends a rent: what to say, and the money that comes back.
+pub fn Hangars.give(mut s: Hangars, account: str, id: i64, fleet: Vec<Plane>) -> (str, i64) {
+    let i = s.at(id) ?? return ("That is not your hangar.", 0)
+    if s.all[i].account != account { return ("That is not your hangar.", 0) }
+    if fleet.any({ p => s.parked.any({ k => k.plane == p.id && k.slot == id }) }) { return ("Aircraft stand in it. Sell or take back those first (Fleet tab).", 0) }
+    if s.all[i].owed > 0 { return ("Pay the ${ic_core.money(s.all[i].debt())} rent first.", 0) }
+    let back = s.all[i].paid * hangar_back / 100
+    let rented = s.all[i].rented
+    s.all.retain { h => h.id != id }
+    if rented { ("Rent ended.", 0) } else { ("Hangar sold for ${ic_core.money(back)}.", back) }
+}
+
+/// The big airports, nearest first.
+pub fn nearest_fields(fields: Vec<Airfield>, x: i64, z: i64) -> Vec<Airfield> {
+    let far: Vec<(i64, u64)> = []
+    for i in 0..fields.len() { far.push(((fields[i].x - x) * (fields[i].x - x) + (fields[i].z - z) * (fields[i].z - z), i)) }
+    far.sort()
+    far.map { f => fields[f.1].clone() }
+}
+
+/// What the page is drawn for: the account, whether this player may spend for it, and the airport they picked.
+pub struct HangarLook { pub account: str, pub name: str, pub balance: i64, pub may: bool, pub airport: str }
+
+pub fn Hangars.page(s: Hangars, look: HangarLook, fields: Vec<Airfield>, lots: Vec<PlaneSpot>, fleet: Vec<Plane>, here: (i64, i64)) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Hangars")
+    let near = nearest_fields(fields, here.0, here.1)
+    if near.is_empty() {
+        p.text("There is no big airport in this world.", .Muted)
+        return p
+    }
+    let chosen = near.find_index({ f => f.id == look.airport }) ?? 0
+    let slots = s.slots(look.account, lots)
+    p.row(look.name, ic_core.money(look.balance), .Good)
+    let plan = SitePlan.of(near.map { f => ic_site.Area { x0: f.x, z0: f.z, x1: f.x, z1: f.z } })
+    let lines: Vec<ic_ui.Line> = []
+    for i in 0..near.len() {
+        let f = near[i]
+        let (spaces, used): (i64, i64) = (0, 0)
+        for slot in slots { if slot.airport == f.id {
+            spaces += slot.spaces
+            used += s.used(slot, fleet)
+        } }
+        let tone: ic_ui.Tone = if spaces > 0 { .Good } else { .Plain }
+        plan.mark(f.x, f.z, f.name, if i == chosen { .Accent } else { tone }, i.to_i64())
+        let (dx, dz) = ((f.x - here.0).to_f64(), (f.z - here.1).to_f64())
+        lines.push(ic_ui.Line { a: i.to_i64(), cells: [f.name.clone(), "${std.f64.sqrt(dx * dx + dz * dz).to_i64()} m",
+            if spaces > 0 { "yours $used/$spaces" } else { "${airport_spaces - s.held("", f.id)} free" }], tone: tone, chosen: i == chosen })
+    }
+    p.widgets.push(.Split { shares: [45, 55] })
+    p.widgets.push(plan.widget(HANGAR_AT, here))
+    p.text("A cargo plane needs a space here before you can get it. Turboprop 1, jet 2. Green = yours.", .Muted)
+    p.widgets.push(.Next)
+    p.widgets.push(.List { verb: HANGAR_AT, heads: ["Airport", "Away", "Spaces"], widths: [54, 20, 26], lines: lines, show: 7 })
+    let f = near[chosen]
+    if !f.open { p.text("Not open on this server yet: the hangar works, flights need the airport open.", .Warn) }
+    for slot in slots {
+        if slot.airport != f.id { continue }
+        let own = s.at(slot.key)
+        let what = match own { .Some(i) => "${HANGAR_KINDS[s.all[i].kind].label}, ${if s.all[i].rented { "rented" } else { "owned" }}", .None => "Your hangar lot" }
+        p.text("$what: ${s.used(slot, fleet)} of ${slot.spaces} used", .Accent)
+        let planes = s.planes_in(slot, fleet).map { v => "${v.label} ${v.id}" }
+        if !planes.is_empty() { p.text(std.text.join(planes, ", "), .Muted) }
+        let i = own ?? continue
+        let h = s.all[i]
+        if h.owed > 0 { p.text("Rent unpaid: its aircraft cannot fly.", .Bad) }
+        if !look.may { continue }
+        if h.owed > 0 { p.button_ask(HANGAR_PAY, h.id, 0, "Pay ${ic_core.money(h.debt())}", "") }
+        else { p.button_ask(HANGAR_GIVE, h.id, 0, if h.rented { "End rent" } else { "Sell ${ic_core.money(h.paid * hangar_back / 100)}" }, "") }
+    }
+    for n in 0..HANGAR_KINDS.len() {
+        let k = HANGAR_KINDS[n]
+        p.text("${k.label}, ${k.spaces} spaces", .Plain)
+        if look.may {
+            // the airport goes along, for the list may have turned over since the page was drawn
+            let field = (fields.find_index({ x => x.id == f.id }) ?? 0).to_i64()
+            p.button_ask(HANGAR_RENT, n.to_i64(), field, "Rent ${ic_core.money(k.rent)}/day", "")
+            p.button_ask(HANGAR_BUY, n.to_i64(), field, "Buy ${ic_core.money(k.price)}", "")
+        } else { p.text("${ic_core.money(k.rent)} a day, or ${ic_core.money(k.price)} to buy.", .Muted) }
+    }
+    p.widgets.push(.End)
+    p
+}

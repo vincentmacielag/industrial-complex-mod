@@ -1,0 +1,318 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Movers at work: a workshop goes from one lot to another of the same owner. ic_people says what goes together and where
+// it lands; here the machines, chests and workers really move. What does not fit stays where it was, and stays usable.
+
+/// A chest that stands at its new place and is still being filled from the old one. Saved, or a server that stops leaves the goods
+/// behind in the old building.
+@derive(Copy, bind.Pack)
+pub struct Haul { from: ic_people.Block, to: ic_people.Block, tries: u32 }
+
+/// What went, and how much stays where it was for want of room.
+pub struct Moved { pub went: Vec<ic_people.Load>, pub left: u64 }
+
+/// The floor of land without a building.
+const NO_FLOOR: i32 = std.i32.MIN
+
+const HAUL_TRIES: u32 = 30
+
+fn machine_key(at: ic_people.Block) -> str { "machine ${ic_people.block_text(at)}" }
+fn chest_key(at: ic_people.Block) -> str { "chest ${ic_people.block_text(at)}" }
+
+fn on_lot(lot: ic_people.Lot, at: ic_people.Block) -> bool {
+    at.dim == lot.dim && at.x >= lot.x0 && at.x <= lot.x1 && at.z >= lot.z0 && at.z <= lot.z1
+}
+
+fn add_chest(mut loads: Vec<ic_people.Load>, lot: ic_people.Lot, at: ic_people.Block) needs { marrow.WorldRead } {
+    if !on_lot(lot, at) || !ic_host.has_inside(at.dim, at.x, at.y, at.z) { return }
+    let whole = ic_host.storage_whole(at.dim, at.x, at.y, at.z)
+    // the second half of a double chest goes with the first
+    for load in mut loads { if load.kind == .Storage && load.key.starts_with("chest") {
+        for cell in load.cells { if ic_people.same_block(cell, at) { return } }
+        if whole is .Some(w) && ic_host.storage_whole(load.at.dim, load.at.x, load.at.y, load.at.z) == .Some(w) {
+            load.cells.push(at)
+            return
+        }
+    } }
+    let block = bare_block(ic_host.block_name(at.dim, at.x, at.y, at.z))
+    let items: i64 = 0
+    if whole is .Some((x, y, z, slots)) && !ic_host.is_unopened(at.dim, at.x, at.y, at.z) { for s in 0..slots { items += ic_host.storage_get(at.dim, x, y, z, s).count.to_i64() } }
+    loads.push(ic_people.Load { key: chest_key(at), label: if block.contains("barrel") { "Barrel" } else if block.contains("shulker") { "Shulker Box" } else { "Chest" }, items: items,
+        kind: .Storage, at: at, cells: [at], refs: [], stay: if block.contains("shulker") { "movers don't handle this yet" } else if ic_host.is_unopened(at.dim, at.x, at.y, at.z) { "locked, never opened" } else { "" }, group: 0 })
+}
+
+/// These come along with the shop; everybody else works for the site.
+const SHOP_ROLES: [str; 4] = ["machinist", "loader", "hauler", "salesperson"]
+
+/// Whether this is the hirer, or for a company's property anybody in the company.
+fn is_of_side(g: Game, hirer: u64, company: str, who: u64) -> bool {
+    who == hirer || company != "" && g.trade.market.biz_find(company) is .Some(b) && g.trade.market.biz.list[b].role(who) >= 0
+}
+
+/// What hangs on the block beside it, and what lies on the one below.
+const HANGS: [str; 7] = ["torch", "_sign", "banner", "ladder", "_button", "lever", "grindstone"]
+const LIES: [str; 8] = ["_carpet", ":sand", "red_sand", "suspicious_sand", "gravel", "concrete_powder", "anvil", "dragon_egg"]
+
+fn is_mounted(cells: Vec<ic_people.Block>) -> bool needs { marrow.WorldRead } {
+    for c in cells { for (dx, dy, dz) in NEXT_TO {
+        let at = ic_people.block(c.dim, c.x + dx.to_i32(), c.y + dy.to_i32(), c.z + dz.to_i32())
+        let state = ic_host.get_block(at.dim, at.x, at.y, at.z)
+        if state == 0 || cells.any({ o => ic_people.same_block(o, at) }) { continue }
+        let name = bare_block(ic_host.state_name(state))
+        if !name.starts_with("minecraft:") { continue }
+        for w in HANGS { if name.ends_with(w) { return true } }
+        if dy == 1 { for w in LIES { if name.ends_with(w) { return true } } }
+    } }
+    false
+}
+
+/// Item frames and paintings are no blocks: they hang in the air right beside one.
+fn is_framed(cells: Vec<ic_people.Block>) -> bool needs { marrow.WorldRead } {
+    let kinds = ["item_frame", "glow_item_frame", "painting"].to_vec().map({ k => ic_host.hash_of("minecraft:$k") })
+    let near: Vec<ic_host.Body> = []
+    for c in cells {
+        let (x, y, z) = (c.x.to_f64(), c.y.to_f64(), c.z.to_f64())
+        ic_host.bodies(c.dim, [x - 0.1, y - 0.1, z - 0.1], [x + 1.1, y + 1.1, z + 1.1], mut near)
+        if near.any({ b => kinds.contains(b.kind) }) { return true }
+    }
+    false
+}
+
+/// Why movers leave something standing that they could carry, "" when they take it.
+fn stays_put(g: Game, l: ic_people.Load) -> str needs { marrow.WorldRead } {
+    // the other half of a double chest stands on somebody else's ground
+    if l.cells.len() == 1 && l.key.starts_with("chest") {
+        let name = ic_host.block_name(l.at.dim, l.at.x, l.at.y, l.at.z)
+        if name.contains("type=left") || name.contains("type=right") { return "sticks out of your property" }
+    }
+    if is_mounted(l.cells) || is_framed(l.cells) { return "something is mounted on it" }
+    let pos = pos_of(l.at)
+    if g.work.drones.any({ d => d.dim == l.at.dim && d.pad == pos }) { return "a delivery is on its way to it" }
+    if g.work.cell_at(SEA_DIM, pos) is .Some(c) && l.at.dim == SEA_DIM && kind_of(g, our(SHIP_CRATE)) == .Some(g.work.place_of(c).kind)
+        && g.trade.market.ship.list.any({ s => s.stage == ic_market.TRANSIT && s.x == pos.x && s.y == pos.y && s.z == pos.z }) { return "a delivery is on its way to it" }
+    if g.work.office.parcels.any({ p => p.dim == l.at.dim && p.pos == pos }) { "supplies are on their way to it" } else { "" }
+}
+
+/// Everything on a lot, with the reason for what movers leave there.
+pub fn shop_loads(g: Game, hirer: u64, company: str, lot: ic_people.Lot) -> Vec<ic_people.Load> needs { marrow.WorldRead } {
+    let loads: Vec<ic_people.Load> = []
+    for role in ic_work.ROLES { for i in 0..g.work.count_of(role) {
+        let c = ic_work.Cell { role: role, idx: i }
+        let p = g.work.place_of(c)
+        let at = block_of(p.pos, p.dim)
+        if !on_lot(lot, at) || role.carried() is .Scenery { continue }
+        let cells: Vec<ic_people.Block> = []
+        let stay = if role.carried() is .Built { "built for this site" } else { "" }
+        let who = g.work.placed_by(c)
+        if stay == "" && who != 0 && !is_of_side(g, hirer, company, who) { stay = "belongs to someone else" }
+        let def = g.work.t.machines[p.kind.to_u64()]
+        for cell in ic_work.cells(def, p.pos, p.face) {
+            cells.push(block_of(cell, p.dim))
+            if stay == "" && !on_lot(lot, block_of(cell, p.dim)) { stay = "sticks out of your property" }
+        }
+        loads.push(ic_people.Load { key: machine_key(at), label: def.display.clone(), items: g.work.items_in(c), kind: if role.carried() is .Small { .Storage } else { .Machine },
+            at: at, cells: cells, refs: g.work.works_with(c).map({ r => block_of(r, p.dim) }), stay: stay, group: 0 })
+    } }
+    for c in ic_host.containers_in(lot.dim, lot.x0, WORLD_FLOOR, lot.z0, lot.x1, WORLD_TOP.to_i32() - 1, lot.z1) { add_chest(mut loads, lot, ic_people.block(lot.dim, c.x, c.y, c.z)) }
+    for i in 0..loads.len() {
+        if loads[i].kind != .Machine { continue }
+        for cell in loads[i].cells.clone() {
+            for (dx, dy, dz) in NEXT_TO {
+                let at = ic_people.block(cell.dim, cell.x + dx.to_i32(), cell.y + dy.to_i32(), cell.z + dz.to_i32())
+                if g.work.cell_at(at.dim, ic_work.Pos.new(at.x.to_i64(), at.y.to_i64(), at.z.to_i64())) is .Some(_) || !ic_host.has_inside(at.dim, at.x, at.y, at.z) { continue }
+                add_chest(mut loads, lot, at)
+                loads[i].refs.push(at)
+            }
+        }
+    }
+    for l in mut loads { if l.stay == "" { l.stay = stays_put(g, l) } }
+    for workers in g.folk.people.workers.workers {
+        for w in workers {
+            let .Some(at) = g.folk.crowd.find(w.post.id) else { continue }
+            let here = ic_people.body_block(g.folk.crowd.bodies[at])
+            let name = if w.name != "" { w.name.clone() } else { ic_people.role_title(g.folk.people.t, w.role) }
+            if !on_lot(lot, here) {
+                if !w.has_machine { continue }
+                let bench = ic_people.machine_block(w, w.post.hired_at.dim)
+                for n in 0..loads.len() {
+                    if loads[n].stay == "" && loads[n].cells.any({ c => ic_people.same_block(c, bench) }) { loads[n].stay = "$name works here and is away" }
+                }
+                continue
+            }
+            let refs: Vec<ic_people.Block> = []
+            if w.has_machine { refs.push(ic_people.machine_block(w, w.post.hired_at.dim)) }
+            for end in [w.post.source, w.post.target] {
+                if end is .Some(b) {
+                    refs.push(b)
+                    if machine_of(g, b) is .None { add_chest(mut loads, lot, b) }
+                }
+            }
+            let stay = if !is_of_side(g, hirer, company, w.owner) { "belongs to someone else" } else if !SHOP_ROLES.to_vec().contains(w.role) { "works for this site" } else { "" }
+            loads.push(ic_people.Load { key: "worker ${w.post.id}", label: name, kind: .Crew, at: here, cells: [], refs: refs, stay: stay, group: 0 })
+        }
+    }
+    for i in 0..g.work.bots.len() {
+        let b = g.work.bots[i]
+        let here = block_of(b.block(), b.dim)
+        if b.packed || !on_lot(lot, here) { continue }
+        loads.push(ic_people.Load { key: robot_key(b.id), label: g.work.t.robots[b.def.to_u64()].display.clone(), kind: .Crew, at: here, cells: [],
+            refs: b.works_with().map({ p => block_of(p, b.dim) }), stay: if is_of_side(g, hirer, company, b.owner) { "" } else { "belongs to someone else" }, group: 0 })
+    }
+    ic_people.link_loads(mut loads)
+    loads
+}
+
+fn robot_key(id: u32) -> str { "robot $id" }
+
+/// Moves what was ticked. Both lots have to be loaded.
+pub fn move_shop(mut g: Game, hirer: u64, company: str, from: ic_people.Lot, to: ic_people.Lot, ticked: [str]) -> Moved needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let loads = ic_people.chosen_loads(shop_loads(g, hirer, company, from), ticked)
+    let base = ic_people.block(from.dim, std.i32.MAX, from.floor, std.i32.MAX)
+    let low = std.i32.MAX
+    for load in loads {
+        for cell in load.cells {
+            base.x = std.num.min(base.x, cell.x)
+            base.z = std.num.min(base.z, cell.z)
+            low = std.num.min(low, cell.y)
+        }
+    }
+    // open land has no floor of its own
+    if from.floor == NO_FLOOR { base.y = low }
+    let plan = ic_people.lay_out(loads, base, to, { at => ground_at(at) })
+    let done = Moved { went: [], left: 0 }
+    for load in loads { if g.work.bots.any({ b => robot_key(b.id) == load.key }) { for i in 0..g.work.bots.len() { if robot_key(g.work.bots[i].id) == load.key { g.work.rest_bot(i) } } } }
+    // the machines first go all at once: one may land where another stood
+    let going: Vec<(ic_work.Cell, ic_work.Place)> = []
+    let boxes: Vec<(i32, ic_work.Pos, ic_work.Pos)> = []
+    for i in 0..loads.len() {
+        if loads[i].kind == .Crew { continue }
+        let .Some(landing) = plan.landings[i] else {
+            done.left += 1
+            continue
+        }
+        done.went.push(loads[i].clone())
+        if g.work.cell_at(loads[i].at.dim, pos_of(loads[i].at)) is .Some(c) {
+            going.push((c, lift(mut g, c, landing)))
+            if c.role == .Machine { for part in 0..ic_work.CREW_ROLES.len() { g.work.helped(c.idx, part, -1.0) } }
+            continue
+        }
+        for old in loads[i].cells {
+            let new = landing.of(old)
+            ic_host.set_block(new.dim, new.x, new.y, new.z, ic_host.turned_state(ic_host.get_block(old.dim, old.x, old.y, old.z), landing.quarter))
+            g.folk.hauls.push(Haul { from: old, to: new, tries: 0 })
+            boxes.push((old.dim, pos_of(old), pos_of(new)))
+        }
+    }
+    // What each was bought for goes along; first all the old places, as one may land where another stood.
+    let stamps: Vec<(u64, ic_work.Place)> = []
+    for go in going { if stamp_at(g.trade, g.work.place_of(go.0)) is .Some(at) { stamps.push((at, go.1)) } }
+    for (at, to) in stamps { g.trade.stamps[at] = Stamp { dim: to.dim, x: to.pos.x, y: to.pos.y, z: to.pos.z, paid: g.trade.stamps[at].paid } }
+    // A crate ships at its new place as it was told to at the old one.
+    let ways: Vec<(u64, ic_sea.Pos)> = []
+    for (c, to) in going {
+        let old = ic_sea.Pos { x: g.work.place_of(c).pos.x, y: g.work.place_of(c).pos.y, z: g.work.place_of(c).pos.z }
+        if g.waters.company.crates.find_index({ k => k.at == old }) is .Some(n) { ways.push((n, ic_sea.Pos { x: to.pos.x, y: to.pos.y, z: to.pos.z })) }
+    }
+    for (n, to) in ways { g.waters.company.crates[n].at = to }
+    if !going.is_empty() { g.work.carry_off(going, boxes) }
+    repaint(mut g)
+    for i in 0..loads.len() { if loads[i].kind == .Crew { if follow(mut g, loads, plan, to, i) { done.went.push(loads[i].clone()) } else { done.left += 1 } } }
+    done
+}
+
+fn pos_of(at: ic_people.Block) -> ic_work.Pos { ic_work.Pos.new(at.x.to_i64(), at.y.to_i64(), at.z.to_i64()) }
+fn ground_at(at: ic_people.Block) -> ic_people.Ground needs { marrow.WorldRead } {
+    let state = ic_host.get_block(at.dim, at.x, at.y, at.z)
+    if state == 0 { .Free } else if ic_host.footing(state) == .Solid { .Firm } else { .Other }
+}
+
+/// Takes its blocks away and says where it goes.
+fn lift(mut g: Game, c: ic_work.Cell, landing: ic_people.Landing) -> ic_work.Place needs { marrow.WorldWrite } {
+    let old = g.work.place_of(c)
+    for cell in ic_work.cells(g.work.t.machines[old.kind.to_u64()], old.pos, old.face) { ic_host.set_block(old.dim, cell.x.to_i32(), cell.y.to_i32(), cell.z.to_i32(), 0) }
+    g.scene.remove(work_prop_id(old))
+    let new = landing.of(block_of(old.pos, old.dim))
+    ic_work.Place { kind: old.kind, pos: pos_of(new), face: (old.face + landing.quarter) % 4, dim: new.dim }
+}
+
+/// Where a block of the load is now, `.None` when it stayed.
+fn new_place(loads: Vec<ic_people.Load>, plan: ic_people.Layout, old: ic_people.Block) -> Option<ic_people.Block> {
+    for i in 0..loads.len() {
+        for cell in loads[i].cells {
+            if !ic_people.same_block(cell, old) { continue }
+            return match plan.landings[i] { .Some(landing) => .Some(landing.of(old)), .None => .None }
+        }
+    }
+    .None
+}
+
+/// The first place in a building where somebody can stand.
+fn stand_in(mut g: Game, lot: ic_people.Lot) -> Option<ic_people.Block> needs { marrow.WorldRead } {
+    for y in [lot.floor, lot.floor + 1] { for x in lot.x0..=lot.x1 { for z in lot.z0..=lot.z1 {
+        let at = ic_people.block(lot.dim, x, y, z)
+        if can_stand(mut g, at) { return .Some(at) }
+    } } }
+    .None
+}
+
+/// Workers and robots go along when everything they work with did.
+fn follow(mut g: Game, loads: Vec<ic_people.Load>, plan: ic_people.Layout, lot: ic_people.Lot, i: u64) -> bool needs { marrow.WorldRead } {
+    let first: Option<ic_people.Block> = .None
+    for old in loads[i].refs {
+        let .Some(new) = new_place(loads, plan, old) else { return false }
+        if first is .None { first = .Some(new) }
+    }
+    let start = if first is .Some(_) { first } else { stand_in(mut g, lot) }
+    let .Some(near) = start else { return false }
+    for b in 0..g.work.bots.len() {
+        if robot_key(g.work.bots[b].id) != loads[i].key { continue }
+        let dim = g.work.bots[b].dim
+        let at = if first is .Some(_) { beside(mut g, near, near, 0) } else { near }
+        g.work.bring_bot(b, near.dim, pos_of(at)) { p => match new_place(loads, plan, block_of(p, dim)) { .Some(n) => .Some(pos_of(n)), .None => .None } }
+        return true
+    }
+    for slot in 0..g.folk.people.workers.workers.len() {
+        for n in 0..g.folk.people.workers.workers[slot].len() {
+            let w = g.folk.people.workers.workers[slot][n].clone()
+            if "worker ${w.post.id}" != loads[i].key { continue }
+            if w.has_machine {
+                let at = new_place(loads, plan, ic_people.machine_block(w, w.post.hired_at.dim)) ?? near
+                w.machine = ic_people.place(at.x.to_i64(), at.y.to_i64(), at.z.to_i64())
+            }
+            if w.post.source is .Some(b) { w.post.source = new_place(loads, plan, b) }
+            if w.post.target is .Some(b) { w.post.target = new_place(loads, plan, b) }
+            if w.post.hand is .Some(c) { w.post.hand = .Some(ic_people.Carried { from: new_place(loads, plan, c.from) ?? near, ..c }) }
+            w.post.retry_at = 0
+            w.post.unreachable = .None
+            w.post.hired_at = match machine_of(g, near) { .Some(m) => work_spot(g, m, w.role), .None => if first is .Some(_) { beside(mut g, near, near, 0) } else { near } }
+            g.folk.crowd.remove(w.post.id)
+            g.folk.start(w.post.id, w.post.hired_at)
+            g.folk.people.workers.workers[slot][n] = w
+            return true
+        }
+    }
+    false
+}
+
+/// Fills the moved chests from the old ones; an old chest goes once it is empty.
+fn haul_step(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = g.folk.hauls.len()
+    while i > 0 {
+        i -= 1
+        let h = g.folk.hauls[i]
+        if !ic_host.is_loaded(h.from.dim, h.from.x, h.from.z) || !ic_host.is_loaded(h.to.dim, h.to.x, h.to.z) { continue }
+        for _n in 0..STORAGE_SLOTS {
+            let .Some((s, fit)) = first_fit(mut g, h.from, h.to, 64) else { break }
+            let got = end_take(mut g, h.from, s, fit)
+            if got == 0 { break }
+            let went = end_put(mut g, h.to, some_of(fit, got), false)
+            if went < got { let _ = end_put(mut g, h.from, some_of(fit, got - went), false) }
+            if went == 0 { break }
+        }
+        g.folk.hauls[i].tries += 1
+        let empty = !anything_at(g, h.from)
+        // a new chest needs a moment before it takes anything
+        if empty && h.tries > 0 { ic_host.set_block(h.from.dim, h.from.x, h.from.y, h.from.z, 0) }
+        if empty && h.tries > 0 || h.tries >= HAUL_TRIES { let _ = g.folk.hauls.try_remove(i) }
+    }
+}

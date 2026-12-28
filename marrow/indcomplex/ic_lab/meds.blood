@@ -1,0 +1,136 @@
+namespace ic_lab
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Medicine that is taken: what it does, how long that takes, and the crash that follows the street kind. The original's rules;
+// the numbers are in materials/meds.tsv.
+
+@derive(Eq)
+pub enum Dose {
+    /// An effect by the game's name for it. `level` 0 is the first.
+    Give { effect: str, ticks: i32, level: u8 }
+    Clear { effect: str }
+    /// Half hearts.
+    Heal { amount: f64 }
+    HealAll
+}
+
+@derive(Eq)
+pub struct Med {
+    pub id: str
+    pub ticks: i64
+    pub cooldown: i64
+    pub street: bool
+    /// Eaten or drunk, not put on or injected.
+    pub swallowed: bool
+    /// Of those, the ones that are chewed.
+    pub eaten: bool
+    /// Injected: a needle sounds of its bottle in the end, all others of drinking.
+    pub needle: bool
+    pub doses: Vec<Dose>
+    pub crash: Vec<Dose>
+    /// The ticks from taking it to the crash, 0 for none.
+    pub crash_after: i64
+}
+
+/// A crash that is still to come: who, when, and from what. Each player has one at most, the last.
+@derive(Eq, bind.Pack)
+pub struct Crash { pub who: u64, pub at: i64, pub med: str }
+
+/// The table writes effects by the names of the original's code.
+fn effect_name(code: str) -> str {
+    let name = match code {
+        "MOVEMENT_SPEED" => "speed",
+        "MOVEMENT_SLOWDOWN" => "slowness",
+        "JUMP" => "jump_boost",
+        "DIG_SPEED" => "haste",
+        "DIG_SLOWDOWN" => "mining_fatigue",
+        "DAMAGE_BOOST" => "strength",
+        "DAMAGE_RESISTANCE" => "resistance",
+        "CONFUSION" => "nausea",
+        "NIGHT_VISION" => "night_vision",
+        "REGENERATION" => "regeneration",
+        "ABSORPTION" => "absorption",
+        "POISON" => "poison",
+        "WITHER" => "wither",
+        "HUNGER" => "hunger",
+        "WEAKNESS" => "weakness",
+        "BLINDNESS" => "blindness",
+        _ => return "",
+    }
+    "minecraft:$name"
+}
+
+/// Reads "heal 10.0|REGENERATION 160t amp 1|clear POISON WITHER"; what it does not know is left out.
+pub fn doses(text: str) -> Vec<Dose> {
+    let out: Vec<Dose> = []
+    for part in text.split("|") {
+        let words = part.split(" ")
+        if words[0] == "setHealth" { out.push(.HealAll) }
+        else if words[0] == "heal" && words.len() == 2 { out.push(.Heal { amount: std.num.parse_f64(words[1]) ?? 0.0 }) }
+        else if words[0] == "clear" { for k in 1..words.len() { if effect_name(words[k]) != "" { out.push(.Clear { effect: effect_name(words[k]) }) } } }
+        else if words.len() == 4 && effect_name(words[0]) != "" {
+            let ticks = std.num.parse_i64(words[1].replace("t", "")) ?? 0
+            out.push(.Give { effect: effect_name(words[0]), ticks: ticks.to_i32(), level: (std.num.parse_i64(words[3]) ?? 0).to_u8() })
+        }
+    }
+    out
+}
+
+/// `item` is a name without "indcomplex:".
+pub fn med(table: ic_core.Table, item: str) -> Option<Med> {
+    let .Some(r) = table.row(item) else { return .None }
+    let how = table.text(r, table.col("anim"))
+    .Some(Med {
+        id: item.clone(), ticks: table.int(r, table.col("use_ticks")), cooldown: table.int(r, table.col("cooldown_ticks")),
+        street: table.text(r, table.col("street")) == "true", swallowed: how == "EAT" || how == "DRINK", eaten: how == "EAT", needle: how == "BOW",
+        doses: doses(table.text(r, table.col("effects"))), crash: doses(table.text(r, table.col("crash_effects"))),
+        crash_after: std.num.parse_i64(table.text(r, table.col("crash_delay_ticks"))) ?? 0,
+    })
+}
+
+/// Whether a bite or a sip is heard when it was taken for so many ticks. The game's own rule (1.21.1, `LivingEntity.
+/// shouldTriggerItemUseEffects`): not in the first 0.21875 of the time, then whenever the ticks left divide by four.
+pub fn Med.heard(m: Med, used: i64) -> bool { m.swallowed && used > m.ticks * 7 / 32 && used < m.ticks && (m.ticks - used) % 4 == 0 }
+
+/// How loud and how high a bite or a sip is (`LivingEntity.triggerItemUseEffects`).
+pub fn Med.bite(m: Med, mut rng: ic_core.Rng) -> (f64, f64) {
+    if !m.eaten { return (0.5, 0.9 + rng.next_float().to_f64() * 0.1) }
+    let volume: f64 = if rng.next_int(2) == 1 { 1.0 } else { 0.5 }
+    let up = rng.next_float().to_f64()
+    (volume, 1.0 + (up - rng.next_float().to_f64()) * 0.2)
+}
+
+/// Where a crumb starts, counted from the eyes, and how it flies (`LivingEntity.spawnItemParticles`).
+pub fn crumb(mut rng: ic_core.Rng, yaw: f64, pitch: f64) -> ((f64, f64, f64), (f64, f64, f64)) {
+    let fly = as_looked((rng.next_f64() - 0.5) * 0.1, rng.next_f64() * 0.1 + 0.1, 0.0, yaw, pitch)
+    let low = -0.3 - rng.next_f64() * 0.6
+    (as_looked((rng.next_f64() - 0.5) * 0.3, low, 0.6, yaw, pitch), (fly.0, fly.1 + 0.05, fly.2))
+}
+
+/// A step seen from somebody's eyes, z ahead, as a step in the world; yaw and pitch in degrees.
+fn as_looked(x: f64, y: f64, z: f64, yaw: f64, pitch: f64) -> (f64, f64, f64) {
+    let (a, b) = (-pitch / 57.29577951308232, -yaw / 57.29577951308232)
+    let ahead = z * std.f64.cos(a) - y * std.f64.sin(a)
+    (x * std.f64.cos(b) + ahead * std.f64.sin(b), y * std.f64.cos(a) + z * std.f64.sin(a), ahead * std.f64.cos(b) - x * std.f64.sin(b))
+}
+
+/// Somebody took a street medicine; an earlier crash that has not come yet is forgotten.
+pub fn Lab.will_crash(mut l: Lab, who: u64, at: i64, item: str) {
+    for i in 0..l.crashes.len() {
+        if l.crashes[i].who == who {
+            l.crashes[i] = Crash { who: who, at: at, med: item.clone() }
+            return
+        }
+    }
+    l.crashes.push(Crash { who: who, at: at, med: item.clone() })
+}
+
+/// The medicine this player crashes from now, if any. It is told once.
+pub fn Lab.crash_due(mut l: Lab, who: u64, now: i64) -> Option<str> {
+    for i in 0..l.crashes.len() {
+        if l.crashes[i].who == who && now >= l.crashes[i].at {
+            let c = l.crashes.swap_remove(i) ?? return .None
+            return .Some(c.med)
+        }
+    }
+    .None
+}

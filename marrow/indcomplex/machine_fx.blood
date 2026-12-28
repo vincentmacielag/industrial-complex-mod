@@ -1,0 +1,142 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What the player's own client makes of running machines: their sound, the chips and sparks at the tool, smoke and flames.
+
+/// Where the metal a machine cuts stands in the flags of its prop.
+const METAL_BITS: u32 = 24
+const FX_SEEN: f64 = 48.0
+const FX_HEARD: f64 = 18.0
+/// The game lets a mod play 32 sounds at once.
+const FX_VOICES: u64 = 16
+const FX_VOICE: u64 = 0x4D00_0000
+
+struct ToolCut { sound: u64, volume: f32, chips: bool, sparks: bool, depth: f64, x: [f64; 3], y: f64, z: [f64; 3] }
+struct Puff { model: u32, always: bool, thrust: bool, every: u64, count: f64, particle: u64, depth: f64, at: [f64; 3], spread: f64, vx: f64, vy: f64, vspread: f64 }
+struct Humming { prop: u64, number: u64, sound: u64, seen: bool }
+
+pub struct MachineFx { of: Map<u32, u64>, cuts: Vec<ToolCut>, puffs: Vec<Puff>, hums: Vec<Humming>, ticks: u64, rng: ic_fight.LegacyRng }
+
+pub fn MachineFx.new() -> MachineFx {
+    let v = MachineFx { of: Map.new(), cuts: [], puffs: [], hums: [], ticks: 0, rng: ic_fight.LegacyRng.from_seed(77) }
+    let t = ic_core.Table.parse(machine_effects_tsv())
+    for r in 0..t.len() {
+        v.of.insert(ic_scene.model_key(t.text(r, 0)), v.cuts.len())
+        let kind = t.text(r, 4)
+        v.cuts.push(ToolCut { sound: ic_host.hash_of(t.text(r, 2)), volume: t.num(r, 3).to_f32(), chips: kind == "chips", sparks: kind == "sparks", depth: t.num(r, 1),
+            x: [t.num(r, 5), t.num(r, 6), t.num(r, 7)], y: t.num(r, 8), z: [t.num(r, 9), t.num(r, 10), t.num(r, 11)] })
+    }
+    let p = ic_core.Table.parse(machine_puffs_tsv())
+    for r in 0..p.len() {
+        v.puffs.push(Puff { model: ic_scene.model_key(p.text(r, 0)), depth: p.num(r, 1), always: p.text(r, 2) == "always", thrust: p.text(r, 2) == "thrust", every: p.int(r, 3).to_u64(), count: p.num(r, 4),
+            particle: ic_host.hash_of("minecraft:${p.text(r, 5)}"), at: [p.num(r, 6), p.num(r, 7), p.num(r, 8)], spread: p.num(r, 9), vx: p.num(r, 10), vy: p.num(r, 11), vspread: p.num(r, 12) })
+    }
+    v
+}
+
+/// From one end to the other, `way[2]` times a cycle; back and forth when that is negative.
+fn tool_at(way: [f64; 3], part: f64) -> f64 {
+    let u = part * std.f64.abs(way[2])
+    let f = u - std.f64.floor(u)
+    way[0] + (way[1] - way[0]) * (if way[2] >= 0.0 { f } else { 1.0 - std.f64.abs(2.0 * f - 1.0) })
+}
+
+/// A step of the model in the world, and a point of it, in sixteenths of a block, `depth` blocks deep.
+fn fx_turned(yaw: f64, x: f64, z: f64) -> (f64, f64) {
+    let a = yaw * 2.0 * 3.141592653589793
+    let (c, s) = (-std.f64.cos(a), -std.f64.sin(a))
+    (x * c - z * s, x * s + z * c)
+}
+
+fn fx_point(p: ic_scene.Prop, depth: f64, x: f64, y: f64, z: f64) -> [f64; 3] {
+    let (dx, dz) = fx_turned(p.yaw, x / 16.0 - 0.5, (z + 16.0 - 16.0 * depth) / 16.0 - 0.5)
+    [p.x + dx, p.y + y / 16.0, p.z + dz]
+}
+
+/// How hard an engine on a test stand pushes at a point of its run.
+fn thrust(part: f64) -> f64 {
+    if part < 0.25 {
+        let x = part / 0.25
+        return x * x * (3.0 - 2.0 * x)
+    }
+    if part > 0.92 { (1.0 - part) / 0.08 } else { 1.0 }
+}
+
+fn MachineFx.off(mut v: MachineFx, most: f64) -> f64 { (v.rng.next_float().to_f64() - 0.5) * most }
+
+/// One tick of the player's client.
+pub fn MachineFx.tick(mut v: MachineFx, stage: ic_scene.Stage, now: f64) needs { marrow.WorldRead, marrow.Ui, marrow.Gpu } {
+    v.ticks += 1
+    let me = ic_host.my_eyes()
+    let dim = ic_host.my_dim()
+    for h in mut v.hums { h.seen = false }
+    for i in 0..stage.len() {
+        let p = stage.at(i, now)
+        let k = v.of.lookup(p.model) ?? continue
+        let far = (p.x - me[0]) * (p.x - me[0]) + (p.y - me[1]) * (p.y - me[1]) + (p.z - me[2]) * (p.z - me[2])
+        if p.dim != dim || far > FX_SEEN * FX_SEEN { continue }
+        // The housing of a desktop CNC is turned the other way round and has the flags of a thing.
+        let desk = p.flags & ic_mesh.MF_ENGINE != 0
+        if desk { p.yaw += 0.5 }
+        let on = desk || p.flags & 1 != 0
+        let part = p.phase - std.f64.floor(p.phase)
+        for n in 0..v.puffs.len() { if v.puffs[n].model == p.model && (on || v.puffs[n].always) { v.puff(n, p, part) } }
+        if !on { continue }
+        v.cut(k, p, part)
+        // Those of the oil fields make no sound.
+        if far < FX_HEARD * FX_HEARD && stage.id(i) >> 56 != JACK_PROPS.to_u64() { v.hum(stage.id(i), k, p) }
+    }
+    let i: u64 = 0
+    while i < v.hums.len() {
+        if v.hums[i].seen {
+            i += 1
+            continue
+        }
+        let h = v.hums.swap_remove(i) ?? return
+        let _ = ic_host.my_voice(h.sound, FX_VOICE + h.number, me, 0.0, .Stop, .Blocks)
+    }
+}
+
+fn MachineFx.puff(mut v: MachineFx, n: u64, p: ic_scene.Prop, part: f64) needs { marrow.Gpu } {
+    let f = v.puffs[n]
+    if v.ticks % f.every != 0 { return }
+    let force = if f.thrust { thrust(part) } else { 1.0 }
+    if force < 0.05 { return }
+    for _i in 0..std.f64.ceil(f.count * force).to_u64() {
+        let at = fx_point(p, f.depth, f.at[0] + v.off(f.spread), f.at[1], f.at[2] + v.off(f.spread))
+        let (vx, vz) = fx_turned(p.yaw, f.vx * force, 0.0)
+        ic_host.my_puff(f.particle, at, [vx + v.off(f.vspread), f.vy, vz + v.off(f.vspread)], 0)
+    }
+}
+
+fn MachineFx.cut(mut v: MachineFx, k: u64, p: ic_scene.Prop, part: f64) needs { marrow.Gpu } {
+    let c = v.cuts[k]
+    if !c.sparks && (!c.chips || v.ticks % 2 != 0) { return }
+    let at = fx_point(p, c.depth, tool_at(c.x, part), c.y, tool_at(c.z, part))
+    let metal = (p.flags >> METAL_BITS).to_u64()
+    let chip = if metal == 0 || metal > ic_work.CHIP_METALS.len() { ic_host.hash_of("minecraft:copper_ingot") } else { content.id_hash("indcomplex", "${ic_work.CHIP_METALS[metal - 1]}_nugget") }
+    for _i in 0..2 {
+        let up = v.rng.next_float().to_f64()
+        if c.chips { ic_host.my_puff(ic_host.hash_of("minecraft:item"), at, [v.off(0.15), up * 0.12, v.off(0.15)], chip) }
+        else { ic_host.my_puff(ic_host.hash_of("minecraft:electric_spark"), [at[0], at[1] + 0.02, at[2]], [v.off(0.2), up * 0.15, v.off(0.2)], 0) }
+    }
+    if c.sparks && v.rng.next_float() < 0.1 { ic_host.my_puff(ic_host.hash_of("minecraft:white_smoke"), [at[0], at[1] + 0.05, at[2]], [0.0, 0.03, 0.0], 0) }
+}
+
+/// Keeps the sound of a machine going. The game ends all of them when it is paused, so each is asked after once a second.
+fn MachineFx.hum(mut v: MachineFx, id: u64, k: u64, p: ic_scene.Prop) needs { marrow.Ui } {
+    let c = v.cuts[k]
+    let at = [p.x, p.y + 0.5, p.z]
+    let used: u64 = 0
+    for h in mut v.hums {
+        used |= 1u64 << h.number
+        if h.prop != id { continue }
+        h.seen = true
+        if v.ticks % 20 == h.number && !ic_host.my_voice(c.sound, FX_VOICE + h.number, at, c.volume, .Keep, .Blocks) { let _ = ic_host.my_voice(c.sound, FX_VOICE + h.number, at, c.volume, .Start, .Blocks) }
+        return
+    }
+    for n in 0..FX_VOICES {
+        if used >> n & 1 != 0 { continue }
+        if ic_host.my_voice(c.sound, FX_VOICE + n, at, c.volume, .Start, .Blocks) { v.hums.push(Humming { prop: id, number: n, sound: c.sound, seen: true }) }
+        return
+    }
+}

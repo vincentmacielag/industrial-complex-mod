@@ -1,0 +1,343 @@
+namespace ic_ui
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A screen is data. Server code builds a Page out of its state, the one client view in view.blood
+// draws it, and what the player clicks comes back as an Action. Nothing here calls marrow.
+
+pub const WIRE_VERSION: u8 = 3
+// One packet holds at most this much of a page; longer pages travel in several packets.
+pub const PART_BYTES: u64 = 16000
+pub const MAX_PARTS: u64 = 64
+pub const MAX_TEXT: u64 = 512
+// Only the action of a Code widget may carry this much; the server checks which one it is.
+pub const MAX_CODE: u64 = 65536
+
+// Verbs of the kit itself. An area's own verbs start at VERB_FIRST.
+pub const VERB_CLOSE: u32 = 1
+pub const VERB_SLOT: u32 = 2
+pub const VERB_TAB: u32 = 3
+pub const VERB_BACK: u32 = 4
+pub const VERB_HELP: u32 = 5
+/// A field that sends nothing: it hides the list lines of its page that do not hold its text and darkens such slots.
+pub const VERB_FIND: u32 = 6
+/// A field that also takes the first letter typed on its page before anybody clicked into it.
+pub const VERB_SEARCH: u32 = 7
+pub const VERB_FIRST: u32 = 10
+
+// Slot codes from here on are the player's own 36 slots; lower ones belong to the page.
+pub const PLAYER_SLOTS: i64 = 1000
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Tone { Plain, Muted, Accent, Good, Warn, Bad }
+
+/// What a slot or row shows of a stack. `item` is the xxh64 of "namespace:path", 0 when empty.
+@derive(Copy, Eq, bind.Pack)
+pub struct Stack {
+    pub item: u64 = 0
+    pub count: u32 = 0
+    pub grade: i8 = -1
+    pub wear: u16 = 0
+    pub max_wear: u16 = 0
+    pub inspected: bool = false
+}
+
+/// What one numbered thing says of itself, a program card or a cut part: its name, then the lines below it.
+@derive(Eq, bind.Pack)
+pub struct Label { pub item: u64, pub wear: u16, pub lines: Vec<str> }
+
+@derive(Eq, bind.Pack)
+pub struct Line {
+    pub a: i64
+    pub cells: Vec<str>
+    pub item: u64 = 0
+    /// The two colors of a company's logo behind the item, see `ic_host.Logo`; 0 = none.
+    pub plate: u64 = 0
+    pub tone: Tone = .Plain
+    /// One for each cell where they differ, in place of `tone`.
+    pub tones: Vec<Tone> = []
+    pub chosen: bool = false
+    /// Stands in front when there is no item.
+    pub symbol: Option<(Icon, u32)> = .None
+}
+
+/// An app on the tablet: an icon on a colored tile, with a red number in its corner unless `badge` is 0.
+@derive(Eq, bind.Pack)
+pub struct Tile { pub a: i64, pub label: str, pub item: u64, pub color: u32, pub badge: u32 = 0 }
+
+/// A point on a map, in the map's own cells.
+@derive(Eq, bind.Pack)
+pub struct Marker {
+    pub x: f32
+    pub y: f32
+    pub label: str
+    pub tone: Tone
+    pub a: i64
+}
+
+/// Ground on a map of the land, in blocks, tinted with `ink`.
+@derive(Copy, Eq, bind.Pack)
+pub struct Patch { pub x0: i64, pub z0: i64, pub x1: i64, pub z1: i64, pub ink: u32 }
+
+/// Something to say about a line of a Code widget, counted from 1; 0 is about no line.
+@derive(Eq, bind.Pack)
+pub struct Mark { pub line: u32, pub text: str, pub tone: Tone }
+
+@derive(Eq, bind.Pack)
+pub enum Widget {
+    Heading { text: str }
+    /// Wrapped text; a newline starts a new paragraph.
+    Text { text: str, tone: Tone }
+    Row { key: str, value: str, tone: Tone }
+    /// Grey when `why` is not empty, and then `why` is what the player is told. `ask` wants a second click.
+    Button { verb: u32, a: i64, b: i64, label: str, why: str, ask: bool, tone: Tone }
+    Item { stack: Stack, text: str, note: str }
+    Slots { label: str, base: i64, across: u8, stacks: Vec<Stack> }
+    /// The player's own 36 slots, filled in when the page is sent.
+    Inventory
+    Bar { label: str, value: i64, max: i64, tone: Tone }
+    Chart { label: str, points: Vec<f32>, tone: Tone }
+    /// Enter sends `verb`. Every action carries the text of all fields of the page, one per line.
+    Field { verb: u32, a: i64, hint: str, value: str, max: u32 }
+    /// Keys from 0 to 9 that write into the first field of the page, which then takes nothing but digits, one that empties it, and OK,
+    /// which sends `verb` once there are `least` digits.
+    Keys { verb: u32, least: u8 }
+    /// Lines of G-code to write in, `show` of them visible, with `marks` below. `verb` brings the text, and nothing else, a moment
+    /// after it changed and before any other action. What the player wrote stays until `stamp` changes. One on a page.
+    Code { verb: u32, text: str, stamp: u32, max: u32, show: u8, marks: Vec<Mark> }
+    /// `verb` 0 makes the rows plain text. `widths` are shares; `show` rows are visible at once.
+    List { verb: u32, heads: Vec<str>, widths: Vec<u8>, lines: Vec<Line>, show: u8 }
+    /// A click sends `verb` with the `a` of the tile.
+    Tiles { verb: u32, tiles: Vec<Tile> }
+    /// `cells` are palette numbers, `across` per row. A marker sends `verb` with its `a`.
+    Map { verb: u32, across: u16, cells: Vec<u8>, palette: Vec<u32>, markers: Vec<Marker> }
+    /// A dial indicator whose needle swings between zero and this many hundredths of a turn.
+    Dial { hundredths: i64 }
+    /// The land of the nations around x, z, `wide` blocks across; markers count in blocks too, and send `verb` like those of a Map.
+    /// With `wide` 0 it is the world map itself, which takes the whole window. The view only keeps the room: whoever has the land draws it.
+    Land { verb: u32, x: i64, z: i64, wide: i64, patches: Vec<Patch>, markers: Vec<Marker> }
+    /// `sprite` is the xxh64 of a texture id.
+    Image { sprite: u64, w: u16, h: u16 }
+    /// Somebody as `ic_mesh.person_look` dresses them. The view only keeps the room; the client paints them, turned to the mouse.
+    Person { look: u32 }
+    /// Room for the gun in the player's hand, turning. The view only keeps the room, as with Land.
+    HeldGun
+    /// Columns side by side with these shares, until End. Next moves on to the next column.
+    Split { shares: Vec<u8> }
+    Next
+    End
+}
+
+@derive(Eq, bind.Pack)
+pub struct Page {
+    pub title: str
+    /// There is a screen to go back to.
+    pub back: bool = false
+    /// The guide has a page about this screen.
+    pub help: bool = false
+    pub note: str = ""
+    /// Takes as much of the window as it can use.
+    pub wide: bool = false
+    pub tabs: Vec<str> = []
+    pub tab: u32 = 0
+    pub widgets: Vec<Widget> = []
+    pub slots: Vec<Stack> = []
+    pub held: Stack = Stack {}
+    pub labels: Vec<Label> = []
+    /// The Land on this page can be moved and zoomed by hand: the verb a picked place is sent with (`a` x, `b` z), and also the view
+    /// once it rests, with how wide it is as text. The view starts anew from the page whenever the second number changes.
+    pub roam: Option<(u32, u32)> = .None
+}
+
+/// Every different stack on the page of one of these items that carries a number.
+pub fn Page.numbered(p: Page, items: Vec<u64>) -> Vec<Stack> {
+    let out: Vec<Stack> = []
+    add_numbered(mut out, items, [p.held])
+    add_numbered(mut out, items, p.slots)
+    for w in p.widgets {
+        match w {
+            .Slots { stacks, .. } => add_numbered(mut out, items, stacks),
+            .Item { stack, .. } => add_numbered(mut out, items, [stack]),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn add_numbered(mut out: Vec<Stack>, items: Vec<u64>, stacks: Vec<Stack>) {
+    for s in stacks { if s.wear > 0 && items.contains(s.item) && !out.any({ o => o.item == s.item && o.wear == s.wear }) { out.push(s) } }
+}
+
+@derive(Eq, bind.Pack)
+pub struct Action {
+    pub screen: u32
+    pub verb: u32
+    pub a: i64 = 0
+    pub b: i64 = 0
+    pub text: str = ""
+}
+
+/// What one player is told about their screen: `.None` closes it.
+@derive(Eq, bind.Pack)
+pub struct Frame {
+    pub screen: u32
+    pub rev: u32
+    pub page: Option<Page>
+}
+
+// ---- building ----
+
+pub fn item_id(id: str) -> u64 { if id.len() == 0 { 0 } else { std.hash.xxh64(id, 0) } }
+
+pub fn Stack.is_empty(s: Stack) -> bool { s.item == 0 || s.count == 0 }
+
+pub fn Page.new(title: str) -> Page { Page { title: title.clone() } }
+
+pub fn Page.heading(mut p: Page, text: str) { p.widgets.push(.Heading { text: text.clone() }) }
+
+pub fn Page.text(mut p: Page, text: str, tone: Tone) { p.widgets.push(.Text { text: text.clone(), tone: tone }) }
+
+pub fn Page.find(mut p: Page, hint: str) { p.widgets.push(.Field { verb: VERB_FIND, a: 0, hint: hint.clone(), value: "", max: 40 }) }
+
+pub fn Page.row(mut p: Page, key: str, value: str, tone: Tone) {
+    p.widgets.push(.Row { key: key.clone(), value: value.clone(), tone: tone })
+}
+
+pub fn Page.button(mut p: Page, verb: u32, a: i64, b: i64, label: str) { p.button_if(verb, a, b, label, "") }
+
+/// A button that is grey, and says why, unless `why` is empty.
+pub fn Page.button_if(mut p: Page, verb: u32, a: i64, b: i64, label: str, why: str) {
+    p.widgets.push(.Button { verb: verb, a: a, b: b, label: label.clone(), why: why.clone(), ask: false, tone: .Plain })
+}
+
+/// A button for something that cannot be undone: the first click only asks.
+pub fn Page.button_ask(mut p: Page, verb: u32, a: i64, b: i64, label: str, why: str) {
+    p.widgets.push(.Button { verb: verb, a: a, b: b, label: label.clone(), why: why.clone(), ask: true, tone: .Bad })
+}
+
+pub fn Page.bar(mut p: Page, label: str, value: i64, max: i64, tone: Tone) {
+    p.widgets.push(.Bar { label: label.clone(), value: value, max: max, tone: tone })
+}
+
+pub fn Page.grid(mut p: Page, label: str, base: i64, across: u8, move stacks: Vec<Stack>) {
+    p.widgets.push(.Slots { label: label.clone(), base: base, across: across, stacks: stacks })
+}
+
+pub fn Page.field(mut p: Page, verb: u32, a: i64, hint: str, value: str, max: u32) {
+    p.widgets.push(.Field { verb: verb, a: a, hint: hint.clone(), value: value.clone(), max: max })
+}
+
+/// The value shown beside `key`, or "" when the page has no such row.
+pub fn Page.value(p: Page, key: str) -> str {
+    for w in p.widgets {
+        if w is .Row { key: k, value, .. } && k == key { return value.clone() }
+    }
+    ""
+}
+
+/// A name for each widget that stays the same while other widgets come and go; live tests look for these.
+pub fn widget_id(w: Widget, index: u64) -> str {
+    match w {
+        .Heading { text } => "h.${text}",
+        .Text { .. } => "t.${index}",
+        .Row { key, .. } => "row.${key}",
+        .Button { verb, a, b, .. } => "b.${verb}.${a}.${b}",
+        .Item { text, .. } => "item.${text}",
+        .Bar { label, .. } => "bar.${label}",
+        .Chart { label, .. } => "chart.${label}",
+        .Field { verb, a, .. } => "f.${verb}.${a}",
+        .Keys { verb, .. } => "keys.${verb}",
+        .Code { verb, .. } => "code.${verb}",
+        .List { verb, .. } => "list.${verb}",
+        .Tiles { verb, .. } => "tiles.${verb}",
+        .Map { verb, .. } => "map.${verb}",
+        .Dial { .. } => "dial",
+        .HeldGun => "gun",
+        .Land { verb, .. } => "land.${verb}",
+        _ => "w.${index}",
+    }
+}
+
+// ---- wire ----
+
+/// Anything as bytes for the other side, with the version in front.
+pub fn pack<T: bind.Pack>(x: T) -> Vec<u8> {
+    let out = std.buf.new<u8>()
+    WIRE_VERSION.pack(mut out)
+    x.pack(mut out)
+    out.view_of().to_vec()
+}
+
+pub fn unpack<T: bind.Pack>(raw: [u8]) -> Option<T> {
+    try {
+        let r = bind.reader(raw)?
+        bind.expect_header(raw, mut r, [], WIRE_VERSION)?
+        let x: T = bind.Pack.unpack(raw, mut r)?
+        bind.finished(raw, r)?
+        .Some(x)
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn encode_frame(f: Frame) -> Vec<u8> { pack(f) }
+pub fn decode_frame(raw: [u8]) -> Option<Frame> { unpack(raw) }
+
+@derive(bind.Pack)
+struct Click { rev: u32, act: Action }
+
+pub fn encode_action(rev: u32, act: Action) -> Vec<u8> { pack(Click { rev: rev, act: act.clone() }) }
+
+pub fn decode_action(raw: [u8]) -> Option<(u32, Action)> {
+    let c: Option<Click> = unpack(raw)
+    match c {
+        .Some(v) => if v.act.text.len() > MAX_CODE { .None } else { .Some((v.rev, v.act.clone())) },
+        .None => .None,
+    }
+}
+
+pub fn part_count(len: u64) -> u64 { if len == 0 { 1 } else { (len + PART_BYTES - 1) / PART_BYTES } }
+
+/// Packet `index` of a long message: its number, how many there are, then the bytes.
+pub fn part(raw: [u8], index: u64) -> Vec<u8> {
+    let from = index * PART_BYTES
+    let to = std.num.min(from + PART_BYTES, raw.len())
+    let out = Vec.with_capacity<u8>(to - from + 2)
+    out.push(index.to_u8())
+    out.push(part_count(raw.len()).to_u8())
+    for b in raw[from..to] { out.push(b) }
+    out
+}
+
+/// Puts the packets of one message together again. They arrive in order; anything else starts over.
+pub struct Parts { priv have: Vec<u8>, priv next: u8 }
+
+pub fn Parts.new() -> Parts { Parts { have: [], next: 0 } }
+
+/// Takes one packet and gives the whole message back when it was the last.
+pub fn Parts.take(mut p: Parts, packet: [u8]) -> Option<Vec<u8>> {
+    if packet.len() < 2 || packet[0] >= packet[1] || packet[1].to_u64() > MAX_PARTS { return .None }
+    if packet[0] == 0 {
+        p.have = []
+        p.next = 0
+    }
+    if packet[0] != p.next { return .None }
+    for b in packet[2..] { p.have.push(b) }
+    p.next += 1
+    if p.next != packet[1] { return .None }
+    p.next = 0
+    .Some(std.mem.replace(mut p.have, []))
+}
+
+/// True when the page is the world map.
+pub fn Page.is_world(p: Page) -> bool { p.widgets.len() > 0 && p.widgets[0] is .Land { wide, .. } && wide == 0 }
+
+/// The verb that may bring a long text, 0 when the page has none.
+pub fn Page.code_verb(p: Page) -> u32 {
+    for w in p.widgets { if w is .Code { verb, .. } { return verb } }
+    0
+}
+
+/// True when the page shows the player's own slots, which it then has to carry.
+pub fn Page.shows_inventory(p: Page) -> bool {
+    for w in p.widgets { if w is .Inventory { return true } }
+    false
+}

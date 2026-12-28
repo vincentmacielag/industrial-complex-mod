@@ -1,0 +1,235 @@
+namespace ic_move
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Bikes, the race car, the jet ski and the salvage submarine. The first two drive like every car, with limits that
+// change from tick to tick: with the ground, the boost key and the tyres.
+
+pub const MOTORCYCLE: u8 = 1
+pub const DIRT_BIKE: u8 = 2
+pub const RACE_CAR: u8 = 3
+
+const RACE_OFF_ROAD_TOP: f64 = 0.55
+const MOTORCYCLE_SOFT_TOP: f64 = 0.70
+/// Blocks a set of tyres lasts, how long a change takes and how many it takes.
+const TYRE_LIFE: f64 = 9000.0
+pub const PIT_TICKS: u32 = 60
+pub const TYRES: u32 = 4
+/// Blocks per tick at which hitting something solid throws the riders off, and that on one wheel.
+const FALL_SPEED: f64 = 0.50
+const FALL_SPEED_ON_ONE: f64 = 0.38
+
+/// Bits of `want_warn` that tyres use, after those of the fuel.
+pub const WARN_TYRES_WORN: u8 = 8
+pub const WARN_TYRES_GONE: u8 = 16
+pub const WARN_TYRES_LEFT: u8 = 32
+pub const WARN_NEW_TYRES: u8 = 64
+pub const WARN_TOO_DEEP: u8 = 128
+
+/// What only rides remember.
+@derive(Copy, bind.Pack)
+pub struct RideState {
+    /// 0 new, 1 bald.
+    pub wear: f64 = 0.0
+    /// It must not drive: tyres off, or the hire is over.
+    pub held: bool = false
+    pub pit: u32 = 0
+    /// Blocks moved in each of the last ticks, the oldest first, and the way it went.
+    pub past0: f64 = 0.0
+    pub past1: f64 = 0.0
+    pub past2: f64 = 0.0
+    pub past3: f64 = 0.0
+    pub head_x: f64 = 0.0
+    pub head_z: f64 = 0.0
+}
+
+/// The limits of one tick.
+@derive(Copy)
+pub struct Trim { pub max: f64, pub accel: f64, pub turn: f64, pub grip: f64 }
+
+pub fn ride_of(id: str) -> u8 { if id == "motorcycle" { MOTORCYCLE } else if id == "dirt_bike" { DIRT_BIKE } else if id == "race_car" { RACE_CAR } else { 0 } }
+
+/// The fastest it can go on this ground.
+pub fn top_now(moves: Move, index: u64, ground: Ground) -> f64 {
+    let hot = moves.t.hot[moves.v[index].profile.to_u64()]
+    if hot.ride == 0 || hot.ride == DIRT_BIKE { return hot.max_speed }
+    let off = ground.grounded && ground.soft
+    if hot.ride == MOTORCYCLE { return if off { MOTORCYCLE_SOFT_TOP } else { hot.max_speed } }
+    let s = moves.v[index].extra.ride
+    if s.held { return 0.0001 }
+    // Tyres past half worn cost speed, a quarter of it when bald.
+    (if off { RACE_OFF_ROAD_TOP } else { hot.max_speed }) * (1.0 - 0.5 * std.num.max(0.0, s.wear - 0.5))
+}
+
+pub fn trim_now(mut moves: Move, index: u64, ground: Ground) -> Trim {
+    let hot = moves.t.hot[moves.v[index].profile.to_u64()]
+    let out = Trim { max: top_now(moves, index, ground), accel: hot.accel, turn: hot.turn_rate, grip: if hot.kind == 1 { hot.grip_ground } else { hot.grip } }
+    if hot.ride == RACE_CAR {
+        let s = moves.v[index].extra.ride
+        out.accel = if s.held { 0.0 } else { hot.accel * (1.0 - 0.3 * s.wear) }
+        out.turn = hot.turn_rate * (1.0 - 0.25 * s.wear)
+        // Downforce: the faster it goes the less it slides.
+        let (vx, vz) = (moves.v[index].vx, moves.v[index].vz)
+        out.grip = if ground.grounded && ground.soft { 0.80 } else {
+            0.40 - 0.20 * std.num.min(1.0, ic_core.sqrt(vx * vx + vz * vz) / hot.max_speed) + 0.40 * s.wear
+        }
+    } else if hot.ride != 0 {
+        let on_one = moves.v[index].in_flags & IN_BOOST != 0 && !engine_out(moves, index)
+        moves.v[index].flags = (moves.v[index].flags & 0xEFu8) | (if on_one { 16 } else { 0 })
+        if on_one {
+            out.accel *= 1.25
+            out.turn *= 0.35
+        }
+        if hot.ride == MOTORCYCLE && ground.soft { out.grip = 0.75 }
+    }
+    out
+}
+
+fn race_moved(moves: Move, index: u64) -> f64 {
+    if moves.v[index].tick == 0 { return 0.0 }
+    std.num.min(ic_core.hypot(moves.v[index].x - moves.v[index].spot_x, moves.v[index].z - moves.v[index].spot_z),
+        3.0 * moves.t.max_speed[moves.v[index].profile.to_u64()])
+}
+
+fn race_tyres(mut moves: Move, index: u64, moved: f64) {
+    let before = moves.v[index].extra.ride.wear
+    if moved > 0.05 && moves.v[index].in_driver != 0 {
+        let now = clamp_f64(round_f32(before + round_f32(moved / TYRE_LIFE)), 0.0, 1.0)
+        moves.v[index].extra.ride.wear = now
+        moves.v[index].want_warn |= if before < 0.75 && now >= 0.75 { WARN_TYRES_WORN } else if before < 1.0 && now >= 1.0 { WARN_TYRES_GONE }
+            else if moves.v[index].tick % 100 == 0 && now >= 0.5 { WARN_TYRES_LEFT } else { 0 }
+    }
+    if moves.v[index].extra.ride.pit > 0 {
+        moves.v[index].extra.ride.pit -= 1
+        if moves.v[index].extra.ride.pit == 0 {
+            moves.v[index].extra.ride.wear = 0.0
+            moves.v[index].extra.ride.held = false
+            moves.v[index].want_warn |= WARN_NEW_TYRES
+        }
+    }
+}
+
+/// A pit stop with `tyres` of them in the hand: how many are used up, and what to tell the player.
+pub fn start_pit(mut moves: Move, index: u64, tyres: u32, creative: bool) -> (u32, str) {
+    let s = moves.v[index].extra.ride
+    if s.pit > 0 { return (0, "The tyres are being changed.") }
+    if moves.v[index].server_speed > 0.03 { return (0, "Stop the car first.") }
+    if s.wear < 0.02f32.to_f64() { return (0, "These tyres are new.") }
+    if !creative && tyres < TYRES { return (0, "A pit stop takes ${TYRES} Kart Tires in your hand.") }
+    moves.v[index].extra.ride.pit = PIT_TICKS
+    moves.v[index].extra.ride.held = true
+    (if creative { 0 } else { TYRES }, "Pit stop...")
+}
+
+/// To be asked before each tick of a bike: whether it just ran into something too high to climb and threw its riders
+/// off. `near` must hold what stands within a block of it.
+pub fn bike_falls(mut moves: Move, index: u64, near: [Solid]) -> bool {
+    if moves.v[index].tick == 0 { return false }
+    let s = moves.v[index].extra.ride
+    let (dx, dz) = (moves.v[index].x - moves.v[index].spot_x, moves.v[index].z - moves.v[index].spot_z)
+    let moved = ic_core.hypot(dx, dz)
+    let was = std.num.min(s.past1, s.past2)
+    let falls = moves.v[index].extra.passengers.len() > 0 && was >= (if moves.v[index].flags & 16 != 0 { FALL_SPEED_ON_ONE } else { FALL_SPEED })
+        && moved <= was * 0.35 && s.head_x * s.head_x + s.head_z * s.head_z >= 0.5 && in_the_way(moves, index, near)
+    moves.v[index].extra.ride.past0 = if falls { 0.0 } else { s.past1 }
+    moves.v[index].extra.ride.past1 = if falls { 0.0 } else { s.past2 }
+    moves.v[index].extra.ride.past2 = if falls { 0.0 } else { s.past3 }
+    moves.v[index].extra.ride.past3 = if falls { 0.0 } else { moved }
+    if moved > 0.2 {
+        moves.v[index].extra.ride.head_x = dx / moved
+        moves.v[index].extra.ride.head_z = dz / moved
+    }
+    if falls && moves.v[index].health > 5.0 { crash_damage(mut moves, index, 4.0, 0) }
+    falls
+}
+
+fn in_the_way(moves: Move, index: u64, near: [Solid]) -> bool {
+    let s = moves.v[index].extra.ride
+    let ahead = moves.body(index).shifted(0, s.head_x * 0.7).shifted(2, s.head_z * 0.7)
+    let floor = moves.v[index].y + moves.step_of(index)
+    ahead.lo[1] = floor + 0.05
+    ahead.hi[1] = std.num.max(ahead.hi[1], floor + 1.0)
+    for b in near { if b.meets(ahead) { return true } }
+    false
+}
+
+/// One tick of a jet ski; `water` is the height of the water it is on, not a number where there is none.
+pub fn step_jet_ski(mut moves: Move, index: u64, water: f64) -> Wanted {
+    let top = moves.t.max_speed[moves.v[index].profile.to_u64()]
+    let power = keep_running(mut moves, index, top)
+    let fwd = round_f32(moves.v[index].in_fwd)
+    if power < 1.0 { fwd = round_f32(round_f32(fwd * power) * power) }
+    let steer = round_f32(moves.v[index].in_steer)
+    let old = moves.v[index].vy
+    let grounded = moves.v[index].on_ground != 0
+    let (s, lx, lz) = split_speed(moves, index)
+    let yaw = moves.v[index].yaw
+    let vy = 0.0
+    if water == water && moves.v[index].y < water + 0.35 {
+        if fwd > 0.0 { s += 0.030 * (1.0 - std.num.max(0.0, s / top) * 0.6) } else if fwd < 0.0 { s -= 0.020 } else { s *= 0.97 }
+        s = clamp_f64(s, -top * 0.25, top)
+        let turn = -steer * 5.0 * std.num.min(1.0, 0.25 + abs_f64(s) / top * 3.0) * (if s < -0.01 { -1.0 } else { 1.0 })
+        yaw = round_f32(yaw + round_f32(turn))
+        lx *= 0.90
+        lz *= 0.90
+        vy = clamp_f64((water - 0.30 - moves.v[index].y) * 0.35, -0.25, 0.25)
+    } else {
+        let k = if grounded { 0.6 } else { 0.99 }
+        s *= k
+        lx *= k
+        lz *= k
+        vy = (old - 0.06) * 0.98
+    }
+    moves.v[index].yaw = yaw
+    let (nx, nz) = heading(moves, yaw)
+    Wanted { vx: nx * s + lx, vy: vy, vz: nz * s + lz, yaw: yaw, warn: moves.v[index].want_warn }
+}
+
+fn heading(moves: Move, yaw: f64) -> (f64, f64) {
+    let (sin, cos) = ic_core.sin_cos(round_f32(yaw * moves.t.rules.deg_to_rad))
+    (-sin, cos)
+}
+
+/// Its speed the way it looks, and what it slides sideways.
+fn split_speed(moves: Move, index: u64) -> (f64, f64, f64) {
+    let (vx, vz) = (moves.v[index].vx, moves.v[index].vz)
+    let (hx, hz) = heading(moves, moves.v[index].yaw)
+    let s = vx * hx + vz * hz
+    (s, vx - hx * s, vz - hz * s)
+}
+
+const SUB_DEPTH_LIMIT: f64 = 30.0
+
+/// One tick of the submarine; `water` is the height of the surface over it, not a number out of the water.
+pub fn step_sub(mut moves: Move, index: u64, water: f64) -> Wanted {
+    let top = moves.t.max_speed[moves.v[index].profile.to_u64()]
+    let share = keep_running(mut moves, index, top)
+    let y = moves.v[index].y
+    if moves.v[index].tick % 20 == 0 && water - y > SUB_DEPTH_LIMIT + 1.0 {
+        moves.v[index].health = clamp_f64(round_f32(moves.v[index].health - 3.0), 0.0, moves.t.max_health[moves.v[index].profile.to_u64()])
+        moves.v[index].want_warn |= WARN_TOO_DEEP
+    }
+    let fwd = round_f32(moves.v[index].in_fwd)
+    if share < 1.0 { fwd = round_f32(fwd * share) }
+    let flags = moves.v[index].in_flags
+    let old = moves.v[index].vy
+    let (s, _lx, _lz) = split_speed(moves, index)
+    let yaw = moves.v[index].yaw
+    let vy = 0.0
+    if water == water {
+        let power = moves.v[index].fuel > moves.t.rules.fuel_out_level && !engine_out(moves, index)
+        if !power { fwd = 0.0 }
+        if power { yaw = round_f32(yaw - round_f32(round_f32(moves.v[index].in_steer) * 3.0)) }
+        s += if fwd > 0.0 { 0.008 } else if fwd < 0.0 { -0.006 } else { 0.0 }
+        s *= if fwd == 0.0 { 0.94 } else { 0.985 }
+        s = clamp_f64(s, -0.1, top)
+        // With a flat battery it floats up.
+        vy = if !power { 0.05 } else if flags & IN_UP != 0 { 0.10 } else if flags & IN_DOWN != 0 { -0.10 } else { old * 0.7 }
+        // The dome stays just out of the water.
+        if vy > 0.0 && y + 1.4 >= water { vy = std.num.max(0.0, std.num.min(vy, water - 1.4 - y)) }
+        moves.v[index].yaw = yaw
+    } else {
+        s *= if moves.v[index].on_ground != 0 { 0.5 } else { 0.98 }
+        vy = (old - 0.06) * 0.98
+    }
+    let (hx, hz) = heading(moves, yaw)
+    Wanted { vx: hx * s, vy: vy, vz: hz * s, yaw: yaw, warn: moves.v[index].want_warn }
+}

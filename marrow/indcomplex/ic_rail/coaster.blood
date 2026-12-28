@@ -1,0 +1,570 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Roller coasters. The front car rolls over whatever track lies there, piece by piece, as the game's own carts do; the
+// others follow the line it took, which is a Path like any other. All lengths in blocks, speeds in blocks a tick.
+
+pub const MAX_CARS: u64 = 6
+pub const CART_GAP: f64 = 1.25
+/// How high a car stands over the block its track lies in.
+pub const TRACK_TOP: f64 = 0.0625
+
+const LIFT_SPEED: f64 = 0.30
+const LAUNCH_SPEED: f64 = 0.40
+const BRAKED_SPEED: f64 = 0.12
+const FALL: f64 = 0.04
+/// What a slope gives a car each tick, and what a block of height is worth.
+const SLOPE_PULL: f64 = 0.020
+const HEIGHT_PULL: f64 = 0.05
+/// A passenger who leans forward gets a car on level track going, but not far.
+const LEAN: f64 = 0.0017836
+const OFF_TRACK: f64 = 0.4
+/// A step whose square is no longer than this the game leaves out, though the speed stays.
+const NO_STEP: f64 = 1.0e-7
+const LOOP_RADIUS: f64 = 2.5
+const LOOP_SIDE: f64 = 0.6
+const LOOP_SPEED: f64 = 0.35
+const LOOP_LONG: f64 = TURN * LOOP_RADIUS + 1.0
+const TURN: f64 = 6.283185307179586
+const BANK: f64 = 25.0
+const KEEP: f64 = 60.0
+/// Points a trail has room for from the start: at any fair speed it never has to grow while the train runs.
+const TRAIL_ROOM: u64 = 512
+
+/// What a block is to a coaster car. `Rail` is the game's own.
+@derive(Copy, Eq)
+pub enum Part { Nothing, Solid, Rail, Track, Lift, Station, Brake, Loop }
+
+/// `shape` counts as the game's rail shapes do: two straight ones, four that rise to the east, west, north and south,
+/// four bends. `facing` is a loop's: 0 south, 1 west, 2 north, 3 east.
+@derive(Copy, Eq)
+pub struct Piece { pub part: Part = .Nothing, pub shape: u8 = 0, pub facing: u8 = 0 }
+
+pub const SHAPES: [str; 10] = ["north_south", "east_west", "ascending_east", "ascending_west", "ascending_north", "ascending_south", "south_east", "south_west", "north_west", "north_east"]
+pub const FACINGS: [str; 4] = ["south", "west", "north", "east"]
+/// Where a shape leads: two ends as steps to the east, up and to the south.
+const ENDS: [[f64; 6]; 10] = [[0.0, 0.0, -1.0, 0.0, 0.0, 1.0], [-1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [-1.0, -1.0, 0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 1.0, -1.0, 0.0],
+    [0.0, 0.0, -1.0, 0.0, -1.0, 1.0], [0.0, -1.0, -1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, -1.0, 0.0, 0.0],
+    [0.0, 0.0, -1.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 1.0, 0.0, 0.0]]
+
+/// Which of these a property of a block state is; what the property is called does not matter.
+fn word_in(name: str, words: [str]) -> u8 {
+    for i in 0..words.len() { if name.contains("=${words[i]},") || name.contains("=${words[i]}]") { return i.to_u8() } }
+    0
+}
+
+/// The name of the block state in which a piece of track lies otherwise.
+pub fn state_with(name: str, p: Piece) -> str {
+    let out = name.replace("=${SHAPES[word_in(name, SHAPES).to_u64()]}", "=${SHAPES[p.shape.to_u64()]}")
+    if p.part == .Loop { out.replace("facing=${FACINGS[word_in(name, FACINGS).to_u64()]}", "facing=${FACINGS[p.facing.to_u64()]}") } else { out }
+}
+
+/// The piece a block of this name and state is, `solid` when one cannot go through it.
+pub fn Piece.named(name: str, solid: bool) -> Piece {
+    let shape = word_in(name, SHAPES)
+    let part: Part = if name.starts_with("indcomplex:coaster_track") { .Track } else if name.starts_with("indcomplex:coaster_lift") { .Lift }
+        else if name.starts_with("indcomplex:coaster_station") { .Station } else if name.starts_with("indcomplex:coaster_brake") { .Brake }
+        else if name.starts_with("indcomplex:coaster_loop") { .Loop } else if name.starts_with("minecraft:") && name.contains("rail[") { .Rail }
+        else if solid { .Solid } else { .Nothing }
+    Piece { part: part, shape: shape, facing: if part == .Loop { word_in(name, FACINGS) } else { 0 } }
+}
+
+pub fn Piece.is_track(p: Piece) -> bool { p.part != .Nothing && p.part != .Solid }
+pub fn Piece.climbs(p: Piece) -> bool { p.shape >= 2 && p.shape <= 5 }
+fn Piece.along_x(p: Piece) -> bool { p.shape >= 1 && p.shape <= 3 }
+
+/// Along the track, whichever way is nearer to where somebody looks.
+pub fn Piece.yaw_for(p: Piece, look: f64) -> f64 {
+    let e = ENDS[p.shape.to_u64()]
+    let yaw = ic_core.atan2(e[5] - e[2], e[3] - e[0]) * DEGREES - 90.0
+    if std.f64.abs(wrapped(yaw - look)) <= 90.0 { yaw } else { yaw + 180.0 }
+}
+
+/// Straights are faster than bends, bends than slopes; the game's rails hold nobody faster than a minecart.
+fn Piece.fastest(p: Piece) -> f64 {
+    if p.part == .Rail { 0.4 } else if p.shape < 2 { 0.8f32.to_f64() } else if p.climbs() { 0.5 } else { 0.65f32.to_f64() }
+}
+
+/// The blocks around a car, three wide and four high. The first is the lowest one to the north west.
+@derive(Copy)
+pub struct Near { pub x: i64 = 0, pub y: i64 = 0, pub z: i64 = 0, pub pieces: [Piece; 36] }
+
+/// Where the blocks around a place start.
+pub fn near_corner(x: f64, y: f64, z: f64) -> (i64, i64, i64) { (block(x) - 1, block(y) - 2, block(z) - 1) }
+
+fn block(v: f64) -> i64 { std.f64.floor(v).to_i64() }
+
+pub fn Near.at(n: Near, x: i64, y: i64, z: i64) -> Piece {
+    let (a, b, c) = (x - n.x, y - n.y, z - n.z)
+    if a < 0 || a > 2 || b < 0 || b > 3 || c < 0 || c > 2 { Piece {} } else { n.pieces[((b * 3 + c) * 3 + a).to_u64()] }
+}
+
+/// The block whose track a car at a place is on: its own, or the one below.
+fn Near.under(n: Near, x: f64, y: f64, z: f64) -> (i64, i64, i64) {
+    let (a, b, c) = (block(x), block(y), block(z))
+    if n.at(a, b - 1, c).is_track() { (a, b - 1, c) } else { (a, b, c) }
+}
+
+/// The place on the track nearest to one in its block.
+pub fn Near.snap(n: Near, x: f64, y: f64, z: f64) -> Option<(f64, f64, f64)> {
+    let (a, b, c) = n.under(x, y, z)
+    let p = n.at(a, b, c)
+    if !p.is_track() { return .None }
+    let e = ENDS[p.shape.to_u64()]
+    let (ax, ay, az) = (a.to_f64() + 0.5 + e[0] * 0.5, b.to_f64() + TRACK_TOP + e[1] * 0.5, c.to_f64() + 0.5 + e[2] * 0.5)
+    let (dx, dy, dz) = ((e[3] - e[0]) * 0.5, (e[4] - e[1]), (e[5] - e[2]) * 0.5)
+    let part = if dx == 0.0 { z - c.to_f64() } else if dz == 0.0 { x - a.to_f64() } else { ((x - ax) * dx + (z - az) * dz) * 2.0 }
+    .Some((ax + dx * part, ay + dy * part + (if dy < 0.0 { 1.0 } else if dy > 0.0 { 0.5 } else { 0.0 }), az + dz * part))
+}
+
+/// Where a loop carries a car: `t` goes from 0 to 1, measured from the low north west corner of its block.
+pub fn loop_point(facing: u8, t: f64) -> (f64, f64, f64) {
+    let (sin, cos) = ic_core.sin_cos(TURN * t)
+    let (ahead, side) = (t - 0.5 + LOOP_RADIUS * sin, -LOOP_SIDE * sin)
+    let (dx, dz) = way_of(facing)
+    // to the right of south is west
+    (0.5 + dx * ahead - dz * side, TRACK_TOP + LOOP_RADIUS * (1.0 - cos), 0.5 + dz * ahead + dx * side)
+}
+
+/// How steep the loop is there, in degrees from 0 to 360.
+pub fn loop_pitch(t: f64) -> f64 {
+    let (sin, cos) = ic_core.sin_cos(TURN * t)
+    let p = ic_core.atan2(TURN * LOOP_RADIUS * sin, 1.0 + TURN * LOOP_RADIUS * cos) * DEGREES
+    if p < -0.001 { p + 360.0 } else { p }
+}
+
+fn way_of(facing: u8) -> (f64, f64) { match facing { 0 => (0.0f64, 1.0f64), 1 => (-1.0, 0.0), 2 => (0.0, -1.0), _ => (1.0, 0.0) } }
+
+/// Everything the ring of a loop and its cars pass through lies among these: true when `solid` finds nothing there.
+pub fn loop_fits(x: i64, y: i64, z: i64, facing: u8, solid: (i64, i64, i64) -> bool) -> bool {
+    for i in 0..65 {
+        let (px, py, pz) = loop_point(facing, i.to_f64() / 64.0)
+        for up in [0.1f64, 0.8] {
+            let q = (block(px + x.to_f64()), block(py + up + y.to_f64()), block(pz + z.to_f64()))
+            if q.1 > y && solid(q.0, q.1, q.2) { return false }
+        }
+    }
+    true
+}
+
+/// The way of a move in degrees, with the game's own table and its short floats.
+fn yaw_of(mth: ic_core.MthTable, x: f64, z: f64) -> f64 { ((mth.atan2(z, x) * ROAD_DEGREES).to_f32() - 90.0f32).to_f64() }
+
+/// The same for one of the four ways a block can face.
+fn yaw_along(x: f64, z: f64) -> f64 { if x > 0.0 { 270.0 } else if x < 0.0 { 90.0 } else if z < 0.0 { 180.0 } else { 0.0 } }
+
+/// The shortest way round in degrees.
+fn wrapped(a: f64) -> f64 { a - std.f64.floor((a + 180.0) / 360.0) * 360.0 }
+
+/// A car on its way round a loop.
+@derive(Copy, bind.Pack)
+pub struct Looping { pub x: i64, pub y: i64, pub z: i64, pub facing: u8, pub t: f64, pub sign: f64, pub speed: f64 }
+
+fn nowhere() -> (f64, f64) { (0.0, 0.0) }
+
+/// What the people in a train do. `rider` sits in front; `starter` is whoever holds forward first.
+@derive(Copy)
+pub struct Aboard {
+    pub anyone: bool = false
+    pub rider: bool = false
+    /// Which way the one in front looks, and whether they lean forward.
+    pub look: (f64, f64) = nowhere()
+    pub leans: bool = false
+    pub start: bool = false
+    pub start_look: (f64, f64) = nowhere()
+}
+
+/// What came of a tick that riders should hear of.
+@derive(Copy, Eq)
+pub enum Ride { Fine, TooSlow }
+
+/// One train of coaster cars.
+@derive(bind.Pack)
+pub struct Coaster {
+    pub id: u32
+    pub dim: i32
+    /// The account of who set it down, 0 when it is anybody's.
+    pub owner: u64
+    pub cars: u64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    /// Which way it goes, how steep and how far it leans, in degrees.
+    pub yaw: f64
+    pub pitch: f64
+    pub bank: f64
+    pub looping: Option<Looping>
+    /// The loop it has just been round, or could not get round.
+    pub done: Option<(i64, i64, i64)>
+    pub grounded: bool
+    /// The line it took, the newest point last, with the lean at each; its yaw and pitch there.
+    trail: Path
+    yaws: Vec<f64>
+    pitches: Vec<f64>
+    /// How high its wheels sound, 0 while it stands.
+    pub rumble: f64 = 0.0
+}
+
+pub fn Coaster.new(id: u32, dim: i32, owner: u64, x: f64, y: f64, z: f64) -> Coaster {
+    Coaster { id: id, dim: dim, owner: owner, cars: 1, x: x, y: y, z: z, vx: 0.0, vy: 0.0, vz: 0.0, yaw: 0.0, pitch: 0.0, bank: 0.0, looping: .None, done: .None,
+        grounded: false, trail: Path.with_room(TRAIL_ROOM), yaws: Vec.with_capacity<f64>(TRAIL_ROOM), pitches: Vec.with_capacity<f64>(TRAIL_ROOM) }
+}
+
+pub fn Coaster.speed(c: Coaster) -> f64 { ic_core.hypot(c.vx, c.vz) }
+
+/// One tick of the front car; the others need none.
+pub fn Coaster.tick(mut c: Coaster, mth: ic_core.MthTable, near: Near, who: Aboard) -> Ride {
+    // In a loop it keeps the lean it came with.
+    if c.looping is .Some(l) && c.loop_on(l) { return .Fine }
+    c.pitch = 0.0
+    let (ox, oy, oz) = (c.x, c.y, c.z)
+    c.vy -= FALL
+    let (a, b, d) = near.under(c.x, c.y, c.z)
+    let p = near.at(a, b, d)
+    if p.is_track() { c.roll(near, p, (a, b, d), who) } else { c.fly(near) }
+    let out = c.work(near, who)
+    let (mx, my, mz) = (c.x - ox, c.y - oy, c.z - oz)
+    if mx * mx + mz * mz > 1.0e-4 { c.yaw = yaw_of(mth, mx, mz) }
+    c.lay(round_f32(mth.atan2(my, std.f64.max(1.0e-4, ic_core.hypot(mx, mz))) * DEGREES))
+    c.lean(near)
+    out
+}
+
+fn Coaster.roll(mut c: Coaster, near: Near, p: Piece, at: (i64, i64, i64), who: Aboard) {
+    let was = near.snap(c.x, c.y, c.z)
+    let e = ENDS[p.shape.to_u64()]
+    c.y = at.1.to_f64() + (if p.climbs() { 1.0 } else { 0.0 })
+    match p.shape { 2 => c.vx -= SLOPE_PULL, 3 => c.vx += SLOPE_PULL, 4 => c.vz += SLOPE_PULL, 5 => c.vz -= SLOPE_PULL, _ => {} }
+    // All of its speed goes along the track.
+    let (dx, dz) = (e[3] - e[0], e[5] - e[2])
+    let long = ic_core.hypot(dx, dz)
+    let way = if c.vx * dx + c.vz * dz < 0.0 { -1.0f64 } else { 1.0 }
+    let v = std.f64.min(2.0, c.speed())
+    c.vx = v * dx / long * way
+    c.vz = v * dz / long * way
+    if who.rider && who.leans && v * v < 0.01 {
+        c.vx += who.look.0 * LEAN
+        c.vz += who.look.1 * LEAN
+    }
+    let (ax, az) = (at.0.to_f64() + 0.5 + e[0] * 0.5, at.2.to_f64() + 0.5 + e[2] * 0.5)
+    let (hx, hz) = (dx * 0.5, dz * 0.5)
+    let part = if hx == 0.0 { c.z - at.2.to_f64() } else if hz == 0.0 { c.x - at.0.to_f64() } else { ((c.x - ax) * hx + (c.z - az) * hz) * 2.0 }
+    c.x = ax + hx * part
+    c.z = az + hz * part
+    let k = if who.rider { 0.75f64 } else { 1.0 }
+    let most = p.fastest()
+    c.go(near, std.f64.max(-most, std.f64.min(most, k * c.vx)), std.f64.max(-most, std.f64.min(most, k * c.vz)))
+    c.grounded = false
+    let (ix, iz) = ((block(c.x) - at.0).to_f64(), (block(c.z) - at.2).to_f64())
+    if e[1] != 0.0 && ix == e[0] && iz == e[2] { c.y += e[1] } else if e[4] != 0.0 && ix == e[3] && iz == e[5] { c.y += e[4] }
+    let slow = if who.rider { 0.997f64 } else { 0.995 }
+    c.vx *= slow
+    c.vz *= slow
+    c.vy = 0.0
+    if was is .Some(from) && near.snap(c.x, c.y, c.z) is .Some(to) {
+        let now = c.speed()
+        if now > 0.0 {
+            let gain = (now + (from.1 - to.1) * HEIGHT_PULL) / now
+            c.vx *= gain
+            c.vz *= gain
+        }
+        c.y = to.1
+    }
+    let (jx, jz) = ((block(c.x) - at.0).to_f64(), (block(c.z) - at.2).to_f64())
+    if jx != 0.0 || jz != 0.0 {
+        let now = c.speed()
+        c.vx = now * jx
+        c.vz = now * jz
+    }
+}
+
+/// Moves it on the level, unless something solid is in the way. `drop` is how far it falls with that step.
+fn Coaster.go(mut c: Coaster, near: Near, dx: f64, dz: f64, drop: f64 = 0.0) {
+    if dx * dx + dz * dz + drop * drop <= NO_STEP { return }
+    let y = block(c.y + 0.3)
+    if near.at(block(c.x + dx), y, block(c.z)).part == .Solid { c.vx = 0.0 } else { c.x += dx }
+    if near.at(block(c.x), y, block(c.z + dz)).part == .Solid { c.vz = 0.0 } else { c.z += dz }
+}
+
+/// Without a track it goes on through the air, falls and comes to rest.
+fn Coaster.fly(mut c: Coaster, near: Near) {
+    // The game keeps the most in the air, and the drag there, as short floats.
+    let most = if c.grounded { OFF_TRACK } else { round_f32(OFF_TRACK) }
+    let drag = round_f32(0.95)
+    c.vx = std.f64.max(-most, std.f64.min(most, c.vx))
+    c.vz = std.f64.max(-most, std.f64.min(most, c.vz))
+    if c.grounded {
+        c.vx *= 0.5
+        c.vy *= 0.5
+        c.vz *= 0.5
+    }
+    let y = c.y + c.vy
+    let lands = near.at(block(c.x), block(y), block(c.z)).part == .Solid
+    c.go(near, c.vx, c.vz, if lands { block(y).to_f64() + 1.0 - c.y } else { c.vy })
+    c.grounded = near.at(block(c.x), block(y), block(c.z)).part == .Solid
+    if c.grounded {
+        c.y = block(y).to_f64() + 1.0
+        c.vy = 0.0
+    } else {
+        c.y = y
+        c.vx *= drag
+        c.vy *= drag
+        c.vz *= drag
+    }
+}
+
+/// What the piece under it does with it: chains pull, stations hold and launch, brakes slow, loops take it round.
+fn Coaster.work(mut c: Coaster, near: Near, who: Aboard) -> Ride {
+    let at = near.under(c.x, c.y, c.z)
+    let p = near.at(at.0, at.1, at.2)
+    if c.done is .Some(was) && was != at { c.done = .None }
+    if p.part != .Lift && p.part != .Station && p.part != .Brake && p.part != .Loop { return .Fine }
+    let v = c.speed()
+    let x = p.along_x()
+    let way = if x { c.vx } else { c.vz }
+    if v < 0.02 {
+        let look = nowhere()
+        if who.rider { look = who.look } else if p.part == .Station && who.start { look = who.start_look }
+        way = if x { look.0 } else { look.1 }
+    }
+    let dir = if way < 0.0 { -1.0f64 } else { 1.0 }
+    match p.part {
+        .Lift => {
+            if p.climbs() { dir = if p.shape == 2 || p.shape == 5 { 1.0 } else { -1.0 } }
+            // an empty car left on a level piece of chain stays there
+            if (p.climbs() || v >= 0.02 || who.rider) && (if x { c.vx } else { c.vz }) * dir < LIFT_SPEED { c.set_speed(x, dir * LIFT_SPEED) }
+        },
+        .Station => {
+            if who.start { if v < LAUNCH_SPEED { c.set_speed(x, dir * LAUNCH_SPEED) } } else {
+                let k = if v > 0.03 { 0.55f64 } else { 0.0 }
+                c.vx *= k
+                c.vz *= k
+            }
+        },
+        .Brake => if v > BRAKED_SPEED {
+            c.vx *= BRAKED_SPEED / v
+            c.vz *= BRAKED_SPEED / v
+        },
+        _ => {
+            if c.done == .Some(at) || v < 0.02 { return .Fine }
+            if v < LOOP_SPEED {
+                c.vx = -c.vx
+                c.vz = -c.vz
+                c.done = .Some(at)
+                return .TooSlow
+            }
+            let (dx, dz) = way_of(p.facing)
+            let sign = if c.vx * dx + c.vz * dz >= 0.0 { 1.0f64 } else { -1.0 }
+            c.looping = .Some(Looping { x: at.0, y: at.1, z: at.2, facing: p.facing, t: (if sign > 0.0 { 0.001f32 } else { 0.999f32 }).to_f64(), sign: sign, speed: std.f64.min(v, 0.6) })
+        },
+    }
+    .Fine
+}
+
+fn Coaster.set_speed(mut c: Coaster, x: bool, v: f64) {
+    c.vx = if x { v } else { 0.0 }
+    c.vz = if x { 0.0 } else { v }
+}
+
+/// Goes on round the loop; slower over the top, as a real one is.
+fn Coaster.loop_on(mut c: Coaster, l: Looping) -> bool {
+    let v = std.f64.max(0.2, l.speed - 0.14 * (1.0 - ic_core.cos(TURN * l.t)) / 2.0)
+    let t = (l.t.to_f32() + (l.sign * v / LOOP_LONG).to_f32()).to_f64()
+    let (dx, dz) = way_of(l.facing)
+    let (bx, by, bz) = (l.x.to_f64(), l.y.to_f64(), l.z.to_f64())
+    if t >= 1.0 || t <= 0.0 {
+        c.looping = .None
+        c.done = .Some((l.x, l.y, l.z))
+        c.x = bx + 0.5 + dx * l.sign * 0.5
+        c.y = by + TRACK_TOP
+        c.z = bz + 0.5 + dz * l.sign * 0.5
+        c.vx = dx * l.sign * l.speed * 0.95
+        c.vy = 0.0
+        c.vz = dz * l.sign * l.speed * 0.95
+        c.pitch = 0.0
+        return true
+    }
+    c.looping = .Some(Looping { t: t, ..l })
+    let (px, py, pz) = loop_point(l.facing, t)
+    c.vx = bx + px - c.x
+    c.vy = by + py - c.y
+    c.vz = bz + pz - c.z
+    c.x = bx + px
+    c.y = by + py
+    c.z = bz + pz
+    c.yaw = yaw_along(dx, dz)
+    c.pitch = round_f32(loop_pitch(t))
+    c.lay(c.pitch)
+    true
+}
+
+/// Bends are banked: it rolls towards the inside of the one it is on.
+fn Coaster.lean(mut c: Coaster, near: Near) {
+    let at = near.under(c.x, c.y, c.z)
+    let p = near.at(at.0, at.1, at.2)
+    let want = 0.0f64
+    if p.is_track() && p.shape >= 6 {
+        let cx = if p.shape == 6 || p.shape == 9 { 1.0f64 } else { 0.0 }
+        let cz = if p.shape <= 7 { 1.0f64 } else { 0.0 }
+        let (sin, cos) = direction(c.yaw.to_f32())
+        want = if (at.0.to_f64() + cx - c.x) * -cos - (at.2.to_f64() + cz - c.z) * sin > 0.0 { BANK } else { -BANK }
+    }
+    let bank = c.bank.to_f32()
+    c.bank = (bank + (want.to_f32() - bank) * 0.35f32).to_f64()
+    let n = c.trail.bank.len()
+    if n > 0 { c.trail.bank[n - 1] = c.bank }
+}
+
+// ---- the cars behind ----
+
+/// Notes where the front car is now.
+fn Coaster.lay(mut c: Coaster, pitch: f64) {
+    let n = c.trail.x.len()
+    if n > 0 {
+        let (dx, dy, dz) = (c.x - c.trail.x[n - 1], c.y - c.trail.y[n - 1], c.z - c.trail.z[n - 1])
+        if dx * dx + dy * dy + dz * dz < 0.0004 { return }
+        // Going back the way it came it takes the line in, instead of laying it twice.
+        while n >= 2 {
+            let (sx, sy, sz) = (c.trail.x[n - 1] - c.trail.x[n - 2], c.trail.y[n - 1] - c.trail.y[n - 2], c.trail.z[n - 1] - c.trail.z[n - 2])
+            let (ax, ay, az) = (c.x - c.trail.x[n - 2], c.y - c.trail.y[n - 2], c.z - c.trail.z[n - 2])
+            if ax * sx + ay * sy + az * sz >= sx * sx + sy * sy + sz * sz { break }
+            n -= 1
+            c.shorten(n)
+        }
+    }
+    c.point(c.x, c.y, c.z, c.yaw, pitch)
+    // What no car can reach any more goes, much of it at once.
+    if c.trail.length() - c.trail.far[0] > KEEP * 2.0 {
+        let first: u64 = 0
+        while c.trail.length() - c.trail.far[first + 1] > KEEP { first += 1 }
+        let left = c.trail.x.len() - first
+        drop_first(mut c.trail.x, first)
+        drop_first(mut c.trail.y, first)
+        drop_first(mut c.trail.z, first)
+        drop_first(mut c.trail.far, first)
+        drop_first(mut c.trail.bank, first)
+        drop_first(mut c.yaws, first)
+        drop_first(mut c.pitches, first)
+        c.trail.flag.truncate(left)
+    }
+}
+
+fn drop_first(mut v: Vec<f64>, n: u64) {
+    let left = v.len() - n
+    for i in 0..left { v[i] = v[i + n] }
+    v.truncate(left)
+}
+
+fn Coaster.shorten(mut c: Coaster, n: u64) {
+    c.trail.x.truncate(n)
+    c.trail.y.truncate(n)
+    c.trail.z.truncate(n)
+    c.trail.far.truncate(n)
+    c.trail.flag.truncate(n)
+    c.trail.bank.truncate(n)
+    c.yaws.truncate(n)
+    c.pitches.truncate(n)
+}
+
+fn Coaster.point(mut c: Coaster, x: f64, y: f64, z: f64, yaw: f64, pitch: f64) {
+    let n = c.trail.x.len()
+    let far = 0.0f64
+    if n > 0 {
+        let (dx, dy, dz) = (x - c.trail.x[n - 1], y - c.trail.y[n - 1], z - c.trail.z[n - 1])
+        far = c.trail.far[n - 1] + ic_core.sqrt(dx * dx + dy * dy + dz * dz)
+    }
+    c.trail.x.push(x)
+    c.trail.y.push(y)
+    c.trail.z.push(z)
+    c.trail.far.push(far)
+    c.trail.flag.push(0)
+    c.trail.bank.push(c.bank)
+    c.yaws.push(yaw)
+    c.pitches.push(pitch)
+}
+
+/// Where one of its cars stands: 0 is the front one. `.None` while the line is not that long yet.
+pub fn Coaster.car(c: Coaster, k: u64) -> Option<CoasterCar> {
+    if k == 0 { return .Some(CoasterCar { x: c.x, y: c.y, z: c.z, yaw: c.yaw, pitch: c.pitch, bank: c.bank }) }
+    let n = c.trail.x.len()
+    if n == 0 { return .None }
+    let s = c.trail.length() - k.to_f64() * CART_GAP
+    if s < c.trail.far[0] - 1.0e-6 { return .None }
+    if n == 1 { return .Some(CoasterCar { x: c.trail.x[0], y: c.trail.y[0], z: c.trail.z[0], yaw: c.yaws[0], pitch: c.pitches[0], bank: 0.0 }) }
+    let (i, part) = c.trail.find(s)
+    let (x, y, z) = c.trail.at(s)
+    .Some(CoasterCar { x: x, y: y, z: z, yaw: c.yaws[i + 1], pitch: (c.pitches[i].to_f32() + part.to_f32() * wrapped(round_f32(c.pitches[i + 1] - c.pitches[i])).to_f32()).to_f64(), bank: c.trail.lean(s) })
+}
+
+@derive(Copy)
+pub struct CoasterCar { pub x: f64, pub y: f64, pub z: f64, pub yaw: f64, pub pitch: f64, pub bank: f64 }
+
+/// How steep the track is under the front car, for drawing it: looked at a little ahead and a little behind.
+pub fn Coaster.slope(c: Coaster, near: Near) -> f64 {
+    if c.looping is .Some(_) { return c.pitch }
+    let (sin, cos) = ic_core.sin_cos(c.yaw / DEGREES)
+    let ahead = near.snap(c.x - sin * 0.3, c.y + 0.3, c.z + cos * 0.3) ?? near.snap(c.x - sin * 0.3, c.y, c.z + cos * 0.3) ?? (c.x, c.y, c.z)
+    let behind = near.snap(c.x + sin * 0.3, c.y + 0.3, c.z - cos * 0.3) ?? near.snap(c.x + sin * 0.3, c.y, c.z - cos * 0.3) ?? (c.x, c.y, c.z)
+    let flat = ic_core.hypot(ahead.0 - behind.0, ahead.2 - behind.2)
+    if flat < 0.01 { 0.0 } else { ic_core.atan2(ahead.1 - behind.1, flat) * DEGREES }
+}
+
+/// Makes the line behind a standing train as long as another car needs, along the track and away from where the builder
+/// looks. `piece` tells what lies in a block. False when the track ends before that.
+pub fn Coaster.lay_back(mut c: Coaster, look: (f64, f64), long: f64, piece: (i64, i64, i64) -> Piece) -> bool {
+    let at = (block(c.x), block(c.y), block(c.z))
+    if piece(at.0, at.1 - 1, at.2).is_track() { at = (at.0, at.1 - 1, at.2) }
+    let p = piece(at.0, at.1, at.2)
+    if !p.is_track() { return false }
+    let e = ENDS[p.shape.to_u64()]
+    // the end that lies behind the builder's back
+    let go = if e[0] * look.0 + e[2] * look.1 < e[3] * look.0 + e[5] * look.1 { (e[0].to_i64(), e[2].to_i64()) } else { (e[3].to_i64(), e[5].to_i64()) }
+    let yaw = yaw_along(-go.0.to_f64(), -go.1.to_f64())
+    let line: Vec<(f64, f64, f64)> = [(c.x, c.y, c.z)]
+    let got = 0.0f64
+    while got < long {
+        let (x, y, z) = (at.0 + go.0, at.1, at.2 + go.1)
+        if !piece(x, y, z).is_track() { y = if piece(x, y + 1, z).is_track() { y + 1 } else { y - 1 } }
+        let next = piece(x, y, z)
+        if !next.is_track() { return false }
+        let n = ENDS[next.shape.to_u64()]
+        let (a, b) = ((n[0].to_i64(), n[2].to_i64()), (n[3].to_i64(), n[5].to_i64()))
+        let back = (-go.0, -go.1)
+        if a != back && b != back { return false }
+        let q = (x.to_f64() + 0.5, y.to_f64() + TRACK_TOP + (if next.climbs() { 0.5 } else { 0.0 }), z.to_f64() + 0.5)
+        let was = line[line.len() - 1]
+        let (dx, dy, dz) = (q.0 - was.0, q.1 - was.1, q.2 - was.2)
+        got += ic_core.sqrt(dx * dx + dy * dy + dz * dz)
+        line.push(q)
+        at = (x, y, z)
+        go = if a == back { b } else { a }
+    }
+    c.shorten(0)
+    for i in 0..line.len() {
+        let q = line[line.len() - 1 - i]
+        c.point(q.0, q.1, q.2, yaw, 0.0)
+    }
+    c.yaw = yaw
+    true
+}
+
+/// Links another car on behind; says what is wrong, or "".
+pub fn Coaster.couple(mut c: Coaster, look: (f64, f64), piece: (i64, i64, i64) -> Piece) -> str {
+    if c.looping is .Some(_) { return "Wait for the train to leave the loop." }
+    if c.speed() > 0.05 { return "Wait for the train to stop." }
+    if c.cars >= MAX_CARS { return "A train is $MAX_CARS cars at most." }
+    let back = c.cars.to_f64() * CART_GAP
+    let long = if c.trail.x.is_empty() { 0.0 } else { c.trail.length() - c.trail.far[0] }
+    if long < back && !c.lay_back(look, back + 0.5, piece) { return "Not enough straight track behind the train." }
+    c.cars += 1
+    ""
+}
+
+/// A train that was read: its trail has all its lists, and it begins with nothing that is not saved.
+pub fn Coaster.wakes(mut c: Coaster) fails { std.Malformed } {
+    let n = c.trail.x.len()
+    if [c.trail.far.len(), c.trail.bank.len(), c.yaws.len(), c.pitches.len()].any({ m => m != n }) { fail std.Malformed { at: 0 } }
+    c.cars = std.num.clamp(c.cars, 1, MAX_CARS)
+}

@@ -1,0 +1,877 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Generators, range, lights, switches, substations, blackouts, wear and town power.
+@derive(Copy, bind.Pack)
+pub struct Load {
+    pub id: u32,
+    pub per: i64,
+    pub count: u32
+}
+
+@derive(bind.Pack)
+pub struct Generator {
+    pub pos: Pos,
+    pub face: u8,
+    pub dim: i32,
+    pub type_idx: u32,
+    pub def: u8,
+    pub enabled: bool,
+    pub running: bool,
+    pub fuel: i64,
+    pub water: i64,
+    pub charge: i64,
+    pub batteries: u32,
+    pub service_ticks: i64,
+    pub loads: Vec<Load>,
+    pub nloads: u8,
+    pub timer: u16,
+    pub sky_open: bool,
+    /// Kilowatts for the whole site, -1 when it stands in no generator spot. The host tells it.
+    pub kw: i64 = -1,
+    /// What its owner has researched: a fifth less fuel, and half as far again. The host tells it.
+    pub saves: bool = false,
+    pub far: bool = false,
+}
+
+/// How many blocks it powers around it.
+pub fn Work.gen_reach(w: Work, g: Generator) -> i64 { w.t.gens[g.def.to_u64()].range * (if g.far { 3 } else { 2 }) / 2 }
+
+/// What the owner of a reactor knows by now.
+pub fn Work.gen_knows(mut w: Work, i: u64, saves: bool, far: bool) {
+    w.gens[i].saves = saves
+    if w.gens[i].far == far { return }
+    w.gens[i].far = far
+    w.power_dirty = true
+    w.power_ver += 1
+}
+
+@derive(Copy, bind.Pack)
+pub struct BatteryBank {
+    pub at: Place
+}
+
+/// A lamp, or a whole street light. `alt` turns a tube the other way.
+@derive(Copy, bind.Pack)
+pub struct Light {
+    pub at: Place,
+    pub street: bool,
+    pub alt: bool,
+    pub lit: bool,
+    pub off: bool,
+    pub civic: bool,
+}
+
+@derive(Copy, bind.Pack)
+pub struct LightSwitch {
+    pub at: Place,
+    pub on: bool
+}
+
+@derive(bind.Pack)
+pub struct Substation {
+    pub at: Place,
+    /// One of a town's own. A panel that a player or a crew puts up is on no grid: whatever happens to it, nothing goes dark.
+    pub town: bool,
+    pub nation: str,
+    pub until: i64
+}
+
+@derive(Copy, bind.Pack)
+pub struct Zone {
+    pub x0: i64,
+    pub z0: i64,
+    pub x1: i64,
+    pub z1: i64
+}
+
+@derive(bind.Pack)
+pub struct Account {
+    pub key: str,
+    pub owner: str,
+    pub free_until: i64,
+    pub paid_until: i64,
+    pub subscribed: bool,
+    pub notified: bool,
+}
+
+@derive(bind.Pack)
+pub struct Claim {
+    pub key: str,
+    pub owner: str,
+    /// The person behind the owner, as an account.
+    pub holder: str,
+    pub x0: i64,
+    pub z0: i64,
+    pub x1: i64,
+    pub z1: i64,
+    /// Who else may work there, and whether others than its holder do: then each takes from their own chests only.
+    pub partners: Vec<u64> = [],
+    pub shared: bool = false,
+    pub name: str = "",
+    /// Blocks of land it pays town power for, 0 for all of it.
+    pub billed: i64 = 0,
+}
+
+/// Someone holding on to a substation panel to cut the power there.
+@derive(bind.Pack)
+pub struct Sab {
+    pub player: str,
+    pub panel: Pos,
+    pub dim: i32,
+    pub start: i64
+}
+
+pub fn Generator.new(tables: Tables, machine_id: str, pos: Pos, seed: i64) -> Option<Generator> {
+    let _ = seed
+    if tables.gen_map.lookup_str(machine_id) is .Some(def_index) {
+        let generator = gen_default(def_index, pos)
+        generator.type_idx = tables.machine(machine_id)
+        Option.Some(generator)
+    } else {
+        Option.None
+    }
+}
+
+fn empty_loads() -> Vec<Load> {
+    let out: Vec<Load> = []
+    for _i in 0..8 {
+        out.push(Load { id: 0, per: 0, count: 0 })
+    }
+    out
+}
+
+fn gen_default(def: u8, pos: Pos) -> Generator {
+    Generator {
+        pos: pos,
+        face: 0,
+        dim: 0,
+        type_idx: 0,
+        def: def,
+        enabled: true,
+        running: false,
+        fuel: 0,
+        water: 0,
+        charge: 0,
+        batteries: 0,
+        service_ticks: 0,
+        loads: empty_loads(),
+        nloads: 0,
+        timer: 0,
+        sky_open: true,
+    }
+}
+
+// Solar capacity is 12000 per attached battery; all other generators use def cap.
+pub fn gen_cap(tables: Tables, generator: Generator) -> i64 {
+    let gen_def = tables.gens[generator.def.to_u64()]
+    if gen_def.id == 2 {
+        generator.batteries.to_i64() * 12000
+    } else {
+        gen_def.cap
+    }
+}
+
+// A fuel's own value for this generator, else its furnace burn time times the generator's factor.
+pub fn gen_burn_ticks(tables: Tables, generator: Generator, id: u32) -> i64 {
+    let gen_def = tables.gens[generator.def.to_u64()]
+    for fuel in gen_def.own {
+        if fuel.item == id {
+            return fuel.ticks
+        }
+    }
+    if tables.items.remainder[id.to_u64()] == 0 {
+        vanilla_burn(tables, id) * gen_def.vanilla_mult
+    } else {
+        0
+    }
+}
+
+// Loads merge into the last matching stack (max 8); total fuel is capped by gen_cap.
+pub fn gen_add_fuel(mut generator: Generator, tables: Tables, stack: Stack) -> u32 {
+    if stack.is_empty() {
+        return 0
+    }
+    let per = gen_burn_ticks(tables, generator, stack.id)
+    if per <= 0 {
+        return 0
+    }
+    let cap = gen_cap(tables, generator)
+    let room = cap - generator.fuel
+    if room <= 0 {
+        return 0
+    }
+    let limited = std.num.min(stack.count.to_i64(), (room + per - 1) / per)
+    if limited <= 0 {
+        return 0
+    }
+    let n = limited.to_u32()
+    let merged = false
+    if generator.nloads > 0 && generator.fuel > 0 {
+        let load_index = (generator.nloads - 1).to_u64()
+        let last = generator.loads[load_index]
+        if last.id == stack.id && last.per == per {
+            generator.loads[load_index] = Load { id: last.id, per: last.per, count: last.count + n }
+            merged = true
+        }
+    }
+    if !merged && generator.nloads < 8 {
+        generator.loads[generator.nloads.to_u64()] = Load { id: stack.id, per: per, count: n }
+        generator.nloads += 1
+    }
+    generator.fuel = std.num.min(generator.fuel + per * n.to_i64(), cap)
+    n
+}
+
+pub fn gen_add_litres(mut generator: Generator, tables: Tables, litres: i64) -> i64 {
+    let per = tables.gens[generator.def.to_u64()].litre_ticks
+    if per <= 0 {
+        return 0
+    }
+    let n = std.num.min(litres, (gen_cap(tables, generator) - generator.fuel) / per)
+    if n <= 0 {
+        return 0
+    }
+    if generator.nloads < 8 {
+        generator.loads[generator.nloads.to_u64()] = Load { id: 0, per: per, count: n.to_u32() }
+        generator.nloads += 1
+    }
+    generator.fuel += n * per
+    n
+}
+
+/// A bucket of water for the boiler; false when it is full.
+pub fn gen_add_water(mut generator: Generator, tables: Tables) -> bool {
+    let cap = gen_cap(tables, generator)
+    if generator.water >= cap {
+        return false
+    }
+    generator.water = std.num.min(cap, generator.water + 12000)
+    true
+}
+
+// Fuel loads return as stacks bounded by fuel left, newest load first.
+pub fn gen_take_contents(mut generator: Generator, tables: Tables) -> Vec<Stack> {
+    let out: Vec<Stack> = []
+    let i = generator.nloads.to_u64()
+    while i > 0 {
+        i -= 1
+        let load = generator.loads[i]
+        if generator.fuel <= 0 {
+            break
+        }
+        let take = std.num.min(generator.fuel / load.per, load.count.to_i64())
+        if load.id != 0 {
+            let left = take
+            let maxs = tables.items.max_stack[load.id.to_u64()].to_i64()
+            while left > 0 {
+                let n = std.num.min(left, maxs)
+                out.push(Stack.of(load.id, n.to_u32()))
+                left -= n
+            }
+        }
+        generator.fuel -= take * load.per
+    }
+    generator.nloads = 0
+    out
+}
+
+// Service needs wear_on, matching kit and 1200+ service ticks; resets ticks on service.
+pub fn gen_service(tables: Tables, mut generator: Generator, kit: u32) -> Option<str> {
+    let gen_def = tables.gens[generator.def.to_u64()]
+    if !tables.wear_on || !gen_def.wears {
+        return Option.None
+    }
+    if kit == 0 || tables.items.ids[kit.to_u64()] != gen_def.kit {
+        return Option.Some("The ${gen_def.title} takes a ${tables.items.name(tables.item(gen_def.kit))}.")
+    }
+    if generator.service_ticks < 1200 {
+        return Option.Some("This generator was just serviced.")
+    }
+    generator.service_ticks = 0
+    Option.Some("")
+}
+
+@overflow(wrap)
+// Stable position hash used for solar timers and emergency rolls.
+pub fn pos_hash(x: i64, y: i64, z: i64) -> i64 {
+    let mixed = (x * 3129871) ^ (z * 116129781) ^ y
+    (mixed * mixed * 42317861 + mixed * 11) >> 16
+}
+
+// True when pos is face-adjacent to any footprint cell but not inside it.
+fn touches_volume(machine_def: MachineDef, origin: Pos, face: u8, pos: Pos) -> bool {
+    if cell_contains(machine_def, origin, face, pos) {
+        return false
+    }
+    for d in TOUCHING {
+        if cell_contains(machine_def, origin, face, Pos { x: pos.x + d.x, y: pos.y + d.y, z: pos.z + d.z }) {
+            return true
+        }
+    }
+    false
+}
+
+// Count battery banks in the same dim touching the generator footprint.
+fn solar_batteries(w: Work, generator: Generator) -> u32 {
+    let machine_id = w.t.gens[generator.def.to_u64()].machine_id
+    if w.t.machine_map.lookup_str(machine_id) is .Some(machine_index) {
+        let machine_def = w.t.machines[machine_index.to_u64()]
+        let n: u32 = 0
+        for b in w.batteries {
+            if b.at.dim == generator.dim && touches_volume(machine_def, generator.pos, generator.face, b.at.pos) {
+                n += 1
+            }
+        }
+        return n
+    }
+    0
+}
+
+// Generator cycle: solar uses sun/battery, wind needs clear sky, fuel plants burn fuel (steam also water).
+fn tick_generator_at(mut w: Work, i: u64) {
+    if w.gens[i].timer == 0 {
+        w.gens[i].timer = 1
+    }
+    let pos = w.gens[i].pos
+    if w.t.gens[w.gens[i].def.to_u64()].id == GEN_SOLAR
+    && w.gens[i].timer.to_u64() % 40 == (pos_hash(pos.x, pos.y, pos.z) & 31).to_u64() {
+        let battery_count = solar_batteries(w, w.gens[i])
+        if battery_count != w.gens[i].batteries {
+            w.gens[i].batteries = battery_count
+            w.gens[i].charge = std.num.min(w.gens[i].charge, gen_cap(w.t, w.gens[i]))
+        }
+    }
+    let day = !w.is_night() && !w.raining
+    if run_generator(w.t, mut w.gens[i], w.time, day, w.thundering) {
+        w.power_dirty = true
+        w.power_ver += 1
+    }
+}
+
+pub const GEN_SOLAR: u8 = 2
+
+pub const GEN_WIND: u8 = 3
+
+// One tick of one generator in place; true when it started or stopped.
+fn run_generator(t: Tables, mut generator: Generator, now: i64, day: bool, storm: bool) -> bool {
+    let gen_def = t.gens[generator.def.to_u64()]
+    let old_running = generator.running
+    let active = false
+    if generator.enabled {
+        if !gen_def.free {
+            active = generator.fuel > 0 && (!gen_def.water || generator.water > 0)
+            if active {
+                if !generator.saves || now % 5 != 0 { generator.fuel -= 1 }
+                if gen_def.water {
+                    generator.water -= 1
+                }
+            }
+        } else if gen_def.id == GEN_SOLAR {
+            if day && generator.sky_open {
+                active = true
+                generator.charge = std.num.min(generator.charge + 1, gen_cap(t, generator))
+            } else if generator.charge > 0 {
+                active = true
+                generator.charge -= 1
+            }
+        } else if gen_def.id == GEN_WIND {
+            active = !storm && generator.sky_open
+        }
+    }
+    // Running wear ticks service_ticks; each service interval burns one extra fuel.
+    if active && t.wear_on && gen_def.wears {
+        generator.service_ticks += 1
+        if generator.service_ticks >= t.service_ticks && generator.fuel > 0 {
+            generator.fuel -= 1
+        }
+        if generator.service_ticks % 1200 == 0 {
+            generator.timer = generator.timer | 0x8000
+        }
+    }
+    generator.running = active
+    generator.timer += 1
+    generator.running != old_running
+}
+
+// Covering running generator with the largest range wins; -1 when none.
+pub fn generator_for(w: Work, dim: i32, pos: Pos) -> i64 {
+    let best: i64 = -1
+    let best_range: i64 = -1
+    for i in 0..w.gens.len() {
+        let generator = w.gens[i]
+        if !generator.running || generator.dim != dim {
+            continue
+        }
+        let r = w.gen_reach(generator)
+        if pos.dist_sqr(generator.pos) <= r * r && r > best_range {
+            best_range = r
+            best = i.to_i64()
+        }
+    }
+    best
+}
+
+pub fn claim_at(w: Work, x: i64, z: i64) -> i64 {
+    for i in 0..w.claims.len() {
+        let c = w.claims[i]
+        if x >= c.x0 && x <= c.x1 && z >= c.z0 && z <= c.z1 {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+pub fn acct_of(mut w: Work, key: str, owner: str, day: i64) -> u64 {
+    for i in 0..w.accts.len() {
+        if w.accts[i].key == key {
+            // Whoever gets the land starts anew: neither the days nor the order of the one before.
+            if w.accts[i].owner != owner { w.accts[i] = new_acct(key, owner, day) }
+            return i
+        }
+    }
+    let idx = w.accts.len()
+    w.accts.push(new_acct(key, owner, day))
+    idx
+}
+
+fn new_acct(key: str, owner: str, day: i64) -> Account {
+    Account { key: key.clone(), owner: owner.clone(), free_until: day + 3, paid_until: 0, subscribed: false, notified: false }
+}
+
+/// The land went to the owner's company or back, which is no sale: its power stays as it is.
+pub fn Work.acct_moved(mut w: Work, key: str, owner: str) {
+    for a in mut w.accts { if a.key == key { a.owner = owner.clone() } }
+    for c in mut w.claims { if c.key == key { c.owner = owner.clone() } }
+}
+
+pub fn acct_live(a: Account, day: i64) -> bool {
+    day < std.num.max(a.free_until, a.paid_until)
+}
+
+pub fn town_power_powered(w: Work, x: i64, z: i64, day: i64) -> bool {
+    let claim_index = claim_at(w, x, z)
+    if claim_index < 0 {
+        return false
+    }
+    let c = w.claims[claim_index.to_u64()]
+    if c.owner.len() == 0 {
+        return false
+    }
+    for i in 0..w.accts.len() {
+        if w.accts[i].key == c.key {
+            return acct_live(w.accts[i], day)
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+// Pack x/z into 26 bits each and y into 12 bits for the emergency hash.
+fn as_long(pos: Pos) -> i64 {
+    let x_bits = (pos.x & 0x3ffffff).to_u64()
+    let z_bits = (pos.z & 0x3ffffff).to_u64()
+    let y_bits = (pos.y & 0xfff).to_u64()
+    ((x_bits << 38) | (z_bits << 12) | y_bits).to_i64()
+}
+
+@overflow(wrap)
+/// Lamps with a battery burn on in a blackout: every sixth, and every second one in an emergency zone.
+pub fn emergency(w: Work, pos: Pos) -> bool {
+    let hashed = as_long(pos) * -7046029254386353131
+    let hash_bits = hashed.to_u64()
+    if (hash_bits >> 33) % 6 == 0 {
+        return true
+    }
+    if ((hash_bits >> 40) & 1) != 0 {
+        return false
+    }
+    for i in 0..w.zones.len() {
+        let zone = w.zones[i]
+        if pos.x >= zone.x0 && pos.x <= zone.x1 && pos.z >= zone.z0 && pos.z <= zone.z1 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn nation_power(w: Work, nation: str) -> bool {
+    if nation.len() == 0 {
+        return true
+    }
+    w.nation_power_map.lookup_str(nation) ?? true
+}
+
+/// The country a place lies in, as far as the host has said.
+fn Work.nation(w: Work, dim: i32, pos: Pos) -> str {
+    if dim != 0 { "" } else { w.nations.lookup((pos.x >> 4, pos.z >> 4)) ?? "" }
+}
+
+/// Asks the host for the country of a chunk where something stands.
+fn Work.ask_nation(mut w: Work, dim: i32, pos: Pos) {
+    let chunk = (pos.x >> 4, pos.z >> 4)
+    if dim == 0 && !w.nations.contains(chunk) && !w.nation_asks.contains(chunk) { w.nation_asks.push(chunk) }
+}
+
+/// The host's answer, given again when a border moves.
+pub fn Work.set_nation(mut w: Work, chunk: (i64, i64), nation: str) {
+    w.nations.insert(chunk, nation.clone())
+    w.power_dirty = true
+}
+
+/// A country's plants are down, or run again.
+pub fn Work.set_nation_power(mut w: Work, nation: str, on: bool) {
+    if (w.nation_power_map.lookup_str(nation) ?? true) == on { return }
+    w.nation_power_map.insert(nation.clone(), on)
+    w.town_ver += 1
+    w.power_dirty = true
+}
+
+/// A substation the map has: its panel stands there already.
+pub fn Work.map_substation(mut w: Work, panel: Pos, nation: str) {
+    if w.cell_at(0, panel) is .Some(_) { return }
+    let c = w.put(Place { kind: w.t.machine("substation_panel"), pos: panel, face: 0, dim: 0 })
+    w.subs[c.idx].town = true
+    w.subs[c.idx].nation = nation.clone()
+}
+
+/// Town grid is on when the nation allows power and a covering substation is un-cut; no panels means on. Batteries aside.
+pub fn town_grid_raw(w: Work, pos: Pos, nation: str) -> bool {
+    if nation.len() > 0 && !nation_power(w, nation) {
+        return false
+    }
+    let any = false
+    for i in 0..w.subs.len() {
+        let substation = w.subs[i]
+        let covers = if nation.len() > 0 {
+            substation.nation == nation
+        } else {
+            pos.dist_sqr(substation.at.pos) < 22500
+        }
+        if covers && substation.town {
+            any = true
+            if substation.until <= 0 || w.time >= substation.until {
+                return true
+            }
+        }
+    }
+    !any
+}
+
+pub fn town_grid_on(w: Work, pos: Pos, nation: str) -> bool {
+    town_grid_raw(w, pos, nation) || emergency(w, pos)
+}
+
+/// Whether the property here has town power now. The original only sells it in the overworld.
+pub fn town_powered(w: Work, dim: i32, pos: Pos) -> bool {
+    dim == 0 && town_power_powered(w, pos.x, pos.z, w.time / 24000) && town_grid_on(w, pos, w.nation(dim, pos))
+}
+
+pub fn Work.is_night(w: Work) -> bool {
+    ic_core.is_night(ic_core.tod(w.day_time))
+}
+
+const STREET_HEAD: i64 = 6
+
+/// Where the lamp itself hangs, whose place decides whether it has power.
+fn Light.head(light: Light) -> Pos {
+    light.at.pos.offset(0, if light.street { STREET_HEAD } else { 0 }, 0)
+}
+
+// A street light burns at night only; a town's own lamps use the town grid, others need power there.
+pub fn light_wants(w: Work, light: Light) -> bool {
+    if light.off || light.street && !w.is_night() {
+        return false
+    }
+    let pos = light.head()
+    if generator_for(w, light.at.dim, pos) >= 0 || w.is_self_powered(light.at.dim, pos) {
+        return true
+    }
+    if light.civic {
+        town_grid_on(w, pos, w.nation(light.at.dim, pos))
+    } else {
+        town_powered(w, light.at.dim, pos)
+    }
+}
+
+// Lamps are looked at again when something about the power changed, and at dusk and dawn.
+pub fn power_sync(mut w: Work) {
+    let night = w.is_night()
+    if w.power_dirty { w.know_grids() }
+    if !w.power_dirty && w.night == night {
+        return
+    }
+    w.power_dirty = false
+    w.night = night
+    w.power_recomputes += 1
+    for i in 0..w.lights.len() {
+        let lit = light_wants(w, w.lights[i])
+        if lit != w.lights[i].lit {
+            w.lights[i].lit = lit
+            w.repaint(Cell { role: .Light, idx: i })
+        }
+    }
+}
+
+/// A lamp that builders hung and that shows itself lit: it burns on the town's grid, as in the original. `state` is how it hangs.
+pub fn Work.town_lamp(mut w: Work, kind: u32, pos: Pos, state: str) {
+    let face: u8 = 0
+    for i in 0..SIDES.len() { if state.contains("facing=${SIDES[i]}") { face = i.to_u8() } }
+    let (dirty, drawn) = (w.power_dirty, w.stale.len())
+    let c = w.put(Place { kind: kind, pos: pos, face: face, dim: 0 })
+    w.lights[c.idx].civic = true
+    w.lights[c.idx].alt = state.contains("alt=true")
+    let lit = light_wants(w, w.lights[c.idx])
+    w.lights[c.idx].lit = lit
+    // no other lamp needs a look for it, and one that stays lit is drawn already
+    w.power_dirty = dirty
+    if lit && !w.lights[c.idx].street { w.stale.truncate(drawn) }
+}
+
+/// Another block took the place of a lamp or a switch: off the books with it, or dusk would draw it there again.
+pub fn Work.built_over(mut w: Work, dim: i32, pos: Pos) {
+    let .Some(c) = w.cell_at(dim, pos) else { return }
+    if c.role == .Light || c.role == .Switch { let _ = w.take_down(c) }
+}
+
+/// How many lamps a generator keeps burning now.
+fn lights_of(w: Work, g: Generator) -> u32 {
+    let r = w.gen_reach(g)
+    let n: u32 = 0
+    for light in w.lights {
+        if light.lit && light.at.dim == g.dim && light.head().dist_sqr(g.pos) <= r * r {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Flips a wall switch and with it every lamp within 12 blocks, but no street light.
+pub fn toggle_switch(mut w: Work, i: u64) -> str {
+    let on = !w.switches[i].on
+    let at = w.switches[i].at
+    w.switches[i].on = on
+    w.repaint(Cell { role: .Switch, idx: i })
+    let n: u32 = 0
+    for k in 0..w.lights.len() {
+        let light = w.lights[k]
+        if !light.street && light.at.dim == at.dim && light.at.pos.dist_sqr(at.pos) <= 144 {
+            w.lights[k].off = !on
+            w.repaint(Cell { role: .Light, idx: k })
+            n += 1
+        }
+    }
+    w.power_dirty = true
+    if n == 0 {
+        return "No lights within 12 blocks of this switch."
+    }
+    "Switch ${if on { "ON" } else { "OFF" }}: ${n} light${if n > 1 { "s" } else { "" }}"
+}
+
+// Turn underscores into spaces and title-case for messages.
+pub fn nice_nation(nation: str) -> str {
+    if nation.len() == 0 {
+        return "the town"
+    }
+    let bytes: [u8] = nation
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    let capitalize = true
+    for i in 0..bytes.len() {
+        let code = bytes[i]
+        if code == '_' {
+            out.push(' ')
+            capitalize = true
+        } else {
+            out.push(if capitalize && code >= 97 && code <= 122 {
+                code - 32
+            } else {
+                code
+            })
+            capitalize = false
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The town's substation with its panel there, else -1.
+fn sub_idx(w: Work, panel: Pos, dim: i32) -> i64 {
+    for i in 0..w.subs.len() {
+        let substation = w.subs[i]
+        if substation.town && substation.at.pos == panel && substation.at.dim == dim {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+/// Cuts town power for 12000 ticks; false when there is no panel or it is out already.
+pub fn blackout(mut w: Work, panel: Pos, dim: i32, why: str) -> bool {
+    let sub_index = sub_idx(w, panel, dim)
+    if sub_index < 0 {
+        return false
+    }
+    let idx = sub_index.to_u64()
+    if w.subs[idx].until > 0 && w.time < w.subs[idx].until {
+        return false
+    }
+    w.subs[idx].until = w.time + 12000
+    w.town_ver += 1
+    w.power_dirty = true
+    let message = "POWER CUT in ${nice_nation(w.subs[idx].nation)}: ${why}."
+    message.push(" Lamps are dark; doors and shops still work. A repair crew is on the way, about 10 minutes.")
+    w.notices.push(Notice { to: "", dim: dim, pos: panel, range: 250, text: message })
+    true
+}
+
+// Minutes round up, minimum 1 while until is in the future.
+pub fn minutes_left(w: Work, panel: Pos, dim: i32) -> i64 {
+    let sub_index = sub_idx(w, panel, dim)
+    if sub_index < 0 {
+        return 0
+    }
+    let substation = w.subs[sub_index.to_u64()]
+    if substation.until <= 0 || substation.until <= w.time {
+        return 0
+    }
+    std.num.max((substation.until - w.time + 1199) / 1200, 1)
+}
+
+// The crew puts a broken panel back too.
+pub fn town_grid_tick(mut w: Work) {
+    for i in 0..w.subs.len() {
+        if w.subs[i].until > 0 && w.time >= w.subs[i].until {
+            w.subs[i].until = 0
+            w.town_ver += 1
+            w.power_dirty = true
+            w.repaint(Cell { role: .Panel, idx: i })
+            let where = if w.subs[i].nation.len() == 0 { "" } else { " in ${nice_nation(w.subs[i].nation)}" }
+            let at = w.subs[i].at
+            w.notices.push(Notice { to: "", dim: at.dim, pos: at.pos, range: 250, text: "The repair crew finished: town power is back on${where}." })
+        }
+    }
+}
+
+pub fn sabotage_start(mut w: Work, player: str, i: u64) -> str {
+    let at = w.subs[i].at
+    w.touch_panel(at.dim, at.pos, player, true)
+}
+
+/// Gives the line for the player who takes hold of a panel. One that belongs to no town's grid says the same, but cuts nothing.
+pub fn Work.touch_panel(mut w: Work, dim: i32, pos: Pos, player: str, sneak: bool) -> str {
+    let left = minutes_left(w, pos, dim)
+    if !sneak {
+        return if left > 0 { "Town power is OUT. Repair crew arrives in about ${left} min." } else { "Town power: ON. (Hold sneak + right-click here for 4 seconds to cut it. That is a crime.)" }
+    }
+    if left > 0 {
+        return "The power is already out."
+    }
+    let _ = w.sabs.retain({ s => s.player != player })
+    w.sabs.push(Sab { player: player.clone(), panel: pos, dim: dim, start: w.time })
+    "Sabotaging the substation... stay at the panel."
+}
+
+/// It takes 80 ticks within 4 blocks of the panel. `where` gives a living player's place. Gives who cut the power just now.
+pub fn sabotage_tick(mut w: Work, where: (str) -> Option<(i32, Pos)>) -> Vec<Sab> {
+    let cut: Vec<Sab> = []
+    let i: u64 = 0
+    while i < w.sabs.len() {
+        let s = w.sabs[i].clone()
+        let t = w.time - s.start
+        if t == 0 || t % 10 != 0 {
+            i += 1
+            continue
+        }
+        let there = match where(s.player) { .Some((dim, p)) => dim == s.dim && p.dist_sqr(s.panel) <= 16, .None => false }
+        if !there || t >= 80 {
+            let _ = w.sabs.try_remove(i)
+        } else {
+            i += 1
+        }
+        if there && t >= 80 {
+            let _ = blackout(mut w, s.panel, s.dim, "the substation was sabotaged")
+            cut.push(s)
+        } else {
+            let said = if there { "Sabotaging... ${t * 100 / 80}%" } else { "Sabotage interrupted." }
+            w.notices.push(Notice { to: s.player, dim: s.dim, pos: s.panel, range: 0, text: said })
+        }
+    }
+    cut
+}
+
+/// What town power costs a day there.
+pub fn claim_fee(c: Claim) -> i64 {
+    let all = (c.x1 - c.x0 + 1) * (c.z1 - c.z0 + 1)
+    10 + (if c.billed > 0 { std.num.min(c.billed, all) } else { all }) / 25
+}
+
+/// How a property stands with the town's power.
+@derive(Copy, Eq)
+pub struct TownPower {
+    pub on: bool,
+    /// Whole days left of the free ones.
+    pub free: i64,
+    pub ordered: bool,
+}
+
+pub fn Work.town_power(w: Work, key: str) -> TownPower {
+    let day = w.time / 24000
+    for a in w.accts {
+        if a.key == key { return TownPower { on: acct_live(a, day), free: std.num.max(a.free_until - day, 0), ordered: a.subscribed } }
+    }
+    TownPower { on: true, free: 3, ordered: false }
+}
+
+/// Every 5 seconds: who ran out of days pays for the next, or is told once that the power is off.
+pub fn town_power_tick(mut w: Work, online: (str) -> bool) {
+    if w.time % 100 == 7 {
+        for i in 0..w.claims.len() { charge_claim(mut w, i, online) }
+    }
+}
+
+// Owners who are away keep their account as it is until they come back.
+fn charge_claim(mut w: Work, i: u64, online: (str) -> bool) {
+    let c = w.claims[i].clone()
+    if c.owner.len() == 0 { return }
+    let day = w.time / 24000
+    let a = acct_of(mut w, c.key, c.owner, day)
+    if acct_live(w.accts[a], day) || !online(c.owner) { return }
+    let fee = w.grid_fee(i)
+    let told = w.accts[a].notified
+    if fee == 0 {
+        // its own generators carry the site
+        if told { w.power_dirty = true }
+        w.accts[a].notified = false
+        return
+    }
+    if w.accts[a].subscribed && w.spend(c.owner, fee, "Town power: ${c.name}") {
+        w.accts[a].paid_until = day + 1
+        w.accts[a].notified = false
+        w.power_dirty = true
+        if told { w.tell_holder(c, "Town power is back on at ${c.name}.") }
+        return
+    }
+    if told { return }
+    w.accts[a].notified = true
+    w.power_dirty = true
+    w.tell_holder(c, if w.accts[a].subscribed {
+        "Town power is OFF at ${c.name}: your bank could not pay ${ic_core.money(fee)}. Lights and machines there lose power. Nothing is damaged. Add money and it comes back by itself."
+    } else {
+        "Town power is OFF at ${c.name}: the free days are over. Open the Town power app on your tablet and order town power. Nothing is damaged."
+    })
+}
+
+fn Work.tell_holder(mut w: Work, c: Claim, text: str) {
+    w.notices.push(Notice { to: c.owner.clone(), dim: 0, pos: Pos.new(c.x0, 0, c.z0), range: 0, text: text.clone() })
+}
+
+/// Orders town power for a property, which is paid at once when no days are left, or cancels it.
+pub fn set_subscribed(mut w: Work, key: str, sub: bool) -> str {
+    let .Some(i) = w.claims.find_index({ c => c.key == key }) else { return "" }
+    let c = w.claims[i].clone()
+    let a = acct_of(mut w, c.key, c.owner, w.time / 24000)
+    w.accts[a].subscribed = sub
+    w.accts[a].notified = false
+    w.power_dirty = true
+    if !sub { return "Town power cancelled for ${c.name}. It runs until the paid day ends." }
+    charge_claim(mut w, i, { _owner => true })
+    "Town power ordered for ${c.name}: ${ic_core.money(w.grid_fee(i))} a day from your bank (free days come first)."
+}

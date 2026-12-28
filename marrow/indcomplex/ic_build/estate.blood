@@ -1,0 +1,252 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A player's site: plots of land that touch count as one, with a name, and companies may run the buildings on it.
+
+/// Blocks of edge two plots must share to be one site.
+const join_edge: i64 = 16
+pub const SITE_NAME: u64 = 32
+
+/// A building that a company runs.
+@derive(Eq, bind.Pack)
+pub struct Tenant { pub job: u64, pub company: str }
+
+/// A thing that a "ship out" chest has sent: more of it goes there.
+@derive(Eq, bind.Pack)
+pub struct Sent { pub item: u64, pub at: Place }
+
+@derive(bind.Pack)
+pub struct Site {
+    pub id: u64
+    pub name: str
+    /// Its deeds in the order they joined. Only those with the first one's owner and company count.
+    pub plots: Vec<u64>
+    pub tenants: Vec<Tenant>
+    /// Buildings that trade only with their own company's warehouse.
+    pub apart: Vec<u64>
+    /// Chests that sorters leave alone.
+    pub keep: Vec<Place>
+    /// Chests in a warehouse whose goods go out with the shipping company.
+    pub ship: Vec<Place>
+    pub sent: Vec<Sent>
+}
+
+@derive(bind.Pack)
+pub struct Estates { pub sites: Vec<Site>, pub next: u64 }
+
+pub fn Estates.new() -> Estates { Estates { sites: [], next: 1 } }
+
+pub fn Estates.at(e: Estates, id: u64) -> Option<u64> { index_by(e.sites, { s => s.id == id }) }
+
+// ---- the land of a site ----
+
+/// The deeds that count, as places in `land.deeds`.
+pub fn Site.deeds(s: Site, land: ic_site.Land) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in s.plots {
+        let .Some(i) = land.deed(id) else { continue }
+        if out.is_empty() || land.deeds[i].owner.key == land.deeds[out[0]].owner.key && land.deeds[i].company == land.deeds[out[0]].company { out.push(i) }
+    }
+    out
+}
+
+pub fn Site.land(s: Site, land: ic_site.Land) -> Vec<ic_site.Area> { s.deeds(land).map { i => land.deeds[i].area } }
+
+/// The site a deed belongs to, as a place in `sites`.
+pub fn Estates.holding(e: Estates, land: ic_site.Land, deed: u64) -> Option<u64> { index_by(e.sites, { s => s.deeds(land).contains(deed) }) }
+
+/// The same, and a parcel without a site gets one. A lot has none, and a single chunk only when it was joined to one.
+pub fn Estates.site_of(mut e: Estates, land: ic_site.Land, deed: u64) -> Option<u64> {
+    if e.holding(land, deed) is .Some(i) { return .Some(i) }
+    if !(land.deeds[deed].what is .Parcel { .. }) { return .None }
+    let id = land.deeds[deed].id
+    e.tidy(land, .None)
+    e.sites.push(Site { id: e.next, name: "", plots: [id], tenants: [], apart: [], keep: [], ship: [], sent: [] })
+    e.next += 1
+    .Some(e.sites.len() - 1)
+}
+
+/// The site at a place, without making one.
+pub fn Estates.site_at(e: Estates, land: ic_site.Land, x: i64, z: i64) -> Option<u64> {
+    match land.at(x, z) {
+        .Owned { deed } => e.holding(land, deed),
+        _ => .None,
+    }
+}
+
+/// Whether this place is on a player's site, named yet or not.
+pub fn Estates.is_site(e: Estates, land: ic_site.Land, x: i64, z: i64) -> bool {
+    match land.at(x, z) {
+        .Owned { deed } => land.deeds[deed].what is .Parcel { .. } || e.holding(land, deed) is .Some(_),
+        _ => false,
+    }
+}
+
+/// Drops deeds that were sold or changed hands and sites without land; with `jobs` also what was said about buildings that are gone.
+pub fn Estates.tidy(mut e: Estates, land: ic_site.Land, jobs: Option<Vec<Job>>) {
+    for k in 0..e.sites.len() {
+        e.sites[k].plots = e.sites[k].deeds(land).map { i => land.deeds[i].id }
+        let .Some(all) = jobs else { continue }
+        let areas = e.sites[k].land(land)
+        let stands: Vec<u64> = []
+        for j in all { if !j.is_wall() && areas.any({ a => a.meets(j.area) }) { stands.push(j.id) } }
+        e.sites[k].tenants = e.sites[k].tenants.filter { t => stands.contains(t.job) }
+        e.sites[k].apart = e.sites[k].apart.filter { id => stands.contains(id) }
+    }
+    e.sites = e.sites.filter { s => !s.plots.is_empty() }
+}
+
+/// Parcels that belong to another one's site: they do not count as parcels of their own.
+pub fn Estates.extras(e: Estates, land: ic_site.Land) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in e.sites {
+        let parcels = s.deeds(land).filter { i => land.deeds[i].what is .Parcel { .. } }
+        for k in 1..std.num.max(1, parcels.len()) { out.push(land.deeds[parcels[k]].id) }
+    }
+    out
+}
+
+/// Whether two pieces of land touch along enough blocks, or lie one in the other.
+pub fn attached(a: ic_site.Area, b: ic_site.Area) -> bool {
+    let x = std.num.min(a.x1, b.x1) - std.num.max(a.x0, b.x0) + 1
+    let z = std.num.min(a.z1, b.z1) - std.num.max(a.z0, b.z0) + 1
+    x > 0 && z > 0 || x == 0 && z >= join_edge || z == 0 && x >= join_edge
+}
+
+/// Whether every piece is reached from the first through attached ones.
+pub fn is_connected(land: Vec<ic_site.Area>) -> bool {
+    let reached = land.map { _ => false }
+    let todo: Vec<u64> = if land.is_empty() { [] } else { [0] }
+    let n: u64 = 0
+    while n < todo.len() {
+        let from = land[todo[n]]
+        reached[todo[n]] = true
+        for k in 0..land.len() { if !reached[k] && !todo.contains(k) && attached(from, land[k]) { todo.push(k) } }
+        n += 1
+    }
+    todo.len() == land.len()
+}
+
+// ---- what stands on it ----
+
+/// The buildings that stand or go up on this land, as places in `jobs`. Walls do not count.
+pub fn built_on(land: Vec<ic_site.Area>, jobs: Vec<Job>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..jobs.len() {
+        let (x, z) = jobs[i].area.middle()
+        if !jobs[i].is_wall() && land.any({ a => a.has(x, z) }) { out.push(i) }
+    }
+    out
+}
+
+/// The lots of those buildings.
+pub fn lots_on(land: Vec<ic_site.Area>, jobs: Vec<Job>) -> Vec<ic_site.Area> { built_on(land, jobs).map { i => lot_of(jobs[i].area, jobs[i].rot) } }
+
+pub fn Site.runner(s: Site, job: u64) -> str { if index_by(s.tenants, { t => t.job == job }) is .Some(i) { s.tenants[i].company.clone() } else { "" } }
+
+/// The company that runs the building at a place, "" when the land's own rules count there.
+pub fn Estates.company_at(e: Estates, land: ic_site.Land, jobs: Vec<Job>, x: i64, z: i64) -> str {
+    let .Some(i) = e.site_at(land, x, z) else { return "" }
+    for t in e.sites[i].tenants {
+        if land.firms.contains(t.company) && jobs.any({ j => j.id == t.job && j.area.has(x, z) }) { return t.company.clone() }
+    }
+    ""
+}
+
+// ---- what its owner says ----
+
+pub fn Site.is_owner(s: Site, land: ic_site.Land, who: ic_site.Who) -> bool {
+    let deeds = s.deeds(land)
+    !deeds.is_empty() && land.deeds[deeds[0]].owner.key == who.key
+}
+
+pub fn Site.rename(mut s: Site, land: ic_site.Land, who: ic_site.Who, typed: str) -> str {
+    if !s.is_owner(land, who) { return "Only the land owner may name the site." }
+    let name = typed.trim()
+    s.name = name[0..name.floor_char_boundary(std.num.min(SITE_NAME, name.len()))].clone()
+    if s.name == "" { "Name removed." } else { "The site is now called ${s.name}." }
+}
+
+/// `may` are the companies that may have a building here.
+pub fn Site.let_run(mut s: Site, land: ic_site.Land, jobs: Vec<Job>, who: ic_site.Who, job: u64, company: str, may: Vec<str>) -> str {
+    if !built_on(s.land(land), jobs).any({ i => jobs[i].id == job }) { return "That building is not on this site." }
+    if !s.is_owner(land, who) { return "Only the land owner may give a building to a company." }
+    if company != "" && !may.contains(company) { return "Only a company you own, or one under the same parent company, may have a building here." }
+    s.tenants = s.tenants.filter { t => t.job != job }
+    if company == "" { return "The building follows the land's own rules again." }
+    s.tenants.push(Tenant { job: job, company: company.clone() })
+    "${land.firms.lookup(company) ?? ""} runs that building now. Its members and you may use it."
+}
+
+pub fn Site.share(mut s: Site, land: ic_site.Land, jobs: Vec<Job>, who: ic_site.Who, job: u64) -> str {
+    if !s.is_owner(land, who) || !built_on(s.land(land), jobs).any({ i => jobs[i].id == job }) { return "Only the land owner may change that." }
+    if s.apart.contains(job) {
+        s.apart = s.apart.filter { id => id != job }
+        return "It shares the warehouse again."
+    }
+    s.apart.push(job)
+    "Sorters only take its goods to and from its own company's warehouse now."
+}
+
+/// Why a piece of a site may not be sold, "" when it may. A plot alone is sold like any other land.
+pub fn Estates.sell_refused(e: Estates, land: ic_site.Land, jobs: Vec<Job>, deed: u64) -> str {
+    let .Some(i) = e.holding(land, deed) else { return "" }
+    let deeds = e.sites[i].deeds(land)
+    if deeds.len() < 2 { return "" }
+    let piece = land.deeds[deed].area
+    if jobs.any({ j => !j.is_wall() && j.area.meets(piece) }) {
+        return "A building stands on this piece of your site. Sell the other pieces first, or take the building down."
+    }
+    let rest = deeds.filter({ d => d != deed }).map { d => land.deeds[d].area }
+    for marks in [e.sites[i].keep.clone(), e.sites[i].ship.clone()] {
+        for p in marks { if piece.has(p.x, p.z) { return "A marked chest stands on this piece at ${p.x}, ${p.z}. Unmark or move it first." } }
+    }
+    if is_connected(rest) { "" } else { "Selling this piece would cut your site in two. Sell an outer piece first." }
+}
+
+/// Why nobody else may build here, "" when no open order has this ground.
+pub fn spot_taken(orders: Vec<Order>, a: ic_site.Area) -> str {
+    if !orders.any({ o => o.is_open() && o.area.meets(a) }) { return "" }
+    if orders.any({ o => o.phase == .Active && o.area.meets(a) }) { "A builder crew is working there." }
+    else { "A build order is waiting on this spot: confirm or drop it in Sites." }
+}
+
+/// Takes in every plot of the same owner and payer that touches the site, with what was said about its buildings. Costs nothing.
+pub fn Estates.join(mut e: Estates, land: ic_site.Land, who: ic_site.Who, id: u64) -> str {
+    let nobody = "Only the land owner may join plots."
+    let .Some(first) = e.at(id) else { return nobody }
+    if !e.sites[first].is_owner(land, who) { return nobody }
+    let company = land.deeds[e.sites[first].deeds(land)[0]].company.clone()
+    let joined: i64 = 0
+    loop {
+        let i = e.at(id) ?? return nobody
+        let mine = e.sites[i].deeds(land)
+        let areas = e.sites[i].land(land)
+        let found: Option<(u64, Option<u64>)> = .None
+        for d in 0..land.deeds.len() {
+            let a = land.deeds[d].area
+            if land.deeds[d].what is .Lot { .. } || mine.contains(d) || land.deeds[d].owner.key != who.key || land.deeds[d].company != company { continue }
+            if areas.any({ m => m.meets(a) }) || !areas.any({ m => attached(m, a) }) { continue }
+            let other = e.holding(land, d)
+            if other is .Some(o) && e.sites[o].land(land).any({ t => areas.any({ m => m.meets(t) }) }) { continue }
+            found = .Some((d, other))
+            break
+        }
+        let .Some((d, other)) = found else { break }
+        joined += 1
+        let .Some(o) = other else {
+            e.sites[i].plots.push(land.deeds[d].id)
+            continue
+        }
+        let more = e.sites[o].clone()
+        for p in more.plots { e.sites[i].plots.push(p) }
+        for t in more.tenants { e.sites[i].tenants.push(t.clone()) }
+        for a in more.apart { e.sites[i].apart.push(a) }
+        for p in more.keep { e.sites[i].keep.push(p) }
+        for p in more.ship { e.sites[i].ship.push(p) }
+        for x in more.sent { e.sites[i].sent.push(x.clone()) }
+        if e.sites[i].name == "" { e.sites[i].name = more.name.clone() }
+        e.sites = e.sites.filter { s => s.id != more.id }
+    }
+    if joined == 0 { return "No plot of yours touches this site along $join_edge blocks or more." }
+    "Joined $joined ${if joined == 1 { "plot" } else { "plots" }} to this site. It counts as one parcel now."
+}

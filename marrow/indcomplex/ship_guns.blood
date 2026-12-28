@@ -1,0 +1,172 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The guns on players' boats: the machine gun of the patrol boat and the gunboat's deck gun. Whoever has the second seat
+// holds the right mouse button. move_aim.blood turns the guns, the gunboat's shells fly with those of the warships.
+
+/// First byte of what a gunner sends; the second is whether the button is down.
+pub const GUNNER_KEY: u8 = 0x20
+
+const SHELL_TICKS: u64 = 28
+const SHELL_AHEAD: f64 = 2.2
+const SHELL_FAST: f64 = ic_sea.SHELL_SPEED + 0.4
+/// Where the machine gun turns, as (left, up, to the bow), and how far its barrel reaches from there.
+const DECK_MOUNT: (f64, f64, f64) = (0.0, 3.5, 4.9)
+const DECK_BARREL: f64 = 3.2
+const DECK_TICKS: u64 = 2
+const DECK_FAR: f64 = 120.0
+const DECK_DAMAGE: f32 = 7.0
+/// One round of rifle ammunition lasts this many shots.
+const DECK_SHOTS: u32 = 4
+/// A gunner without ammunition is told so this often.
+const EMPTY_TICKS: u64 = 10
+
+@derive(Copy)
+struct BoatGun { uid: u32, ready: u64, shots: u32 }
+
+fn is_ship_gun(works: u8) -> bool { works == DECK_GUN || works == SHIP_GUN }
+
+// ---- the client ----
+
+/// Whether the player rides, but does not steer, a boat with a gun; the server knows which seat is the gunner's.
+pub fn DriveView.at_gun(d: DriveView) -> bool {
+    let .Some(s) = d.dash else { return false }
+    let p = s.profile.to_u64()
+    !d.ahead.driving() && p < d.ahead.m.t.ids.len() && is_ship_gun(works_of(d.ahead.m.t.ids[p]))
+}
+
+/// One tick; what the server has to hear when the trigger was pulled or let go.
+pub fn DriveView.trigger(mut d: DriveView, busy: bool) -> Option<u8> needs { marrow.Input } {
+    let down = !busy && d.at_gun() && ic_host.gun_keys().aim
+    if down == d.firing { return .None }
+    d.firing = down
+    .Some(if down { 1 } else { 0 })
+}
+
+// ---- the server ----
+
+pub fn Waters.trigger(mut w: Waters, player: u32, down: bool) {
+    w.gunners.retain { p => p != player }
+    if down { w.gunners.push(player) }
+}
+
+/// The boat whose gun this player has.
+fn gunned_by(g: Game, player: u32) -> Option<u64> {
+    for i in 0..g.garage.m.len() {
+        if !is_ship_gun(g.garage.works[g.garage.m.v[i].profile.to_u64()]) || g.garage.stands[i].entity == 0 || g.garage.m.v[i].extra.passengers.len() < 2 { continue }
+        if g.garage.rider_of(g.garage.m.v[i].extra.passengers[1]) is .Some(r) && r.id == player { return .Some(i) }
+    }
+    .None
+}
+
+fn fire_ship_guns(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let k: u64 = 0
+    while k < g.waters.gunners.len() {
+        let player = g.waters.gunners[k]
+        if gunned_by(g, player) is .Some(boat) {
+            ship_fires(mut g, boat, player, c)
+            k += 1
+        } else { let _ = g.waters.gunners.swap_remove(k) ?? return }
+    }
+}
+
+/// The gun of a boat; the first time it is asked for it is loaded.
+fn Waters.gun_of(mut w: Waters, uid: u32) -> u64 {
+    if w.guns.find_index({ b => b.uid == uid }) is .Some(n) { return n }
+    w.guns.push(BoatGun { uid: uid, ready: 0, shots: 0 })
+    w.guns.len() - 1
+}
+
+/// Takes one of an item out of the player's pockets.
+fn spend_round(player: u32, id: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    for s in 0..HANDS {
+        let h = ic_host.player_stack_get(player, s.to_u16())
+        if h.count > 0 && is_item(h.bits, our(id)) { return take_stack(player, s, 1) }
+    }
+    false
+}
+
+fn ship_fires(mut g: Game, boat: u64, player: u32, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(r) = g.garage.rider_of(g.garage.m.v[boat].extra.passengers[1]) else { return }
+    let n = g.waters.gun_of(g.garage.m.v[boat].uid)
+    if g.clock < g.waters.guns[n].ready { return }
+    let deck = g.garage.works[g.garage.m.v[boat].profile.to_u64()] == DECK_GUN
+    if !r.creative {
+        if g.waters.guns[n].shots == 0 {
+            if !spend_round(player, if deck { "rifle_ammo" } else { "cannon_shell" }) {
+                ic_host.say_bar(player, if deck { "Out of rifle ammo" } else { "Out of cannon shells" })
+                g.waters.guns[n].ready = g.clock + EMPTY_TICKS
+                return
+            }
+            g.waters.guns[n].shots = if deck { DECK_SHOTS } else { 1 }
+        }
+        g.waters.guns[n].shots -= 1
+    }
+    g.waters.guns[n].ready = g.clock + (if deck { DECK_TICKS } else { SHELL_TICKS })
+    g.garage.stands[boat].flash = g.clock + (if deck { 1 } else { 2 })
+    let m = if deck { DECK_MOUNT } else { g.waters.navy.fleet.bow_gun("gunboat") }
+    let look = ic_fight.view_vector(g.combat.rules.t.mth, r.pitch, r.yaw)
+    let (sin, cos) = ic_core.sin_cos(g.garage.m.v[boat].yaw * TO_RADIANS)
+    let at = ic_fight.vec3(g.garage.m.v[boat].x + m.0 * cos - m.2 * sin, g.garage.m.v[boat].y + m.1, g.garage.m.v[boat].z + m.2 * cos + m.0 * sin)
+    let from = ic_fight.vec_add(at, ic_fight.vec_scale(look, if deck { DECK_BARREL } else { SHELL_AHEAD }))
+    let dim = g.garage.m.v[boat].dim
+    if deck {
+        machine_gun(mut g, boat, player, dim, from, look, c)
+        return
+    }
+    // Shells fly where there are ships to meet.
+    if dim != SEA_DIM { return }
+    g.waters.navy.fleet.fire(false, (from.x, from.y, from.z), (look.x * SHELL_FAST, look.y * SHELL_FAST, look.z * SHELL_FAST), ic_sea.NO_SIDE, 0, r.key)
+    ic_host.noise("indcomplex:gun_rail", dim, from.x, from.y, from.z, 2.5, 0.55, .Neutral)
+    ic_host.puff("minecraft:campfire_cosy_smoke", dim, (from.x, from.y, from.z), (0.2, 0.2, 0.2), 0.02, 4)
+}
+
+const TO_RADIANS: f64 = 0.01745329238474369
+
+/// One bullet: it goes as far as the first block, and hurts the first thing before that.
+fn machine_gun(mut g: Game, boat: u64, player: u32, dim: i32, from: ic_fight.Vec3, look: ic_fight.Vec3, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let far = DECK_FAR
+    let wall = false
+    if ic_host.block_ray(dim, at3(from), at3(look), far) is .Some((p, _face)) {
+        far = ic_fight.vec_len(ic_fight.vec_sub(v3(p), from))
+        wall = true
+    }
+    let end = ic_fight.vec_add(from, ic_fight.vec_scale(look, far))
+    let (min, max) = ([0.0f64; 3], [0.0f64; 3])
+    let (a, b) = (at3(from), at3(end))
+    for k in 0..3u64 {
+        min[k] = std.num.min(a[k], b[k]) - 1.0
+        max[k] = std.num.max(a[k], b[k]) + 1.0
+    }
+    ic_host.bodies(dim, min, max, mut g.waters.navy.bodies)
+    let (hit, ship): (u64, u64) = (0, 0)
+    for x in g.waters.navy.bodies {
+        if x.dead || !(x.health > 0.0 || g.combat.solid.contains(x.kind)) || x.id == g.garage.stands[boat].entity || x.id == g.garage.stands[boat].live { continue }
+        if x.player != 0 && g.garage.rides(boat, x.player) { continue }
+        let box = ic_fight.ClipBox { min_x: x.min[0], min_y: x.min[1], min_z: x.min[2], max_x: x.max[0], max_y: x.max[1], max_z: x.max[2] }
+        if line_meets(grown(box, 0.3), from, look) is .Some(t) && t < far {
+            far = t
+            hit = x.id
+        }
+    }
+    for h in g.combat.hulls {
+        if h.dim != dim { continue }
+        let box = ic_fight.ClipBox { min_x: h.min[0], min_y: h.min[1], min_z: h.min[2], max_x: h.max[0], max_y: h.max[1], max_z: h.max[2] }
+        if line_meets(box, from, look) is .Some(t) && t < far {
+            far = t
+            ship = h.id
+        }
+    }
+    let damage = ic_fight.dmg_gun(DECK_DAMAGE, true)
+    if ship != 0 { g.combat.hull_hits.push((ship, damage, player)) } else if hit != 0 { g.combat.strike(hit, ic_host.player_of(hit), "indcomplex:bullet", damage, player, .Nobody) }
+    let to = ic_fight.vec_add(from, ic_fight.vec_scale(look, far))
+    if ship != 0 || hit != 0 { ic_host.puff("minecraft:crit", dim, (to.x, to.y, to.z), (0.1, 0.1, 0.1), 0.1, 4) }
+    else if wall { ic_host.puff("minecraft:smoke", dim, (to.x, to.y, to.z), (0.05, 0.05, 0.05), 0.01, 3) }
+    ic_host.puff("minecraft:flame", dim, (from.x, from.y, from.z), (0.05, 0.05, 0.05), 0.01, 2)
+    ic_host.noise("indcomplex:gun_rifle", dim, from.x, from.y, from.z, 1.2, 1.17, .Neutral)
+    tell_near(c, c.ids[0..c.count], dim, a, 0, .Turret { gun: 0, what: if ship != 0 || hit != 0 { 2 } else if wall { 1 } else { 0 }, x: from.x, y: from.y, z: from.z, tx: to.x, ty: to.y, tz: to.z })
+}
+
+fn Garage.rides(g: Garage, i: u64, player: u32) -> bool {
+    for key in g.m.v[i].extra.passengers { if g.rider_of(key) is .Some(r) && r.id == player { return true } }
+    false
+}

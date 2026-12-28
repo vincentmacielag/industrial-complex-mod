@@ -1,0 +1,201 @@
+namespace ic_move
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Vehicles with a computer at the wheel: where an army's vehicle turns, how fast it goes and when it stops to shoot, and how
+// the armored cash truck keeps to its way. Only decisions: the world, the shots and the driving itself are elsewhere.
+
+/// How something patrols: on the ground, as a helicopter or as a jet.
+pub const ON_GROUND: u8 = 0
+pub const HOVERS: u8 = 1
+pub const JETS: u8 = 2
+
+const RAD_TO_DEG: f32 = 57.295776f32
+const DEG_TO_RAD: f32 = 0.017453292f32
+
+/// What the driver does with the controls. `pitch` is up and down for a helicopter and the wanted nose for a jet.
+@derive(Copy, Eq)
+pub struct Helm { pub fwd: f32 = 0.0, pub steer: f32 = 0.0, pub pitch: f32 = 0.0 }
+
+fn within(v: f32, low: f32, high: f32) -> f32 { if v < low { low } else if v > high { high } else { v } }
+
+/// How far to turn, in degrees, to face a place that is `dx`, `dz` away.
+fn turn_to(mth: ic_core.MthTable, dx: f64, dz: f64, yaw: f32) -> f32 {
+    mth_wrap_degrees_f32((mth.atan2(-dx, dz) * RAD_TO_DEG.to_f64()).to_f32() - yaw)
+}
+
+/// The places a patrol around a point goes by, one after the other and over again.
+pub fn patrol_points(kind: u8, x: f64, z: f64) -> Vec<(f64, f64)> {
+    if kind == JETS { return [(x - 110.0, z - 50.0), (x + 110.0, z - 50.0), (x + 110.0, z + 50.0), (x - 110.0, z + 50.0)] }
+    let r = if kind == HOVERS { 40.0 } else { 22.0 }
+    let out: Vec<(f64, f64)> = []
+    for i in 0..8u64 {
+        let (sin, cos) = ic_core.sin_cos(i.to_f64() * 3.141592653589793 / 4.0)
+        out.push((x + cos * r, z + sin * r))
+    }
+    out
+}
+
+/// So near to its next place it goes on to the one after.
+pub fn patrol_reach(kind: u8) -> f64 { if kind == JETS { 30.0 } else if kind == HOVERS { 10.0 } else { 6.0 } }
+
+/// The block so far ahead.
+pub fn block_ahead(x: f64, z: f64, yaw: f32, far: f64) -> (i64, i64) {
+    let (sin, cos) = ic_core.sin_cos((yaw * DEG_TO_RAD).to_f64())
+    (std.f64.floor(x - sin * far).to_i64(), std.f64.floor(z + cos * far).to_i64())
+}
+
+/// Where a driver wants to go, and what is there.
+@derive(Copy)
+pub struct Aim {
+    pub x: f64
+    pub z: f64
+    /// How high to fly there.
+    pub up: f64 = 0.0
+    /// The square of how far the target is, for who has one.
+    pub target: Option<f64> = .None
+    /// The place is one to hold in a war, not to drive by.
+    pub holds: bool = false
+    /// How high the ground 40 blocks ahead is, for jets.
+    pub ground_ahead: f64 = 0.0
+}
+
+/// Everything an army drives except the tank.
+pub fn crew_helm(mth: ic_core.MthTable, kind: u8, x: f64, y: f64, z: f64, yaw: f32, to: Aim) -> Helm {
+    let (dx, dz) = (to.x - x, to.z - z)
+    let diff = turn_to(mth, dx, dz, yaw)
+    let wide = std.f32.abs(diff)
+    if kind == ON_GROUND {
+        let near = to.target is .Some(d) && d < 900.0
+        let there = to.holds && dx * dx + dz * dz < 324.0
+        return Helm { steer: within(-diff / 18.0f32, -1.0, 1.0), fwd: if near || there { 0.0 } else if wide > 70.0 { 0.15 } else { 0.4 } }
+    }
+    if kind == HOVERS {
+        let near = to.target is .Some(_) && ic_core.sqrt(dx * dx + dz * dz) < 28.0
+        return Helm { steer: within(-diff / 20.0f32, -1.0, 1.0), fwd: if near { 0.0 } else if wide > 45.0 { 0.05 } else { 0.45 },
+            pitch: within((to.up - y).to_f32() * 0.25f32, -1.0, 1.0) }
+    }
+    let up = std.f64.max(to.up, to.ground_ahead + 22.0)
+    Helm { steer: within(diff / 3.0f32, -1.2, 1.2), fwd: 0.75, pitch: within((y - up).to_f32() * 0.3f32, -22.0, 20.0) }
+}
+
+/// What a tank does about its target: comes closer, backs away, or stands and shoots.
+pub enum TankMove { Chase, Back, Stand }
+
+pub fn tank_move(far: f64) -> TankMove { if far > 38.0 { .Chase } else if far < 14.0 { .Back } else { .Stand } }
+
+/// Tanks turn on the spot and then drive.
+pub fn tank_helm(x: f64, z: f64, yaw: f32, to_x: f64, to_z: f64) -> Helm {
+    let want = (ic_core.atan2(-(to_x - x), to_z - z) * RAD_TO_DEG.to_f64()).to_f32()
+    let diff = mth_wrap_degrees_f32(want - yaw)
+    Helm { steer: -within(diff / 18.0f32, -1.0, 1.0), fwd: if std.f32.abs(diff) < 40.0 { 1.0 } else { 0.0 } }
+}
+
+/// How a gun points at something: the way it looks in the world and down, and how far that is.
+pub fn gun_at(mth: ic_core.MthTable, dx: f64, dy: f64, dz: f64) -> (f32, f32, f64) {
+    let far = ic_core.sqrt(dx * dx + dy * dy + dz * dz)
+    if far < 0.0001 { return (0.0f32, 0.0f32, far) }
+    ((mth.atan2(-dx / far, dz / far) * RAD_TO_DEG.to_f64()).to_f32(), (-(ic_core.asin(dy / far) * RAD_TO_DEG.to_f64())).to_f32(), far)
+}
+
+// ---- the armored cash truck ----
+
+/// One trip of the truck: out along its way, a stop, and back.
+@derive(bind.Pack)
+pub struct Trip {
+    pub way: Vec<(f64, f64)>
+    pub at: u64 = 0
+    pub wait: u32 = 0
+    /// Where it should end. The way may stop short of it, where the land was not loaded yet.
+    pub goal: Option<(f64, f64)> = .None
+    pub returning: bool = false
+    /// Somebody shot at it or blew up its doors: it does not go back as if nothing had been.
+    pub provoked: bool = false
+    pub age: u32 = 0
+    pub moved_on: u32 = 0
+    pub stuck: u32 = 0
+    pub back: u32 = 0
+    pub back_side: f32 = 1.0
+    pub last_x: f64 = 0.0
+    pub last_z: f64 = 0.0
+}
+
+pub fn Trip.new(move way: Vec<(f64, f64)>, goal: (f64, f64)) -> Trip { Trip { way: way, goal: .Some(goal) } }
+
+@derive(Copy, Eq)
+pub enum TripStep {
+    Drive { fwd: f32, steer: f32 }
+    /// It needs a new way to its goal from here; without one it stops where it is, see `Trip.halt`.
+    AskWay
+    /// It does not get on: push it free, or call `Trip.back_off` with this.
+    Stuck { diff: f32 }
+    Over
+}
+
+const STAND: TripStep = .Drive { fwd: 0.0, steer: 0.0 }
+
+/// The end of the way: 15 seconds with the doors shut, a minute with them open.
+pub fn Trip.halt(mut t: Trip, doors: bool) { t.wait = if doors { 1200 } else { 300 } }
+
+pub fn Trip.back_off(mut t: Trip, diff: f32) {
+    t.back = 30
+    t.back_side = if diff > 1.0 { 1.0 } else if diff < -1.0 { -1.0 } else { -t.back_side }
+}
+
+/// The rest of the way anew.
+pub fn Trip.go_on(mut t: Trip, way: Vec<(f64, f64)>) {
+    t.way.truncate(t.at)
+    for p in way { t.way.push(p) }
+}
+
+fn off_by(p: (f64, f64), x: f64, z: f64) -> f64 { ic_core.hypot(p.0 - x, p.1 - z) }
+
+/// One tick. `doors` are open, `wet` is whether water is three blocks ahead, `top` the truck's speed.
+pub fn Trip.step(mut t: Trip, mth: ic_core.MthTable, x: f64, z: f64, yaw: f32, vx: f64, vz: f64, top: f64, doors: bool, wet: bool) -> TripStep {
+    t.age += 1
+    let n = t.way.len()
+    if t.wait > 0 {
+        t.wait -= 1
+        t.moved_on = t.age
+        if t.wait == 0 && t.at >= n {
+            if t.returning || doors || t.provoked { return .Over }
+            t.returning = true
+            t.way.reverse()
+            t.at = 0
+        }
+        return STAND
+    }
+    if t.age - t.moved_on > 400 { return .Over }
+    if t.back > 0 {
+        t.back -= 1
+        return if t.back == 0 && !t.returning { .AskWay } else { .Drive { fwd: -1.0, steer: t.back_side } }
+    }
+    if t.at >= n {
+        if !t.returning && t.goal is .Some(g) && off_by(g, x, z) > 8.0 { return .AskWay }
+        t.halt(doors)
+        return STAND
+    }
+    let to = t.way[t.at]
+    let far = off_by(to, x, z)
+    if far < 3.0 || (t.at + 1 < n && far < 8.0 && off_by(t.way[t.at + 1], x, z) < far) {
+        t.at += 1
+        t.moved_on = t.age
+        return STAND
+    }
+    let diff = turn_to(mth, to.0 - x, to.1 - z, yaw)
+    // Slow into corners and at the end.
+    let cap = if std.f32.abs(diff) > 25.0 || t.at + 3 >= n { 0.18 } else { top }
+    if wet {
+        t.at = n
+        t.goal = .None
+        t.wait = 200
+        return STAND
+    }
+    let (sx, sz) = (x - t.last_x, z - t.last_z)
+    t.stuck = if sx * sx + sz * sz < 0.0004 { t.stuck + 1 } else { 0 }
+    t.last_x = x
+    t.last_z = z
+    if t.stuck > 40 {
+        t.stuck = 0
+        return .Stuck { diff: diff }
+    }
+    .Drive { fwd: if vx * vx + vz * vz > cap * cap { 0.0 } else { 1.0 }, steer: within(-diff / 18.0f32, -1.0, 1.0) }
+}

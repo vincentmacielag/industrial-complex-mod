@@ -1,0 +1,658 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Police: who they chase, what they send, arrests, cells and the ways out. Officers, cars and the
+// helicopter live in the world; this file only gives orders for them and is told how many are left.
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Spot3 {
+    pub x: i64
+    pub y: i64
+    pub z: i64
+}
+
+@derive(Copy, bind.Pack)
+pub struct Cell {
+    pub spawn: Spot3
+    pub door: Spot3
+    pub intercom: Spot3
+}
+
+@derive(Copy, bind.Pack)
+pub struct Bay {
+    pub at: Spot3
+    pub yaw: f32
+}
+
+@derive(bind.Pack)
+pub struct Station {
+    pub id: i64
+    pub name: str
+    pub nation: str
+    pub front: Spot3
+    pub desk: Option<Spot3>
+    pub pad: Option<Bay>
+    pub bays: Vec<Bay>
+    pub cells: Vec<Cell>
+    /// The box of a holding cell put up on the spot; it goes when its prisoner is let out.
+    pub field: Option<(Spot3, Spot3)>
+}
+
+@derive(Copy, bind.Pack)
+pub struct Jail {
+    pub player: u64
+    pub station: i64
+    pub cell: i64
+    pub mode: i64
+    pub stars: i64
+    pub release: i64
+}
+
+@derive(bind.Pack)
+pub struct CrimeRecord {
+    pub player: u64
+    pub name: str
+    pub peak: i64
+    pub last: i64
+}
+
+@derive(Copy, bind.Pack)
+pub struct Seen {
+    pub player: u64
+    pub tick: i64
+}
+
+@derive(Copy, bind.Pack)
+pub struct Squad {
+    pub player: u64
+    pub created: i64
+    pub next_car: i64
+    pub next_block: i64
+    pub block_until: i64
+    pub cooldown: i64
+    pub x: f64
+    pub z: f64
+    pub moved: bool
+    pub speed: f64
+}
+
+/// A cell door that stands open, by its lower half, and the tick of the realm's clock from which on it may shut.
+@derive(Copy, Eq, bind.Pack)
+pub struct Ajar { pub at: Spot3, pub due: i64 }
+
+@derive(bind.Pack)
+pub struct Police {
+    pub squads: Vec<Squad> = []
+    pub stations: Vec<Station> = []
+    pub jails: Vec<Jail> = []
+    pub crimes: Vec<CrimeRecord> = []
+    pub seen: Vec<Seen> = []
+    pub ajar: Vec<Ajar> = []
+}
+
+pub fn Realm.stands_ajar(realm: Realm, door: Spot3) -> bool { realm.police.ajar.any({ a => a.at == door }) }
+
+/// What the world is asked to do about one player. Units belong to that player's squad.
+@derive(Eq)
+pub enum PoliceOrder {
+    Car { van: bool }
+    Heli
+    HeliLeave
+    Roadblock
+    RoadblockLeave
+    AllLeave
+    Say { text: str, good: bool }
+    News { text: str }
+}
+
+/// One player as the world sees them, with the units of their squad that are still alive.
+pub struct Chased {
+    pub player: u64
+    pub name: str
+    pub x: f64
+    pub z: f64
+    /// Survival or adventure mode, and alive.
+    pub playing: bool
+    pub overworld: bool
+    pub cars: i64
+    pub vans: i64
+    pub heli: bool
+    pub block_cars: i64
+    /// Every police unit in the world.
+    pub units: i64
+}
+
+// ---- law numbers ----
+
+pub fn sentence_secs(tables: Tables, stars: i64) -> i64 {
+    std.num.max(60, rule_int(tables, "law_sentence_seconds", 180) * std.num.max(1, stars) / 3)
+}
+
+pub fn bail_amount(tables: Tables, stars: i64) -> i64 {
+    rule_int(tables, "law_bail_per_star", 2000) * std.num.max(1, stars)
+}
+
+pub fn fine_amount(tables: Tables, stars: i64) -> i64 {
+    rule_int(tables, "law_fine_per_star", 1500) * std.num.max(1, stars)
+}
+
+pub fn bribe_amount(stars: i64) -> i64 { 2500 + 1000 * stars }
+
+pub fn is_road_block(tables: Tables, block: str) -> bool {
+    if tables.road_blocks.row(block) is .Some(row) { tables.road_blocks.text(row, 1) == "true" } else { false }
+}
+
+// ---- being seen ----
+
+pub fn Realm.police_saw(mut realm: Realm, player: u64, now: i64) {
+    for i in 0..realm.police.seen.len() {
+        if realm.police.seen[i].player == player {
+            realm.police.seen[i].tick = now
+            return
+        }
+    }
+    realm.police.seen.push(Seen { player: player, tick: now })
+}
+
+priv fn last_seen(realm: Realm, player: u64) -> Option<i64> {
+    for i in 0..realm.police.seen.len() {
+        if realm.police.seen[i].player == player { return .Some(realm.police.seen[i].tick) }
+    }
+    .None
+}
+
+pub fn Realm.police_sees(realm: Realm, player: u64, now: i64) -> bool {
+    if last_seen(realm, player) is .Some(tick) { now - tick < 100 } else { false }
+}
+
+priv fn forget_seen(mut realm: Realm, player: u64) {
+    realm.police.seen = realm.police.seen.filter { s => s.player != player }
+}
+
+// ---- the chase ----
+
+priv fn squad_slot(realm: Realm, player: u64) -> Option<u64> {
+    for i in 0..realm.police.squads.len() { if realm.police.squads[i].player == player { return .Some(i) } }
+    .None
+}
+
+/// Once a second for every player. The orders go to whoever drives cars, helicopters and officers.
+pub fn Realm.police_step(mut realm: Realm, tables: Tables, p: Chased, now: i64) -> Vec<PoliceOrder> {
+    let orders: Vec<PoliceOrder> = []
+    let stars = realm.stars(p.player)
+    let slot = squad_slot(realm, p.player)
+    if stars < 3 || !p.playing || realm.jail_of(p.player).is_some() {
+        if slot.is_some() {
+            orders.push(.AllLeave)
+            realm.police.squads = realm.police.squads.filter { s => s.player != p.player }
+        }
+        return orders
+    }
+    if !p.overworld { return orders }
+    let i = if slot is .Some(at) { at } else {
+        realm.police.squads.push(Squad {
+            player: p.player, created: now, next_car: now + 300, next_block: 0, block_until: 0, cooldown: 0,
+            x: 0.0, z: 0.0, moved: false, speed: 0.0,
+        })
+        orders.push(.Say { text: "Police are on their way. Units: $stars-star response.", good: false })
+        if now > 6000 { orders.push(.News { text: "MANHUNT: police pursue ${p.name} ($stars stars)" }) }
+        realm.police.squads.len() - 1
+    }
+    let s = realm.police.squads[i]
+    let dx = p.x - s.x
+    let dz = p.z - s.z
+    s.speed = if s.moved { ic_core.sqrt(dx * dx + dz * dz) } else { 0.0 }
+    s.x = p.x
+    s.z = p.z
+    s.moved = true
+    if realm.police_sees(p.player, now) { s.cooldown = 0 }
+    let hidden = now - (last_seen(realm, p.player) ?? s.created)
+    if s.cooldown > now || hidden > std.num.min(rule_int(tables, "law_search_seconds", 40), 40) * 20 {
+        orders.push(.AllLeave)
+        s.block_until = 0
+        if s.cooldown <= now {
+            orders.push(.Say { text: "Police lost track of you. Stay hidden while the stars fade.", good: true })
+            forget_seen(mut realm, p.player)
+            s.cooldown = now + 1200
+            s.created = now
+        }
+        realm.police.squads[i] = s
+        return orders
+    }
+    let blocked = p.block_cars > 0
+    if s.block_until > 0 && now > s.block_until {
+        orders.push(.RoadblockLeave)
+        s.block_until = 0
+        blocked = false
+    }
+    let most = rule_int(tables, "law_max_police", 48)
+    if p.cars < std.num.min(stars - 2, 3) && p.units < most - 3 && now >= s.next_car {
+        orders.push(.Car { van: stars >= 5 && p.vans == 0 })
+        s.next_car = now + 200
+    }
+    if stars >= 4 && !p.heli && p.units < most - 1 { orders.push(.Heli) }
+    if stars >= 4 && !blocked && now >= s.next_block && s.speed > 3.5 && p.units < most - 6 { orders.push(.Roadblock) }
+    if stars < 4 && p.heli { orders.push(.HeliLeave) }
+    realm.police.squads[i] = s
+    orders
+}
+
+/// The answer to a `Roadblock` order: whether there was a place for one. Gives the warning.
+pub fn Realm.roadblock_done(mut realm: Realm, player: u64, now: i64, built: bool) -> str {
+    let .Some(i) = squad_slot(realm, player) else { return "" }
+    if !built {
+        realm.police.squads[i].next_block = now + 100
+        return ""
+    }
+    realm.police.squads[i].block_until = now + 3000
+    realm.police.squads[i].next_block = now + 1400
+    "Roadblock ahead!"
+}
+
+// ---- the most wanted board ----
+
+/// Every other second for each player.
+pub fn Realm.track_crime(mut realm: Realm, player: u64, name: str, playing: bool, now: i64) {
+    let stars = realm.stars(player)
+    if stars < 2 || !playing || realm.jail_of(player).is_some() { return }
+    for i in 0..realm.police.crimes.len() {
+        if realm.police.crimes[i].player == player {
+            realm.police.crimes[i].peak = std.num.max(realm.police.crimes[i].peak, stars)
+            realm.police.crimes[i].last = now
+            return
+        }
+    }
+    realm.police.crimes.push(CrimeRecord { player: player, name: name.clone(), peak: stars, last: now })
+}
+
+pub struct Poster {
+    pub name: str
+    pub stars: i64
+    pub reward: i64
+}
+
+/// The twelve players on the board: wanted within the last day, playing now and not in a cell.
+pub fn Realm.posters(mut realm: Realm, online: Vec<u64>, now: i64) -> Vec<Poster> {
+    let out: Vec<Poster> = []
+    for i in 0..realm.police.crimes.len() {
+        let c = realm.police.crimes[i]
+        if now - c.last > 24000 || !online.contains(c.player) || realm.jail_of(c.player).is_some() || out.len() == 12 { continue }
+        let stars = std.num.max(realm.stars(c.player), c.peak)
+        out.push(Poster { name: c.name.clone(), stars: stars, reward: 1000 * stars * stars })
+    }
+    realm.police.crimes = realm.police.crimes.filter { c => now - c.last <= 48000 }
+    out
+}
+
+/// The board in the world.
+pub fn Realm.page_board(mut realm: Realm, online: Vec<u64>, now: i64) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Most wanted")
+    let lines: Vec<ic_ui.Line> = []
+    for w in realm.posters(online, now) {
+        lines.push(ic_ui.Line { a: 0, cells: [w.name.clone(), star_text(w.stars), ic_core.money(w.reward)], tone: if w.stars >= 4 { .Bad } else { .Plain } })
+    }
+    if lines.len() == 0 { p.text("Nobody is wanted. The streets are quiet.", .Muted) }
+    else { p.widgets.push(.List { verb: 0, heads: ["Name", "Stars", "Reward"], widths: [2, 1, 1], lines: lines, show: 12 }) }
+    p
+}
+
+// ---- arrest ----
+
+pub fn Realm.jail_of(realm: Realm, player: u64) -> Option<Jail> {
+    for i in 0..realm.police.jails.len() {
+        if realm.police.jails[i].player == player { return .Some(realm.police.jails[i]) }
+    }
+    .None
+}
+
+priv fn station_slot(realm: Realm, id: i64) -> Option<u64> {
+    for i in 0..realm.police.stations.len() { if realm.police.stations[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Where a prisoner belongs.
+pub fn Realm.cell_of(realm: Realm, player: u64) -> Option<Spot3> {
+    let jail = realm.jail_of(player)?
+    let i = station_slot(realm, jail.station)?
+    if jail.cell.to_u64() < realm.police.stations[i].cells.len() { .Some(realm.police.stations[i].cells[jail.cell.to_u64()].spawn) } else { .None }
+}
+
+pub fn Realm.door_of(realm: Realm, player: u64) -> Option<Spot3> {
+    let jail = realm.jail_of(player)?
+    let i = station_slot(realm, jail.station)?
+    if jail.cell.to_u64() < realm.police.stations[i].cells.len() { .Some(realm.police.stations[i].cells[jail.cell.to_u64()].door) } else { .None }
+}
+
+/// The cell doors within eight blocks of a point.
+pub fn Realm.doors_near(realm: Realm, x: f64, y: f64, z: f64) -> Vec<Spot3> {
+    let out: Vec<Spot3> = []
+    for s in realm.police.stations {
+        for c in s.cells {
+            let (dx, dy, dz) = (c.door.x.to_f64() + 0.5 - x, c.door.y.to_f64() + 0.5 - y, c.door.z.to_f64() + 0.5 - z)
+            if dx * dx + dy * dy + dz * dz <= 64.0 { out.push(c.door) }
+        }
+    }
+    out
+}
+
+pub fn Realm.nearest_station(realm: Realm, at: Spot3) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = 0
+    for i in 0..realm.police.stations.len() {
+        let f = realm.police.stations[i].front
+        let d = (f.x - at.x) * (f.x - at.x) + (f.y - at.y) * (f.y - at.y) + (f.z - at.z) * (f.z - at.z)
+        if realm.police.stations[i].cells.len() > 0 && (best.is_none() || d < least) {
+            best = .Some(i)
+            least = d
+        }
+    }
+    best
+}
+
+pub fn Realm.add_station(mut realm: Realm, move station: Station) -> i64 {
+    let id = 0
+    for i in 0..realm.police.stations.len() { id = std.num.max(id, realm.police.stations[i].id) }
+    station.id = id + 1
+    realm.police.stations.push(station)
+    id + 1
+}
+
+/// A station of the map. One known by this name keeps its id, because prisoners are held under it.
+pub fn Realm.know_station(mut realm: Realm, move station: Station) {
+    for i in 0..realm.police.stations.len() {
+        if realm.police.stations[i].name == station.name && realm.police.stations[i].field.is_none() {
+            station.id = realm.police.stations[i].id
+            realm.police.stations[i] = station
+            return
+        }
+    }
+    let _ = realm.add_station(station)
+}
+
+/// The stone room put up where a player is caught before any station stands. `ground` is its floor.
+pub fn field_station(at: Spot3, ground: i64) -> Station {
+    let x = at.x
+    let z = at.z
+    Station {
+        id: 0, name: "Field Holding Cell", nation: "", front: Spot3 { x: x, y: ground + 1, z: z + 7 },
+        desk: .None, pad: .None, bays: [],
+        cells: [Cell {
+            spawn: Spot3 { x: x, y: ground + 1, z: z + 1 }, door: Spot3 { x: x, y: ground + 1, z: z + 4 },
+            intercom: Spot3 { x: x + 1, y: ground + 2, z: z + 3 },
+        }],
+        field: .Some((Spot3 { x: x - 3, y: ground, z: z - 3 }, Spot3 { x: x + 3, y: ground + 5, z: z + 4 })),
+    }
+}
+
+/// The blocks of that room, in the order they are put down.
+pub fn field_cell_blocks(at: Spot3, ground: i64) -> Vec<(Spot3, str)> {
+    let out: Vec<(Spot3, str)> = []
+    for dx in -3..4i64 {
+        for dz in -3..5i64 {
+            for dy in 0..6i64 {
+                let shell = dx.abs() == 3 || dz == -3 || dz == 4 || dy == 0 || dy == 5
+                let block = if shell { "minecraft:stone_bricks" } else { "minecraft:air" }
+                out.push((Spot3 { x: at.x + dx, y: ground + dy, z: at.z + dz }, block))
+            }
+        }
+    }
+    let inside: [(i64, i64, i64, str); 12] = [
+        (0, 1, 4, "indcomplex:cell_door[facing=north,half=lower,open=false]"),
+        (0, 2, 4, "indcomplex:cell_door[facing=north,half=upper,open=false]"),
+        (-1, 1, 4, "minecraft:iron_bars"), (1, 1, 4, "minecraft:iron_bars"), (-1, 2, 4, "minecraft:iron_bars"),
+        (1, 2, 4, "minecraft:iron_bars"), (0, 3, 4, "minecraft:iron_bars"),
+        (0, 3, 1, "minecraft:lantern"), (0, 4, 1, "minecraft:sea_lantern"),
+        (-1, 1, 2, "minecraft:light_blue_bed[facing=south,part=foot]"),
+        (-1, 1, 3, "minecraft:light_blue_bed[facing=south,part=head]"),
+        (1, 2, 3, "indcomplex:cell_intercom[facing=north]"),
+    ]
+    for b in inside { out.push((Spot3 { x: at.x + b.0, y: ground + b.1, z: at.z + b.2 }, b.3.clone())) }
+    out
+}
+
+/// A line from the police in the paper.
+pub fn police_news(mut market: ic_market.Market, text: str, now: i64) { tell_paper(mut market, "police", text, "", now) }
+
+/// Vault loot, stolen jewels and tools to break in with. Lockpicks and the goods of crime groups stay.
+pub fn police_take(tables: Tables, s: ic_market.Held) -> bool {
+    loot_value(tables, s) > 0 || s.item == "thermal_drill" || s.item == "bolt_cutters" || s.item == "breaching_charge"
+}
+
+pub struct Arrested {
+    pub at: Spot3
+    pub jail: Jail
+    pub say: str
+    pub news: str
+}
+
+/// `taken` is how many stolen goods and tools the officers took off the player. The nearest station
+/// takes them; the caller adds a field station first when there is none.
+pub fn Realm.arrest(mut realm: Realm, tables: Tables, player: u64, name: str, at: Spot3, now: i64, mode: i64,
+    taken: i64) -> Option<Arrested> {
+    if realm.jail_of(player).is_some() { return .None }
+    let .Some(i) = realm.nearest_station(at) else { return .None }
+    let stars = std.num.max(2, realm.stars(player))
+    realm.clear_stars(player)
+    forget_seen(mut realm, player)
+    realm.police.crimes = realm.police.crimes.filter { c => c.player != player }
+    let id = realm.police.stations[i].id
+    let cell = free_cell(realm, id, realm.police.stations[i].cells.len().to_i64())
+    let secs = sentence_secs(tables, stars)
+    let jail = Jail { player: player, station: id, cell: cell, mode: mode, stars: stars, release: now + secs * 20 }
+    realm.police.jails.push(jail)
+    let goods = if taken > 0 { "$taken stolen items confiscated. " } else { "" }
+    .Some(Arrested {
+        at: realm.police.stations[i].cells[cell.to_u64()].spawn, jail: jail,
+        say: "BUSTED! ${goods}Sentence $secs s. Pay bail at the cell intercom ($$${bail_amount(tables, stars)}), or break out.",
+        news: "ARREST: $name busted by police ($stars stars), held at ${realm.police.stations[i].name}",
+    })
+}
+
+priv fn free_cell(realm: Realm, station: i64, cells: i64) -> i64 {
+    for cell in 0..cells {
+        let used = false
+        for i in 0..realm.police.jails.len() {
+            let j = realm.police.jails[i]
+            if j.station == station && j.cell == cell { used = true }
+        }
+        if !used { return cell }
+    }
+    0
+}
+
+/// Out by the front door, in the game mode they came in with. `gone` is a field cell to take down.
+pub struct Released {
+    pub front: Option<Spot3>
+    pub mode: i64
+    pub say: str
+    pub gone: Option<(Spot3, Spot3)>
+}
+
+pub fn Realm.release(mut realm: Realm, player: u64, bail: bool) -> Option<Released> {
+    let .Some(jail) = realm.jail_of(player) else { return .None }
+    realm.police.jails = realm.police.jails.filter { j => j.player != player }
+    let out = Released {
+        front: .None, mode: jail.mode, gone: .None,
+        say: if bail { "Bail posted. You are free to go." } else { "Sentence served. You are free to go." },
+    }
+    if station_slot(realm, jail.station) is .Some(i) {
+        out.front = .Some(realm.police.stations[i].front)
+        if realm.police.stations[i].field is .Some(room) {
+            out.gone = .Some(room)
+            realm.police.stations = realm.police.stations.filter { s => s.id != jail.station }
+        }
+    }
+    .Some(out)
+}
+
+pub struct Escaped {
+    pub mode: i64
+    pub say: str
+    pub news: str
+}
+
+/// Out any other way. `helper` is who opened the door, or the prisoner.
+pub fn Realm.escape(mut realm: Realm, player: u64, name: str, helper: u64, how: str) -> Option<Escaped> {
+    let .Some(jail) = realm.jail_of(player) else { return .None }
+    realm.police.jails = realm.police.jails.filter { j => j.player != player }
+    let _ = realm.raise_stars(player, 3, 0)
+    if helper != player && helper != 0 { let _ = realm.raise_stars(helper, 2, 0) }
+    let place = if station_slot(realm, jail.station) is .Some(i) { " from ${realm.police.stations[i].name}" } else { "" }
+    .Some(Escaped {
+        mode: jail.mode, say: "BREAKOUT via $how! You are wanted again. Run.",
+        news: "BREAKOUT: $name escaped$place ($how)",
+    })
+}
+
+@derive(Copy, Eq)
+pub enum JailState { Free, Held { secs: i64 }, Served, Strayed }
+
+/// Once a second: how long is left, or how it ended. `away_sq` is the distance to the cell, squared.
+pub fn Realm.jail_state(realm: Realm, player: u64, now: i64, away_sq: f64) -> JailState {
+    let .Some(jail) = realm.jail_of(player) else { return .Free }
+    if jail.release <= now { .Served } else if away_sq > 484.0 { .Strayed } else { .Held { secs: (jail.release - now) / 20 } }
+}
+
+/// The prisoners behind a cell door.
+pub fn Realm.prisoners(realm: Realm, door: Spot3) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..realm.police.jails.len() {
+        let j = realm.police.jails[i]
+        if station_slot(realm, j.station) is .Some(s) {
+            let cells = realm.police.stations[s].cells
+            if j.cell.to_u64() < cells.len() && cells[j.cell.to_u64()].door == door { out.push(j.player) }
+        }
+    }
+    out
+}
+
+// ---- paying ----
+
+@derive(Eq)
+pub enum Paid { No { say: str }, Yes, Nothing }
+
+/// The desk clears one or two stars for money. More than that and the officer reaches for a radio.
+pub fn Realm.pay_fine(mut realm: Realm, tables: Tables, mut market: ic_market.Market, player: u64, day: i64) -> Paid {
+    let stars = realm.stars(player)
+    if stars < 1 || stars > 2 { return .Nothing }
+    if !market.charge(player, fine_amount(tables, stars), "Police fine", day) {
+        return .No { say: "Not enough money for the fine." }
+    }
+    realm.clear_stars(player)
+    .Yes
+}
+
+/// `Yes` means the caller lets the prisoner out with `release`.
+pub fn Realm.pay_bail(realm: Realm, tables: Tables, mut market: ic_market.Market, payer: u64, prisoner: u64, day: i64) -> Paid {
+    let .Some(jail) = realm.jail_of(prisoner) else { return .Nothing }
+    if market.charge(payer, bail_amount(tables, jail.stars), "Bail", day) { .Yes }
+    else { .No { say: "Not enough money for bail." } }
+}
+
+/// `Yes` means the caller lets the prisoner out with `escape`, through "a bribed desk officer".
+pub fn Realm.pay_bribe(realm: Realm, mut market: ic_market.Market, payer: u64, prisoner: u64, day: i64) -> Paid {
+    let .Some(jail) = realm.jail_of(prisoner) else { return .Nothing }
+    if market.charge(payer, bribe_amount(jail.stars), "Bribe", day) { .Yes } else { .No { say: "Not enough money." } }
+}
+
+// ---- opening a cell door ----
+
+@derive(Copy, Eq)
+pub enum PickEnd { Nothing, Snapped, Opened { worn: bool } }
+
+/// The end of the lockpicking game. A pick can break either way, and nobody opens a lock in under two seconds.
+pub fn pick_end(ok: bool, ticks: i64, away_sq: f64, mut rng: ic_core.Rng) -> PickEnd {
+    if away_sq > 36.0 { return .Nothing }
+    if !ok { return if rng.next_float() < 0.3f32 { .Snapped } else { .Nothing } }
+    if ticks < 40 { return .Nothing }
+    .Opened { worn: rng.next_float() < 0.4f32 }
+}
+
+pub const DRILL_TICKS: i64 = 120
+
+/// Five ticks of drilling. The progress, or none when the drill was put away or taken too far.
+pub fn drill_on(progress: i64, holding: bool, away_sq: f64) -> Option<i64> {
+    if holding && away_sq <= 25.0 { .Some(progress + 5) } else { .None }
+}
+
+pub fn drill_text(progress: i64) -> str {
+    if progress % 20 == 0 { "Drilling... ${progress * 100 / DRILL_TICKS}%" } else { "" }
+}
+
+// ---- hurting and being hurt ----
+
+@derive(Copy, Eq)
+pub enum LawUnit { Officer, Car, Heli }
+
+/// The stars a player has at least after hitting, or destroying, a police unit.
+pub fn stars_for_hit(unit: LawUnit, destroyed: bool) -> i64 {
+    match unit {
+        .Officer => if destroyed { 4 } else { 2 },
+        .Car => if destroyed { 4 } else { 2 },
+        .Heli => if destroyed { 5 } else { 3 },
+    }
+}
+
+/// What the player is wanted for then.
+pub fn hit_words(unit: LawUnit, destroyed: bool) -> str {
+    match unit {
+        .Officer => if destroyed { "you killed a police officer" } else { "you hit a police officer" },
+        .Car => if destroyed { "you destroyed a police car" } else { "you hit a police car" },
+        .Heli => if destroyed { "you shot down a police helicopter" } else { "you shot at a police helicopter" },
+    }
+}
+
+/// Police only kill at five stars and with rifles; any other blow that would, arrests instead.
+pub fn police_arrests(health: f32, amount: f32, lethal: bool, stars: i64) -> bool {
+    !(lethal && stars >= 5) && health - amount <= 2.5f32
+}
+
+/// A player stays stunned 60 ticks and cannot be stunned again for 80 more.
+@derive(Copy, Eq)
+pub struct Tased {
+    pub until: i64
+    pub free: i64
+}
+
+pub fn tase(t: Tased, now: i64) -> Tased {
+    if now < t.free { t } else { Tased { until: now + 60, free: now + 140 } }
+}
+
+/// Officers standing over a stunned player for this many of their steps make the arrest.
+pub const CUFF_STEPS: i64 = 30
+pub const CUFF_REACH_SQ: f64 = 6.76
+
+// ---- where stations go ----
+
+pub fn pack_pos(x: i64, y: i64, z: i64) -> i64 {
+    ((x & 67108863).to_u64() << 38 | (z & 67108863).to_u64() << 12 | (y & 4095).to_u64()).to_i64()
+}
+
+/// Quarter turns that make a station at (dx, dz) from the centre face it.
+pub fn station_turn(dx: i64, dz: i64) -> i64 {
+    if dz.abs() >= dx.abs() { if dz > 0 { 0 } else { 2 } } else if dx < 0 { 1 } else { 3 }
+}
+
+pub const STATION_TRIES: i64 = 480
+
+@derive(Copy, Eq)
+pub struct StationTry {
+    pub x: i64
+    pub z: i64
+    /// Blocks of slope allowed beyond four.
+    pub extra: i64
+}
+
+/// Try number `tries` for a station around a centre, further out every 40 tries.
+@overflow(wrap)
+pub fn station_try(centre: Spot3, base: i64, tries: i64) -> StationTry {
+    let rng = ic_core.Rng.new(pack_pos(centre.x, centre.y, centre.z) * 5 + tries * 7919)
+    let angle = rng.next_f64() * 3.141592653589793 * 2.0
+    let dist = (base + tries / 40 * 25 + rng.next_int(30).to_i64()).to_f64()
+    StationTry {
+        x: centre.x + (ic_core.cos(angle) * dist).to_i64(), z: centre.z + (ic_core.sin(angle) * dist).to_i64(),
+        extra: if tries < 120 { 0 } else if tries < 280 { 2 } else { 4 },
+    }
+}
+
+/// How far from a capital of this radius the first station tries are.
+pub fn station_base(radius: i64) -> i64 { std.num.max(60, (radius.to_f64() * 0.6).to_i64()) }

@@ -1,0 +1,139 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The docks manager: somebody hired on the Staff page who runs the shipyards of an account while its owner or a partner is in the game.
+// Each round he does at most one thing, and only for a ship that an order waits for; any other ship is the player's own choice.
+
+/// The account an order was taken for: that of the player who won it unless it says otherwise.
+fn order_account(g: Game, contract: u64, key: u64) -> str {
+    let account = g.work.contract_account(contract)
+    if account != "" { return account }
+    let firm = g.trade.market.bid_firm(contract, key)
+    if firm != "" { "b:$firm" } else { ic_sea.player_account(key) }
+}
+
+/// The ship orders this player won for this account: their numbers and their ships.
+fn ships_won(g: Game, key: u64, account: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for c in g.trade.market.board.contracts {
+        if c.launch_only && c.state == 1 && c.winner == key && order_account(g, c.id, key) == account { out.push((c.id, c.item.clone())) }
+    }
+    out
+}
+
+/// Whether a bid made for this account is still open.
+fn ship_bid_open(g: Game, key: u64, account: str) -> bool {
+    for c in g.trade.market.board.contracts {
+        if c.launch_only && c.state == 0 && g.trade.market.bid_amount(c.id, key) > 0 && g.work.contract_account(c.id) == account { return true }
+    }
+    false
+}
+
+fn manager_notes(mut g: Game, account: str, line: str) { if g.work.crew_at(account) is .Some(i) { g.work.office.crews[i].note(line) } }
+
+/// Spends the account's money within what its staff may spend a day.
+fn manager_pays(mut g: Game, account: str, boss: u64, sum: i64, why: str) -> bool {
+    let has = g.trade.purse(account, boss)
+    g.work.balances.insert(account.clone(), has)
+    if sum > g.work.staff_room(account) || !g.work.staff_pays(account, sum, why) { return false }
+    work_books(mut g, boss)
+    true
+}
+
+/// Half a round after the shop's managers.
+fn yard_managers(mut g: Game) {
+    if !g.realty.open { return }
+    let beats = (ic_work.STAFF_ROUND / 10).to_u64()
+    for i in 0..g.work.office.crews.len() {
+        if (i + g.clock / 10) % beats != beats / 2 || g.work.office.crews[i].staff.is_empty() { continue }
+        let account = g.work.office.crews[i].account.clone()
+        if manager_at_work(g, account) { let _ = manage_yards(mut g, account) }
+    }
+}
+
+/// One thing for the docks of this account. False when there is nothing to do.
+fn manage_yards(mut g: Game, account: str) -> bool {
+    let boss = g.trade.boss(account)
+    if boss == 0 { return false }
+    let docks: Vec<u64> = []
+    for dock in 0..g.waters.sea.docks.len() { if yard_account(g, dock) == account { docks.push(dock) } }
+    if docks.is_empty() { return false }
+    let orders = ships_won(g, boss, account)
+    for dock in docks {
+        if g.waters.sea.slips[dock].ship is .Some(ship) {
+            let id = g.waters.sea.hulls[ship].id.clone()
+            if orders.any({ o => o.1 == id }) && manage_ship(mut g, account, boss, dock) { return true }
+        } else if g.waters.sea.slips[dock].water == .Dry && fill_slip(mut g, account, boss, dock, docks, orders) { return true }
+    }
+    false
+}
+
+/// An empty dock: starts the ship an order waits for, else bids on one order that fits.
+fn fill_slip(mut g: Game, account: str, boss: u64, dock: u64, docks: Vec<u64>, orders: Vec<(u64, str)>) -> bool {
+    for (id, item) in orders {
+        let .Some(ship) = g.waters.sea.hulls.find_index({ h => h.id == item }) else { continue }
+        if docks.any({ d => g.waters.sea.slips[d].ship == .Some(ship) }) { continue }
+        if g.waters.sea.slips[dock].start(g.waters.sea.docks[dock], g.waters.sea.hulls, ship, boss) != "" { continue }
+        g.work.contract_taken(id, account, false)
+        manager_notes(mut g, account, "Manager started a ship for order #$id")
+        return true
+    }
+    // A bid risks the name of whoever makes it, so only the owner's; and one ship order at a time.
+    if g.trade.rank(account, boss) != ic_market.OWNER || !orders.is_empty() || ship_bid_open(g, boss, account) { return false }
+    let here: Vec<(u64, i64)> = [(dock, ic_market.OWNER)]
+    for i in ship_offers(g, boss, here) {
+        let c = g.trade.market.board.contracts[i].clone()
+        let now = g.trade.market.now
+        let _ = g.trade.market.contract_bid(boss, c.id, ship_bid(c.budget), now)
+        if g.trade.market.bid_amount(c.id, boss) == 0 { continue }
+        g.work.contract_taken(c.id, account, false)
+        g.trade.market.bid_for(c.id, boss, account)
+        manager_notes(mut g, account, "Manager bid on ${g.trade.market.item_name(c.item)} (${ic_core.money(c.budget)} budget)")
+        return true
+    }
+    false
+}
+
+/// A ship that was ordered: launches her, hires the first welder, or buys what one kind of part still lacks.
+fn manage_ship(mut g: Game, account: str, boss: u64, dock: u64) -> bool {
+    let .Some(ship) = g.waters.sea.slips[dock].ship else { return false }
+    if !g.waters.sea.slips[dock].open() { return false }
+    if g.waters.sea.slips[dock].finished() { return yard_launch(mut g, dock, .Sold) == "" }
+    if g.waters.sea.slips[dock].welders == 0 && manager_pays(mut g, account, boss, ic_sea.HIRE, "welder hiring fee") {
+        g.waters.sea.slips[dock].hire(boss, g.trade.market.now / DAY)
+        return true
+    }
+    for (kind, item, left) in yard_lacks(g, dock) {
+        // Parts of the boss that wait at the dock cost nothing and go first.
+        let (free, _bag) = g.waters.sea.slips[dock].hand_in(g.waters.sea.hulls[ship], boss, [], kind, 0)
+        if free > 0 { return true }
+        let each = g.trade.market.base(item)
+        if each <= 0 { continue }
+        g.work.balances.insert(account.clone(), g.trade.purse(account, boss))
+        let n = std.num.min(left, g.work.staff_room(account) / each)
+        if n <= 0 || !manager_pays(mut g, account, boss, each * n, "${n}x ${g.trade.market.item_name(item)}") { continue }
+        let _ = g.waters.sea.slips[dock].hand_in(g.waters.sea.hulls[ship], boss, [], kind, n)
+        manager_notes(mut g, account, "Manager bought ship parts into the dock")
+        return true
+    }
+    false
+}
+
+/// The launch of a ship delivers the order that waits for her. It is paid to the account it was taken for, and a manager who took it gets his part.
+fn ship_delivers(mut g: Game, owner: u64, ship: str) -> bool {
+    let now = g.trade.market.now
+    let .Some(at) = g.trade.market.ship_order(owner, ship) else { return false }
+    let (id, winner) = (g.trade.market.board.contracts[at].id, g.trade.market.board.contracts[at].winner)
+    let account = g.work.contract_account(id)
+    if account == "" { return g.trade.market.launch_delivers(owner, ship, now) }
+    let paying = g.trade.market.biz.pay_as.clone()
+    g.trade.market.biz.pay_as.retain({ x => x.u != winner })
+    if account.starts_with("b:") { g.trade.market.biz.pay_as.push(ic_market.Link { u: winner, biz: account[2..account.len()].clone() }) }
+    let done = g.trade.market.launch_delivers(owner, ship, now)
+    g.trade.market.biz.pay_as = paying
+    let after = g.trade.market.contract_at(id)
+    if !done || after < 0 || g.trade.market.board.contracts[after.to_u64()].state != 3 { return done }
+    let pay = g.trade.market.board.contracts[after.to_u64()].win_bid
+    contract_in(mut g, id, pay)
+    work_books(mut g, winner)
+    true
+}

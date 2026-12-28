@@ -1,0 +1,103 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Robbing the container ship, at the quay or at sea: a click on its side forces the hold, the alarm goes off, and whoever stays near
+// for five seconds gets what is in it. Hits do the ship no harm, but they raise the alarm too.
+
+const TOUCH_PROPS: u64 = 3 << 48
+
+/// Somebody who works at the hold of a ship, and for how many ticks yet.
+struct Forcing { ship: u64, player: u32, left: i64 }
+
+fn touch_prop(ship: u64, k: u64) -> u64 { ic_scene.prop_id(Area.Sea.number(), TOUCH_PROPS + ship * 16 + k) }
+
+/// Both sides of the ship take clicks, wherever it sails. These props have no model: the hull is seen there.
+fn touch_ship(mut g: Game, v: ic_sea.Visit, there: bool) {
+    for k in 0..ic_sea.TOUCHES {
+        let id = touch_prop(v.id, k)
+        if !there {
+            g.scene.remove(id)
+            continue
+        }
+        let (x, y, z) = v.touch(k)
+        let fresh = g.scene.get(id) is .None
+        g.scene.put(id, ic_scene.Prop { x: x, y: y, z: z, yaw: v.yaw.to_f64() / 360.0, far: 32.0 })
+        if fresh { g.garage.bench(id, SHIP_MODEL, false) }
+    }
+}
+
+/// Which ship an entity belongs to, by its place among the visits.
+fn ship_touched(mut g: Game, entity: u64) -> Option<u64> needs { marrow.WorldRead } {
+    if entity == 0 || g.waters.sea.visits.is_empty() { return .None }
+    let .Some(prop) = g.garage.prop_under(entity) else { return .None }
+    g.waters.sea.visits.find_index({ v => prop >= touch_prop(v.id, 0) && prop < touch_prop(v.id, ic_sea.TOUCHES) })
+}
+
+fn ship_alarm(mut g: Game, player: u32, radius: i32, why: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(r) = ic_host.rider(player) else { return }
+    raise_alarm(mut g, spot_in(ic_fight.vec3(r.x, r.y, r.z), r.dim), player, radius, true, ic_sea.ALARM_STARS, why)
+}
+
+/// A right click on the ship. True when it was one.
+fn hold_click(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = ship_touched(mut g, ev.entity) else { return false }
+    let v = g.waters.sea.visits[i]
+    if g.trade.account(ev.player_id) == 0 { return true }
+    if v.looted {
+        ic_host.hint(ev.player_id, "The hold has already been cleaned out.")
+        return true
+    }
+    // The other hand clicks too.
+    if g.waters.forcing.any({ f => f.ship == v.id && f.player == ev.player_id }) { return true }
+    g.waters.forcing.push(Forcing { ship: v.id, player: ev.player_id, left: ic_sea.FORCE_TICKS })
+    ship_alarm(mut g, ev.player_id, ic_sea.FORCE_ALARM, "you broke into a cargo ship")
+    ic_host.hint(ev.player_id, "Forcing the hold... stay close. Guards are coming!")
+    ic_host.noise("minecraft:block.iron_door.open", SEA_DIM, v.x, v.y + ic_sea.SHIP_DECK, v.z, 1.2, 0.6, .Neutral)
+    true
+}
+
+/// A hit on the ship. True when it was one, and then the game does nothing more about it.
+fn ship_struck(mut g: Game, h: ic_host.Hurt) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ship_touched(mut g, h.target) is .None { return false }
+    if h.player != 0 && !ic_host.is_creative(h.player) { ship_alarm(mut g, h.player, ic_sea.HIT_ALARM, "you attacked a cargo ship") }
+    true
+}
+
+fn force_holds(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i: u64 = 0
+    while i < g.waters.forcing.len() {
+        let (ship, player, left) = (g.waters.forcing[i].ship, g.waters.forcing[i].player, g.waters.forcing[i].left - 1)
+        let at = g.waters.sea.visits.find_index({ v => v.id == ship })
+        let near: Option<ic_host.Rider> = .None
+        if at is .Some(k) && ic_host.rider(player) is .Some(r) {
+            if r.health > 0.0 && r.dim == SEA_DIM && g.waters.sea.visits[k].from_hull(r.x, r.y, r.z) <= ic_sea.FORCE_REACH { near = .Some(r) }
+        }
+        let (.Some(k), .Some(r)) = (at, near) else {
+            ic_host.hint(player, "You lost the hold.")
+            let _ = g.waters.forcing.swap_remove(i) ?? return
+            continue
+        }
+        if left > 0 {
+            if left % 20 == 0 { ic_host.noise("minecraft:block.chain.break", SEA_DIM, r.x, r.y, r.z, 0.8, 0.7 + left.to_f64() * 0.003, .Players) }
+            g.waters.forcing[i].left = left
+            i += 1
+            continue
+        }
+        let _ = g.waters.forcing.swap_remove(i) ?? return
+        if !g.waters.sea.visits[k].looted { empty_hold(mut g, k, r) }
+    }
+}
+
+fn empty_hold(mut g: Game, k: u64, r: ic_host.Rider) needs { marrow.WorldRead, marrow.WorldWrite } {
+    g.waters.sea.visits[k].looted = true
+    let metals = [n.clone() for n in g.trade.names if n.ends_with("_ingot") && !n.starts_with("minecraft:")]
+    let loot = ic_sea.hold_loot(mut g.trade.rng, metals)
+    let v = g.waters.sea.visits[k]
+    let (x, y, z) = (cell(v.x), cell(v.y), cell(v.z))
+    let nation = nation_at(mut g, SEA_DIM, x, z)
+    let story = ic_sea.hold_story(ic_host.player_name(r.id), nation, ic_realm.nation_short_name(g.lands.t, nation), ic_sea.loot_worth(g.trade.market, loot), x, y, z)
+    let _ = g.trade.market.news_post(story, g.trade.market.now)
+    for gift in loot { g.trade.give(r.id, gift) }
+    ic_host.noise("minecraft:block.chest.open", SEA_DIM, r.x, r.y, r.z, 1.0, 0.8, .Neutral)
+    let _ = ic_host.tell(r.id, "You cracked the hold and grabbed what you could!")
+    ship_alarm(mut g, r.id, ic_sea.FORCE_ALARM, "you robbed a cargo ship")
+}

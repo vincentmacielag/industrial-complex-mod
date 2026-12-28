@@ -1,0 +1,364 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// People with guns on the railway and the roads: the guards of a train, bandits who block its line, raiders who stop a
+// convoy. An area shows all its people at once, so they are shown together here; how they fight is `person_fights`.
+
+/// A raider's aim in the original is 1.7 x (0.018 + 0.0011 a block) at every difficulty: the same as this at 22 blocks on normal.
+fn raider_skill() -> ic_fight.Skill { ic_fight.Skill { hit: 3.0, spread: 2.9, pause: 1.45, sees: 34.0, fires: 36.0 } }
+fn bandit_skill() -> ic_fight.Skill { ic_fight.Skill { hit: 3.5, pause: 2.0, sees: 40.0, fires: 30.0 } }
+
+/// One of them hit, and all of their nation this near turn on who did it.
+const RAIDER_CALL: f64 = 26.0
+/// Raiders and the vehicles of the convoy shoot at each other this far.
+const RAIDER_FIRES: f64 = 45.0
+/// Bandits keep to the train this far ahead of its middle.
+const BANDIT_GOAL: f64 = 40.0
+/// A hold-up whose place never loads is forgotten after so many ticks.
+const HOLDUP_WAITS: i64 = 600
+
+struct Bandit { key: u64, at: ic_people.Block, health: f64, fighter: Option<Fighter> = .None }
+
+/// Bandits on a line: `stands` once their barrier does, which is made of `blocks`.
+struct Siege { h: ic_rail.Holdup, stands: bool = false, age: i64 = 0, blocks: Vec<(i32, i32, i32)> = [], bandits: Vec<Bandit> = [] }
+
+struct Raider { key: u64, convoy: i64, nation: str, at: ic_people.Block, fighter: Option<Fighter> = .None }
+
+/// A hit on anything but a player that the area decided on inside the tick. It lands after it, as a `Blow` does, so that
+/// the hook for deaths hears of it.
+pub struct Hit { body: u64, kind: str, amount: f32 }
+
+fn Hit.land(h: Hit) needs { marrow.WorldWrite } { ic_host.hurt(h.body, h.kind, h.amount, 0) }
+
+/// All who fight here, and what bandits left on the rails when the world closed.
+pub struct Gunmen {
+    sieges: Vec<Siege>
+    raiders: Vec<Raider>
+    litter: Vec<(i32, i32, i32)>
+    hits: Vec<Hit>
+}
+
+pub fn Gunmen.new() -> Gunmen { Gunmen { sieges: [], raiders: [], litter: [], hits: [] } }
+
+// ---- who is there ----
+
+fn gunmen_tick(mut g: Game, crowd: Crowd, now: i64) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if !g.gunmen.litter.is_empty() && now % 20 == 7 { clear_litter(mut g) }
+    if !g.freight.escorts.is_empty() { holdups_begin(mut g) }
+    let any = !g.gunmen.sieges.is_empty() || !g.gunmen.raiders.is_empty()
+    if !any && g.freight.guards.is_empty() { return }
+    if g.freight.guards_shown { gunmen_fallen(mut g) } else { show_gunmen(mut g) }
+    if !any { return }
+    sieges_tick(mut g)
+    if now % 20 == 13 { raiders_leave(mut g) }
+    let near = threats(g, crowd.ids[0..crowd.count], false)
+    for k in 0..g.gunmen.sieges.len() {
+        let bandits = std.mem.replace(mut g.gunmen.sieges[k].bandits, [])
+        for i in 0..bandits.len() {
+            if bandits[i].fighter is .None { bandits[i].fighter = Fighter.new(g, Area.Rail.number(), bandits[i].key) }
+            let .Some(a) = std.mem.take(mut bandits[i].fighter) else { continue }
+            let who = a
+            if person_fights(mut g, mut who, near, bandit_skill(), crowd, crowd.ids[0..crowd.count], { s => match s { .Player { .. } => true, _ => false } }) != .Gone { bandits[i].fighter = .Some(move who) }
+        }
+        g.gunmen.sieges[k].bandits = move bandits
+    }
+    let raiders = std.mem.replace(mut g.gunmen.raiders, [])
+    for i in 0..raiders.len() {
+        let .Some(a) = std.mem.take(mut raiders[i].fighter) else { continue }
+        let who = a
+        // nobody but those who hit one of them
+        if person_fights(mut g, mut who, near, raider_skill(), crowd, crowd.ids[0..crowd.count], { _s => false }) == .Busy { raiders[i].fighter = .Some(move who) }
+    }
+    g.gunmen.raiders = move raiders
+}
+
+/// Whoever fell does not come back. Bandits often have money on them.
+fn gunmen_fallen(mut g: Game) needs { marrow.WorldWrite } {
+    for k in 0..g.folk.cast.fallen.len() {
+        if g.folk.cast.fallen[k].area != Area.Rail.number() { continue }
+        let (key, at) = (g.folk.cast.fallen[k].key, g.folk.cast.fallen[k].at)
+        g.freight.guards.retain({ p => p.key != key })
+        g.gunmen.raiders.retain({ p => p.key != key })
+        for s in 0..g.gunmen.sieges.len() {
+            let before = g.gunmen.sieges[s].bandits.len()
+            g.gunmen.sieges[s].bandits.retain({ p => p.key != key })
+            if g.gunmen.sieges[s].bandits.len() == before || g.streets.rng.next_f64() >= 0.6 { continue }
+            let worth = 150 + g.streets.rng.next_int(450).to_i64()
+            ic_host.drop_item_meta(at.dim, at.x, at.y, at.z, our("cash_bundle"), 1, ic_host.marks_write(marks_of(ic_market.Piece { paid: worth })) ?? 0)
+        }
+    }
+    g.folk.cast.fallen.retain({ f => f.area != Area.Rail.number() })
+}
+
+fn posted(key: u64, name: str, look: str, from: ic_people.Block, place: ic_people.Block, speed: f64, pace: f64 = 0.9) -> ic_people.Part {
+    ic_people.Part { key: key, name: name.clone(), look: look.clone(), from: from, safe: false, held: held_look("guard_rifle"),
+        order: ic_people.Order { role: ic_people.STEADY, place: place, goal: .Guard, speed: ic_people.walk_speed(speed, pace) } }
+}
+
+fn show_gunmen(mut g: Game) needs { marrow.WorldWrite } {
+    gunmen_fallen(mut g)
+    let parts: Vec<ic_people.Part> = []
+    for p in g.freight.guards {
+        parts.push(ic_people.Part { guard: true, health: ic_fight.GUARD_HEALTH, armor: ic_fight.GUARD_ARMOR, ..posted(p.key, "Ironclad Guard", "guard", p.at, p.at, ic_fight.GUARD_SPEED) })
+    }
+    for s in g.gunmen.sieges {
+        for b in s.bandits {
+            let name = if b.health > ic_rail.BANDIT_HEALTH { "Bandit leader" } else { "Train Bandit" }
+            parts.push(ic_people.Part { health: b.health, armor: 3.0, ..posted(b.key, name, "bandit", b.at, b.at, 0.29, 1.0) })
+        }
+    }
+    for p in g.gunmen.raiders {
+        let named = ic_core.Rng.new(p.key.to_i64() * 7919 + 1)
+        parts.push(ic_people.Part { raider: true, law: true, health: 30.0, armor: 6.0, color: g.folk.ink(p.nation),
+            ..posted(p.key, ic_realm.soldier_name(g.lands.t, p.nation, "trooper", mut named), clothed(g.folk, p.key, p.nation, "trooper"), p.at, p.at, 0.25) })
+    }
+    g.folk.show(.Rail, parts)
+    g.freight.guards_shown = true
+}
+
+/// Where one of ours is now, `.None` when they are not among the people.
+fn Game.gunman_at(g: Game, key: u64) -> Option<(f64, f64, f64)> {
+    let id = g.folk.cast.id_of(Area.Rail.number(), key)?
+    let b = g.folk.crowd.find(id)?
+    .Some((g.folk.crowd.bodies[b].x, g.folk.crowd.bodies[b].y, g.folk.crowd.bodies[b].z))
+}
+
+/// The first free place on the ground of a column.
+fn gunman_stand(x: i32, z: i32) -> Option<ic_people.Block> needs { marrow.WorldRead } {
+    if !ic_host.is_loaded(0, x, z) { return .None }
+    .Some(ic_people.block(0, x, ic_host.ground_top(0, x, z)? + 1, z))
+}
+
+/// Somebody hit one of ours, `player` is 0 when it was no player.
+fn rail_struck(mut g: Game, key: u64, player: u32, died: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if player == 0 { return }
+    let (nation, at): (str, Option<(f64, f64, f64)>) = ("", .None)
+    for p in g.gunmen.raiders {
+        if p.key == key {
+            nation = p.nation.clone()
+            at = g.gunman_at(key)
+        }
+    }
+    let .Some((x, y, z)) = at else { return }
+    let who = g.trade.account(player)
+    for i in 0..g.gunmen.raiders.len() {
+        if g.gunmen.raiders[i].nation != nation || died && g.gunmen.raiders[i].key == key { continue }
+        let .Some((ox, oy, oz)) = g.gunman_at(g.gunmen.raiders[i].key) else { continue }
+        if std.f64.abs(ox - x) > RAIDER_CALL || std.f64.abs(oy - y) > RAIDER_CALL || std.f64.abs(oz - z) > RAIDER_CALL { continue }
+        if g.gunmen.raiders[i].fighter is .None { g.gunmen.raiders[i].fighter = Fighter.new(g, Area.Rail.number(), g.gunmen.raiders[i].key) }
+        let .Some(a) = std.mem.take(mut g.gunmen.raiders[i].fighter) else { continue }
+        let f = a
+        f.g.provoke(who, g.lands.realm.now, ic_fight.GUARD_GRUDGE)
+        g.gunmen.raiders[i].fighter = .Some(move f)
+    }
+}
+
+// ---- bandits on the line ----
+
+/// An escorted train comes near the place where they wait for it.
+fn holdups_begin(mut g: Game) {
+    for k in 0..g.freight.escorts.len() {
+        let e = g.freight.escorts[k]
+        if !e.on_way || e.held { continue }
+        let .Some(i) = g.rails.net.line(e.line) else { continue }
+        if g.rails.net.lines[i].train.engine.state != ic_rail.RUN || !g.rails.net.lines[i].train.engine.near_holdup(g.rails.net.lines[i].train.long, e.spot) { continue }
+        g.freight.escorts[k].held = true
+        siege_begin(mut g, i)
+    }
+}
+
+/// Bandits block the line ahead of a train; false when some do already.
+fn siege_begin(mut g: Game, i: u64) -> bool {
+    let id = g.rails.net.lines[i].id
+    if g.gunmen.sieges.any({ s => s.h.line == id }) { return false }
+    let s = g.rails.net.lines[i].train.engine.holdup_block(g.rails.net.lines[i].train.long, g.rails.net.lines[i].track.len())
+    g.gunmen.sieges.push(Siege { h: ic_rail.Holdup { line: id, s: s } })
+    true
+}
+
+fn sieges_tick(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let k: u64 = 0
+    while k < g.gunmen.sieges.len() { if siege_tick(mut g, k) { k += 1 } else { siege_over(mut g, k) } }
+}
+
+/// False when it is over.
+fn siege_tick(mut g: Game, k: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = g.rails.net.line(g.gunmen.sieges[k].h.line) else { return false }
+    g.gunmen.sieges[k].age += 1
+    if !g.gunmen.sieges[k].stands { return siege_set(mut g, k, i) || g.gunmen.sieges[k].age <= HOLDUP_WAITS }
+    let v = g.rails.net.lines[i].train.engine.v
+    if g.gunmen.sieges[k].age % 30 == 0 { bandits_follow(mut g, k, i) }
+    let near = v < 0.3 && g.gunmen.sieges[k].bandits.any({ b => g.at_the_cars(i, b.key) })
+    let alive = g.gunmen.sieges[k].bandits.len()
+    match g.gunmen.sieges[k].h.tick(alive, near, v) {
+        .None => {},
+        .Began => tell_escort(g, i, "Bandits! Kill them before they loot the cars!"),
+        .Beaten => {
+            tell_escort(g, i, "The road is clear. The train is moving again.")
+            return false
+        },
+        .Robbed => {
+            let took = g.rails.net.lines[i].train.rob()
+            let view = g.rails.view(g.rails.net.lines[i].id)
+            g.rails.shown[view].stale = true
+            clear_blocks(g.gunmen.sieges[k].blocks)
+            g.gunmen.sieges[k].blocks = []
+            tell_escort(g, i, "The bandits looted $took car(s) and are running!")
+            rail_news(mut g, "heist", "${g.rails.net.lines[i].name} Freight held up by bandits: $took cars looted", i)
+        },
+        .Fled => return false,
+    }
+    true
+}
+
+fn Game.at_the_cars(g: Game, i: u64, key: u64) -> bool {
+    let .Some((x, y, z)) = g.gunman_at(key) else { return false }
+    for k in 0..g.rails.net.lines[i].train.cars.len() {
+        let c = g.rails.net.lines[i].car(k)
+        if (c.x - x) * (c.x - x) + (c.y - y) * (c.y - y) + (c.z - z) * (c.z - z) < ic_rail.AT_THE_CARS * ic_rail.AT_THE_CARS { return true }
+    }
+    false
+}
+
+/// Puts up the barrier and the bandits beside it, once the place is loaded.
+fn siege_set(mut g: Game, k: u64, i: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let s = g.gunmen.sieges[k].h.s
+    let (x, _y, z) = g.rails.net.lines[i].track.at(s)
+    let (bx, bz) = (cell(x).to_i32(), cell(z).to_i32())
+    for (dx, dz) in [(-40i32, -40i32), (40, -40), (-40, 40), (40, 40), (0, 0)] { if !ic_host.is_loaded(0, bx + dx, bz + dz) { return false } }
+    for b in ic_rail.holdup_barrier(g.rails.net.lines[i].track, s) {
+        let (cx, cy, cz) = (b.0.to_i32(), b.1.to_i32(), b.2.to_i32())
+        if !ic_host.matter(ic_host.get_block(0, cx, cy, cz)).air { continue }
+        if ic_host.set_named_block(0, cx, cy, cz, if b.3 { "minecraft:hay_block" } else { "minecraft:oak_log" }) { g.gunmen.sieges[k].blocks.push((cx, cy, cz)) }
+    }
+    for n in 0..ic_rail.BANDITS {
+        let (px, pz) = ic_rail.bandit_place(g.rails.net.lines[i].track, s, g.rails.net.lines[i].train.engine.dir, n)
+        let .Some(at) = gunman_stand(px.to_i32(), pz.to_i32()) else { continue }
+        g.gunmen.sieges[k].bandits.push(Bandit { key: g.freight.next_guard, at: at, health: if n == 0 { ic_rail.LEADER_HEALTH } else { ic_rail.BANDIT_HEALTH } })
+        g.freight.next_guard += 1
+    }
+    g.gunmen.sieges[k].stands = true
+    show_gunmen(mut g)
+    let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "crime", headline: "Highwaymen block the line near ${cell(x)}, ${cell(z)}", flags: 2, x: cell(x), y: 0, z: cell(z) }, g.trade.market.now)
+    true
+}
+
+/// With nobody to shoot at they go to the train, wherever it is by now.
+fn bandits_follow(mut g: Game, k: u64, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let e = g.rails.net.lines[i].train.engine
+    let last = (g.rails.net.lines[i].track.len() - 1).to_f64()
+    let (x, _y, z) = g.rails.net.lines[i].track.at(std.f64.max(0.0, std.f64.min(last, e.s + e.dir.to_f64() * BANDIT_GOAL)))
+    let moved = false
+    for n in 0..g.gunmen.sieges[k].bandits.len() {
+        // side by side, not all in one spot
+        let .Some(to) = gunman_stand(cell(x + 3.5).to_i32() + (n % 3).to_i32() - 1, cell(z).to_i32() + (n / 3).to_i32()) else { continue }
+        if ic_people.block_dist_sqr(to, g.gunmen.sieges[k].bandits[n].at) < 36.0 { continue }
+        g.gunmen.sieges[k].bandits[n].at = to
+        moved = true
+    }
+    if moved { show_gunmen(mut g) }
+}
+
+fn siege_over(mut g: Game, k: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    clear_blocks(g.gunmen.sieges[k].blocks)
+    let _ = g.gunmen.sieges.swap_remove(k) ?? return
+    show_gunmen(mut g)
+}
+
+/// The train is in, or gone: so are they.
+fn siege_ends(mut g: Game, line: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let k: u64 = 0
+    while k < g.gunmen.sieges.len() { if g.gunmen.sieges[k].h.line == line { siege_over(mut g, k) } else { k += 1 } }
+}
+
+/// Takes away what is still theirs of a barrier.
+fn clear_blocks(blocks: [(i32, i32, i32)]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for b in blocks {
+        let name = ic_host.block_name(0, b.0, b.1, b.2)
+        if name.starts_with("minecraft:oak_log") || name.starts_with("minecraft:hay_block") { ic_host.set_block(0, b.0, b.1, b.2, 0) }
+    }
+}
+
+fn clear_litter(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let left: Vec<(i32, i32, i32)> = []
+    for b in g.gunmen.litter { if ic_host.is_loaded(0, b.0, b.2) { clear_blocks([b]) } else { left.push(b) } }
+    g.gunmen.litter = left
+}
+
+/// To who escorts the train; when nobody does, to everybody.
+fn tell_escort(g: Game, i: u64, words: str) needs { marrow.WorldWrite } {
+    let id = g.rails.net.lines[i].id
+    let told = false
+    for e in g.freight.escorts {
+        if e.line != id || !e.on_way { continue }
+        told = true
+        if g.garage.rider_of(e.key) is .Some(r) { let _ = ic_host.tell(r.id, words) }
+    }
+    if !told { for r in g.garage.riders { ic_host.say_bar(r.id, words) } }
+}
+
+// ---- raiders on the road ----
+
+/// Raiders lie in wait for a convoy; where nobody is near to see it, it may just lose a truck.
+fn convoy_ambushed(mut g: Game, crowd: Crowd, k: u64, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    g.streets.fronts.columns[k].c.ambush_done = true
+    let c = g.streets.fronts.columns[k].c
+    if c.enemy == "" && !c.is_test { return }
+    let (x, y, z) = c.lead_pos(g.streets.fronts.columns[k].way)
+    if nearest_player(crowd, x, z) >= 150.0 {
+        if ic_rail.convoy_ambush_fallback_zero(mut g.streets.rng) { let _ = ic_rail.convoy_zero_one_truck(mut g.streets.fronts.columns[k].c) }
+        return
+    }
+    let (id, nation, enemy) = (c.id, c.nation.clone(), if c.enemy == "" { "red_mesa" } else { c.enemy.clone() })
+    let ahead = std.f64.min(g.streets.fronts.columns[k].way.length(), c.s + 38.0)
+    let (px, _py, pz) = g.streets.fronts.columns[k].way.at(ahead)
+    let (yaw, _pitch) = g.streets.fronts.columns[k].way.heading(ahead)
+    let (sin, cos) = ic_core.sin_cos(yaw * 0.017453292519943295)
+    for n in 0..3 + g.streets.rng.next_int(2) {
+        let side = (if n % 2 == 0 { 1.0f64 } else { -1.0 }) * (6.0 + g.streets.rng.next_int(5).to_f64())
+        let along = (n / 2).to_f64() * 3.0
+        let .Some(at) = gunman_stand(cell(px - cos * side - sin * along).to_i32(), cell(pz - sin * side + cos * along).to_i32()) else { continue }
+        g.gunmen.raiders.push(Raider { key: g.freight.next_guard, convoy: id, nation: enemy.clone(), at: at })
+        g.freight.next_guard += 1
+    }
+    show_gunmen(mut g)
+    g.streets.fronts.columns[k].c.hold_until = now + 500
+    let theirs = ic_realm.nation_name(g.lands.t, enemy)
+    for r in g.garage.riders {
+        if r.dim == 0 && (r.x - x) * (r.x - x) + (r.y - y) * (r.y - y) + (r.z - z) * (r.z - z) < 200.0 * 200.0 { let _ = ic_host.tell(r.id, "Convoy ambushed! $theirs raiders ahead.") }
+    }
+    let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "war", headline: "${ic_realm.nation_name(g.lands.t, nation)} convoy ambushed by $theirs raiders", nation: nation, flags: 2, x: cell(x), y: cell(y), z: cell(z) }, g.trade.market.now)
+}
+
+/// Once a second a vehicle and the raider nearest to it shoot at each other; only escort cars have guns.
+fn raiders_shoot(mut g: Game, i: u64, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let u = g.streets.units[i]
+    let best = RAIDER_FIRES * RAIDER_FIRES
+    let who: Option<(u64, f64, f64, f64)> = .None
+    for p in g.gunmen.raiders {
+        if p.convoy != u.convoy { continue }
+        let .Some((x, y, z)) = g.gunman_at(p.key) else { continue }
+        let d = (x - u.v.x) * (x - u.v.x) + (y - u.v.y) * (y - u.v.y) + (z - u.v.z) * (z - u.v.z)
+        if d < best {
+            best = d
+            who = .Some((p.key, x, y, z))
+        }
+    }
+    let .Some((key, x, y, z)) = who else { return }
+    let guarded = u.v.kind == ESCORT_KIND
+    tracer((x, y + 1.2, z), (u.v.x, u.v.y + 1.3, u.v.z), !guarded)
+    hurt_unit(mut g, i, if guarded { 1.6 } else { 2.4 }, 0, now)
+    if !guarded || g.streets.units[i].v.health <= 0.0 { return }
+    tracer((u.v.x, u.v.y + 2.4, u.v.z), (x, y + 1.2, z), true)
+    let .Some(id) = g.folk.cast.id_of(Area.Rail.number(), key) else { return }
+    for a in g.folk.actors { if a.id == id { g.gunmen.hits.push(Hit { body: a.entity, kind: "minecraft:generic", amount: 5.5 }) } }
+}
+
+/// They are gone once their convoy is and nobody fights them any more.
+fn raiders_leave(mut g: Game) needs { marrow.WorldWrite } {
+    let before = g.gunmen.raiders.len()
+    let i: u64 = 0
+    while i < g.gunmen.raiders.len() {
+        if g.gunmen.raiders[i].fighter is .Some(_) || g.streets.fronts.by_id(g.gunmen.raiders[i].convoy) is .Some(_) { i += 1 } else { let _ = g.gunmen.raiders.swap_remove(i) ?? break }
+    }
+    if g.gunmen.raiders.len() < before { show_gunmen(mut g) }
+}

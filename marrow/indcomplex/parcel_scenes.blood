@@ -1,0 +1,163 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What is to be seen of a delivery: the helicopter lands on the pad, a freight train rolls into the station, they stand while a
+// crate is carried, and leave; at a harbour a container ship calls, and a drone fetches a crate from its pad. The lorry with its
+// driver is in office_trucks.blood.
+// Only where somebody is; the shipments run by their own clock anyway.
+
+const SCENE_PROPS: u64 = 1 << 52
+const SCENES_MOST: u64 = 3
+const SCENE_NEAR: f64 = 90.0
+/// A train is seen from farther off, and so many wagons are behind its engine.
+const TRAIN_NEAR: f64 = 110.0
+const TRAIN_WAGONS: u64 = 3
+const SCENE_LOST: i64 = 160
+/// Ticks of coming, standing and leaving; the crate is carried in the middle of the standing, this long after and before.
+const COMES: u64 = 120
+const STAYS: u64 = 140
+const LEAVES: u64 = 120
+const CRATE_REST: u64 = 25
+/// A harbour this near to where goods are loaded or landed gets a visit.
+const CALL_NEAR: f64 = 160.0
+
+/// `dx`, `dz` is the way it drives. `taken`: a crate is loaded, not brought.
+/// A helicopter, or a freight train when `train`.
+struct ParcelScene { id: u64, train: bool = false, taken: bool, x: f64, y: f64, z: f64, dx: f64, dz: f64, since: u64 }
+
+/// `known` are the shipments on their way that were seen before; `begun` is false until the saved ones are among them.
+struct ParcelScenes { list: Vec<ParcelScene>, next: u64, known: Vec<u64>, begun: bool }
+
+fn ParcelScenes.new() -> ParcelScenes { ParcelScenes { list: [], next: 0, known: [], begun: false } }
+
+/// Part 0 is what drives or flies, 1 the crate, and from 2 on the wagons.
+fn scene_prop(id: u64, part: u64) -> u64 { ic_scene.prop_id(Area.Sea.number(), SCENE_PROPS + id * 8 + part) }
+
+/// Shows the pickup of contracts that were sent since the last look, and every freight train when it leaves.
+fn watch_parcels(mut g: Game, c: Crowd) needs { marrow.WorldRead } {
+    let begun = std.mem.replace(mut g.waters.scenes.begun, true)
+    if g.trade.market.ship.list.is_empty() {
+        g.waters.scenes.known.clear()
+        return
+    }
+    for i in 0..g.trade.market.ship.list.len() {
+        let s = g.trade.market.ship.list[i]
+        if s.stage != ic_market.TRANSIT || s.contract == 0 && s.way != ic_market.TRAIN || g.trade.market.now < s.leaves || g.waters.scenes.known.contains(s.id) { continue }
+        let (id, owner, way, x, z) = (s.id, s.owner, s.way, s.x0, s.z0)
+        g.waters.scenes.known.push(id)
+        if begun { show_parcel(mut g, c, owner, way, x, z, true) }
+    }
+    for i in 0..g.waters.scenes.known.len() {
+        let id = g.waters.scenes.known[i]
+        if g.trade.market.ship.list.any({ s => s.id == id }) { continue }
+        let _ = g.waters.scenes.known.swap_remove(i) ?? return
+        // One at a time is enough.
+        return
+    }
+}
+
+fn show_parcel(mut g: Game, c: Crowd, owner: u64, way: u64, x: i64, z: i64, taken: bool) needs { marrow.WorldRead } {
+    if way == ic_market.BOAT {
+        if g.waters.sea.nearest(ic_sea.Pos { x: x, y: 0, z: z }, CALL_NEAR) is .Some(port) { send_ship(mut g, c, port) }
+        return
+    }
+    if way == ic_market.DRONE && taken {
+        let _ = drone_fetches(mut g, owner, x, z)
+        return
+    }
+    if way == ic_market.TRAIN && g.garage.rider_of(owner) is .Some(r) {
+        if taken { freight_train(mut g, r, r.x, r.z, true) } else { freight_train(mut g, r, x.to_f64(), z.to_f64(), false) }
+        return
+    }
+    if way != ic_market.HELI || g.waters.scenes.list.len() >= SCENES_MOST { return }
+    let at = if taken { g.pad_for(owner, x, z) ?? return } else { ic_sea.Pos { x: x, y: 0, z: z } }
+    let .Some(r) = g.garage.rider_of(owner) else { return }
+    let (px, pz) = (at.x.to_f64() + 0.5, at.z.to_f64() + 0.5)
+    if r.dim != SEA_DIM || ic_core.hypot(r.x - px, r.z - pz) > SCENE_NEAR || !ic_host.is_loaded(SEA_DIM, at.x.to_i32(), at.z.to_i32()) { return }
+    let .Some(top) = ic_host.ground_top(SEA_DIM, at.x.to_i32(), at.z.to_i32()) else { return }
+    let (dx, dz) = ic_core.sin_cos(g.trade.rng.next_f64() * 6.283185307179586)
+    g.waters.scenes.next += 1
+    g.waters.scenes.list.push(ParcelScene { id: g.waters.scenes.next, taken: taken, x: px, y: top.to_f64() + 1.0, z: pz, dx: dx, dz: dz, since: g.clock })
+}
+
+fn drone_fetches(mut g: Game, owner: u64, x: i64, z: i64) -> bool needs { marrow.WorldRead } {
+    g.work.fetch_crate(owner, SEA_DIM, ic_work.Pos.new(x, 64, z), { d, p => ic_host.is_loaded(d, p.x.to_i32(), p.z.to_i32()) })
+}
+
+/// A train rolls in at the station nearest to a place, when the player is there to see it.
+fn freight_train(mut g: Game, r: ic_host.Rider, x: f64, z: f64, taken: bool) {
+    let best = ic_market.STATION_REACH.to_f64()
+    let at: Option<u64> = .None
+    for i in 0..g.rails.net.stations.len() {
+        let far = ic_core.hypot(g.rails.net.stations[i].x.to_f64() - x, g.rails.net.stations[i].z.to_f64() - z)
+        if far >= best { continue }
+        best = far
+        at = .Some(i)
+    }
+    let i = at ?? return
+    // The crate is carried at the height of the platform, a block over the rails.
+    let (sx, sy, sz) = (g.rails.net.stations[i].x.to_f64() + 0.5, g.rails.net.stations[i].y.to_f64() + 1.0, g.rails.net.stations[i].z.to_f64() + 0.5)
+    if r.dim != SEA_DIM || g.waters.scenes.list.len() >= SCENES_MOST || ic_core.hypot(ic_core.hypot(r.x - sx, r.z - sz), r.y - sy) > TRAIN_NEAR { return }
+    g.waters.scenes.next += 1
+    g.waters.scenes.list.push(ParcelScene { id: g.waters.scenes.next, train: true, taken: taken, x: sx, y: sy, z: sz,
+        dx: g.rails.net.stations[i].ux.to_f64(), dz: g.rails.net.stations[i].uz.to_f64(), since: g.clock })
+}
+
+/// The engine and its wagons, the engine `off` blocks along its way.
+fn show_freight(mut g: Game, s: ParcelScene, off: f64) {
+    let step = ic_rail.CARS[ic_rail.BOX.to_u64()].len + ic_rail.CAR_GAP
+    for k in 0..TRAIN_WAGONS + 1 {
+        let kind = (if k == 0 { ic_rail.LOCO } else { ic_rail.BOX }).to_u64()
+        let along = off - (if k == 0 { 0.0 } else { k.to_f64() * step + (ic_rail.CARS[ic_rail.LOCO.to_u64()].len - ic_rail.CARS[kind].len) / 2.0 })
+        g.scene.put(scene_prop(s.id, if k == 0 { 0 } else { k + 1 }), ic_scene.Prop { model: g.rails.models[kind], flags: ic_mesh.MF_ENGINE, x: s.x + s.dx * along, y: s.y - 1.0, z: s.z + s.dz * along,
+            yaw: ic_core.atan2(-s.dx, s.dz) * TURNS, phase: along / WHEEL_TURN, far: 160.0 })
+    }
+}
+
+/// Where the vehicle is after so many ticks: how far along its way, and how high above its place. .None once it is gone.
+fn ParcelScene.where_now(s: ParcelScene, t: u64) -> Option<(f64, f64)> {
+    if t <= COMES {
+        let left = (1.0 - t.to_f64() / COMES.to_f64()) * (1.0 - t.to_f64() / COMES.to_f64())
+        return .Some(if s.train { (-95.0 * left, 0.0) } else { (-70.0 * left, 1.0 + 38.0 * left) })
+    }
+    if t <= COMES + STAYS { return .Some((0.0, if s.train { 0.0 } else { 1.0 })) }
+    if t > COMES + STAYS + LEAVES { return .None }
+    let part = (t - COMES - STAYS).to_f64() / LEAVES.to_f64()
+    .Some(if s.train { (95.0 * part * part, 0.0) } else { (70.0 * part * part, 1.0 + 40.0 * part * part) })
+}
+
+fn parcels_seen(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i: u64 = 0
+    while i < g.waters.scenes.list.len() {
+        let s = g.waters.scenes.list[i]
+        let t = g.clock - s.since
+        let at: Option<(f64, f64)> = if t % 40 == 0 && nearest_eyes(c, s.x, s.z) > SCENE_LOST * SCENE_LOST { .None } else { s.where_now(t) }
+        let .Some((off, up)) = at else {
+            for part in 0..TRAIN_WAGONS + 2 { g.scene.remove(scene_prop(s.id, part)) }
+            let _ = g.waters.scenes.list.swap_remove(i) ?? return
+            continue
+        }
+        i += 1
+        // Standing still it is sent once.
+        if s.train && (t <= COMES || t > COMES + STAYS) { show_freight(mut g, s, off) } else if t <= COMES || t > COMES + STAYS {
+            g.scene.put(scene_prop(s.id, 0), ic_scene.Prop { model: ic_scene.model_key("transport_helicopter"), flags: ic_mesh.MF_ENGINE, x: s.x + s.dx * off, y: s.y + up, z: s.z + s.dz * off,
+                yaw: ic_core.atan2(-s.dx, s.dz) * TURNS, spin: 5.0, far: 160.0 })
+        }
+        carry_crate(mut g, s, t)
+    }
+}
+
+/// The crate goes in an arc between the ground beside the vehicle and its bed.
+fn carry_crate(mut g: Game, s: ParcelScene, t: u64) needs { marrow.WorldWrite } {
+    let (from, to) = (COMES + CRATE_REST, COMES + STAYS - CRATE_REST)
+    if t == from { ic_host.noise("minecraft:block.barrel.open", SEA_DIM, s.x, s.y, s.z, 1.0, 1.0) }
+    if t == to + 1 {
+        ic_host.noise("minecraft:block.barrel.close", SEA_DIM, s.x, s.y, s.z, 1.0, 1.0)
+        g.scene.remove(scene_prop(s.id, 1))
+    }
+    if t < from || t > to { return }
+    let part = (t - from).to_f64() / (to - from).to_f64()
+    let k = if s.taken { part } else { 1.0 - part }
+    let (arc, _cos) = ic_core.sin_cos(k * 3.141592653589793)
+    let (bed, aside) = if s.train { (3.0f64, 3.6f64) } else { (2.4f64, 3.2f64) }
+    g.scene.put(scene_prop(s.id, 1), ic_scene.Prop { model: ic_scene.model_key("crate_stack"), x: s.x - s.dz * aside * (1.0 - k), y: s.y + 0.05 + (bed - 0.05) * k + arc, z: s.z + s.dx * aside * (1.0 - k), far: 64.0 })
+}

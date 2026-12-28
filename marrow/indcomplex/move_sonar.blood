@@ -1,0 +1,334 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The submarine's work: wreck sites in deep water, its sonar and arm, and Port Authority's survey of the sea bed.
+
+const MOST_SPOTS: u64 = 4
+/// Two game days until an emptied site is replaced.
+const SITE_AGAIN: i64 = 48_000
+const SITE_SHOW: f64 = 64.0
+const SITE_HIDE: f64 = 96.0
+const SITE_SHALLOW: i64 = 8
+const SITE_DEEP: i64 = 28
+const LAND_GAP: f64 = 64.0
+const PORT_GAP: f64 = 300.0
+/// Cargo ships must not run onto a wreck.
+const LANE_GAP: f64 = 96.0
+const SEA_LEVEL: i64 = 63
+/// So long, in ticks, may a far chunk take to load before another place is tried.
+const PROBE_TICKS: u64 = 600
+/// After so many places without deep water in a row, a new one is tried only every `REST_TICKS`.
+const MANY_MISSES: u32 = 30
+const REST_TICKS: u64 = 600
+const GRAB_TICKS: i64 = 40
+const TOO_DEEP: f64 = 31.0
+
+const SURVEY_STATIONS: i64 = 3
+const SURVEY_PAY: i64 = 600
+const SAMPLE_TICKS: i64 = 40
+const SURVEY_DEPTH: f64 = 4.0
+const SURVEY_REACH: f64 = 9.0
+const SURVEY_WATER: i64 = 6
+
+const WRECKS: [str; 3] = ["wreck_freighter", "wreck_trawler", "wreck_plane"]
+const COMPASS: [str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+
+@derive(Copy, bind.Pack)
+struct WreckSite { id: u32, x: i64, z: i64, depth: i64, kind: u8, shown: bool = false }
+
+/// A place in a far chunk that is being loaded to see how deep the water is.
+@derive(Copy, bind.Pack)
+struct Probe { x: i64, z: i64, until: u64 }
+
+/// One account's survey: where the station is while it runs, and the day of the last pay.
+@derive(Copy, bind.Pack)
+struct SurveyJob { account: u64, station: Option<(i64, i64)>, done: i64 = 0, held: i64 = 0, paid_day: i64 = -1 }
+
+@derive(bind.Pack)
+struct Sonar { spots: Vec<WreckSite>, cooling: Vec<i64>, next: u32 = 1, probe: Option<Probe> = .None, misses: u32 = 0, jobs: Vec<SurveyJob> }
+
+fn Sonar.new() -> Sonar { Sonar { spots: [], cooling: [], jobs: [] } }
+
+fn wreck_prop(id: u32) -> u64 { ic_scene.prop_id(Area.Move.number(), 0x1_0000_0000 + id.to_u64()) }
+
+fn compass(dx: f64, dz: f64) -> str {
+    let eighth = std.f64.floor(ic_core.atan2(dx, -dz) * 180.0 / 3.141592653589793 / 45.0 + 0.5).to_i64()
+    COMPASS[(eighth & 7).to_u64()]
+}
+
+/// The top block of the water at a place and how many blocks deep it is, 0 on dry land; `.None` when it is not loaded.
+fn Terrain.sea_at(mut t: Terrain, x: i64, z: i64) -> Option<(i64, i64)> needs { marrow.WorldRead } {
+    let column: [u32; 64] = [0; 64]
+    if !ic_host.is_loaded(0, x.to_i32(), z.to_i32()) || !ic_host.blocks(0, x, 16, z, 1, 64, 1, mut column) { return .None }
+    let k: u64 = 64
+    while k > 0 && column[k - 1] == 0 { k -= 1 }
+    let deep: i64 = 0
+    let top = 15 + k.to_i64()
+    while k > 0 {
+        let state = column[k - 1]
+        if state == ic_host.UNLOADED { return .None }
+        if state == 0 || !t.shape(state).water { break }
+        deep += 1
+        k -= 1
+    }
+    .Some((top, deep))
+}
+
+/// Whether owned land, a harbour or a ship lane is too close for a wreck.
+fn Game.site_taken(g: Game, x: i64, z: i64) -> bool {
+    for d in g.realty.land.deeds {
+        let dx = std.num.max(0, std.num.max(d.area.x0 - x, x - d.area.x1))
+        let dz = std.num.max(0, std.num.max(d.area.z0 - z, z - d.area.z1))
+        if ic_core.hypot(dx.to_f64(), dz.to_f64()) < LAND_GAP { return true }
+    }
+    if g.realty.open {
+        for s in g.realty.map.sites {
+            if s.harbour is .Some(h) && ic_core.hypot((h.0 - x).to_f64(), (h.1 - z).to_f64()) < PORT_GAP { return true }
+        }
+    }
+    g.waters.sea.port_near(x, z, PORT_GAP) || g.waters.company.atlas.lane_near(x, z, LANE_GAP)
+}
+
+fn sonar_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let subs = false
+    for i in 0..g.garage.m.len() {
+        if g.garage.m.t.hot[g.garage.m.v[i].profile.to_u64()].kind != SUB { continue }
+        subs = true
+        if g.garage.m.v[i].extra.passengers.len() > 0 && g.garage.stands[i].entity != 0 { g.work_arm(i) }
+    }
+    if g.clock % 20 != 9 { return }
+    let now = g.trade.market.now
+    if g.garage.sonar.cooling.len() > 0 { g.garage.sonar.cooling = g.garage.sonar.cooling.filter { t => now < t } }
+    if g.garage.sonar.probe is .Some(p) { g.look_down(p) }
+    // Without the map far chunks have to be loaded for it, which is only done for a submarine.
+    else if (subs || g.realty.open) && g.garage.sonar.spots.len() + g.garage.sonar.cooling.len() < MOST_SPOTS { g.seek(c) }
+    g.show_wrecks(c)
+}
+
+/// Tries places for one new site, 400 to 4000 blocks from somebody.
+fn Game.seek(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.garage.sonar.misses >= MANY_MISSES && g.clock % REST_TICKS != 9 { return }
+    let near: Vec<u64> = []
+    for k in 0..c.count { if c.dims[k] == 0 { near.push(k) } }
+    if near.len() == 0 { return }
+    let k = near[g.garage.rng.next_int(near.len())]
+    for _i in 0..4 {
+        let a = g.garage.rng.next_f64() * 6.283185307179586
+        let far = 400.0 + g.garage.rng.next_int(3600).to_f64()
+        let (x, z) = (cell(c.xs[k].to_f64() + ic_core.cos(a) * far), cell(c.zs[k].to_f64() + ic_core.sin(a) * far))
+        if !ic_host.in_border(0, x, z) || g.site_taken(x, z) { continue }
+        let close = false
+        for s in g.garage.sonar.spots { if ic_core.hypot((s.x - x).to_f64(), (s.z - z).to_f64()) < 500.0 { close = true } }
+        if close { continue }
+        if g.realty.open {
+            // The map of the nations world knows how deep its sea is.
+            let ground = std.f64.floor(g.realty.map.height(x.to_f64(), z.to_f64()) + 0.5).to_i64()
+            if g.garage.sonar.found(x, z, SEA_LEVEL - 1 - ground, g.garage.rng.next_int(3).to_u8()) { return }
+        } else {
+            // Elsewhere only the chunk itself does. One is loaded at a time.
+            if !ic_host.is_loaded(0, x.to_i32(), z.to_i32()) {
+                ic_host.keep_chunk(0, (x >> 4).to_i32(), (z >> 4).to_i32())
+                g.garage.sonar.probe = .Some(Probe { x: x, z: z, until: g.clock + PROBE_TICKS })
+                return
+            }
+            if g.garage.terrain.sea_at(x, z) is .Some(sea) && g.garage.sonar.found(x, z, sea.1, g.garage.rng.next_int(3).to_u8()) { return }
+        }
+    }
+}
+
+fn Sonar.found(mut s: Sonar, x: i64, z: i64, depth: i64, kind: u8) -> bool {
+    if depth < SITE_SHALLOW || depth > SITE_DEEP {
+        s.misses += 1
+        return false
+    }
+    s.spots.push(WreckSite { id: s.next, x: x, z: z, depth: depth, kind: kind })
+    s.next += 1
+    s.misses = 0
+    true
+}
+
+fn Game.look_down(mut g: Game, p: Probe) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let sea = g.garage.terrain.sea_at(p.x, p.z)
+    if sea is .None && g.clock < p.until {
+        ic_host.keep_chunk(0, (p.x >> 4).to_i32(), (p.z >> 4).to_i32())
+        return
+    }
+    let _ = g.garage.sonar.found(p.x, p.z, match sea { .Some(s) => s.1, .None => 0 }, g.garage.rng.next_int(3).to_u8())
+    g.garage.sonar.probe = .None
+}
+
+fn Game.show_wrecks(mut g: Game, c: Crowd) needs { marrow.WorldRead } {
+    let i: u64 = 0
+    while i < g.garage.sonar.spots.len() {
+        let s = g.garage.sonar.spots[i]
+        let best = f64.MAX
+        for k in 0..c.count { if c.dims[k] == 0 { best = std.num.min(best, ic_core.hypot((c.xs[k] - s.x).to_f64(), (c.zs[k] - s.z).to_f64())) } }
+        if s.shown && best >= SITE_HIDE {
+            g.scene.remove(wreck_prop(s.id))
+            g.garage.sonar.spots[i].shown = false
+        } else if !s.shown && best < SITE_SHOW && g.garage.terrain.sea_at(s.x, s.z) is .Some(sea) {
+            if sea.1 < 5 || g.site_taken(s.x, s.z) {
+                let _ = g.garage.sonar.spots.swap_remove(i) ?? return
+                continue
+            }
+            g.scene.put(wreck_prop(s.id), ic_scene.Prop { model: ic_scene.model_key(WRECKS[s.kind.to_u64()]), x: s.x.to_f64() + 0.5, y: (sea.0 + 1 - sea.1).to_f64(), z: s.z.to_f64() + 0.5,
+                yaw: (s.id * 73 % 360).to_f64() / 360.0, roll: 9.0 / 360.0, far: SITE_HIDE })
+            g.garage.sonar.spots[i].shown = true
+        }
+        i += 1
+    }
+}
+
+// ---- the arm and the sonar ----
+
+/// One tick for whoever drives the submarine: G works the arm on a wreck, or the survey away from one.
+fn Game.work_arm(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(r) = g.garage.rider_of(g.garage.m.v[i].extra.passengers[0]) else { return }
+    let (dim, x, y, z) = (g.garage.m.v[i].dim, g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z)
+    if dim != 0 { return }
+    let pressed = g.garage.m.v[i].in_flags & ic_move.IN_ACTION != 0
+    let before = g.garage.stands[i].acting
+    g.garage.stands[i].acting = pressed
+    let at: Option<u64> = .None
+    let far = 100_000.0f64
+    for k in 0..g.garage.sonar.spots.len() {
+        let s = g.garage.sonar.spots[k]
+        let d = ic_core.hypot(s.x.to_f64() + 0.5 - x, s.z.to_f64() + 0.5 - z)
+        if d < far {
+            far = d
+            at = .Some(k)
+        }
+    }
+    let reach = false
+    if at is .Some(k) && far < 7.0 && g.garage.terrain.sea_at(g.garage.sonar.spots[k].x, g.garage.sonar.spots[k].z) is .Some(sea) { reach = y - (sea.0 + 1 - sea.1).to_f64() < 8.0 }
+    if reach && pressed {
+        g.garage.stands[i].grab += 1
+        let grab = g.garage.stands[i].grab
+        if grab % 5 == 0 {
+            ic_host.noise("minecraft:block.chain.step", dim, x, y, z, 1.0, 0.8, .Neutral)
+            ic_host.say_bar(r.id, "Arm working ${std.num.clamp(grab * 100 / GRAB_TICKS, 0, 100)}%")
+        }
+        if grab >= GRAB_TICKS {
+            g.garage.stands[i].grab = -20
+            if at is .Some(k) { let _ = g.salvage(k, r) }
+        }
+        return
+    }
+    g.garage.stands[i].grab = 0
+    let surface = g.garage.terrain.surface_over(dim, x, y, z)
+    let under = if surface == surface { surface - y } else { 0.0 }
+    if pressed {
+        let job = g.garage.sonar.job(r.key)
+        let say = if g.garage.sonar.jobs[job].station is .Some(_) { g.sample(job, r, x, z, under) } else if !before { g.take_survey(job, x, z) } else { "" }
+        if say.len() > 0 {
+            ic_host.say_bar(r.id, g.with_keys(r.id, say))
+            return
+        }
+    }
+    if g.garage.m.v[i].tick % 20 != 0 || under > TOO_DEEP { return }
+    let line = "Sonar: no wreck on the charts yet"
+    if at is .Some(k) {
+        let s = g.garage.sonar.spots[k]
+        let (dx, dz) = (s.x.to_f64() - x, s.z.to_f64() - z)
+        let d = ic_core.hypot(dx, dz)
+        line = if reach { "Wreck under you: hold {key:vehicle_action}" } else { "Sonar: wreck ${cell(d + 0.5)} m ${compass(dx, dz)}, ${s.depth} m deep" }
+        if d < 120.0 { ic_host.noise("minecraft:block.note_block.bell", dim, x, y, z, 0.5, 1.8, .Neutral) }
+    }
+    if !reach { line = g.garage.sonar.survey_line(r.key, x, z) ?? "$line   {key:vehicle_action}: survey work" }
+    let cap = std.num.max(1.0, g.garage.m.t.fuel_cap[g.garage.m.v[i].profile.to_u64()])
+    ic_host.say_bar(r.id, "${g.with_keys(r.id, line)}   charge ${cell(100.0 * g.garage.m.v[i].fuel / cap + 0.5)}%")
+}
+
+/// Empties a site into the player's inventory; false when there is no room for it.
+fn Game.salvage(mut g: Game, k: u64, r: ic_host.Rider) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let room: u64 = 0
+    for s in 0..HANDS { if ic_host.player_stack_get(r.id, s.to_u16()).count == 0 { room += 1 } }
+    if room < 2 {
+        ic_host.say_bar(r.id, "Make room first: you need two free inventory slots.")
+        return false
+    }
+    let s = g.garage.sonar.spots.swap_remove(k) ?? return false
+    g.garage.sonar.cooling.push(g.trade.market.now + SITE_AGAIN)
+    g.scene.remove(wreck_prop(s.id))
+    let crates = 6 + g.garage.rng.next_int(5).to_i64()
+    g.trade.give(r.id, ic_market.Gift { item: "salvage_crate", count: crates, piece: ic_market.Piece {} })
+    let find = g.garage.rng.next_f64() < 0.1
+    if find { g.trade.give(r.id, ic_market.Gift { item: "brass_sextant", count: 1, piece: ic_market.Piece {} }) }
+    ic_host.noise("minecraft:block.chain.place", r.dim, r.x, r.y, r.z, 1.5, 0.7, .Neutral)
+    let _ = ic_host.tell(r.id, "Salvaged $crates crates${if find { " and a brass sextant" } else { "" }}. Port Authority buys them.")
+    true
+}
+
+// ---- the survey ----
+
+fn Sonar.job(mut s: Sonar, account: u64) -> u64 {
+    for k in 0..s.jobs.len() { if s.jobs[k].account == account { return k } }
+    s.jobs.push(SurveyJob { account: account, station: .None })
+    s.jobs.len() - 1
+}
+
+/// Water deep enough to work in, 40 to 90 blocks from here, in chunks that are already loaded.
+fn Garage.station(mut g: Garage, x: f64, z: f64) -> Option<(i64, i64)> needs { marrow.WorldRead } {
+    for _i in 0..60 {
+        let a = g.rng.next_f64() * 6.283185307179586
+        let d = 40.0 + g.rng.next_int(51).to_f64()
+        let (sx, sz) = (cell(x + ic_core.cos(a) * d), cell(z + ic_core.sin(a) * d))
+        if g.terrain.sea_at(sx, sz) is .Some(sea) && sea.1 >= SURVEY_WATER { return .Some((sx, sz)) }
+    }
+    .None
+}
+
+fn Game.take_survey(mut g: Game, job: u64, x: f64, z: f64) -> str needs { marrow.WorldRead } {
+    if g.garage.sonar.jobs[job].paid_day == g.trade.market.now / DAY { return "Port Authority has no more survey work today." }
+    let .Some(at) = g.garage.station(x, z) else { return "No deep water near enough for a survey. Try farther out and press {key:vehicle_action}." }
+    g.garage.sonar.jobs[job].station = .Some(at)
+    g.garage.sonar.jobs[job].done = 0
+    g.garage.sonar.jobs[job].held = 0
+    "Port Authority survey: $SURVEY_STATIONS stations, ${ic_core.money(SURVEY_PAY)}. Station 1 is on your sonar."
+}
+
+/// One tick of holding the action key; "" when the station is not here.
+fn Game.sample(mut g: Game, job: u64, r: ic_host.Rider, x: f64, z: f64, under: f64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((sx, sz)) = g.garage.sonar.jobs[job].station else { return "" }
+    if ic_core.hypot(sx.to_f64() + 0.5 - x, sz.to_f64() + 0.5 - z) > SURVEY_REACH { return "" }
+    if under < SURVEY_DEPTH { return "Dive: take the sample at least 4 m down ({key:vehicle_down})." }
+    g.garage.sonar.jobs[job].held += 1
+    let held = g.garage.sonar.jobs[job].held
+    if held < SAMPLE_TICKS { return "Sampling ${held * 100 / SAMPLE_TICKS}%" }
+    ic_host.noise("minecraft:block.chain.place", 0, x, r.y, z, 1.0, 1.4, .Neutral)
+    g.garage.sonar.jobs[job].held = 0
+    g.garage.sonar.jobs[job].done += 1
+    let done = g.garage.sonar.jobs[job].done
+    if done >= SURVEY_STATIONS {
+        let day = g.trade.market.now / DAY
+        g.garage.sonar.jobs[job].station = .None
+        g.garage.sonar.jobs[job].paid_day = day
+        let account = g.trade.account(r.id)
+        g.trade.market.deposit(account, SURVEY_PAY, "Port Authority survey", day, g.trade.market.player_name(account))
+        let _ = ic_host.tell(r.id, "Survey finished: Port Authority paid ${ic_core.money(SURVEY_PAY)}.")
+        return "Survey done."
+    }
+    // With no other deep water in range the next sample is taken here.
+    if g.garage.station(x, z) is .Some(at) { g.garage.sonar.jobs[job].station = .Some(at) }
+    "Station $done of $SURVEY_STATIONS sampled."
+}
+
+fn Sonar.survey_line(s: Sonar, account: u64, x: f64, z: f64) -> Option<str> {
+    for j in s.jobs {
+        if j.account != account { continue }
+        let .Some((sx, sz)) = j.station else { return .None }
+        let (dx, dz) = (sx.to_f64() + 0.5 - x, sz.to_f64() + 0.5 - z)
+        let d = ic_core.hypot(dx, dz)
+        return .Some(if d <= SURVEY_REACH { "Survey station here: dive and hold {key:vehicle_action}" } else { "Survey station ${j.done + 1}: ${cell(d + 0.5)} m ${compass(dx, dz)}" })
+    }
+    .None
+}
+
+// ---- saves ----
+
+fn Sonar.at_rest(s: Sonar) -> Sonar {
+    let out = s.clone()
+    out.misses = 0
+    for p in mut out.spots { p.shown = false }
+    out.probe = .None
+    out
+}

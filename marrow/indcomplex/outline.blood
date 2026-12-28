@@ -1,0 +1,287 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The outline of a building or a wall in the world, before it is paid for: it follows the player's look until they place
+// it. A click to use places, a click to attack turns, and using while sneaking lets go of it.
+
+pub const CH_OUTLINE: str = "indcomplex:outline"
+const OUTLINE_FAR: f64 = 160.0
+const OUTLINE_BLUE: u32 = 0x4DE6FFFF
+const OUTLINE_GOLD: u32 = 0xFFCC1AFF
+/// Longer runs are not drawn.
+const RUN_MOST: i64 = 300
+
+/// What is being placed: a box, or a wall `tall` high at `price` for every block and `gate` for its gate.
+@derive(Eq, bind.Pack)
+pub struct Outline { pub wall: bool, pub name: str, pub wide: i32, pub deep: i32, pub tall: i32, pub price: i64, pub gate: i64 }
+
+/// Where the player put it, or that they let go of it.
+@derive(Copy, Eq, bind.Pack)
+pub struct Spotted { pub yes: bool, pub rot: u8, pub x: i32, pub z: i32, pub x2: i32, pub z2: i32, pub gated: bool, pub gate_x: i32, pub gate_z: i32 }
+
+const NOT_PLACED: Spotted = Spotted { yes: false, rot: 0, x: 0, z: 0, x2: 0, z2: 0, gated: false, gate_x: 0, gate_z: 0 }
+
+pub fn outline_pack(o: Outline) -> Vec<u8> {
+    let out = std.buf.new<u8>()
+    o.pack(mut out)
+    out.view_of().to_vec()
+}
+
+pub fn outline_unpack(raw: [u8]) -> Option<Outline> {
+    try {
+        let r = bind.reader(raw)?
+        let o: Outline = bind.Pack.unpack(raw, mut r)?
+        bind.finished(raw, r)?
+        .Some(o)
+    } catch { _ => .None }
+}
+
+pub fn spotted_pack(s: Spotted) -> Vec<u8> {
+    let out = std.buf.new<u8>()
+    s.pack(mut out)
+    out.view_of().to_vec()
+}
+
+pub fn spotted_unpack(raw: [u8]) -> Option<Spotted> {
+    try {
+        let r = bind.reader(raw)?
+        let s: Spotted = bind.Pack.unpack(raw, mut r)?
+        bind.finished(raw, r)?
+        .Some(s)
+    } catch { _ => .None }
+}
+
+// ---- the server's half ----
+
+/// What a player is placing. `sent` once their client knows.
+struct Aiming { player: u32, plan: ic_build.Planner, sent: bool, answer: Option<Spotted> }
+
+/// Takes the screen away and hands the player the outline.
+fn outline_start(mut g: Game, player: u32, plan: ic_build.Planner) -> str needs { marrow.WorldWrite } {
+    g.estate.placing = g.estate.placing.filter { p => p.player != player }
+    g.estate.placing.push(Aiming { player: player, plan: plan.clone(), sent: false, answer: .None })
+    let _ = ic_host.close_screen(player)
+    ""
+}
+
+fn outline_of(b: ic_build.Book, s: ic_build.Planner) -> Outline {
+    let f = b.firms[s.seller(b)]
+    if s.walls {
+        let w = b.walls[s.wall]
+        return Outline { wall: true, name: w.label.clone(), wide: 0, deep: 0, tall: w.heights[s.tier].to_i32(), price: f.per_block(w, s.tier), gate: f.gate_price(s.tier) }
+    }
+    let p = b.pieces[s.piece]
+    let (w, d, h) = b.size(p.id, s.tier.to_i64(), s.look_number(b)) ?? (1, 1, 1)
+    Outline { wall: false, name: p.label.clone(), wide: w.to_i32(), deep: d.to_i32(), tall: h.to_i32(), price: s.price(b), gate: 0 }
+}
+
+/// A packet of a player's client.
+fn Estate.spotted(mut s: Estate, player: u32, raw: [u8]) {
+    let .Some(at) = spotted_unpack(raw) else { return }
+    for p in mut s.placing { if p.player == player && p.sent { p.answer = .Some(at) } }
+}
+
+fn outline_tick(mut g: Game) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let i = g.estate.placing.len()
+    while i > 0 {
+        i -= 1
+        if !g.estate.placing[i].sent {
+            let raw = outline_pack(outline_of(g.build.firms.book, g.estate.placing[i].plan))
+            g.estate.placing[i].sent = ic_host.send_player(g.estate.placing[i].player, ic_host.channel_hash(CH_OUTLINE), raw.view_of())
+        }
+        let .Some(at) = g.estate.placing[i].answer else { continue }
+        let .Some(done) = g.estate.placing.try_remove(i) else { continue }
+        let said = "Placement cancelled."
+        if at.yes {
+            let s = done.plan.clone()
+            s.x = at.x.to_i64()
+            s.z = at.z.to_i64()
+            s.x2 = at.x2.to_i64()
+            s.z2 = at.z2.to_i64()
+            s.rot = (at.rot & 3).to_i64()
+            s.gate = if at.gated { .Some(ic_build.Column { x: at.gate_x.to_i64(), z: at.gate_z.to_i64() }) } else { .None }
+            said = order_building(mut g, done.player, g.trade.account(done.player), s)
+        }
+        if said != "" { let _ = ic_host.tell(done.player, said) }
+    }
+}
+
+// ---- the client's half ----
+
+pub struct OutlineView {
+    on: Option<Outline>
+    /// The dimension it was started in; the places mean nothing in another.
+    dim: i32
+    rot: u8
+    /// The ends of a wall and its gate.
+    from: Option<[i64; 3]>
+    to: Option<[i64; 3]>
+    gate: Option<[i64; 3]>
+    out: Option<Spotted>
+    lines: Vec<marrow.BeamSegment>
+}
+
+pub fn OutlineView.new() -> OutlineView { OutlineView { on: .None, dim: 0, rot: 0, from: .None, to: .None, gate: .None, out: .None, lines: [] } }
+
+pub fn OutlineView.told(mut v: OutlineView, raw: [u8]) needs { marrow.WorldRead } {
+    v.stop()
+    v.on = outline_unpack(raw)
+    v.dim = ic_host.my_dim()
+}
+
+fn OutlineView.stop(mut v: OutlineView) {
+    v.on = .None
+    v.rot = 0
+    v.from = .None
+    v.to = .None
+    v.gate = .None
+}
+
+/// The block the player looks at.
+fn outline_aim() -> Option<[i64; 3]> needs { marrow.WorldRead } {
+    let (dim, from, way) = ic_host.sight(0)?
+    let (at, face) = ic_host.block_ray(dim, [from.0, from.1, from.2], [way.0, way.1, way.2], OUTLINE_FAR)?
+    // The face lies between two blocks; the one behind it is meant.
+    .Some([whole(at[0] - face[0] * 0.01), whole(at[1] - face[1] * 0.01), whole(at[2] - face[2] * 0.01)])
+}
+
+/// A press of a button; true when it was meant for the outline.
+pub fn OutlineView.press(mut v: OutlineView, p: ic_host.Press) -> bool needs { marrow.WorldRead } {
+    if v.on is .None || !(p.attack || p.use) { return false }
+    v.pressed(p.attack, ic_host.is_sneaking(0), outline_aim())
+    true
+}
+
+fn OutlineView.pressed(mut v: OutlineView, attack: bool, sneaking: bool, at: Option<[i64; 3]>) {
+    let wall = match v.on { .Some(o) => o.wall, .None => false }
+    if !attack && sneaking {
+        v.out = .Some(NOT_PLACED)
+        v.stop()
+        return
+    }
+    if attack {
+        if !wall { v.rot = (v.rot + 1) & 3 } else if v.to is .Some(_) { v.gate = at } else { v.from = .None }
+        return
+    }
+    let .Some(here) = at else { return }
+    let one = Spotted { yes: true, rot: v.rot, x: here[0].to_i32(), z: here[2].to_i32(), ..NOT_PLACED }
+    if wall {
+        let .Some(a) = v.from else {
+            v.from = .Some(here)
+            return
+        }
+        let .Some(b) = v.to else {
+            v.to = .Some(here)
+            return
+        }
+        one = Spotted { yes: true, x: a[0].to_i32(), z: a[2].to_i32(), x2: b[0].to_i32(), z2: b[2].to_i32(), ..NOT_PLACED }
+        if v.gate is .Some(c) { one = Spotted { gated: true, gate_x: c[0].to_i32(), gate_z: c[2].to_i32(), ..one } }
+    }
+    v.out = .Some(one)
+    v.stop()
+}
+
+/// What the server has to hear.
+pub fn OutlineView.tick(mut v: OutlineView) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    if v.on is .Some(_) && ic_host.my_dim() != v.dim {
+        v.out = .Some(NOT_PLACED)
+        v.stop()
+    }
+    if std.mem.replace(mut v.out, .None) is .Some(s) { .Some(spotted_pack(s)) } else { .None }
+}
+
+/// The twelve edges of a box; its high corner is outside.
+fn OutlineView.box(mut v: OutlineView, eye: [f64; 3], low: [f64; 3], high: [f64; 3], rgba: u32) {
+    for axis in 0..3u64 {
+        let (b, c) = ((axis + 1) % 3, (axis + 2) % 3)
+        for k in 0..4u64 {
+            let from = low
+            if k & 1 != 0 { from[b] = high[b] }
+            if k & 2 != 0 { from[c] = high[c] }
+            let to = from
+            to[axis] = high[axis]
+            v.lines.push(ic_host.line(eye, from, to, rgba))
+        }
+    }
+}
+
+/// A box over whole blocks: from `a` to `b` both included, `tall` up from `y`.
+fn OutlineView.blocks(mut v: OutlineView, eye: [f64; 3], a: (i64, i64), b: (i64, i64), y: i64, tall: f64, rgba: u32) {
+    v.box(eye, [std.num.min(a.0, b.0).to_f64(), y.to_f64(), std.num.min(a.1, b.1).to_f64()],
+        [std.num.max(a.0, b.0).to_f64() + 1.0, y.to_f64() + tall, std.num.max(a.1, b.1).to_f64() + 1.0], rgba)
+}
+
+/// One straight run, in pieces of four blocks so that it follows the ground.
+fn OutlineView.run(mut v: OutlineView, eye: [f64; 3], a: (i64, i64), b: (i64, i64), level: i64, tall: i32) needs { marrow.WorldRead } {
+    let (wide, deep) = (b.0 - a.0, b.1 - a.1)
+    let long = std.i64.abs(wide) + std.i64.abs(deep)
+    if long == 0 || long > RUN_MOST { return }
+    let (dx, dz) = (std.num.clamp(wide, -1, 1), std.num.clamp(deep, -1, 1))
+    let i: i64 = 0
+    while i <= long {
+        let n = std.num.min(3, long - i)
+        let (p, q) = ((a.0 + dx * i, a.1 + dz * i), (a.0 + dx * (i + n), a.1 + dz * (i + n)))
+        let y = ic_host.ground_top(v.dim, ((p.0 + q.0) / 2).to_i32(), ((p.1 + q.1) / 2).to_i32())
+        v.blocks(eye, p, q, if y is .Some(top) { top.to_i64() + 1 } else { level }, tall.to_f64(), OUTLINE_BLUE)
+        i += 4
+    }
+}
+
+pub fn OutlineView.draw(mut v: OutlineView) needs { marrow.Gpu, marrow.WorldRead } {
+    let .Some(o) = v.on.clone() else { return }
+    let at = outline_aim()
+    let end = if v.to is .Some(_) { v.to } else { at }
+    let .Some(here) = end else { return }
+    let cam = marrow.Gpu.camera_pose()
+    if cam.dim != v.dim { return }
+    let eye: [f64; 3] = [cam.x, cam.y, cam.z]
+    v.lines.clear()
+    v.shape(o, eye, if o.wall { here } else { at ?? here })
+    ic_host.draw_lines(v.lines)
+}
+
+fn OutlineView.shape(mut v: OutlineView, o: Outline, eye: [f64; 3], at: [i64; 3]) needs { marrow.WorldRead } {
+    let y = at[1] + 1
+    if o.wall {
+        let .Some(a) = v.from else {
+            v.blocks(eye, (at[0], at[2]), (at[0], at[2]), y, o.tall.to_f64(), OUTLINE_BLUE)
+            return
+        }
+        v.run(eye, (a[0], a[2]), (at[0], a[2]), a[1] + 1, o.tall)
+        v.run(eye, (at[0], a[2]), (at[0], at[2]), y, o.tall)
+        if v.gate is .Some(c) { v.blocks(eye, (c[0] - 3, c[2] - 3), (c[0] + 3, c[2] + 3), c[1] + 1, o.tall.to_f64(), OUTLINE_GOLD) }
+        return
+    }
+    let (wide, deep) = if v.rot & 1 == 0 { (o.wide.to_i64(), o.deep.to_i64()) } else { (o.deep.to_i64(), o.wide.to_i64()) }
+    let (x0, z0) = (at[0] - wide / 2, at[2] - deep / 2)
+    let (x1, z1) = (x0 + wide - 1, z0 + deep - 1)
+    v.blocks(eye, (x0, z0), (x1, z1), y, o.tall.to_f64(), OUTLINE_BLUE)
+    let (a, b) = match v.rot {
+        0 => ((x0, z1 + 1), (x1, z1 + 1)),
+        1 => ((x0 - 1, z0), (x0 - 1, z1)),
+        2 => ((x0, z0 - 1), (x1, z0 - 1)),
+        _ => ((x1 + 1, z0), (x1 + 1, z1)),
+    }
+    v.blocks(eye, a, b, y, 0.3, OUTLINE_GOLD)
+}
+
+/// What it is and costs, and what the buttons do.
+fn OutlineView.says(v: OutlineView, o: Outline, at: Option<[i64; 3]>) -> (str, str) {
+    if !o.wall {
+        return ("${o.name}  ${ic_core.money(o.price)}  (${o.wide} x ${o.deep})", "Right-click: build here. Left-click: turn. Sneak + right-click: cancel")
+    }
+    let long: i64 = 0
+    let end = if v.to is .Some(_) { v.to } else { at }
+    if v.from is .Some(a) && end is .Some(b) { long = std.i64.abs(b[0] - a[0]) + std.i64.abs(b[2] - a[2]) + 1 }
+    let first = if long == 0 { "${o.name}  ${ic_core.money(o.price)} per block" } else { "${o.name}  $long blocks, ${ic_core.money(o.price * long + o.gate)} with gate" }
+    let second = if v.from is .None { "Right-click: first end. Sneak + right-click: cancel" } else if v.to is .None { "Right-click: other end. Left-click: start over" }
+        else { "Right-click: build. Left-click: put the gate here. Sneak + right-click: cancel" }
+    (first, second)
+}
+
+pub fn OutlineView.draw_hud(v: OutlineView) needs { marrow.Ui, marrow.WorldRead } {
+    let .Some(o) = v.on else { return }
+    let (first, second) = v.says(o, outline_aim())
+    let (w, h) = ic_host.viewport()
+    word_mid(first, w / 2.0, h - 70.0, 0xFFFFFFFF)
+    word_mid(second, w / 2.0, h - 59.0, 0xB8C4D6FF)
+}

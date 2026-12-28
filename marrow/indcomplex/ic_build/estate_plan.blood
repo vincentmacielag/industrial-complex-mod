@@ -1,0 +1,193 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Where the next building of a site goes: its lot, the paving before its doors, and a road to the roads already there.
+
+const road_wide: i64 = 6
+/// How far apart the squares are that a road is looked for on.
+const road_step: i64 = 2
+/// A launch pad looks at this many free spots for one far enough from every town.
+const pad_tries: u64 = 60
+
+/// What does not go on a site, and why.
+pub const NOT_HERE: [(str, str); 5] = [("Oil wells and refineries", "They go on the oil plots only. Your shipping company brings the barrels."),
+    ("Mines and quarries", "The ore is where it is in the ground. Your shipping company brings it."),
+    ("Shipyards and dry docks", "They need deep water."),
+    ("Ports", "They need the coast."),
+    ("Airports and runways", "Aircraft are kept in a hangar at a major airport.")]
+
+/// A building with the lot round it; `rot` 0 to 3 for a front that looks south, west, north, east.
+@derive(Copy, Eq)
+pub struct Stand { pub lot: ic_site.Area, pub building: ic_site.Area, pub rot: i64 }
+
+pub fn stand_of(building: ic_site.Area, rot: i64) -> Stand { Stand { lot: lot_of(building, rot), building: building, rot: rot & 3 } }
+
+/// `skip` is how many free spots were passed over; `ground` what the crew levels; `note` a sentence for the player, or "".
+pub struct Proposal { pub at: Stand, pub skip: u64, pub roads: Vec<ic_site.Area>, pub apron: ic_site.Area, pub ground: ic_site.Area, pub note: str }
+
+/// The buildings on this land and those still on order there.
+pub fn standing(land: Vec<ic_site.Area>, jobs: Vec<Job>, orders: Vec<Order>) -> Vec<Stand> {
+    let out = built_on(land, jobs).map { k => stand_of(jobs[k].area, jobs[k].rot) }
+    for (area, rot) in promised(orders) { if land.any({ a => a.meets(area) }) { out.push(stand_of(area, rot)) } }
+    out
+}
+
+/// The building in a lot from `free_lot`: its front looks south, or east when it had to be turned.
+fn stand_in(lot: ic_site.Area, w: i64, d: i64) -> Stand {
+    let turned = lot.width() != w + 2 * LOT_SIDE || lot.depth() != d + LOT_FRONT + LOT_BACK
+    let (x, z) = if turned { (lot.x0 + LOT_BACK, lot.z0 + LOT_SIDE) } else { (lot.x0 + LOT_SIDE, lot.z0 + LOT_BACK) }
+    let (wide, deep) = if turned { (d, w) } else { (w, d) }
+    Stand { lot: lot, building: ic_site.Area { x0: x, z0: z, x1: x + wide - 1, z1: z + deep - 1 }, rot: if turned { 3 } else { 0 } }
+}
+
+/// The road along the front edge of a lot.
+pub fn Stand.road(s: Stand) -> ic_site.Area {
+    let l = s.lot
+    match s.rot {
+        0 => ic_site.Area { z0: l.z1 - road_wide + 1, ..l },
+        1 => ic_site.Area { x1: l.x0 + road_wide - 1, ..l },
+        2 => ic_site.Area { z1: l.z0 + road_wide - 1, ..l },
+        _ => ic_site.Area { x0: l.x1 - road_wide + 1, ..l },
+    }
+}
+
+/// The paving between the front and the road, as wide as the building, so that trucks reach every door.
+pub fn Stand.apron(s: Stand) -> ic_site.Area {
+    let (b, deep) = (s.building, LOT_FRONT - road_wide)
+    match s.rot {
+        0 => ic_site.Area { z0: b.z1 + 1, z1: b.z1 + deep, ..b },
+        1 => ic_site.Area { x0: b.x0 - deep, x1: b.x0 - 1, ..b },
+        2 => ic_site.Area { z0: b.z0 - deep, z1: b.z0 - 1, ..b },
+        _ => ic_site.Area { x0: b.x1 + 1, x1: b.x1 + deep, ..b },
+    }
+}
+
+fn road_square(at: (i64, i64)) -> ic_site.Area {
+    let half = road_wide / 2
+    ic_site.Area { x0: at.0 - half, z0: at.1 - half, x1: at.0 + half - 1, z1: at.1 + half - 1 }
+}
+
+/// The shortest way from one road to any of the others, on the land and round every building. Empty when they touch already.
+pub fn road_between(land: Vec<ic_site.Area>, solid: Vec<ic_site.Area>, from: ic_site.Area, roads: Vec<ic_site.Area>) -> Option<Vec<ic_site.Area>> {
+    if roads.any({ r => r.grow(1).meets(from) }) { return .Some([]) }
+    let half = road_wide / 2
+    let came: Map<(i64, i64), (i64, i64)> = Map.new()
+    let todo: Vec<(i64, i64)> = []
+    let along_x = from.width() >= from.depth()
+    let k = half
+    while k <= (if along_x { from.width() } else { from.depth() }) - half {
+        let at = if along_x { (from.x0 + k, from.z0 + half) } else { (from.x0 + half, from.z0 + k) }
+        came.insert(at, at)
+        todo.push(at)
+        k += road_step
+    }
+    let n: u64 = 0
+    while n < todo.len() {
+        let at = todo[n]
+        n += 1
+        if roads.any({ r => r.meets(road_square(at)) }) { return .Some(way_back(came, at)) }
+        for (dx, dz) in [(road_step, 0i64), (-road_step, 0i64), (0i64, road_step), (0i64, -road_step)] {
+            let next = (at.0 + dx, at.1 + dz)
+            if came.contains(next) { continue }
+            let square = road_square(next)
+            if !covers(land, square) || solid.any({ s => s.meets(square) }) { continue }
+            came.insert(next, at)
+            todo.push(next)
+        }
+    }
+    .None
+}
+
+/// The steps back to where the search began, one rectangle for every straight piece.
+fn way_back(came: Map<(i64, i64), (i64, i64)>, end: (i64, i64)) -> Vec<ic_site.Area> {
+    let out: Vec<ic_site.Area> = []
+    let corner = end
+    let at = end
+    loop {
+        let next = came.lookup(at) ?? at
+        if next == at || next.0 != corner.0 && next.1 != corner.1 {
+            out.push(bounds([road_square(corner), road_square(at)]))
+            corner = at
+        }
+        if next == at { return out }
+        at = next
+    }
+    out
+}
+
+/// The free spot for a w x d building after `skip` others, `.None` when there is no more room.
+pub fn propose(land: Vec<ic_site.Area>, have: Vec<Stand>, w: i64, d: i64, skip: u64) -> Option<Proposal> {
+    let taken = have.map { s => s.lot }
+    for _i in 0..skip { taken.push(free_lot(land, taken, w, d)?) }
+    let at = stand_in(free_lot(land, taken, w, d)?, w, d)
+    let out = Proposal { at: at, skip: skip, roads: [at.road()], apron: at.apron(), ground: at.lot, note: "" }
+    if have.is_empty() { return .Some(out) }
+    let solid = have.map { s => s.building }
+    solid.push(at.building)
+    if road_between(land, solid, at.road(), have.map { s => s.road() }) is .Some(way) {
+        let all = way.clone()
+        all.push(at.lot)
+        if covers(land, bounds(all)) {
+            out.ground = bounds(all)
+            for a in way { out.roads.push(a) }
+            return .Some(out)
+        }
+    }
+    out.note = "No road can be laid from here to your other buildings: join it by hand."
+    .Some(out)
+}
+
+/// The same for a facility; a launch pad goes on to the first spot where it may stand.
+pub fn Facility.propose(f: Facility, map: ic_site.NatMap, land: Vec<ic_site.Area>, have: Vec<Stand>, skip: u64) -> Option<Proposal> {
+    if f.piece != pad_piece { return propose(land, have, f.w, f.d, skip) }
+    for k in skip..skip + pad_tries {
+        let p = propose(land, have, f.w, f.d, k)?
+        if launch_refused(map, p.at.lot) == "" { return .Some(p) }
+    }
+    .None
+}
+
+pub fn Proposal.say(p: Proposal, here: (i64, i64)) -> str {
+    let (x, z) = p.at.building.middle()
+    let far = std.f64.sqrt(((x - here.0) * (x - here.0) + (z - here.1) * (z - here.1)).to_f64())
+    "Free spot at $x, $z (${rounded(far)} blocks from you), front ${FRONTS[p.at.rot.to_u64()]}. ${p.note}".trim().clone()
+}
+
+/// The order for one building on a proposed spot. `taken` tells whether something is built there.
+pub fn Book.lot_order(b: Book, piece: str, w: Wish, p: Proposal, nation: str, taken: (ic_site.Area) -> bool) -> Result<Order, str> {
+    // The builders count from the block behind the middle.
+    let (x, z) = (p.at.building.x0 + p.at.building.width() / 2, p.at.building.z0 + p.at.building.depth() / 2)
+    let built = b.halves(w.firm, piece, x, z, p.at.rot, w.look, nation)
+    if built.is_empty() { return .Err("There are no plans for that building.") }
+    if taken(built[0].area) { return .Err("Something is already built on that spot.") }
+    let o = Order.blank(w.id, w.owner, b.firms[w.firm].id, "", w.deed, p.at.rot, p.ground)
+    for a in p.roads { o.slots.push(ground_slot(.Road, a)) }
+    o.slots.push(ground_slot(.Parking, p.apron))
+    for s in built { o.slots.push(s.clone()) }
+    o.note = p.note.clone()
+    o.price_ground(b.firms[w.firm])
+    .Ok(o)
+}
+
+// ---- plants ----
+
+/// The lot a finished building stands in for: 6 for the aircraft plant, 0 for most.
+pub fn plant_rank(piece: str) -> u8 {
+    match first_look_of(piece) {
+        "estate_aircraft_a" => 6,
+        "test_site" => 5,
+        "estate_jet_a" | "estate_rocket_factory" | "complex" => 4,
+        _ => 0,
+    }
+}
+
+/// How high over its floor a building still counts.
+const plant_tall: i64 = 30
+
+/// The best rank a machine at this place has from the building round it.
+pub fn rank_at(jobs: Vec<Job>, at: Place) -> u8 {
+    let best: u8 = 0
+    for j in jobs {
+        if !j.is_wall() && j.done && j.area.has(at.x, at.z) && at.y >= j.floor && at.y <= j.floor + plant_tall { best = std.num.max(best, plant_rank(j.what)) }
+    }
+    best
+}

@@ -1,0 +1,663 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Loads a player drives for firms in a pickup, van or box truck: take one off the board for a deposit, load at one yard,
+// unload at the other, get the pay and the deposit back. The cargo is a record here, never a thing in the world.
+// Yards are stops of kind "yard". The area with the vehicles keeps `Market.trucks` up to date.
+
+const GENERAL: u64 = 0
+const HEAVY: u64 = 1
+const FRAGILE: u64 = 2
+const RUSH: u64 = 3
+priv const CLASS_PAY: [f64; 4] = [1.0, 1.1, 1.2, 1.25]
+
+const HAUL_REFILL: i64 = 7200
+const HAUL_BOARD: u64 = 8
+const HAUL_BOARD_SHIPPING: u64 = 12
+const LOAD_SECONDS: i64 = 10
+const YARD_ZONE: i64 = 16
+const HAUL_NEAR: i64 = 1500
+const HAUL_LEAST: i64 = 300
+/// More blocks than this in one second is no driving.
+const TRUCK_JUMP: i64 = 120
+const MOST_DAMAGE: f64 = 0.5
+
+pub const WAITS: u64 = 1
+pub const LOADED: u64 = 2
+
+/// The firms and what they send: general, heavy (4 t and up), fragile or rush goods.
+priv const FIRMS: [(str, [(str, u64); 3], u64); 14] = [
+    ("keystone_steel", [("Steel stock", GENERAL), ("Plate stacks", HEAVY), ("", 0)], 2),
+    ("volt_wire", [("Electronics", FRAGILE), ("Cable drums", GENERAL), ("", 0)], 2),
+    ("bauxite_bay", [("Aluminum billets", GENERAL), ("Ingot pallets", HEAVY), ("", 0)], 2),
+    ("bedrock_builders", [("Building supplies", GENERAL), ("Concrete pipe", HEAVY), ("", 0)], 2),
+    ("hartmann_machine_tools", [("Machine bases", HEAVY), ("Instruments", FRAGILE), ("Spare parts", RUSH)], 3),
+    ("meridian_motors", [("Machine parts", GENERAL), ("Engines", HEAVY), ("", 0)], 2),
+    ("northfield_titanium", [("Titanium bar", GENERAL), ("Forging blanks", HEAVY), ("", 0)], 2),
+    ("sparrow_tooling", [("Optics", FRAGILE), ("Spare tooling", RUSH), ("", 0)], 2),
+    ("redline_chemical", [("Drummed coolant", GENERAL), ("Medical supplies", RUSH), ("", 0)], 2),
+    ("great_lakes_steel", [("Steel coil", GENERAL), ("Beam bundles", HEAVY), ("", 0)], 2),
+    ("atlas_aerospace", [("Avionics", FRAGILE), ("Spare parts", RUSH), ("", 0)], 2),
+    ("northgate_arms", [("Sealed crates", GENERAL), ("", 0), ("", 0)], 1),
+    ("port_authority", [("Port freight", GENERAL), ("Container gear", HEAVY), ("", 0)], 2),
+    ("apex_superalloys", [("Alloy stock", GENERAL), ("Castings", HEAVY), ("", 0)], 2),
+]
+/// The mix of tonnages a full board has.
+const LOAD_SIZES: [i64; 12] = [1, 2, 6, 1, 2, 4, 1, 2, 6, 1, 2, 4]
+
+@derive(bind.Pack)
+pub struct Load {
+    pub id: u64
+    pub firm: str
+    pub to_firm: str
+    pub goods: str
+    pub class: u64
+    pub tonnes: i64
+    pub from: str
+    pub x0: i64
+    pub z0: i64
+    pub to: str
+    pub x: i64
+    pub z: i64
+    /// The list pay on the board; what was agreed once it is taken.
+    pub pay: i64
+    /// Ticks for the full pay, and those used up so far.
+    pub limit: i64
+    pub ticks: i64 = 0
+    pub owner: u64 = 0
+    pub biz: str = ""
+    pub deposit: i64 = 0
+    pub state: u64 = 0
+    pub truck: u64 = 0
+    pub damage: f64 = 0.0
+    /// The truck was lost once; it hung under a helicopter; the clock runs.
+    pub lost: bool = false
+    pub airlifted: bool = false
+    pub started: bool = false
+    /// Where the truck was a second ago and how whole it was; health below 0 = not known.
+    pub last_x: i64 = 0
+    pub last_z: i64 = 0
+    pub health: f64 = -1.0
+}
+
+@derive(bind.Pack)
+pub struct HaulBoard { pub u: u64, pub land: i64, pub wide: bool = false, pub offers: Vec<Load> = [] }
+
+/// A player who has looked at the board: online ticks toward the next offer, and how their last load ended.
+@derive(bind.Pack)
+pub struct Hauler { pub u: u64, pub credit: i64 = 0, pub last: str = "", pub no_arrow: bool = false }
+
+/// Where a player who hauls stands now.
+@derive(Copy)
+pub struct Stand { pub u: u64, pub x: i64, pub z: i64 }
+
+/// Somebody was told that they are at the yard where a load goes on or off.
+@derive(Copy, Eq)
+pub struct Hint { pub u: u64, pub load: u64, pub on: bool }
+
+@derive(bind.Pack)
+pub struct HaulState { pub next: u64 = 1, pub active: Vec<Load> = [], pub boards: Vec<HaulBoard> = [], pub haulers: Vec<Hauler> = [] }
+
+/// A pickup, van or box truck that somebody drives or that carries a load. `why` = why no yard loads it.
+pub struct Truck {
+    pub id: u64
+    pub driver: u64
+    pub tonnes: i64
+    pub dim: i32
+    pub x: i64
+    pub z: i64
+    /// 1 = whole.
+    pub health: f64
+    pub airlifted: bool = false
+    pub why: str = ""
+}
+
+/// Ten seconds of loading or unloading under way.
+pub struct Loading { pub u: u64, pub load: u64, pub unload: bool, pub truck: u64, pub left: i64, pub x: i64, pub z: i64 }
+
+// ---- pay ----
+
+/// To the nearest ten dollars, halves to even.
+priv fn round10(value: f64) -> i64 {
+    let tens = value / 10.0
+    let low = std.f64.floor(tens)
+    let whole = low.to_i64()
+    let rest = tens - low
+    (if rest > 0.5 || (rest == 0.5 && whole % 2 != 0) { whole + 1 } else { whole }) * 10
+}
+
+/// List pay: per block and tonne, and only a third of each block beyond 3000.
+pub fn haul_pay(blocks: i64, tonnes: i64, class: u64) -> i64 {
+    let far = std.num.min(blocks, 3000).to_f64() + 0.35 * std.num.max(0, blocks - 3000).to_f64()
+    round10((300.0 + far * (0.6 + 0.25 * std.num.min(tonnes, 8).to_f64())) * CLASS_PAY[class])
+}
+
+pub fn haul_deposit(pay: i64) -> i64 { round10(pay.to_f64() * 0.15) }
+
+/// Ticks for the full pay: the way by road at 7 blocks a second, doubled, and three minutes to spare.
+pub fn haul_limit(blocks: i64, class: u64) -> i64 {
+    let seconds = blocks.to_f64() * 1.3 / 7.0 * 2.0 + 180.0
+    jround(seconds * (if class == RUSH { 0.6 } else { 1.0 }) * 20.0)
+}
+
+/// All of it in time, falling to half at twice the time, then nothing.
+priv fn late_part(ticks: i64, limit: i64) -> f64 {
+    if ticks <= limit { 1.0 } else if ticks > limit * 2 { 0.0 } else { 1.0 - 0.5 * (ticks - limit).to_f64() / limit.to_f64() }
+}
+
+pub fn Load.worth(load: Load) -> i64 {
+    let part = late_part(load.ticks, load.limit) * (1.0 - std.num.min(MOST_DAMAGE, load.damage))
+    if load.lost { part *= 0.75 }
+    if load.airlifted { part *= 0.5 }
+    round10(load.pay.to_f64() * part)
+}
+
+priv fn truck_for(tonnes: i64) -> str { if tonnes <= 1 { "pickup, van or box truck" } else if tonnes <= 2 { "van or box truck" } else { "box truck" } }
+
+// ---- the board ----
+
+priv fn yards_on(market: Market, land: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..market.ship.stops.len() { if market.ship.stops[i].kind == "yard" && market.ship.stops[i].land == land { out.push(i) } }
+    out
+}
+
+/// The land mass of the nearest yard, or none when the world has no yards.
+priv fn land_here(market: Market, spot: Spot) -> Option<i64> {
+    if stop_near(market, "yard", spot.x, spot.z, ANY) is .Some(i) { .Some(market.ship.stops[i].land) } else { .None }
+}
+
+/// Every yard keeps the same two firms.
+priv fn firm_at(yard: u64, which: u64) -> u64 { (yard + which * 7) % FIRMS.len() }
+
+/// An offer of so many tonnes from a yard to one far enough away.
+priv fn haul_offer(mut market: Market, from: u64, tonnes: i64, mut rng: ic_core.Rng) -> Option<Load> {
+    let a = market.ship.stops[from].clone()
+    let ends: Vec<u64> = []
+    for i in yards_on(market, a.land) { if dist2(a.x, a.z, market.ship.stops[i].x, market.ship.stops[i].z) >= HAUL_LEAST { ends.push(i) } }
+    if ends.len() == 0 { return .None }
+    let end = ends[rng.next_int(ends.len())]
+    let b = market.ship.stops[end].clone()
+    let picks: Vec<(u64, u64)> = []
+    // The two firms of this yard first; when neither sends this size, any firm.
+    for all in [false, true] {
+        if picks.len() > 0 { break }
+        for f in 0..FIRMS.len() {
+            if !all && f != firm_at(from, 0) && f != firm_at(from, 1) { continue }
+            for g in 0..FIRMS[f].2 { if (FIRMS[f].1[g].1 == HEAVY) == (tonnes >= 4) { picks.push((f, g)) } }
+        }
+    }
+    let (f, g) = picks[rng.next_int(picks.len())]
+    let class = FIRMS[f].1[g].1
+    let blocks = dist2(a.x, a.z, b.x, b.z)
+    let id = market.haul.next
+    market.haul.next += 1
+    .Some(Load { id: id, firm: FIRMS[f].0.clone(), to_firm: FIRMS[firm_at(end, 0)].0.clone(), goods: FIRMS[f].1[g].0.clone(), class: class, tonnes: tonnes,
+        from: a.name, x0: a.x, z0: a.z, to: b.name, x: b.x, z: b.z, pay: haul_pay(blocks, tonnes, class), limit: haul_limit(blocks, class) })
+}
+
+/// The tonnage the board is shortest of; of two equally short ones the rarer.
+priv fn size_short(offers: Vec<Load>) -> i64 {
+    let best = LOAD_SIZES[0]
+    let most: i64 = -1000
+    let least: i64 = 0
+    for size in LOAD_SIZES {
+        let want: i64 = 0
+        for i in 0..=offers.len() { if LOAD_SIZES[i % LOAD_SIZES.len()] == size { want += 1 } }
+        let have = offers.filter({ o => o.tonnes == size }).len().to_i64()
+        if want - have > most || (want - have == most && have < least) {
+            most = want - have
+            least = have
+            best = size
+        }
+    }
+    best
+}
+
+/// Puts one more offer on a board, from a yard close by while there are few of those.
+priv fn haul_add(mut market: Market, at: u64, spot: Spot, mut rng: ic_core.Rng) -> bool {
+    let here = yards_on(market, market.haul.boards[at].land)
+    if here.len() < 2 { return false }
+    here.sort_by { a, b => dist2(spot.x, spot.z, market.ship.stops[a].x, market.ship.stops[a].z).cmp(dist2(spot.x, spot.z, market.ship.stops[b].x, market.ship.stops[b].z)) }
+    let pool = here.len()
+    if market.haul.boards[at].offers.filter({ o => dist2(spot.x, spot.z, o.x0, o.z0) <= HAUL_NEAR }).len() < 4 {
+        let close = here.filter({ y => dist2(spot.x, spot.z, market.ship.stops[y].x, market.ship.stops[y].z) <= HAUL_NEAR }).len()
+        pool = std.num.max(close, std.num.min(3, here.len()))
+    }
+    let size = size_short(market.haul.boards[at].offers)
+    for _try in 0..20 {
+        if haul_offer(mut market, here[rng.next_int(pool)], size, mut rng) is .Some(load) {
+            market.haul.boards[at].offers.push(load)
+            return true
+        }
+    }
+    false
+}
+
+priv fn ships(market: Market, player: u64) -> bool { if market.payer(player) is .Some(at) { market.biz.list[at].kind == "shipping" } else { false } }
+
+priv fn board_size(market: Market, player: u64) -> u64 { if ships(market, player) { HAUL_BOARD_SHIPPING } else { HAUL_BOARD } }
+
+priv fn haul_rng(market: Market, player: u64, now: i64) -> ic_core.Rng {
+    ic_core.Rng.new(market.seed * 17 + now * 31 + (player & 0xFFFF_FFFF).to_i64() + market.haul.next.to_i64() * 1009)
+}
+
+priv fn hauler(mut market: Market, player: u64) -> u64 {
+    for i in 0..market.haul.haulers.len() { if market.haul.haulers[i].u == player { return i } }
+    market.haul.haulers.push(Hauler { u: player })
+    market.haul.haulers.len() - 1
+}
+
+priv fn board_at(market: Market, player: u64, land: i64) -> Option<u64> {
+    for i in 0..market.haul.boards.len() { if market.haul.boards[i].u == player && market.haul.boards[i].land == land { return .Some(i) } }
+    .None
+}
+
+/// The player's board where they are, filled the first time they look. Four more places come with a shipping company.
+pub fn Market.haul_board(mut market: Market, player: u64, spot: Spot, now: i64) -> Option<u64> {
+    let .Some(land) = land_here(market, spot) else { return .None }
+    let wide = ships(market, player)
+    let found = board_at(market, player, land)
+    if found is .Some(at) { if market.haul.boards[at].wide || !wide { return .Some(at) } }
+    let at = if found is .Some(i) { i } else {
+        market.haul.boards.push(HaulBoard { u: player, land: land })
+        market.haul.boards.len() - 1
+    }
+    let _ = hauler(mut market, player)
+    market.haul.boards[at].wide = wide
+    let rng = haul_rng(market, player, now)
+    while market.haul.boards[at].offers.len() < board_size(market, player) { if !haul_add(mut market, at, spot, mut rng) { break } }
+    .Some(at)
+}
+
+// ---- taking, loading, delivering ----
+
+priv fn in_load(market: Market, load: Load, player: u64) -> bool {
+    if player == load.owner || market.together(player, load.owner) { return true }
+    if market.biz_find(load.biz) is .Some(at) { market.biz.list[at].role(player) >= 0 } else { false }
+}
+
+priv fn truck_of(market: Market, driver: u64) -> Option<u64> {
+    for i in 0..market.trucks.len() { if market.trucks[i].driver == driver && driver != 0 { return .Some(i) } }
+    .None
+}
+
+/// The load this player can do something about: the one on the truck they drive, their own, or one of their company.
+pub fn Market.haul_job(market: Market, player: u64) -> Option<u64> {
+    if truck_of(market, player) is .Some(t) {
+        for i in 0..market.haul.active.len() {
+            if market.haul.active[i].truck == market.trucks[t].id && market.haul.active[i].state == LOADED && in_load(market, market.haul.active[i], player) { return .Some(i) }
+        }
+    }
+    for own in [true, false] {
+        for i in 0..market.haul.active.len() {
+            if (market.haul.active[i].owner == player) == own && in_load(market, market.haul.active[i], player) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn own_load(market: Market, player: u64) -> Option<u64> {
+    for i in 0..market.haul.active.len() { if market.haul.active[i].owner == player { return .Some(i) } }
+    .None
+}
+
+pub fn Market.haul_take(mut market: Market, player: u64, spot: Spot, id: u64, day: i64) -> str {
+    if own_load(market, player).is_some() { return "You already have a load. Deliver or abandon it first." }
+    if spot.wanted { return "No firm hands you a load while the police are looking for you." }
+    if spot.jailed { return "No firm hands you a load while you are in jail." }
+    let place: Option<(u64, u64)> = .None
+    for b in 0..market.haul.boards.len() {
+        if market.haul.boards[b].u != player { continue }
+        for o in 0..market.haul.boards[b].offers.len() { if market.haul.boards[b].offers[o].id == id { place = .Some((b, o)) } }
+    }
+    let .Some((b, o)) = place else { return "That offer is gone." }
+    let load = market.haul.boards[b].offers[o].clone()
+    if ships(market, player) { load.pay = round10(load.pay.to_f64() * 1.1) }
+    load.deposit = haul_deposit(load.pay)
+    if market.payer(player) is .Some(at) { load.biz = market.biz.list[at].id.clone() }
+    if !market.charge(player, load.deposit, "Haul deposit, load #$id", day) { return if load.biz == "" { "You need ${ic_core.money(load.deposit)} for the deposit." } else { "The company cannot pay the ${ic_core.money(load.deposit)} deposit." } }
+    market.haul.boards[b].offers = market.haul.boards[b].offers.filter { l => l.id != id }
+    load.owner = player
+    load.state = WAITS
+    let said = "Pick up ${load.tonnes} t of ${load.goods.lower()} at the ${load.from}, x ${load.x0} z ${load.z0}: ${way_text(spot.x, spot.z, load.x0, load.z0)} of you. Drive a ${truck_for(load.tonnes)} there, stop, and press Load."
+    market.tell(player, "§e[Hauling] $said")
+    market.haul.active.push(load)
+    said
+}
+
+// Hired drivers haul too. Whoever hires them keeps their trips and their money; the board only gives the offer away.
+
+/// The offer that pays the most on the player's board. `pay` is what the firm pays this account: a shipping company gets more.
+pub fn Market.haul_best(mut market: Market, player: u64, account: str, spot: Spot, now: i64) -> Option<Load> {
+    let at = market.haul_board(player, spot, now)?
+    let best: Option<u64> = .None
+    let most: i64 = -1
+    for o in 0..market.haul.boards[at].offers.len() {
+        if market.haul.boards[at].offers[o].pay > most {
+            most = market.haul.boards[at].offers[o].pay
+            best = .Some(o)
+        }
+    }
+    let load = market.haul.boards[at].offers[best?].clone()
+    let shipping = account.starts_with("b:") && market.biz_find(owned(account[2..])) is .Some(b) && market.biz.list[b].kind == "shipping"
+    if shipping { load.pay = round10(load.pay.to_f64() * 1.1) }
+    .Some(load)
+}
+
+/// A hired driver has it: nobody else can take it any more.
+pub fn Market.haul_given(mut market: Market, id: u64) { for b in mut market.haul.boards { b.offers.retain { o => o.id != id } } }
+
+/// Ticks a hired driver is out with it: the way by road at 7 blocks a second, and loading twice.
+pub fn Load.drive_ticks(load: Load) -> i64 { jround(dist2(load.x0, load.z0, load.x, load.z).to_f64() * 1.3 / 7.0 * 20.0) + 2 * LOAD_SECONDS * 20 }
+
+/// Why this player cannot load or unload now, or "".
+priv fn haul_refusal(market: Market, player: u64, spot: Spot, unload: bool) -> str {
+    let .Some(i) = market.haul_job(player) else { return "You have no load. Take one off the board first." }
+    let load = market.haul.active[i]
+    if !unload && load.state == LOADED { return "The load is already on the truck." }
+    if unload && load.state != LOADED { return "Nothing is on the truck yet: load at the ${load.from} first." }
+    if spot.jailed { return "The load waits until you are out of jail." }
+    if !unload && spot.wanted { return "The yard waits for the police to stop looking for you." }
+    let .Some(t) = truck_of(market, player) else { return "Sit in the driver seat of a pickup, van or box truck first." }
+    let truck = market.trucks[t]
+    if truck.why != "" { return truck.why.clone() }
+    if truck.tonnes < load.tonnes { return "This load is ${load.tonnes} t and this vehicle carries ${truck.tonnes} t: bring a ${truck_for(load.tonnes)}." }
+    if unload && truck.id != load.truck { return "The load is not on this vehicle: drive the one it was loaded on." }
+    if !unload { for o in market.haul.active { if o.state == LOADED && o.truck == truck.id { return "This truck already has a load." } } }
+    let (x, z) = if unload { (load.x, load.z) } else { (load.x0, load.z0) }
+    if truck.dim != 0 || dist2(truck.x, truck.z, x, z) > YARD_ZONE { return "Drive to the ${if unload { load.to } else { load.from }} first, x $x z $z: ${way_text(truck.x, truck.z, x, z)}." }
+    ""
+}
+
+/// Starts ten seconds of loading or unloading; the truck has to stand still.
+pub fn Market.haul_work(mut market: Market, player: u64, spot: Spot, unload: bool) -> str {
+    let why = haul_refusal(market, player, spot, unload)
+    if why != "" { return why }
+    let t = truck_of(market, player) ?? 0
+    let i = market.haul_job(player) ?? 0
+    let work = Loading { u: player, load: market.haul.active[i].id, unload: unload, truck: market.trucks[t].id, left: LOAD_SECONDS, x: market.trucks[t].x, z: market.trucks[t].z }
+    market.loadings = market.loadings.filter { w => w.u != player }
+    market.loadings.push(work)
+    "${if unload { "Unloading" } else { "Loading" }} takes $LOAD_SECONDS seconds. Stay stopped."
+}
+
+priv fn haul_loaded(mut market: Market, i: u64, t: u64) {
+    let truck = market.trucks[t].clone()
+    market.haul.active[i].state = LOADED
+    market.haul.active[i].truck = truck.id
+    market.haul.active[i].started = true
+    market.haul.active[i].last_x = truck.x
+    market.haul.active[i].last_z = truck.z
+    market.haul.active[i].health = truck.health
+    let load = market.haul.active[i]
+    market.tell(truck.driver, "§e[Hauling] Loaded. Deliver to the ${load.to}, x ${load.x} z ${load.z}: ${way_text(truck.x, truck.z, load.x, load.z)}. Full pay if you arrive within ${clock(load.limit - load.ticks)}.")
+}
+
+/// Money of a load goes where the deposit came from, or to its owner when that company is gone.
+priv fn haul_credit(mut market: Market, load: Load, amount: i64, why: str, day: i64) {
+    if amount <= 0 { return }
+    if market.biz_find(load.biz) is .Some(at) { market.biz_income(at, load.owner, amount, why, day) } else { market.pay(load.owner, amount, why, day) }
+}
+
+priv fn haul_deliver(mut market: Market, i: u64, by: u64, tonnes: i64, now: i64) {
+    let load = market.haul.active.remove(i) ?? return
+    let pay = load.worth()
+    haul_credit(mut market, load, load.deposit, "Haul deposit back, load #${load.id}", now / 24000)
+    haul_credit(mut market, load, pay, "Haul pay, load #${load.id}", now / 24000)
+    let less = if pay < load.pay { " (of ${ic_core.money(load.pay)})" } else { "" }
+    market.tell(by, "§a[Hauling] Delivered. ${ic_core.money(pay)} pay$less and your ${ic_core.money(load.deposit)} deposit are paid.")
+    if by != load.owner { market.tell(load.owner, "§a[Hauling] ${market.player_name(by)} delivered your load: ${ic_core.money(pay)} and the deposit are paid.") }
+    market.chime(by, false)
+    let h = hauler(mut market, load.owner)
+    market.haul.haulers[h].last = "Last load: ${load.goods} delivered to the ${load.to}, paid ${ic_core.money(pay)} plus your ${ic_core.money(load.deposit)} deposit."
+    market.fact_add(load.owner, "hauls", 1)
+    return_load(mut market, load, tonnes, now)
+}
+
+/// A load back from where the last one ended, so nobody has to drive home empty.
+priv fn return_load(mut market: Market, load: Load, tonnes: i64, now: i64) {
+    let yard: Option<u64> = .None
+    for i in 0..market.ship.stops.len() { if market.ship.stops[i].kind == "yard" && market.ship.stops[i].name == load.to { yard = .Some(i) } }
+    let .Some(from) = yard else { return }
+    let .Some(at) = board_at(market, load.owner, market.ship.stops[from].land) else { return }
+    for o in market.haul.boards[at].offers { if o.x0 == load.x && o.z0 == load.z && o.tonnes <= tonnes { return } }
+    let sizes: Vec<i64> = if tonnes >= 6 { [2, 4, 6] } else if tonnes >= 2 { [1, 2] } else { [1] }
+    let rng = haul_rng(market, load.owner, now)
+    let size = sizes[rng.next_int(sizes.len())]
+    let .Some(back) = haul_offer(mut market, from, size, mut rng) else { return }
+    while market.haul.boards[at].offers.len() >= board_size(market, load.owner) { let _ = market.haul.boards[at].offers.remove(0) ?? return }
+    market.haul.boards[at].offers.push(back)
+    let h = hauler(mut market, load.owner)
+    market.haul.haulers[h].credit = std.num.max(-2 * HAUL_REFILL, market.haul.haulers[h].credit - HAUL_REFILL)
+}
+
+/// The truck is gone: the cargo is back at its yard for three quarters of the pay, the clock runs on.
+priv fn haul_lost(mut market: Market, i: u64, why: str) {
+    if market.haul.active[i].state != LOADED { return }
+    market.haul.active[i].state = WAITS
+    market.haul.active[i].truck = 0
+    market.haul.active[i].lost = true
+    let load = market.haul.active[i]
+    market.tell(load.owner, "§c[Hauling] $why The cargo is back at the ${load.from} (x ${load.x0} z ${load.z0}). The pay is now three quarters, your deposit is safe, the clock keeps running.")
+}
+
+/// A vehicle was destroyed, not just out of sight. Whoever keeps the vehicles calls this.
+pub fn Market.truck_gone(mut market: Market, truck: u64) {
+    for i in 0..market.haul.active.len() {
+        if market.haul.active[i].state == LOADED && market.haul.active[i].truck == truck { haul_lost(mut market, i, "The truck with your load is gone.") }
+    }
+}
+
+/// A sudden stop shakes the cargo by 5%; fragile goods suffer twice.
+pub fn Market.truck_jolt(mut market: Market, truck: u64) {
+    for load in mut market.haul.active { if load.state == LOADED && load.truck == truck { harm(mut load, 0.05) } }
+}
+
+priv fn harm(mut load: Load, by: f64) { load.damage = std.num.min(MOST_DAMAGE, load.damage + by * (if load.class == FRAGILE { 2.0 } else { 1.0 })) }
+
+priv fn haul_fail(mut market: Market, i: u64, why: str) {
+    let load = market.haul.active.remove(i) ?? return
+    let h = hauler(mut market, load.owner)
+    market.haul.haulers[h].last = "Last load: ${load.goods} $why. The ${ic_core.money(load.deposit)} deposit is lost."
+    market.tell(load.owner, "§c[Hauling] Your load of ${load.goods.lower()} $why. The ${ic_core.money(load.deposit)} deposit is lost.")
+}
+
+/// Once a second: loading goes on, clocks run, trucks are looked after, new offers come in.
+priv fn haul_second(mut market: Market, now: i64) {
+    haul_loading(mut market, now)
+    let i: u64 = 0
+    while i < market.haul.active.len() {
+        if market.haul.active[i].state == LOADED { haul_watch(mut market, i) }
+        let load = market.haul.active[i]
+        let runs = load.started && !market.jailed.contains(load.owner)
+            && (market.here.contains(load.owner) || (load.state == LOADED && driven_by_us(market, load)))
+        if runs {
+            market.haul.active[i].ticks += 20
+            if market.haul.active[i].ticks > market.haul.active[i].limit * 2 {
+                haul_fail(mut market, i, "was not delivered in twice the time")
+                continue
+            }
+        }
+        i += 1
+    }
+    for h in 0..market.haul.haulers.len() {
+        let u = market.haul.haulers[h].u
+        if !market.here.contains(u) { continue }
+        market.haul.haulers[h].credit = std.num.min(HAUL_REFILL, market.haul.haulers[h].credit + 20)
+        if market.haul.haulers[h].credit < HAUL_REFILL { continue }
+        // The new offer is near them, on the board of the land they are on.
+        let .Some(k) = market.stands.find_index({ s => s.u == u }) else { continue }
+        let spot = Spot { x: market.stands[k].x, z: market.stands[k].z }
+        let .Some(land) = land_here(market, spot) else { continue }
+        let .Some(b) = board_at(market, u, land) else { continue }
+        if market.haul.boards[b].offers.len() >= board_size(market, u) { continue }
+        let rng = haul_rng(market, u, now)
+        if haul_add(mut market, b, spot, mut rng) { market.haul.haulers[h].credit -= HAUL_REFILL }
+    }
+    haul_hints(mut market)
+}
+
+/// Tells who drives up to the yard, once for each end of a load, what to press.
+priv fn haul_hints(mut market: Market) {
+    if market.haul.active.is_empty() {
+        market.hints.clear()
+        return
+    }
+    for t in 0..market.trucks.len() {
+        let (u, id, x, z) = (market.trucks[t].driver, market.trucks[t].id, market.trucks[t].x, market.trucks[t].z)
+        if u == 0 || market.trucks[t].dim != 0 || market.trucks[t].tonnes == 0 { continue }
+        let .Some(i) = market.haul_job(u) else { continue }
+        let load = market.haul.active[i]
+        let on = load.state == LOADED
+        // Somebody else's load concerns only who drives the truck with it.
+        if load.owner != u && load.truck != id { continue }
+        if dist2(x, z, if on { load.x } else { load.x0 }, if on { load.z } else { load.z0 }) > YARD_ZONE { continue }
+        let hint = Hint { u: u, load: load.id, on: on }
+        if market.hints.contains(hint) || market.loadings.any({ w => w.u == u }) { continue }
+        market.hints.push(hint)
+        market.tell_link(u, "§e[Hauling] You are at the yard. Stop the truck and press ", if on { "[Unload]" } else { "[Load]" }, if on { "/haul unload" } else { "/haul load" }, "")
+    }
+}
+
+/// Does this player want no arrow to the yard?
+pub fn Market.no_arrow(market: Market, player: u64) -> bool { market.haul.haulers.any({ h => h.u == player && h.no_arrow }) }
+
+priv fn driven_by_us(market: Market, load: Load) -> bool {
+    for t in market.trucks { if t.id == load.truck && t.driver != 0 { return in_load(market, load, t.driver) && !market.jailed.contains(t.driver) } }
+    false
+}
+
+priv fn haul_loading(mut market: Market, now: i64) {
+    let going: Vec<Loading> = market.loadings.clone()
+    market.loadings.clear()
+    for w in going {
+        let spot = Spot { jailed: market.jailed.contains(w.u) }
+        let word = if w.unload { "Unloading" } else { "Loading" }
+        let why = haul_refusal(market, w.u, spot, w.unload)
+        let t = truck_of(market, w.u) ?? 0
+        if why == "" {
+            if market.trucks[t].id != w.truck { why = "You changed vehicles." }
+            else if market.trucks[t].x != w.x || market.trucks[t].z != w.z { why = "Stop the truck, then press ${if w.unload { "Unload" } else { "Load" }} again." }
+        }
+        if why != "" {
+            market.tell(w.u, "§c[Hauling] $word stopped. $why")
+            continue
+        }
+        if w.left > 1 {
+            let on = w.clone()
+            on.left -= 1
+            market.loadings.push(on)
+            continue
+        }
+        let i = market.haul_job(w.u) ?? 0
+        if w.unload { haul_deliver(mut market, i, w.u, market.trucks[t].tonnes, now) } else { haul_loaded(mut market, i, t) }
+    }
+}
+
+/// Damage, jumps and helicopter slings of a truck with a load.
+priv fn haul_watch(mut market: Market, i: u64) {
+    let id = market.haul.active[i].truck
+    let at: Option<u64> = .None
+    for t in 0..market.trucks.len() { if market.trucks[t].id == id { at = .Some(t) } }
+    // Out of sight, the cargo stays on board.
+    let .Some(t) = at else { return }
+    let truck = market.trucks[t].clone()
+    if truck.dim != 0 {
+        haul_lost(mut market, i, "Your truck left this world.")
+        return
+    }
+    if dist2(truck.x, truck.z, market.haul.active[i].last_x, market.haul.active[i].last_z) > TRUCK_JUMP {
+        haul_lost(mut market, i, "Your truck jumped a long way at once, so the cargo did not come along.")
+        return
+    }
+    if truck.airlifted && !market.haul.active[i].airlifted {
+        market.haul.active[i].airlifted = true
+        market.tell(market.haul.active[i].owner, "§6[Hauling] Your load is flying under a helicopter: that pays half.")
+    }
+    let before = market.haul.active[i].health
+    if before >= 0.0 && truck.health < before { harm(mut market.haul.active[i], before - truck.health) }
+    market.haul.active[i].health = truck.health
+    market.haul.active[i].last_x = truck.x
+    market.haul.active[i].last_z = truck.z
+}
+
+// ---- on screen ----
+
+pub const DO_HAUL_VIEW: u32 = 78
+pub const DO_HAUL_TAKE: u32 = 79
+pub const DO_HAUL_WORK: u32 = 80
+pub const DO_HAUL_DROP: u32 = 81
+pub const DO_HAUL_ARROW: u32 = 122
+
+priv fn page_hauling(mut market: Market, look: Look, now: i64, mut p: ic_ui.Page) {
+    let player = look.player
+    let board = market.haul_board(player, look.spot, now)
+    let mine = own_load(market, player).is_some()
+    if market.haul_job(player) is .Some(i) {
+        let load = market.haul.active[i]
+        let on = load.state == LOADED
+        let worth = load.worth()
+        p.heading("${load.tonnes} t of ${load.goods} for ${client_name(market, load.firm)}${if load.class == FRAGILE { " (fragile: damage counts double)" } else if load.class == RUSH { " (rush)" } else { "" }}")
+        p.row(if on { "Deliver to" } else { "Load at" }, if on { "${load.to}, x ${load.x} z ${load.z}" } else { "${load.from}, x ${load.x0} z ${load.z0}" }, .Accent)
+        p.row("Way", if on { way_text(look.spot.x, look.spot.z, load.x, load.z) } else { way_text(look.spot.x, look.spot.z, load.x0, load.z0) }, .Plain)
+        if !on { p.row("Then to", "${load.to}, x ${load.x} z ${load.z}", .Plain) }
+        p.row("Goes to", client_name(market, load.to_firm), .Plain)
+        p.row("Pay", "${ic_core.money(worth)}${if worth < load.pay { " of ${ic_core.money(load.pay)}" } else { "" }}, and the ${ic_core.money(load.deposit)} deposit back", .Good)
+        p.button(DO_HAUL_ARROW, 0, 0, if market.no_arrow(player) { "Arrow: off" } else { "Arrow: on" })
+        p.row("Time for full pay", if load.ticks <= load.limit { clock(load.limit - load.ticks) } else { "over, the pay is falling" }, if load.ticks <= load.limit { .Plain } else { .Bad })
+        if load.damage > 0.0 { p.row("Damage", "${jround(load.damage * 100.0)}%", .Bad) }
+        let work: Option<i64> = .None
+        for w in market.loadings { if w.u == player { work = .Some(w.left) } }
+        if work is .Some(left) { p.text("Working, $left s: stay stopped.", .Warn) }
+        else { p.button_if(DO_HAUL_WORK, if on { 1 } else { 0 }, 0, if on { "Unload" } else { "Load" }, haul_refusal(market, player, look.spot, on)) }
+        if load.owner == player {
+            if on { p.button_ask(DO_HAUL_DROP, 1, 0, "The truck is lost: cargo back to the yard", "") }
+            p.button_ask(DO_HAUL_DROP, 0, 0, "Abandon the load, lose the deposit", "")
+        }
+    } else {
+        for h in market.haul.haulers { if h.u == player && h.last != "" { p.text(h.last, .Muted) } }
+    }
+    let .Some(at) = board else {
+        p.text("No firm has a yard in this world yet, so there is nothing to haul.", .Muted)
+        return
+    }
+    p.heading("Loads on offer")
+    if ships(market, player) { p.text("Shipping company: 12 offers and 10% more pay.", .Good) }
+    let order: Vec<(i64, u64)> = []
+    for o in 0..market.haul.boards[at].offers.len() {
+        let load = market.haul.boards[at].offers[o]
+        order.push((dist2(look.spot.x, look.spot.z, load.x0, load.z0), o))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    for one in order {
+        let load = market.haul.boards[at].offers[one.1]
+        let pay = if ships(market, player) { round10(load.pay.to_f64() * 1.1) } else { load.pay }
+        p.text("${load.tonnes} t ${load.goods}${if load.class == FRAGILE { ", fragile" } else if load.class == RUSH { ", rush" } else { "" }}: ${load.from} (${way_text(look.spot.x, look.spot.z, load.x0, load.z0)} of you) to ${load.to}, ${dist2(load.x0, load.z0, load.x, load.z)} blocks in ${clock(load.limit)}. Needs a ${truck_for(load.tonnes)}.", .Plain)
+        p.button_if(DO_HAUL_TAKE, load.id.to_i64(), 0, "Take it: pays ${ic_core.money(pay)}, deposit ${ic_core.money(haul_deposit(pay))}", if mine { "Finish your load first" } else { "" })
+    }
+}
+
+priv fn act_hauling(mut market: Market, look: Look, act: ic_ui.Action, now: i64) -> str {
+    let player = look.player
+    if act.verb == DO_HAUL_TAKE && act.a > 0 { return market.haul_take(player, look.spot, act.a.to_u64(), now / 24000) }
+    if act.verb == DO_HAUL_WORK { return market.haul_work(player, look.spot, act.a == 1) }
+    if act.verb == DO_HAUL_ARROW {
+        let h = hauler(mut market, player)
+        market.haul.haulers[h].no_arrow = !market.haul.haulers[h].no_arrow
+        return ""
+    }
+    if act.verb != DO_HAUL_DROP { return "" }
+    market.haul_drop(player, act.a == 1)
+}
+
+/// Gives a load up: with `lost` only the truck, else all of it and the deposit.
+pub fn Market.haul_drop(mut market: Market, player: u64, lost: bool) -> str {
+    let .Some(i) = own_load(market, player) else { return "You have no load of your own." }
+    if lost {
+        if market.haul.active[i].state != LOADED { return "There is no cargo on a truck." }
+        haul_lost(mut market, i, "You gave the truck up.")
+        return "The cargo is back at the pickup yard."
+    }
+    haul_fail(mut market, i, "was abandoned")
+    "Load abandoned."
+}

@@ -1,0 +1,338 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Who is at war with whom, what is on its way to whose land, and who guards it. The rules change only what is in here,
+// the realm's standings and the market's money; everything that has to happen in the world is written into a Turn.
+
+pub const SAVE_VERSION: u16 = 1
+pub const DAY: i64 = 24000
+/// How often `War.step` is due.
+pub const STEP: i64 = 20
+const MINUTE: i64 = 1200
+const HOUR: i64 = 72000
+/// Blocks from the box of a site at which somebody still takes part in a fight there.
+const NEAR: f64 = 96.0
+const GROUPS: [str; 6] = ["black_ledger", "sol_negro", "castellan", "iron_street", "tidewater", "dust_reckoning"]
+
+@derive(Copy, Eq)
+pub enum Voice {
+    Chat
+    /// Above the hotbar.
+    Bar
+    /// Chat with the raid horn.
+    Horn
+}
+
+/// `title` is shown big when it is not empty. `link` is what to click before the text, and the command a click types.
+pub struct Say { pub to: u64, pub voice: Voice, pub text: str, pub title: str = "", pub link: Option<(str, str)> = .None }
+
+/// Goods to look for on somebody's land, because an attack got through. `War.loot` picks from what was found.
+pub struct Loss {
+    pub owner: u64
+    pub source: str
+    /// What the player is told before the goods.
+    pub lead: str
+    pub land: Vec<ic_site.Area>
+    pub around: Spot
+    /// Machines whose chunks are looked through; without any only the ground around `around`.
+    pub near: Vec<Spot>
+    pub stacks: u64
+    /// Most their price together may be, -1 for any.
+    pub money: i64
+    /// A twentieth of what lies there, or 48.
+    pub share: bool
+}
+
+/// What a step wants done in the world.
+pub struct Turn {
+    pub clock: ic_realm.Clock
+    pub says: Vec<Say>
+    pub losses: Vec<Loss>
+    pub gifts: Vec<(u64, ic_market.Gift)>
+    pub drops: Vec<(Spot, ic_market.Gift)>
+    /// Raids that need ground to come from, by their owner.
+    pub musters: Vec<u64>
+    /// Slots of a player's things and how many go out of each.
+    pub takes: Vec<(u64, u64, i64)>
+    /// Crimes for the front page.
+    pub news: Vec<str>
+    /// Ammunition a runner brought to a gun.
+    pub loads: Vec<(Spot, str, i64)>
+    /// Doors to open or shut, sirens to sound for the next second, and lights to switch.
+    pub doors: Vec<(Spot, bool)>
+    pub sirens: Vec<Spot>
+    pub lights: Vec<(Spot, bool)>
+    /// Hired couriers who leave with guns (true) or are back from it, however that ended.
+    pub errands: Vec<(u32, bool)>
+    /// Fights that were lost, by the owner of the land and who they were against: their broken walls go on the list.
+    pub walls: Vec<(u64, str)>
+}
+
+pub fn Turn.new(clock: ic_realm.Clock) -> Turn { Turn { clock: clock, says: [], losses: [], gifts: [], drops: [], musters: [], takes: [], news: [], loads: [], doors: [], sirens: [], lights: [], errands: [], walls: [] } }
+
+fn Turn.say(mut t: Turn, to: u64, text: str) { t.says.push(Say { to: to, voice: .Chat, text: "[War] $text" }) }
+fn Turn.link(mut t: Turn, to: u64, label: str, command: str, text: str) { t.says.push(Say { to: to, voice: .Chat, text: text.clone(), link: .Some((label.clone(), command.clone())) }) }
+fn Turn.bar(mut t: Turn, to: u64, text: str) { t.says.push(Say { to: to, voice: .Bar, text: text.clone() }) }
+fn Turn.horn(mut t: Turn, to: u64, title: str, text: str) { t.says.push(Say { to: to, voice: .Horn, text: "[War] $title: $text", title: title.clone() }) }
+fn Turn.shady(mut t: Turn, to: u64, text: str) { t.says.push(Say { to: to, voice: .Chat, text: "[Underground] $text" }) }
+fn Turn.staff(mut t: Turn, to: u64, text: str) { t.says.push(Say { to: to, voice: .Chat, text: "[Garrison] $text" }) }
+
+/// A player in the game.
+pub struct Boss {
+    pub who: ic_site.Who
+    pub x: f64, pub y: f64, pub z: f64
+    /// Alive and in the overworld.
+    pub here: bool
+    /// Where somebody can stand around them, the nearest first; looked up when guards are sent there.
+    pub spots: Vec<Spot>
+    /// Empty slots in the inventory: returned goods wait for one.
+    pub room: i64
+    /// Attacks leave them alone for now.
+    pub spared: bool
+    /// Everything they own or share.
+    pub places: Vec<Place>
+    pub guns: Vec<Gun>
+    /// Their hired couriers who are free: number and name.
+    pub couriers: Vec<(u32, str)>
+    /// Has at least one courier, free or on the way.
+    pub sends: bool
+    /// Ticks they had played when they came in, -1 until the first step.
+    since: i64
+}
+
+pub fn Boss.new(who: ic_site.Who) -> Boss { Boss { who: who.clone(), x: 0.0, y: 0.0, z: 0.0, here: false, spots: [], room: 0, spared: false, places: [], guns: [], couriers: [], sends: false, since: -1 } }
+
+// ---- what is saved ----
+
+@derive(Eq, bind.Pack)
+pub enum Campaign {
+    Peace
+    /// `won` waves, on `step` of the round of stages; a nation's surrender needs its jets beaten once.
+    Fighting { source: str, won: i64, step: i64, jets: bool }
+    /// They want to surrender for this much.
+    Offered { source: str, cash: i64 }
+}
+
+pub fn Campaign.source(c: Campaign) -> str {
+    match c {
+        .Peace => "",
+        .Fighting { source, .. } => source.clone(),
+        .Offered { source, .. } => source.clone(),
+    }
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum March {
+    /// Ticks of play until they are there.
+    Coming(i64)
+    /// Something else kept them; the warning is given again when things are calm.
+    Waiting
+    /// The player left in the middle of it: settled by numbers.
+    Deserted
+}
+
+@derive(bind.Pack)
+pub struct Threat { pub source: str, pub place: u64, pub march: March, pub drill: bool }
+
+/// Goods somebody carried off. After `left` ticks of play the police bring them back.
+@derive(bind.Pack)
+pub struct Held { pub source: str, pub item: str, pub count: i64, pub damage: i64, pub grade: i64, pub inspected: bool, pub paid: i64, pub price: i64, pub left: i64 }
+
+/// A machine out of order until it is paid for, or `left` ticks of its owner's play are over.
+@derive(bind.Pack)
+pub struct Harm { pub owner: u64, pub at: Spot, pub name: str, pub price: i64, pub left: i64 }
+
+/// One player's side of it all. Times are ticks of the world unless they say play.
+@derive(bind.Pack)
+pub struct Front {
+    pub player: u64
+    /// When a source may attack again, and when it last did.
+    pub cooldown: Map<str, i64>, pub raided: Map<str, i64>
+    pub truce: Map<str, i64>
+    /// Who asked for war, and until when they wait.
+    pub asked: Vec<(str, i64)>
+    pub campaign: Campaign
+    pub roll_day: i64
+    pub won: i64, pub lost: i64
+    pub history: Vec<str>
+    /// Ticks played, and at how many the next attack is due, -1 for not known yet.
+    pub played: i64, pub next: i64
+    pub threat: Option<Threat>
+    pub held: Vec<Held>
+}
+
+@derive(bind.Pack)
+pub struct Book {
+    pub fronts: Vec<Front>
+    pub harm: Vec<Harm>
+    /// Command posts, data safes and barracks that stand.
+    pub posts: Vec<Spot>
+    pub safes: Vec<Spot>
+    pub barracks: Vec<Spot>
+    pub guards: Vec<Guard>
+    pub next: u64
+    /// The day players last brought two nations to war.
+    pub host_war: i64
+    pub arms: Arms
+    pub dumps: Vec<Dump>
+    pub consoles: Vec<Console>
+    pub buttons: Vec<Button>
+    pub targets: Vec<Target>
+    pub stands: Vec<Stand>
+    pub desks: Vec<Desk>
+    pub launches: Vec<Launch>
+    pub climbs: Vec<Climb>
+    pub shown: Vec<ShownPost>
+    pub guns: Vec<Emplaced>
+    pub panels: Vec<Panel>
+    pub forts: Vec<FortOrder>
+    /// Names of players whom somebody's gates and guards let pass.
+    pub guests: Vec<(u64, Vec<str>)>
+    /// What raiders broke in fights that still go on, and what lost ones left to repair.
+    pub breaches: Vec<Breach>
+    pub damage: Vec<Damage>
+    /// Vehicles put down for raiders, by their number in the garage.
+    pub army: Vec<u32>
+}
+
+pub struct War {
+    pub t: Tables
+    pub book: Book
+    pub bosses: Vec<Boss>
+    /// Not saved: a raid that is cut off starts over with a new warning.
+    pub raids: Vec<Raid>
+    pub rng: ic_core.Rng
+    /// Set by a caller who can put vehicles into the world. Without it everybody comes on foot, and nobody is left out for them.
+    pub drives: bool = false
+    unit: u64
+}
+
+pub fn War.new(move t: Tables, seed: i64) -> War {
+    War { t: t, book: Book { fronts: [], harm: [], posts: [], safes: [], barracks: [], guards: [], next: 1, host_war: -100, arms: Arms.new(), dumps: [], consoles: [], buttons: [], targets: [], stands: [], desks: [], launches: [], climbs: [], shown: [], guns: [], panels: [], forts: [], guests: [], breaches: [], damage: [], army: [] }, bosses: [], raids: [], rng: ic_core.Rng.new(seed), unit: 1 }
+}
+
+pub fn War.save(w: War) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(SAVE_VERSION).finish()
+    bind.Pack.pack(w.book, mut out.items)
+    out
+}
+
+/// Reads a whole save or, when it is damaged or of another version, changes nothing.
+pub fn War.load(mut w: War, raw: [u8]) -> bool {
+    if raw.len() < 2 || std.bytes.load_u16_le(raw, 0) != SAVE_VERSION { return false }
+    let body = raw[2..raw.len()]
+    try {
+        let r = bind.reader(body)?
+        let book: Book = bind.Pack.unpack(body, mut r)?
+        bind.finished(body, r)?
+        w.book = book
+        w.raids = []
+        w.proving_rest()
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+fn War.front(mut w: War, player: u64) -> u64 {
+    for i in 0..w.book.fronts.len() { if w.book.fronts[i].player == player { return i } }
+    w.book.fronts.push(Front { player: player, cooldown: Map.new(), raided: Map.new(), truce: Map.new(), asked: [], campaign: .Peace, roll_day: -1, won: 0, lost: 0,
+        history: [], played: 0, next: -1, threat: .None, held: [] })
+    w.book.fronts.len() - 1
+}
+
+pub fn War.boss(w: War, player: u64) -> Option<u64> {
+    for i in 0..w.bosses.len() { if w.bosses[i].who.key == player { return .Some(i) } }
+    .None
+}
+
+pub fn War.raid(w: War, player: u64) -> Option<u64> {
+    for i in 0..w.raids.len() { if w.raids[i].owner == player { return .Some(i) } }
+    .None
+}
+
+fn Front.note(mut f: Front, line: str) {
+    let all: Vec<str> = [line.clone()]
+    for old in f.history { if all.len() < 10 { all.push(old.clone()) } }
+    f.history = all
+}
+
+fn Front.truce_with(f: Front, source: str, now: i64) -> bool { (f.truce.lookup(source) ?? 0) > now }
+fn Front.asks(f: Front, source: str) -> bool { f.asked.any { a => a.0 == source } }
+fn Front.refuse(mut f: Front, source: str) -> bool {
+    let had = f.asks(source)
+    f.asked = f.asked.filter { a => a.0 != source }
+    had
+}
+
+fn Boss.place(b: Boss, key: u64) -> Option<u64> {
+    for i in 0..b.places.len() { if b.places[i].key == key { return .Some(i) } }
+    .None
+}
+fn Boss.owned(b: Boss, key: u64) -> Option<Place> {
+    let .Some(i) = b.place(key) else { return .None }
+    if b.places[i].owner == b.who.key { .Some(b.places[i].clone()) } else { .None }
+}
+/// Whether they share any of the place's land.
+fn Boss.in_on(b: Boss, p: Place) -> bool {
+    for q in b.places { for id in q.deeds { if p.deeds.contains(id) { return true } } }
+    false
+}
+
+/// The others in the game who share the place.
+fn War.team(w: War, p: Place) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for b in w.bosses { if b.who.key != p.owner && b.in_on(p) { out.push(b.who.key) } }
+    out
+}
+
+/// Bought wild land the player owns or shares: wars are fought there.
+fn Boss.has_ground(b: Boss) -> bool { b.places.any { p => p.wild } }
+
+// ---- sources ----
+
+/// Every nation, then the crime groups that raid.
+pub fn sources(rt: ic_realm.Tables) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rt.nations.len() { if rt.nations.text(i, 0) != "dust_reckoning" { out.push(rt.nations.text(i, 0).to_owned()) } }
+    for g in GROUPS { if is_crime(rt, g) { out.push(g.clone()) } }
+    out
+}
+
+fn is_crime(rt: ic_realm.Tables, source: str) -> bool { ic_realm.gang_exists(rt, source) }
+pub fn name_of(rt: ic_realm.Tables, source: str) -> str { if is_crime(rt, source) { ic_realm.gang_name(rt, source) } else { ic_realm.nation_name(rt, source) } }
+
+fn stand(realm: ic_realm.Realm, rt: ic_realm.Tables, player: u64, source: str) -> i64 {
+    if is_crime(rt, source) { realm.crime_standing(player, source) } else { realm.standing(rt, player, source) }
+}
+
+fn add_stand(mut realm: ic_realm.Realm, rt: ic_realm.Tables, player: u64, source: str, delta: i64, why: str, mut turn: Turn) {
+    if delta == 0 { return }
+    if is_crime(rt, source) {
+        if realm.crime_add_standing(rt, player, source, delta, why) is .Some(line) { turn.say(player, line) }
+    } else {
+        let _ = realm.add_standing(rt, player, source, delta, why, turn.clock.day)
+    }
+}
+
+/// Nobody who is paid bears a grudge.
+fn make_neutral(mut realm: ic_realm.Realm, rt: ic_realm.Tables, player: u64, source: str, why: str, mut turn: Turn) {
+    let now = stand(realm, rt, player, source)
+    if now < 0 { add_stand(mut realm, rt, player, source, -now, why, mut turn) }
+}
+
+fn warlike(rt: ic_realm.Tables, nation: str) -> bool {
+    let policy = ic_realm.policy_of(rt, nation).foreign
+    policy == "Aggressive" || policy == "Expansionist" || policy == "Company power"
+}
+
+/// Whether the source raids this player on its own.
+fn War.raids_them(w: War, realm: ic_realm.Realm, rt: ic_realm.Tables, player: u64, source: str) -> bool {
+    if is_crime(rt, source) { return stand(realm, rt, player, source) <= -50 }
+    // a warlike nation comes for whoever armed the one it is at war with
+    if !warlike(rt, source) { return false }
+    w.book.arms.dealers.any { d => d.player == player && d.armed.any({ n => realm.war_between(source, n) }) }
+}
+
+fn peace_cost(standing: i64) -> i64 { 5000 + 100 * std.num.max(0, -standing) }
+
+fn count(n: i64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }

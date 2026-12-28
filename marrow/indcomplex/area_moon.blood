@@ -1,0 +1,421 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Off the Earth: the ground of the Moon, travel to it and to the cabin in orbit, the ships that stand there, and
+// what keeps a player alive.
+
+const SUIT: [str; 4] = ["space_suit_boots", "space_suit_legs", "space_suit_torso", "space_helmet"]
+/// The slot of the boots; the rest of what a player wears follows.
+const WORN: u64 = 36
+const MOON_NEAR: i64 = 224
+/// The data pack's generator lays rock up to here, so a player never falls into nothing.
+const ROCK_LAID: i32 = 29
+
+// ---- blocks by name
+
+/// The game's name of a block as the rules write it.
+fn block_name(block: str) -> str {
+    if block == "moon_console" { return "$NS:moon_console[facing=south]" }
+    for theirs in ["water", "glass", "sea_lantern", "farmland"] { if block.starts_with(theirs) { return "minecraft:$block" } }
+    "$NS:$block"
+}
+
+/// The game's number of a block, `.None` before it told us its blocks.
+fn state_of(mut g: Game, block: str) -> Option<u32> needs { marrow.WorldRead } {
+    if g.cosmos.states.lookup(block) is .Some(state) { return .Some(state) }
+    let .Some(state) = ic_host.state_like(block_name(block)) else { return .None }
+    g.cosmos.states.insert(block.clone(), state)
+    .Some(state)
+}
+
+fn there(dim: i32, pos: ic_space.Pos) -> u32 needs { marrow.WorldRead } { ic_host.get_block(dim, pos.x.to_i32(), pos.y.to_i32(), pos.z.to_i32()) }
+
+fn stands(mut g: Game, dim: i32, pos: ic_space.Pos, block: str) -> bool needs { marrow.WorldRead } { state_of(mut g, block) == .Some(there(dim, pos)) }
+
+fn put_block(mut g: Game, dim: i32, pos: ic_space.Pos, block: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if state_of(mut g, block) is .Some(state) { ic_host.set_block(dim, pos.x.to_i32(), pos.y.to_i32(), pos.z.to_i32(), state) }
+}
+
+fn clear_block(dim: i32, pos: ic_space.Pos) needs { marrow.WorldWrite } { ic_host.set_block(dim, pos.x.to_i32(), pos.y.to_i32(), pos.z.to_i32(), 0) }
+
+fn is_there(dim: i32, pos: ic_space.Pos) -> bool needs { marrow.WorldRead } { ic_host.is_loaded(dim, pos.x.to_i32(), pos.z.to_i32()) }
+
+/// The first free height of a column, looked for from 40 above `pos` down.
+fn free_height(dim: i32, pos: ic_space.Pos) -> Option<i64> needs { marrow.WorldRead } {
+    if !is_there(dim, pos) { return .None }
+    let y = pos.y + 40
+    while y > 1 && there(dim, ic_space.Pos { y: y - 1, ..pos }) == 0 { y -= 1 }
+    if y > 1 { .Some(y) } else { .None }
+}
+
+/// Nothing there stops, burns or drowns a body.
+fn open_at(dim: i32, pos: ic_space.Pos) -> bool needs { marrow.WorldRead } { ic_host.footing(there(dim, pos)) is .Open }
+
+/// The first place at or above `pos` with two free blocks.
+fn clear_spot(dim: i32, pos: ic_space.Pos) -> ic_space.Pos needs { marrow.WorldRead } {
+    let at = pos
+    while at.y < SKY_TOP {
+        if open_at(dim, at) && open_at(dim, ic_space.Pos { y: at.y + 1, ..at }) { return at }
+        at.y += 1
+    }
+    pos
+}
+
+const SKY_TOP: i64 = 318
+
+/// Room for a body over something to stand on that does not hurt; water will do.
+fn safe_at(dim: i32, pos: ic_space.Pos) -> bool needs { marrow.WorldRead } {
+    if !open_at(dim, pos) || !open_at(dim, ic_space.Pos { y: pos.y + 1, ..pos }) { return false }
+    let floor = there(dim, ic_space.Pos { y: pos.y - 1, ..pos })
+    match ic_host.footing(floor) {
+        .Open => false,
+        .Avoid => ic_host.matter(floor).fluid && !ic_host.state_name(floor).starts_with("minecraft:lava"),
+        _ => true,
+    }
+}
+
+/// The nearest safe place within three blocks, on the same level first.
+fn safe_near(dim: i32, pos: ic_space.Pos) -> Option<ic_space.Pos> needs { marrow.WorldRead } {
+    let heights: [i64; 7] = [0, 1, -1, 2, -2, 3, -3]
+    for dy in heights {
+        for r in 0..4i64 {
+            for x in -r..r + 1 {
+                for z in -r..r + 1 {
+                    let at = ic_space.Pos { x: pos.x + x, y: pos.y + dy, z: pos.z + z }
+                    if std.num.max(x.abs(), z.abs()) == r && safe_at(dim, at) { return .Some(at) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Where somebody who left from `pos` comes down: there, on the ground below, or near by.
+fn home_ground(pos: ic_space.Pos) -> Option<ic_space.Pos> needs { marrow.WorldRead } {
+    let at = clear_spot(0, pos)
+    while at.y > WORLD_FLOOR.to_i64() && open_at(0, ic_space.Pos { y: at.y - 1, ..at }) { at.y -= 1 }
+    if safe_at(0, at) { .Some(at) } else { safe_near(0, pos) }
+}
+
+// ---- the ground
+
+/// Makes a new chunk of the Moon. Knows nothing of the game's state, because chunks are made in the middle of its hooks.
+fn grow_moon(dim: i32, cx: i32, cz: i32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(rock) = ic_host.state_like("$NS:moon_rock") else { return }
+    let .Some(dust) = ic_host.state_like("$NS:moon_regolith") else { return }
+    let .Some(ice) = ic_host.state_like("$NS:lunar_ice") else { return }
+    for x in cx * 16..cx * 16 + 16 {
+        for z in cz * 16..cz * 16 + 16 {
+            let top = ic_space.moon_height(x.to_i64(), z.to_i64()).to_i32()
+            let deep = top - ic_space.REGOLITH_DEPTH.to_i32()
+            if deep > ROCK_LAID { ic_host.fill_blocks(dim, (x, ROCK_LAID + 1, z), (x, deep, z), rock) }
+            ic_host.fill_blocks(dim, (x, deep + 1, z), (x, top, z), dust)
+            if ic_space.moon_ice(x.to_i64(), z.to_i64()) { ic_host.set_block(dim, x, top, z, ice) }
+            if top < ROCK_LAID { ic_host.fill_blocks(dim, (x, top + 1, z), (x, ROCK_LAID, z), 0) }
+        }
+    }
+}
+
+// ---- travel
+
+/// Does the player wear the whole pressure suit?
+fn suited(g: Game, player: u32) -> bool needs { marrow.WorldRead } {
+    for i in 0..SUIT.len() {
+        let h = ic_host.player_stack_get(player, (WORN + i).to_u16())
+        if h.count == 0 || g.trade.name_of(h.bits) != SUIT[i] { return false }
+    }
+    true
+}
+
+fn feet_at(player: u32, dim: i32, pos: ic_space.Pos) -> bool needs { marrow.WorldWrite } {
+    ic_host.teleport(player, dim, pos.x.to_f64() + 0.5, pos.y.to_f64(), pos.z.to_f64() + 0.5)
+}
+
+/// To a safe spot near the world's spawn, else in the spawn town, else in the middle of the world.
+fn to_spawn(mut g: Game, player: u32) -> bool needs { marrow.WorldRead } {
+    let town: (i64, i64) = match g.town_middle() { .Some(m) => (m.0, m.2), .None => (0, 0) }
+    let to = ic_host.world_spawn() ?? town
+    g.cosmos.commands.push("/execute in minecraft:overworld run spreadplayers ${to.0} ${to.1} 0 8 false ${ic_host.player_name(player)}")
+    true
+}
+
+/// Brings a player to a safe place at `pos`, else to the world's spawn. `.None` while the ground there is not loaded.
+fn arrive_safely(mut g: Game, player: u32, goal: ic_space.Goal, dim: i32, pos: ic_space.Pos) -> Option<bool> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !is_there(dim, pos) { return .None }
+    let to: Option<ic_space.Pos> = match goal {
+        .Bed => if ic_host.bed_stands(player) { safe_near(0, pos) } else { .None },
+        .Home(_) => home_ground(pos),
+        _ => .Some(safe_near(dim, pos) ?? pos),
+    }
+    .Some(match to { .Some(at) => feet_at(player, dim, at), .None => to_spawn(mut g, player) })
+}
+
+/// The world and the place a goal means, before anybody looked whether it is safe.
+fn goal_at(g: Game, player: u32, goal: ic_space.Goal) -> Option<(i32, ic_space.Pos)> needs { marrow.WorldRead } {
+    match goal {
+        .Cabin => .None,
+        .Moon(pos) => .Some((g.cosmos.moon, pos)),
+        .Home(pos) => .Some((0, pos)),
+        .Bed => match ic_host.bed_of(player) { .Some((dim, x, y, z)) => if dim == 0 { .Some((0, spot(x, y, z))) } else { .None }, .None => .None },
+    }
+}
+
+/// To a safe place. Where nobody is the ground is not loaded: then they go there first, and it is looked over at once.
+fn go_safely(mut g: Game, player: u32, goal: ic_space.Goal) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((dim, pos)) = goal_at(g, player, goal) else { return to_spawn(mut g, player) }
+    if arrive_safely(mut g, player, goal, dim, pos) is .Some(moved) { return moved }
+    g.cosmos.arrivals.push((player, goal))
+    feet_at(player, dim, if goal is .Bed { ic_space.Pos { y: pos.y + 1, ..pos } } else { pos })
+}
+
+fn settle_arrivals(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for (player, goal) in std.mem.take(mut g.cosmos.arrivals) {
+        let .Some((dim, pos)) = goal_at(g, player, goal) else { continue }
+        let .Some(pose) = ic_host.server_player_pose(player) else { continue }
+        if pose.0 == dim && arrive_safely(mut g, player, goal, dim, pos) is .None { g.cosmos.arrivals.push((player, goal)) }
+    }
+}
+
+/// Brings a player where the rules want them.
+fn take_there(mut g: Game, player: u32, goal: ic_space.Goal) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let moved = match goal {
+        .Cabin => {
+            let dim = g.cosmos.orbit
+            if dim != 0 { for piece in ic_space.cabin_pieces() { put_block(mut g, dim, piece.pos, piece.block) } }
+            dim != 0 && feet_at(player, dim, ic_space.Pos { y: ic_space.CABIN.y + 1, ..ic_space.CABIN })
+        },
+        .Moon(pos) => g.cosmos.moon != 0 && feet_at(player, g.cosmos.moon, clear_spot(g.cosmos.moon, pos)),
+        // Without a flight there is no place to go back to.
+        .Home(pos) => if pos == ic_space.NOWHERE { to_spawn(mut g, player) } else { go_safely(mut g, player, goal) },
+        .Bed => go_safely(mut g, player, goal),
+    }
+    if !moved { let _ = ic_host.tell(player, g.cosmos.catalog.say("way_closed", [])) }
+}
+
+/// The landing plain stays loaded while somebody is on the way to it, and while a hull there is still to be taken away.
+fn hold_plain(g: Game) needs { marrow.WorldWrite } {
+    if g.cosmos.space.leaving.is_empty() && !g.cosmos.space.away.any({ a => a.phase is .Transit }) { return }
+    let cx = (ic_space.LANDING.x / 16).to_i32()
+    let cz = (ic_space.LANDING.z / 16).to_i32()
+    for dx in 0..2 { for dz in 0..6 { ic_host.keep_chunk(g.cosmos.moon, cx + dx.to_i32() - 1, cz + dz.to_i32() - 3) } }
+}
+
+/// Room for a ship with its hatch at `hatch`.
+fn ship_fits(mut g: Game, hatch: ic_space.Pos) -> bool needs { marrow.WorldRead } {
+    let shell = state_of(mut g, "moon_ship_shell")
+    let control = state_of(mut g, "lander_descent")
+    for x in 0..8 {
+        for y in 0..9 {
+            for z in 0..5 {
+                let block = there(g.cosmos.moon, ic_space.Pos { x: hatch.x + x.to_i64() - 2, y: hatch.y + y.to_i64(), z: hatch.z + z.to_i64() - 2 })
+                if block != 0 && shell != .Some(block) && control != .Some(block) { return false }
+            }
+        }
+    }
+    true
+}
+
+// ---- ships that stand
+
+fn somebody_near(g: Game, dim: i32, pos: ic_space.Pos, reach: i64) -> bool {
+    for person in g.cosmos.people {
+        if person.dim == dim && (person.pos.x - pos.x).abs() < reach && (person.pos.z - pos.z).abs() < reach { return true }
+    }
+    false
+}
+
+/// The unseen hull of a ship, once: only air is filled, and never around somebody.
+fn close_hull(mut g: Game, middle: ic_space.Pos, height: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dim = g.cosmos.moon
+    if !is_there(dim, middle) || there(dim, ic_space.Pos { y: middle.y + 2, ..middle }) != 0 { return }
+    for person in g.cosmos.people {
+        if person.dim == dim && (person.pos.x - middle.x).abs() <= 3 && (person.pos.z - middle.z).abs() <= 3 && person.pos.y <= middle.y + height { return }
+    }
+    for pos in ic_space.hull_spots(middle, height) { if there(dim, pos) == 0 { put_block(mut g, dim, pos, "moon_ship_shell") } }
+}
+
+fn stand_ship(mut g: Game, hatch: ic_space.Pos, height: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dim = g.cosmos.moon
+    if !is_there(dim, hatch) || !somebody_near(g, dim, hatch, MOON_NEAR) { return }
+    if there(dim, hatch) == 0 { put_block(mut g, dim, hatch, "lander_descent") }
+    close_hull(mut g, ic_space.Pos { x: hatch.x + ic_space.HATCH, ..hatch }, height)
+}
+
+fn stand_ships(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.cosmos.space.lander_down { stand_ship(mut g, ic_space.LANDER, ic_space.LANDER_HIGH) }
+    for hatch in g.cosmos.space.parked() { stand_ship(mut g, hatch, ic_space.ARGOSY_HIGH) }
+    let dim = g.cosmos.moon
+    let gone: Vec<ic_space.Pos> = []
+    for hatch in g.cosmos.space.leaving { if is_there(dim, hatch) { gone.push(hatch) } }
+    for hatch in gone {
+        g.cosmos.space.leaving.retain { other => other != hatch }
+        if stands(mut g, dim, hatch, "lander_descent") { clear_block(dim, hatch) }
+        for pos in ic_space.hull_spots(ic_space.Pos { x: hatch.x + ic_space.HATCH, ..hatch }, ic_space.ARGOSY_HIGH) {
+            if stands(mut g, dim, pos, "moon_ship_shell") { clear_block(dim, pos) }
+        }
+    }
+}
+
+// ---- time
+
+/// Twice a second: travellers and landings, ships and bases that somebody sees, and air. Every hundred ticks the bases
+/// of owners who are here go on.
+fn moon_step(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.cosmos.moon != 0 {
+        hold_plain(g)
+        stand_ships(mut g)
+        for i in 0..g.cosmos.space.bases.len() { if g.cosmos.space.bases[i].slot.is_some() { visit_base(mut g, i) } }
+    }
+    if g.clock % 20 == 7 {
+        for i in 0..g.cosmos.people.len() {
+            let person = g.cosmos.people[i]
+            let staff = ic_host.plays_free(person.player) && ic_host.is_staff(person.player)
+            g.cosmos.space.watch(g.cosmos.catalog, person.key, world_of(g, person.dim), person.pos, staff)
+            breathe(mut g, person)
+            if g.cosmos.space.traveller(person.key) is .Some(at) && g.cosmos.space.away[at].phase is .Transit {
+                let left = std.num.max(0, g.cosmos.space.away[at].arrive_at - g.cosmos.now + 19) / 20
+                ic_host.hint(person.player, g.cosmos.catalog.say("to_moon", ["$left"]))
+            }
+        }
+        land_ready(mut g)
+        first_steps(mut g)
+    }
+    if g.clock % ic_space.BASE_STEP.to_u64() != 17 { return }
+    for i in 0..g.cosmos.space.bases.len() {
+        if member_here(g, g.cosmos.space.bases[i].owner) is .None { continue }
+        // The crew's day is paid by whoever hired them, if they are here and have the money.
+        let boss = g.cosmos.space.bases[i].hirer
+        let wages = ic_space.CREW_WAGE * g.cosmos.space.bases[i].crew
+        let can = player_of(g, boss) is .Some(_) && g.trade.market.balance(boss) >= wages
+        let owed = g.cosmos.space.bases[i].paid <= 0
+        g.cosmos.space.run_base(g.cosmos.catalog, i, { _, _ => can })
+        if owed && g.cosmos.space.bases[i].paid > 0 { let _ = g.trade.market.charge(boss, wages, "Moon base crew, one day", g.cosmos.now / DAY) }
+    }
+}
+
+fn land_ready(mut g: Game) needs { marrow.WorldRead } {
+    let due = false
+    for away in g.cosmos.space.away { if away.phase is .Transit && away.arrive_at <= g.cosmos.now { due = true } }
+    if !due { return }
+    let blocked: Vec<ic_space.Pos> = []
+    for hatch in ic_space.parking_spots() { if !ship_fits(mut g, hatch) { blocked.push(hatch) } }
+    g.cosmos.space.land_crews(g.cosmos.catalog, g.cosmos.now, { hatch => !blocked.contains(hatch) })
+}
+
+// ---- weight
+
+struct Pull { place: ic_space.World, attribute: str, name: str, amount: f64, share: bool }
+
+const PULLS: [Pull; 4] = [
+    Pull { place: .Moon, attribute: "minecraft:gravity", name: "$NS:moon_gravity", amount: -0.83, share: true },
+    Pull { place: .Moon, attribute: "minecraft:safe_fall_distance", name: "$NS:moon_gravity", amount: 14.6, share: false },
+    Pull { place: .Moon, attribute: "minecraft:fall_damage_multiplier", name: "$NS:moon_gravity", amount: -0.83, share: true },
+    Pull { place: .Orbit, attribute: "minecraft:gravity", name: "$NS:orbit_gravity", amount: -0.85, share: true },
+]
+
+/// In no world yet: rose again a moment ago.
+const NO_WORLD: i32 = -2_147_483_648
+
+/// Gives everybody the weight of their world, once when they come to it. What failed is tried again a tick later.
+/// Whoever joins the game in the middle of a trip goes home.
+fn weigh_players(mut g: Game) needs { marrow.WorldWrite } {
+    if g.cosmos.moon == 0 { return }
+    for i in 0..g.cosmos.people.len() {
+        let person = g.cosmos.people[i]
+        let before = g.cosmos.weighed.lookup(person.player)
+        if before == .Some(person.dim) { continue }
+        let place = world_of(g, person.dim)
+        if before is .None && (place != .Earth || g.cosmos.space.traveller(person.key).is_some()) {
+            g.cosmos.space.send_home(person.key, g.cosmos.catalog.say("left_trip", []))
+        }
+        let done = true
+        for pull in PULLS {
+            if pull.place != place { ic_host.unmodify(person.player, pull.attribute, pull.name) }
+            else if !ic_host.modify(person.player, pull.attribute, pull.name, pull.amount, pull.share) { done = false }
+        }
+        if done { g.cosmos.weighed.insert(person.player, person.dim) }
+    }
+}
+
+/// Who rose again has a new body of plain weight, though the game gives it the old number. Nobody rises off the Earth.
+pub fn Game.rose(mut g: Game, player: u32, dim: i32) {
+    g.cosmos.weighed.insert(player, NO_WORLD)
+    if world_of(g, dim) != .Earth {
+        if key_of(g, player) is .Some(key) { g.cosmos.space.send_home(key, "") }
+    }
+}
+
+/// A player's account as the last tick saw it.
+fn key_of(g: Game, player: u32) -> Option<u64> {
+    for person in g.cosmos.people { if person.player == player { return .Some(person.key) } }
+    .None
+}
+
+fn space_leave(mut g: Game, player: u32) {
+    let _ = g.cosmos.weighed.remove(player)
+    if key_of(g, player) is .Some(key) { g.cosmos.space.left(key) }
+}
+
+// ---- staying alive
+
+fn beside_hatch(hatch: ic_space.Pos, pos: ic_space.Pos) -> bool {
+    (pos.x - hatch.x).abs() <= 4 && (pos.z - hatch.z).abs() <= 4 && pos.y - hatch.y >= -2 && pos.y - hatch.y <= 3
+}
+
+/// Air to breathe without a suit: by a ship's hatch, in a station module, in a base with power.
+fn has_air(g: Game, pos: ic_space.Pos) -> bool {
+    let space = g.cosmos.space
+    if space.lander_down && beside_hatch(ic_space.LANDER, pos) || space.breathable(g.cosmos.catalog, pos) { return true }
+    for hatch in space.parked() { if beside_hatch(hatch, pos) { return true } }
+    for room in space.rooms { if room.place == .Moon && room.holds(pos) { return true } }
+    false
+}
+
+/// With the research "Life support" every third second costs no air.
+fn suit_breath(g: Game, key: u64) -> ic_space.Breath {
+    if g.clock / 20 % 3 == 0 && g.trade.market.knows_node(key, "l4") { .Saved } else { .Suit }
+}
+
+/// One second of one player.
+fn breathe(mut g: Game, person: Person) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if world_of(g, person.dim) != .Moon || ic_host.plays_free(person.player) {
+        let _ = g.cosmos.airs.remove(person.key)
+        return
+    }
+    let suit = suited(g, person.player)
+    let air: ic_space.Air = g.cosmos.airs.lookup(person.key) ?? ic_space.Air {}
+    let words = air.step(g.cosmos.catalog, if has_air(g, person.pos) || in_rover(g, person.key) { .Room } else if suit { suit_breath(g, person.key) } else { .Bare })
+    if words != "" { let _ = ic_host.tell(person.player, words) }
+    if air.out() {
+        rescue(mut g, person, "blackout")
+        return
+    }
+    g.cosmos.airs.insert(person.key, air)
+    tell_space(person.player, .Air { left: std.num.max(0, if suit { air.left } else { air.bare }).to_u16(), suit: suit })
+}
+
+/// From the Moon to the player's own habitat, else to their bed; from orbit to where they left. They keep everything.
+fn rescue(mut g: Game, person: Person, why: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let _ = g.cosmos.airs.remove(person.key)
+    ic_host.make_whole(person.player)
+    let words = g.cosmos.catalog.say(why, [])
+    let shelter = g.cosmos.space.shelter(g.cosmos.catalog, { owner => belongs(g.trade.market, owner, person.key) })
+    let moon = world_of(g, person.dim) == .Moon
+    if moon && shelter is .Some(pos) {
+        let _ = ic_host.tell(person.player, words)
+        let _ = go_safely(mut g, person.player, .Moon(pos))
+    } else {
+        if moon { g.cosmos.space.to_bed(person.key, words) } else { g.cosmos.space.send_home(person.key, words) }
+        do_notices(mut g)
+    }
+}
+
+/// A hit that would kill somebody off the Earth: true when they were rescued instead.
+pub fn Game.moon_saves(mut g: Game, player: u32, hit: f32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.cosmos.people.len() {
+        let person = g.cosmos.people[i]
+        if person.player != player || world_of(g, person.dim) == .Earth || !ic_host.dies_of(player, hit) { continue }
+        rescue(mut g, person, if world_of(g, person.dim) == .Moon { "rescued" } else { "orbit_blackout" })
+        return true
+    }
+    false
+}

@@ -1,0 +1,181 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Everything that can be robbed, one row each: what opens it and how long that takes, how loud it is, what is in it and
+// when it is full again. The loot itself is rolled by the rules of `fight`; the game part does the cutting and the giving.
+
+@derive(Copy, Eq)
+pub enum Haul { Cargo, CashCrate, CashShelf, GoldShelf, Bonds, Jewels, Plaques, Till, Truck, Case { good: Gem }, Register }
+
+/// What lies in a display case.
+@derive(Copy, Eq)
+pub enum Gem { Ring, Necklace, Watch, Gem, Phone, Laptop }
+
+/// How it is opened. `Staff` is by hand, but only from behind the counter; `Breach` uses the tool up; `Smash` is breaking
+/// the block, and `Pry` one click with a cutter or a lockpick.
+@derive(Copy, Eq)
+pub enum Way { Hand, Staff, Cut, Breach, Smash, Pry }
+
+pub struct Mark {
+    /// The block, and what its state must say, in the words of the table block_props: some differ from the original's. The truck has no block: `move` drives it.
+    pub block: str
+    pub state: str
+    pub way: Way
+    pub haul: Haul
+    /// Stars at least for the alarm, and what the deed adds to them.
+    pub stars: i64
+    pub more: i64
+    /// How far the alarm reaches, and whether sirens and reinforcements follow it.
+    pub radius: i64
+    pub heist: bool
+    /// What the state says while it is full, and after a robbery. A till shows nothing.
+    pub full: str
+    pub robbed: str
+    /// Into the thief's hands, or out in front of it.
+    pub hands: bool
+    pub news: str
+    pub done: str
+}
+
+/// What the thief is wanted for.
+pub fn Mark.deed(m: Mark) -> str {
+    match m.way {
+        .Cut => "you cut open a locked crate",
+        .Smash => "you smashed a jewelry case",
+        .Pry => "you robbed a store",
+        .Breach => "you attacked a cash truck",
+        _ => if m.block == "plaque_rack" { "you robbed the casino" } else { "you robbed the bank" },
+    }
+}
+
+pub const CUT_TICKS: i64 = 100
+/// Nothing is put back while a player is this near.
+pub const REFILL_FAR: f64 = 16.0
+
+fn crate_mark(state: str, haul: Haul, news: str) -> Mark {
+    Mark { block: "secured_crate", state: state.clone(), way: .Cut, haul: haul, stars: 2, more: 1, radius: 44, heist: true, full: "open=false",
+        robbed: "open=true", hands: false, news: news.clone(), done: "ALARM! Guards are coming." }
+}
+
+fn shelf_mark(block: str, state: str, haul: Haul, news: str, done: str) -> Mark {
+    Mark { block: block.clone(), state: state.clone(), way: .Hand, haul: haul, stars: 3, more: 0, radius: 48, heist: false, full: "stocked=true",
+        robbed: "stocked=false", hands: true, news: news.clone(), done: done.clone() }
+}
+
+fn case_mark(kind: str, good: Gem) -> Mark {
+    Mark { block: "jewel_case", state: "kind_gem=$kind", way: .Smash, haul: .Case { good: good }, stars: 2, more: 0, radius: 40, heist: true, full: "broken=false",
+        robbed: "broken=true", hands: false, news: "case", done: "Case smashed! Get out before the police come." }
+}
+
+pub fn marks() -> Vec<Mark> {
+    let grabbed = "Loot grabbed. Get out of there!"
+    [
+        crate_mark("kind_cargo=cargo", .Cargo, "crate"),
+        crate_mark("kind_cargo=cash", .CashCrate, "cashcrate"),
+        shelf_mark("vault_shelf", "kind=cash", .CashShelf, "bank", grabbed),
+        shelf_mark("vault_shelf", "kind=gold", .GoldShelf, "bank", grabbed),
+        shelf_mark("vault_shelf", "kind=bonds", .Bonds, "bank", grabbed),
+        shelf_mark("vault_shelf", "kind=jewels", .Jewels, "bank", grabbed),
+        shelf_mark("plaque_rack", "", .Plaques, "casino", "Plaques grabbed. Get out of there!"),
+        Mark { block: "bank_till", state: "", way: .Staff, haul: .Till, stars: 2, more: 0, radius: 40, heist: false, full: "", robbed: "", hands: true,
+            news: "bank", done: "" },
+        case_mark("ring", .Ring), case_mark("necklace", .Necklace), case_mark("watch", .Watch), case_mark("gem", .Gem), case_mark("phone", .Phone), case_mark("laptop", .Laptop),
+        Mark { block: "cash_register", state: "", way: .Pry, haul: .Register, stars: 2, more: 0, radius: 24, heist: true, full: "", robbed: "", hands: true,
+            news: "", done: "You grab the cash. Run!" },
+        Mark { block: "", state: "", way: .Breach, haul: .Truck, stars: 2, more: 0, radius: 48, heist: true, full: "", robbed: "", hands: false,
+            news: "truck", done: "" },
+    ]
+}
+
+/// The row of a block, from its name without the namespace, such as `vault_shelf[facing=north,kind=gold,stocked=true]`.
+pub fn mark_of(name: str) -> Option<Mark> {
+    for m in marks() {
+        if m.block != "" && name.starts_with("${m.block}[") && name.contains(m.state) { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// Whether a tool in the hand does for a row. The truck's doors give way to anything that breaks, cuts or drills.
+pub fn mark_opens(way: Way, tool: str) -> bool {
+    match way {
+        .Hand => true,
+        .Staff => true,
+        .Cut => tool == "bolt_cutters",
+        .Smash => false,
+        .Pry => tool == "bolt_cutters" || tool == "lockpick",
+        .Breach => {
+            for word in ["breach", "thermite", "torch", "drill", "crowbar", "lockpick", "c4", "cutting", "cutter", "explosive_charge"] {
+                if tool.contains(word) { return true }
+            }
+            false
+        },
+    }
+}
+
+/// `dx`, `dz` from the middle of the till to the thief; `fx`, `fz` is where the till looks, at its customers.
+pub fn behind_counter(dx: f64, dz: f64, fx: i64, fz: i64) -> bool { dx * fx.to_f64() + dz * fz.to_f64() < -0.3 }
+
+pub fn Haul.roll(haul: Haul, mut rng: ic_fight.LegacyRng) -> Vec<ic_fight.LootStack> {
+    match haul {
+        .Cargo => ic_fight.Stash.Cargo.roll(mut rng),
+        .CashCrate => ic_fight.Stash.CashCrate.roll(mut rng),
+        .CashShelf => ic_fight.Stash.CashShelf.roll(mut rng),
+        .GoldShelf => ic_fight.Stash.GoldShelf.roll(mut rng),
+        .Bonds => ic_fight.Stash.Bonds.roll(mut rng),
+        .Jewels => ic_fight.Stash.Jewels.roll(mut rng),
+        .Till => ic_fight.roll_till(mut rng),
+        .Register => [ic_fight.LootStack { item: "cash_bundle", count: 1, worth: 60 + rng.next_int(121).to_i64() }],
+        // worth nothing to the paper, and marked as stolen
+        .Case { good } => [ic_fight.LootStack { item: match good { .Ring => "jewel_ring", .Necklace => "jewel_necklace", .Watch => "jewel_watch",
+            .Gem => "jewel_gem", .Phone => "gadget_phone", .Laptop => "gadget_laptop" }, count: 1, worth: STOLEN }],
+        .Plaques => {
+            let out: Vec<ic_fight.LootStack> = []
+            for _i in 0..3 + rng.next_int(3) {
+                let f = rng.next_float()
+                out.push(ic_fight.LootStack { item: "casino_plaque", count: 1, worth: if f < 0.55 { 5000 } else if f < 0.9 { 10000 } else { 25000 } })
+            }
+            out
+        },
+        .Truck => {
+            // Each lot goes to one of 27 places in the vault; one that hits a taken place replaces what lay there.
+            let vault: Vec<(u64, i32)> = []
+            for _i in 0..3 + rng.next_int(4) {
+                let place = rng.next_int(27)
+                let count = 4 + rng.next_int(13).to_i32()
+                vault = vault.filter { v => v.0 != place }
+                vault.push((place, count))
+            }
+            let out: Vec<ic_fight.LootStack> = []
+            for v in vault { out.push(ic_fight.LootStack { item: "cash_bundle", count: v.1, worth: 1000 }) }
+            out
+        },
+    }
+}
+
+/// Minutes until something is full again.
+pub fn Realm.refill_minutes(mut realm: Realm, tables: Tables, at: Spot3, now: i64) -> i64 {
+    for r in realm.heist.restock { if r.x == at.x && r.y == at.y && r.z == at.z { return std.num.max(1, (r.at - now + 1199) / 1200) } }
+    // One that was emptied without us knowing, such as by a map: its time starts now.
+    realm.heist_schedule_restock(tables, at.x, at.y, at.z, now)
+    heist_restock_ticks(tables) / 1200
+}
+
+/// Sets when something that was just robbed is full again, for what takes less than the usual half hour.
+pub fn Realm.refill_at(mut realm: Realm, at: Spot3, due: i64) {
+    for r in mut realm.heist.restock { if r.x == at.x && r.y == at.y && r.z == at.z { r.at = due } }
+}
+
+/// For a till, which looks the same full and empty.
+pub fn Realm.still_empty(realm: Realm, at: Spot3, now: i64) -> bool {
+    realm.heist.restock.any({ r => r.x == at.x && r.y == at.y && r.z == at.z && r.at > now })
+}
+
+/// Everything whose time has come. The caller puts back what lies in loaded ground with nobody near, and tells `refilled`.
+pub fn Realm.refills(realm: Realm, now: i64) -> Vec<Spot3> {
+    let out: Vec<Spot3> = []
+    for r in realm.heist.restock { if r.at <= now { out.push(Spot3 { x: r.x, y: r.y, z: r.z }) } }
+    out
+}
+
+pub fn Realm.refilled(mut realm: Realm, at: Spot3) {
+    realm.heist.restock = realm.heist.restock.filter { r => r.x != at.x || r.y != at.y || r.z != at.z }
+}

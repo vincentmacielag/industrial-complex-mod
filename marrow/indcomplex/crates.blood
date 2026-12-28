@@ -1,0 +1,260 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Shipping Crates: deliveries are set down in them, and one with a way to ship sends the goods of won contracts by itself.
+
+const SHIP_CRATE: str = "ship_crate"
+/// Another crate is begun for what does not fit, up to this many; the rest goes into the owner's hands.
+const CRATES_MOST: i64 = 8
+/// How far around a spot there is looked for room for one.
+const CRATE_REACH: i64 = 8
+
+/// Sneaking with an empty hand changes how a crate ships. True when the click was that.
+fn crate_switch(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.block_hash != our(SHIP_CRATE) || ev.flags & ic_host.FLAG_SNEAK == 0 { return false }
+    if ic_host.player_stack_get(ev.player_id, ic_host.selected_slot(ev.player_id)).count > 0 { return false }
+    let account = g.trade.account(ev.player_id)
+    if account == 0 { return false }
+    let at = ic_sea.Pos { x: ev.x.to_i64(), y: ev.y.to_i64(), z: ev.z.to_i64() }
+    let by = g.work.put_down_by(ev.dim, ic_work.Pos.new(at.x, at.y, at.z))
+    let words = if !g.work.may_use(account, ev.dim, ic_work.Pos.new(at.x, at.y, at.z)) { "This crate belongs to ${g.trade.market.player_name(by)}." }
+        else if ev.dim != SEA_DIM { "Nothing is picked up at this place." }
+        else { g.waters.company.next_way(at) }
+    ic_host.hint(ev.player_id, words)
+    true
+}
+
+/// Every five seconds the crates with a way send what is whole in them; every second deliveries come to owners who are near.
+fn crates_tick(mut g: Game, c: Crowd) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.clock % 100 == 63 {
+        let i: u64 = 0
+        while i < g.waters.company.crates.len() {
+            let k = g.waters.company.crates[i]
+            if ic_host.is_loaded(SEA_DIM, k.at.x.to_i32(), k.at.z.to_i32()) && !is_block(SEA_DIM, k.at, SHIP_CRATE) {
+                let _ = g.waters.company.crates.swap_remove(i) ?? return
+                continue
+            }
+            crate_ships(mut g, k)
+            i += 1
+        }
+    }
+    if g.clock % 20 == 16 {
+        watch_parcels(mut g, c)
+        if !g.trade.market.ship.list.is_empty() { bring_goods(mut g, c) }
+    }
+}
+
+/// Sends one won contract of the owner whose goods are all in the crate, while the owner plays.
+fn crate_ships(mut g: Game, c: ic_sea.AutoCrate) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let pos = ic_work.Pos.new(c.at.x, c.at.y, c.at.z)
+    let owner = g.work.put_down_by(SEA_DIM, pos)
+    let .Some(r) = g.garage.rider_of(owner) else { return }
+    if !ic_host.is_loaded(SEA_DIM, c.at.x.to_i32(), c.at.z.to_i32()) { return }
+    let .Some(cell) = g.work.cell_at(SEA_DIM, pos) else { return }
+    if cell.role != .Store { return }
+    let held: Vec<ic_market.Held> = []
+    crate_holds(g, cell, 0, mut held)
+    if held.is_empty() { return }
+    let spot = spot_at(g, owner, SEA_DIM, c.at.x, c.at.z)
+    for i in 0..g.trade.market.board.contracts.len() {
+        let k = g.trade.market.board.contracts[i]
+        if k.state != 1 || k.kind != 0 { continue }
+        if ic_market.held_for(held, k.item, k.min_grade) < k.qty {
+            // Enough of a medicine that does not count: the crate says why it stays put.
+            let there: i64 = 0
+            for h in held { if h.item == k.item { there += h.count } }
+            if there >= k.qty && g.trade.market.is_medicine(k.item) { ic_host.hint(r.id, "Shipping crate: Clean room made only: medicine from your Pharma Clean Room counts. Shop, loot and older medicine has no mark: keep it, use it or sell it.") }
+            continue
+        }
+        let id = k.id
+        let gifts: Vec<ic_market.Gift> = []
+        let said = send_crate(mut g.trade.market, mut g.work, cell, owner, spot, id, c.way_name(), held.clone(), mut gifts)
+        if said.contains("not open for shipping") { continue }
+        for gift in gifts { g.trade.give(r.id, gift) }
+        if !ic_market.is_booked(said) { ic_host.hint(r.id, "Shipping crate: $said") }
+        repaint(mut g)
+        return
+    }
+}
+
+/// The way this crate was told to ship, "" for none.
+fn crate_way(g: Game, at: ic_work.Pos) -> str {
+    for c in g.waters.company.crates { if c.at.x == at.x && c.at.y == at.y && c.at.z == at.z { return c.way_name() } }
+    ""
+}
+
+/// The fee comes from the account the contract was taken for, and so the pay goes there, whatever its winner pays with now.
+fn send_crate(mut m: ic_market.Market, mut w: ic_work.Work, cell: ic_work.Cell, owner: u64, spot: ic_market.Spot, contract: u64, way: str, held: Vec<ic_market.Held>,
+    mut gifts: Vec<ic_market.Gift>) -> str {
+    let now = m.now
+    let account = w.contract_account(contract)
+    let paying = m.biz.pay_as.clone()
+    if account != "" { m.pay_with(owner, account) }
+    let said = m.ship_auto(owner, spot, contract, way, held, now, mut gifts) { slot, n => crate_gives(mut w, cell, slot, n) }
+    m.biz.pay_as = paying
+    if account != "" { m.ship_payee(contract, account) }
+    said
+}
+
+fn crate_gives(mut w: ic_work.Work, cell: ic_work.Cell, slot: u64, n: i64) -> bool {
+    let st = w.slot(cell, slot)
+    if n < 1 || st.count.to_i64() < n { return false }
+    let left = st.count - n.to_u32()
+    w.set_slot(cell, slot, if left == 0 { ic_work.Stack.empty() } else { ic_work.Stack { count: left, ..st } })
+    true
+}
+
+/// What lies in a crate, as the market sees it; its slots are counted from `first`.
+fn crate_holds(g: Game, cell: ic_work.Cell, first: u64, mut held: Vec<ic_market.Held>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.work.containers[cell.idx].items.len() {
+        let st = g.work.containers[cell.idx].items[i]
+        if st.is_empty() { continue }
+        let (marks, plain) = ic_host.marks_read(held_of(g, st).meta)
+        held.push(ic_market.Held { slot: first + i, item: g.work.t.items.ids[st.id.to_u64()].clone(), count: st.count.to_i64(), piece: g.trade.piece_of(marks), plain: plain })
+    }
+}
+
+/// Goods to send are also taken out of the crates this near, before those in the hands.
+const CRATE_NEAR: i64 = 24
+/// The slots of the first of them begin here, those of the next at twice that.
+const CRATE_SLOTS: u64 = 1000
+
+fn crates_near(g: Game, player: u32) -> Vec<ic_work.Cell> needs { marrow.WorldRead } {
+    let out: Vec<ic_work.Cell> = []
+    let (at, key) = (stand_of(player), g.trade.accounts.lookup(player) ?? 0)
+    let .Some(kind) = kind_of(g, our(SHIP_CRATE)) else { return out }
+    for i in 0..g.work.containers.len() {
+        let p = g.work.containers[i].at
+        if p.kind != kind || p.dim != at.dim || p.pos.dist_sqr(ic_work.Pos.new(at.x, at.y, at.z)) > CRATE_NEAR * CRATE_NEAR { continue }
+        if g.work.may_use(key, p.dim, p.pos) && ic_host.is_loaded(p.dim, p.pos.x.to_i32(), p.pos.z.to_i32()) { out.push(ic_work.Cell { role: .Store, idx: i }) }
+    }
+    out
+}
+
+fn goods_near(g: Game, player: u32, crates: Vec<ic_work.Cell>) -> Vec<ic_market.Held> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let out: Vec<ic_market.Held> = []
+    for k in 0..crates.len() { crate_holds(g, crates[k], (k + 1) * CRATE_SLOTS, mut out) }
+    for h in g.trade.held(player) { out.push(h.clone()) }
+    out
+}
+
+/// The goods of a won contract that are there while its owner is away: a manager who runs a business of theirs hands them in.
+fn minded_shipments(mut g: Game) {
+    for i in 0..g.trade.market.ship.list.len() {
+        let s = g.trade.market.ship.list[i]
+        if s.stage != ic_market.ARRIVED || s.contract == 0 || g.trade.market.here.contains(s.owner) { continue }
+        let owner = s.owner
+        let minded = false
+        for c in g.work.office.crews {
+            if g.trade.market.account_owner(c.account) == owner && !c.waiting && g.work.staff_count(c.account, ic_work.RUNS_IT) > 0 && g.trade.boss(c.account) == 0 { minded = true }
+        }
+        if !minded { continue }
+        let now = g.trade.market.now
+        // The list is one shorter afterwards; the rest is looked at a second later.
+        if g.trade.market.ship_minded(i, now) is .Some((account, pay)) {
+            g.work.away_money(account, pay)
+            return
+        }
+    }
+}
+
+/// Bought goods that arrived stand in crates on the ground once their owner is within this many blocks.
+const BRING_NEAR: f64 = 70.0
+
+fn bring_goods(mut g: Game, c: Crowd) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.trade.market.ship.list.len() {
+        let s = g.trade.market.ship.list[i]
+        if s.stage != ic_market.ARRIVED || s.contract != 0 { continue }
+        let news = "§e[Shipping] Your delivery (${s.title}) arrived at ${s.to} (${s.x}, "
+        let (told, back, y) = (s.told, s.anywhere, s.y)
+        let (id, owner, x, z, way, lorry, things) = (s.id, s.owner, s.x, s.z, s.way, s.by_truck(), s.things())
+        let .Some(r) = g.garage.rider_of(owner) else { continue }
+        if back {
+            // Its contract is over: the goods come straight back.
+            let gifts: Vec<ic_market.Gift> = []
+            let _ = g.trade.market.ship_collect(owner, stand_of(r.id), id, mut gifts)
+            hand_delivery(mut g, r.id, gifts)
+            return
+        }
+        let far = ic_core.hypot(r.x - x.to_f64(), r.z - z.to_f64())
+        if r.dim != SEA_DIM || far > BRING_NEAR {
+            if !told {
+                g.trade.market.ship.list[i].told = true
+                let _ = ic_host.tell(r.id, if r.dim != SEA_DIM { "$news$z). Go there to collect it." } else { "$news$y, $z), ${far.to_i64()} blocks away. Go there and the crate appears." })
+            }
+            continue
+        }
+        // Beside the landing spot, not under the helicopter; and on the quay, beside the ship.
+        let (px, pz) = if way == ic_market.HELI { (x + 5, z + 4) } else if way == ic_market.BOAT { (x + 4, z) } else { (x, z) }
+        if !ic_host.is_loaded(SEA_DIM, px.to_i32(), pz.to_i32()) { continue }
+        let .Some(top) = ic_host.ground_top(SEA_DIM, px.to_i32(), pz.to_i32()) else { continue }
+        let goods = g.trade.market.ship_unload(owner, id)
+        if goods.is_empty() { continue }
+        let set = crates_down(mut g, r.id, ic_sea.Pos { x: px, y: top.to_i64() + 1, z: pz }, goods)
+        let said = match set {
+            .Some(at) => "§a[Shipping] Your delivery arrived: crate at ${at.x}, ${at.y}, ${at.z}.",
+            .None => "[Shipping] Your delivery arrived. There was no room for a crate, so you have it in your hands.",
+        }
+        let _ = ic_host.tell(r.id, said)
+        ring(r.id, false)
+        // The lorry pulls up at the crate, also with what came by train or by sea.
+        if lorry && set is .Some(at) { call_truck(mut g, c, owner, at.x, at.y, at.z, things, true) }
+        show_parcel(mut g, c, owner, way, x, z, false)
+        // The list is one shorter now; the next one comes a second later.
+        return
+    }
+}
+
+/// Sets goods down for their owner in crates on the ground around a spot, and says where the first one stands. What no
+/// crate can hold as it is goes into the owner's hands.
+fn crates_down(mut g: Game, player: u32, near: ic_sea.Pos, goods: Vec<ic_market.Gift>) -> Option<ic_sea.Pos>
+    needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let account = g.trade.account(player)
+    let first: Option<ic_sea.Pos> = .None
+    let crate: Option<ic_work.Cell> = .None
+    let kind = kind_of(g, our(SHIP_CRATE)) ?? 0
+    let used: i64 = 0
+    for gift in goods {
+        let whole = stack_for(g, gift)
+        let left = whole
+        while !left.is_empty() {
+            if crate is .Some(c) { left = g.work.give(c, left, 0.0) }
+            if left.is_empty() || used == CRATES_MOST { break }
+            let spot = crate_spot(ic_sea.Pos { x: near.x + used * 2 % 5, y: near.y, z: near.z + used / 3 * 2 })
+            used += 1
+            let .Some(at) = spot else { continue }
+            let pos = ic_work.Pos.new(at.x, at.y, at.z)
+            if !place_machine(mut g, kind, pos, 0, SEA_DIM) { continue }
+            g.work.belongs(SEA_DIM, pos, account)
+            crate = g.work.cell_at(SEA_DIM, pos)
+            if first is .None { first = .Some(at) }
+        }
+        let over = if whole.is_empty() { gift.count } else { left.count.to_i64() }
+        if over > 0 { g.trade.give(player, ic_market.Gift { item: gift.item.clone(), count: over, piece: gift.piece.clone() }) }
+    }
+    repaint(mut g)
+    first
+}
+
+/// The goods as they lie in a crate; empty when it would lose something that is known about them.
+fn stack_for(g: Game, gift: ic_market.Gift) -> ic_work.Stack needs { marrow.WorldRead, marrow.WorldWrite } {
+    let marks = marks_of(gift.piece)
+    let .Some(meta) = ic_host.marks_write(marks) else { return ic_work.Stack.empty() }
+    let st = stack_of(g, ic_host.StackInfo { bits: item_bits(gift.item)[0], count: gift.count.to_u32(), meta: meta })
+    if st.is_empty() || ic_host.marks_read(held_of(g, st).meta) != (marks, true) { return ic_work.Stack.empty() }
+    st
+}
+
+/// The nearest place on the ground with room for a crate and free air on it.
+fn crate_spot(want: ic_sea.Pos) -> Option<ic_sea.Pos> needs { marrow.WorldRead } {
+    for r in 0..CRATE_REACH + 1 { for dx in -r..r + 1 { for dz in -r..r + 1 {
+        if std.num.max(std.num.max(dx, -dx), std.num.max(dz, -dz)) != r { continue }
+        let (x, z) = (want.x + dx, want.z + dz)
+        if !ic_host.is_loaded(SEA_DIM, x.to_i32(), z.to_i32()) { continue }
+        let top = free_height(SEA_DIM, ic_space.Pos { x: x, y: want.y, z: z }) ?? want.y
+        for y in [want.y, want.y + 1, want.y - 1, top] {
+            if is_free(SEA_DIM, x, y, z) && ic_host.get_block(SEA_DIM, x.to_i32(), (y + 1).to_i32(), z.to_i32()) == 0
+                && bears(ic_host.get_block(SEA_DIM, x.to_i32(), (y - 1).to_i32(), z.to_i32())) { return .Some(ic_sea.Pos { x: x, y: y, z: z }) }
+        }
+    } } }
+    .None
+}

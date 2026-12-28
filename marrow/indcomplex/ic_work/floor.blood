@@ -1,0 +1,660 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Everything of this area that stands in the world: one map from block to thing, and what all kinds
+// have in common. A new kind is a role, a list in Work and a line in each match here.
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Place {
+    pub kind: u32,
+    pub pos: Pos,
+    pub face: u8,
+    pub dim: i32
+}
+
+@derive(Copy, Eq)
+pub struct Cell {
+    pub role: Role,
+    pub idx: u64
+}
+
+// One dimension-qualified block position through the cell map.
+@derive(Copy, Eq, Hash, Ord, bind.Pack)
+pub struct CellKey {
+    pub dim: i32,
+    pub x: i64,
+    pub y: i64,
+    pub z: i64
+}
+
+fn cell_key(dim: i32, pos: Pos) -> CellKey {
+    CellKey { dim: dim, x: pos.x, y: pos.y, z: pos.z }
+}
+
+fn CellKey.pos(k: CellKey) -> Pos { Pos.new(k.x, k.y, k.z) }
+
+pub fn Work.cell_at(w: Work, dim: i32, pos: Pos) -> Option<Cell> {
+    w.cells.lookup(cell_key(dim, pos))
+}
+
+pub fn Work.place_of(w: Work, c: Cell) -> Place {
+    match c.role {
+        .Machine => {
+            let m = w.machines[c.idx]
+            Place { kind: m.kind, pos: m.pos, face: m.face, dim: m.dim }
+        },
+        .Smelter => {
+            let s = w.smelters[c.idx]
+            Place { kind: s.type_idx, pos: s.pos, face: s.face, dim: s.dim }
+        },
+        .Generator => {
+            let g = w.gens[c.idx]
+            Place { kind: g.type_idx, pos: g.pos, face: g.face, dim: g.dim }
+        },
+        .Store => w.containers[c.idx].at,
+        .Cnc => w.cncs[c.idx].at,
+        .Belt => w.belts[c.idx].at,
+        .Arm => w.arms[c.idx].at,
+        .Tank => w.tanks[c.idx].at,
+        .Pump => w.pumps[c.idx].at,
+        .Refinery => w.refineries[c.idx].at,
+        .Battery => w.batteries[c.idx].at,
+        .Light => w.lights[c.idx].at,
+        .Switch => w.switches[c.idx].at,
+        .Panel => w.subs[c.idx].at,
+        .Node => w.nodes[c.idx].at,
+    }
+}
+
+fn index_cell(mut w: Work, c: Cell) {
+    let at = w.place_of(c)
+    w.ask_nation(at.dim, at.pos)
+    for p in cells(w.t.machines[at.kind.to_u64()], at.pos, at.face) {
+        w.cells.insert(cell_key(at.dim, p), c)
+    }
+}
+
+/// Builds the whole map again, after a load.
+pub fn Work.index_cells(mut w: Work) {
+    w.cells = Map.new()
+    for role in ROLES {
+        for i in 0..w.count_of(role) {
+            index_cell(mut w, Cell { role: role, idx: i })
+        }
+    }
+    w.floor_ver += 1
+}
+
+pub fn Work.count_of(w: Work, role: Role) -> u64 {
+    match role {
+        .Machine => w.machines.len(),
+        .Smelter => w.smelters.len(),
+        .Generator => w.gens.len(),
+        .Store => w.containers.len(),
+        .Cnc => w.cncs.len(),
+        .Belt => w.belts.len(),
+        .Arm => w.arms.len(),
+        .Tank => w.tanks.len(),
+        .Pump => w.pumps.len(),
+        .Refinery => w.refineries.len(),
+        .Battery => w.batteries.len(),
+        .Light => w.lights.len(),
+        .Switch => w.switches.len(),
+        .Panel => w.subs.len(),
+        .Node => w.nodes.len(),
+    }
+}
+
+/// Stands a new one at `at`, whose blocks must be free.
+pub fn Work.put(mut w: Work, at: Place) -> Cell {
+    let def = w.t.machines[at.kind.to_u64()]
+    let role = def.role
+    let slots = def.slots
+    let c = Cell { role: role, idx: w.count_of(role) }
+    let seed = w.seed + w.time + at.pos.x * 31 + at.pos.y * 17 + at.pos.z * 13 + c.idx.to_i64()
+    match role {
+        .Machine => {
+            let m = Machine.new(w.t, at.kind, at.pos, at.face, 0, seed)
+            m.dim = at.dim
+            w.machines.push(m)
+        },
+        .Smelter => {
+            let s = Smelter.new(def.smelt_kind)
+            s.type_idx = at.kind
+            s.pos = at.pos
+            s.face = at.face
+            s.dim = at.dim
+            w.smelters.push(s)
+        },
+        .Generator => {
+            let g = gen_default(w.t.gen_map.lookup_str(def.id) ?? 0, at.pos)
+            g.type_idx = at.kind
+            g.face = at.face
+            g.dim = at.dim
+            w.gens.push(g)
+        },
+        .Store => w.containers.push(Bin.new(at, slots)),
+        .Cnc => {
+            w.cncs.push(DesktopCnc.new(at, if def.kind == "MILLING" { CNC_MILL } else { CNC_LATHE }))
+            w.sims.push(.None)
+            w.previews.push(Preview.new())
+        },
+        .Belt => w.belts.push(Conveyor.new(at)),
+        .Arm => w.arms.push(Arm.new(at)),
+        .Tank => w.tanks.push(Tank { at: at, kind: -1, amount: 0 }),
+        .Pump => w.pumps.push(Pump.new(at)),
+        .Refinery => w.refineries.push(Refinery.new(at)),
+        .Battery => w.batteries.push(BatteryBank { at: at }),
+        .Light => {
+            w.lights.push(Light { at: at, street: def.h > 1, alt: false, lit: false, off: false, civic: false })
+            w.power_dirty = true
+        },
+        .Switch => w.switches.push(LightSwitch { at: at, on: true }),
+        .Node => w.nodes.push(Node.new(at, def.kind)),
+        .Panel => {
+            w.subs.push(Substation { at: at, town: false, nation: "", until: 0 })
+            w.power_dirty = true
+        },
+    }
+    w.repaint(c)
+    index_cell(mut w, c)
+    w.floor_ver += 1
+    c
+}
+
+/// What was in it, which it then no longer has.
+fn Work.contents(mut w: Work, c: Cell) -> Vec<Stack> {
+    match c.role {
+        .Machine => w.machines[c.idx].take_contents(w.t),
+        .Smelter => take_smelter(mut w.smelters[c.idx], w.t),
+        .Generator => gen_take_contents(mut w.gens[c.idx], w.t),
+        .Cnc => w.cncs[c.idx].take_contents(),
+        .Belt => {
+            let out: Vec<Stack> = []
+            for tray in w.belts[c.idx].items {
+                out.push(tray.stack)
+            }
+            out
+        },
+        .Arm => [w.arms[c.idx].held],
+        _ => {
+            let out: Vec<Stack> = []
+            for i in 0..w.slot_count(c) {
+                loop {
+                    let some = w.slot(c, i)
+                    if some.is_empty() {
+                        break
+                    }
+                    out.push(some)
+                    w.set_slot(c, i, Stack.empty())
+                }
+            }
+            out
+        },
+    }
+}
+
+fn drop_at<T>(mut list: Vec<T>, i: u64) {
+    let _ = list.swap_remove(i) ?? return
+}
+
+pub struct Taken {
+    pub blocks: Vec<Pos>,
+    pub drops: Vec<Stack>,
+    /// Finished parts a machine had no room for; they lie there until somebody takes them.
+    pub lasting: Vec<Stack>
+}
+
+/// Takes one away: the blocks it stood on and what was in it. The last of its kind gets its number.
+/// The panel of a town's substation only breaks: the town is dark until the repair crew puts it back.
+pub fn Work.take_down(mut w: Work, c: Cell) -> Taken {
+    let at = w.place_of(c)
+    let blocks = cells(w.t.machines[at.kind.to_u64()], at.pos, at.face)
+    if c.role == .Panel && w.subs[c.idx].town {
+        let _ = blackout(mut w, at.pos, at.dim, "the control panel was destroyed")
+        return Taken { blocks: blocks, drops: [], lasting: [] }
+    }
+    for p in blocks {
+        let _ = w.cells.remove(cell_key(at.dim, p))
+    }
+    let _ = w.beside.remove(cell_key(at.dim, at.pos))
+    let _ = w.placed.remove(cell_key(at.dim, at.pos))
+    let _ = w.pad_drones.remove(cell_key(at.dim, at.pos))
+    let lasting: Vec<Stack> = []
+    if c.role == .Machine {
+        for s in w.machines[c.idx].waiting { lasting.push(s) }
+        w.machines[c.idx].waiting.clear()
+    }
+    let drops = w.contents(c)
+    if c.role == .Store { for st in w.containers[c.idx].grid { drops.push(st) } }
+    drops.retain({ s => !s.is_empty() })
+    match c.role {
+        .Machine => drop_at(mut w.machines, c.idx),
+        .Smelter => drop_at(mut w.smelters, c.idx),
+        .Generator => {
+            drop_at(mut w.gens, c.idx)
+            w.power_dirty = true
+            w.power_ver += 1
+        },
+        .Store => drop_at(mut w.containers, c.idx),
+        .Cnc => {
+            drop_at(mut w.cncs, c.idx)
+            drop_at(mut w.sims, c.idx)
+            drop_at(mut w.previews, c.idx)
+        },
+        .Belt => drop_at(mut w.belts, c.idx),
+        .Arm => drop_at(mut w.arms, c.idx),
+        .Tank => drop_at(mut w.tanks, c.idx),
+        .Pump => drop_at(mut w.pumps, c.idx),
+        .Refinery => drop_at(mut w.refineries, c.idx),
+        .Battery => drop_at(mut w.batteries, c.idx),
+        .Light => drop_at(mut w.lights, c.idx),
+        .Switch => drop_at(mut w.switches, c.idx),
+        .Node => drop_at(mut w.nodes, c.idx),
+        .Panel => drop_at(mut w.subs, c.idx),
+    }
+    if c.idx < w.count_of(c.role) {
+        index_cell(mut w, c)
+    }
+    w.floor_ver += 1
+    Taken { blocks: blocks, drops: drops, lasting: lasting }
+}
+
+// ---- slots ----
+
+pub fn Work.slot_count(w: Work, c: Cell) -> u64 {
+    match c.role {
+        .Machine => 22,
+        .Smelter => 5,
+        .Store => w.containers[c.idx].items.len(),
+        .Cnc => 4,
+        .Refinery => 3,
+        .Node => w.nodes[c.idx].slots.len(),
+        .Generator | .Tank | .Pump => 1,
+        .Belt | .Arm | .Battery | .Light | .Switch | .Panel => 0,
+    }
+}
+
+// Barrels in a tank, well or refinery are only counted: their kind, how many, and how many fit.
+fn Work.barrels(w: Work, c: Cell, i: u64) -> (i8, u32, u32) {
+    match c.role {
+        .Tank => (w.tanks[c.idx].kind, w.tanks[c.idx].amount, TANK_CAP),
+        .Pump => (0, w.pumps[c.idx].buf, WELL_CAP),
+        _ => {
+            let r = w.refineries[c.idx]
+            if i == 0 {
+                (0, r.crude, CRUDE_CAP)
+            } else if i == 1 {
+                (1, r.fuel, PRODUCT_CAP)
+            } else {
+                (2, r.jet_out, PRODUCT_CAP)
+            }
+        },
+    }
+}
+
+/// The stack in a slot; of counted barrels as many as one stack holds.
+pub fn Work.slot(w: Work, c: Cell, i: u64) -> Stack {
+    match c.role {
+        .Machine => w.machines[c.idx].slots[i],
+        .Smelter => w.smelters[c.idx].slots[i],
+        .Store => w.containers[c.idx].items[i],
+        .Cnc => w.cncs[c.idx].slots[i],
+        .Node => w.nodes[c.idx].slots[i],
+        .Tank | .Pump | .Refinery => {
+            let (kind, amount, _cap) = w.barrels(c, i)
+            if kind < 0 || amount == 0 {
+                return Stack.empty()
+            }
+            let id = barrel_item(w.t, kind)
+            Stack.of(id, std.num.min(amount, w.t.items.max_stack[id.to_u64()]))
+        },
+        .Generator | .Belt | .Arm | .Battery | .Light | .Switch | .Panel => Stack.empty(),
+    }
+}
+
+/// Puts `st` in place of what `slot` shows; `room` says beforehand whether it belongs there.
+pub fn Work.set_slot(mut w: Work, c: Cell, i: u64, st: Stack) {
+    match c.role {
+        .Machine => {
+            w.machines[c.idx].slots[i] = st
+            w.machines[c.idx].resting = 0
+        },
+        .Smelter => w.smelters[c.idx].slots[i] = st,
+        .Store => w.containers[c.idx].items[i] = st,
+        .Cnc => w.cncs[c.idx].slots[i] = st,
+        .Node => w.nodes[c.idx].slots[i] = st,
+        .Generator => {
+            let _ = gen_add_fuel(mut w.gens[c.idx], w.t, st)
+        },
+        .Tank | .Pump | .Refinery => {
+            let (_kind, amount, _cap) = w.barrels(c, i)
+            let now = amount - w.slot(c, i).count + st.count
+            if c.role == .Tank {
+                w.tanks[c.idx].kind = if now == 0 {
+                    -1
+                } else if st.is_empty() {
+                    w.tanks[c.idx].kind
+                } else {
+                    barrel_kind(w.t, st.id)
+                }
+                w.tanks[c.idx].amount = now
+            } else if c.role == .Pump {
+                w.pumps[c.idx].buf = now
+            } else if i == 0 {
+                w.refineries[c.idx].crude = now
+            } else if i == 1 {
+                w.refineries[c.idx].fuel = now
+            } else {
+                w.refineries[c.idx].jet_out = now
+            }
+        },
+        .Belt | .Arm | .Battery | .Light | .Switch | .Panel => (),
+    }
+}
+
+/// How many of `st` may lie in the slot when a player puts them there, 0 when they do not belong.
+pub fn Work.slot_room(w: Work, c: Cell, i: u64, st: Stack) -> u32 {
+    if st.is_empty() {
+        return 0
+    }
+    let items = w.t.items
+    let id = st.id.to_u64()
+    let fits = match c.role {
+        .Machine => if i == 6 {
+            items.is_insert[id]
+        } else if i >= 7 && i < 10 {
+            items.upgrade[id] > 0
+        } else {
+            i < 6 || i >= 16
+        },
+        .Smelter => i < 3 && smelter_takes(w.t, w.smelters[c.idx].kind, st) || i == 3 && vanilla_burn(w.t, st.id) > 0,
+        // No backpack goes into a backpack.
+        .Store => w.containers[c.idx].at.dim != BAG_DIM || !w.t.is_bag(st.id),
+        .Cnc => i == 0 && material_of(w.t, st).len() > 0 || i == 1 && items.ids[id] == PROGRAM_CARD,
+        .Generator => {
+            let trial = w.gens[c.idx].clone()
+            return gen_add_fuel(mut trial, w.t, st)
+        },
+        .Tank | .Refinery => {
+            let (kind, amount, cap) = w.barrels(c, i)
+            let mine = barrel_kind(w.t, st.id)
+            if i > 0 || mine < 0 || mine != kind && kind >= 0 {
+                return 0
+            }
+            return w.slot(c, i).count + cap - amount
+        },
+        .Node => return w.node_room(c.idx, i, st),
+        .Pump | .Belt | .Arm | .Battery | .Light | .Switch | .Panel => false,
+    }
+    if fits {
+        items.max_stack[id]
+    } else {
+        0
+    }
+}
+
+/// The slot to try first when a player shift-clicks `st` in.
+pub fn Work.first_slot(w: Work, c: Cell, st: Stack) -> u64 {
+    if c.role == .Smelter && vanilla_burn(w.t, st.id) > 0 {
+        return 3
+    }
+    if c.role != .Machine || st.is_empty() {
+        return 0
+    }
+    if w.t.items.is_insert[st.id.to_u64()] {
+        6
+    } else if w.t.items.upgrade[st.id.to_u64()] > 0 {
+        7
+    } else {
+        0
+    }
+}
+
+// ---- what belts, arms, robots and machines with a feeder hand each other ----
+
+/// The slots that may be emptied from outside: from the first, up to the second.
+pub fn Work.outlets(w: Work, c: Cell) -> (u64, u64) {
+    match c.role {
+        .Machine => (10, 16),
+        .Smelter => (4, 5),
+        .Store => (0, w.containers[c.idx].items.len()),
+        .Tank | .Belt => (0, 1),
+        .Generator | .Cnc | .Arm | .Pump | .Refinery | .Battery | .Light | .Switch | .Panel | .Node => (0, 0),
+    }
+}
+
+/// What may be taken from an outlet now; a belt gives its first tray once that is past the middle.
+pub fn Work.on_offer(w: Work, c: Cell, i: u64) -> Stack {
+    if c.role != .Belt {
+        return w.slot(c, i)
+    }
+    let items = w.belts[c.idx].items
+    if items.len() > 0 && items[0].at >= 0.5 {
+        items[0].stack
+    } else {
+        Stack.empty()
+    }
+}
+
+pub fn Work.draw(mut w: Work, c: Cell, i: u64, most: u32) -> Stack {
+    let there = w.on_offer(c, i)
+    let n = std.num.min(there.count, most)
+    let left = if n == there.count {
+        Stack.empty()
+    } else {
+        there.with_count(there.count - n)
+    }
+    if c.role != .Belt {
+        w.set_slot(c, i, left)
+    } else if left.is_empty() {
+        let _ = w.belts[c.idx].items.try_remove(0)
+    } else {
+        w.belts[c.idx].items[0].stack = left
+    }
+    if n == 0 {
+        Stack.empty()
+    } else {
+        there.with_count(n)
+    }
+}
+
+/// How many of `st` it takes from outside. `start` is where on a belt they would land.
+pub fn Work.takes(w: Work, c: Cell, st: Stack, start: f64) -> u32 {
+    if st.is_empty() {
+        return 0
+    }
+    match c.role {
+        .Machine => machine_takes(w.t, w.machines[c.idx], st),
+        .Smelter => {
+            let n: u32 = 0
+            for i in 0..4 {
+                let cur = w.smelters[c.idx].slots[i]
+                if cur.is_empty() || cur.same(st) {
+                    let room = w.slot_room(c, i, st)
+                    n += if room > cur.count { room - cur.count } else { 0 }
+                }
+            }
+            std.num.min(n, st.count)
+        },
+        .Store => std.num.min(vec_room(w.containers[c.idx].items, w.t, st), st.count.to_u64()).to_u32(),
+        .Tank => {
+            let room = w.slot_room(c, 0, st)
+            std.num.min(if room > 0 { TANK_CAP - w.tanks[c.idx].amount } else { 0 }, st.count)
+        },
+        .Belt => if w.belts[c.idx].free_at(start) { std.num.min(st.count, TRAY) } else { 0 },
+        .Generator | .Cnc | .Arm | .Pump | .Refinery | .Battery | .Light | .Switch | .Panel | .Node => 0,
+    }
+}
+
+/// Hands over as much as it takes and gives back the rest.
+pub fn Work.give(mut w: Work, c: Cell, st: Stack, start: f64) -> Stack {
+    let n = w.takes(c, st, start)
+    if n == 0 {
+        return st
+    }
+    let some = st.with_count(n)
+    match c.role {
+        .Machine => machine_feed(w.t, mut w.machines[c.idx], some),
+        .Smelter => {
+            for i in 0..4 {
+                let cur = w.smelters[c.idx].slots[i]
+                if !some.is_empty() && (cur.is_empty() || cur.same(some)) {
+                    let room = w.slot_room(c, i, some)
+                    let part = std.num.min(some.count, if room > cur.count { room - cur.count } else { 0 })
+                    if part > 0 {
+                        w.smelters[c.idx].slots[i] = some.with_count(cur.count + part)
+                        some = some.with_count(some.count - part)
+                    }
+                }
+            }
+        },
+        .Store => {
+            let _ = vec_insert(mut w.containers[c.idx].items, w.t, some)
+        },
+        .Tank => {
+            let _ = tank_insert(mut w.tanks[c.idx], barrel_kind(w.t, some.id), n)
+        },
+        .Belt => w.belts[c.idx].lay(some, start),
+        .Generator | .Cnc | .Arm | .Pump | .Refinery | .Battery | .Light | .Switch | .Panel | .Node => (),
+    }
+    if n == st.count {
+        Stack.empty()
+    } else {
+        st.with_count(st.count - n)
+    }
+}
+
+// ---- time ----
+
+/// One tick of everything `near` says is close to a player. `clear` says whether a thing may be dropped
+/// there, `sky` whether nothing is above it, `clean` whether a machine of that height stands in a clean room.
+pub fn Work.tick(mut w: Work, near: (i32, Pos) -> bool, clear: (i32, Pos) -> bool, sky: (i32, Pos) -> bool, clean: (i32, Pos, Pos) -> bool,
+    biome: (Tables, i64, i64) -> f64) {
+    let now = w.time
+    for i in 0..w.gens.len() {
+        if near(w.gens[i].dim, w.gens[i].pos) {
+            let def = w.t.gens[w.gens[i].def.to_u64()]
+            if def.free {
+                let top = w.t.machines[w.gens[i].type_idx.to_u64()].h.to_i64()
+                w.gens[i].sky_open = sky(w.gens[i].dim, w.gens[i].pos.offset(0, top, 0))
+            }
+            tick_generator_at(mut w, i)
+        } else if w.gens[i].kw >= 0 { tick_far_generator(mut w, i) }
+    }
+    if now % 40 == 11 {
+        town_grid_tick(mut w)
+    }
+    if now % 20 == 0 {
+        for i in 0..w.containers.len() {
+            if near(w.containers[i].at.dim, w.containers[i].at.pos) {
+                refill_look(mut w, i)
+            }
+        }
+    }
+    for i in 0..w.pumps.len() {
+        if near(w.pumps[i].at.dim, w.pumps[i].at.pos) {
+            tick_pump_at(mut w, i, biome)
+        }
+    }
+    for i in 0..w.refineries.len() {
+        if near(w.refineries[i].at.dim, w.refineries[i].at.pos) {
+            tick_refinery_at(mut w, i)
+        }
+    }
+    drones_tick(mut w, near)
+    tick_cabinets(mut w)
+    for i in 0..w.smelters.len() {
+        if near(w.smelters[i].dim, w.smelters[i].pos) {
+            tick_smelter_at(mut w, i)
+        }
+    }
+    crew_tick(mut w, near)
+    power_sync(mut w)
+    w.lend()
+    w.know_rounds()
+    let turn = now % 20
+    for i in 0..w.rounds.len() {
+        let r = w.rounds[i]
+        if near(r.dim, r.pos) {
+            w.machines[i].near = true
+            let feeds = turn == r.feeds_at
+            if r.clean { look_at_room(w.t, mut w.machines[i], now, clean) }
+            if !idle_tick(mut w.machines[i], now) { tick_machine_at(mut w, i, now) }
+            if feeds && feeds_itself(w.t, w.machines[i]) { feed_machine(mut w, i) }
+        } else if w.machines[i].near {
+            w.machines[i].near = false
+            w.machines[i].saved_at = now
+        }
+    }
+    for i in 0..w.cncs.len() {
+        if near(w.cncs[i].at.dim, w.cncs[i].at.pos) {
+            tick_cnc_at(mut w, i)
+        }
+    }
+    for i in 0..w.belts.len() {
+        if near(w.belts[i].at.dim, w.belts[i].at.pos) {
+            tick_belt_at(mut w, i, clear)
+        }
+    }
+    for i in 0..w.arms.len() {
+        if near(w.arms[i].at.dim, w.arms[i].at.pos) {
+            tick_arm_at(mut w, i)
+        }
+    }
+    w.take_back()
+}
+
+// Only a machine that could begin a cycle is looked at, and the answer holds for 5 seconds, as in the original.
+fn look_at_room(t: Tables, mut m: Machine, now: i64, clean: (i32, Pos, Pos) -> bool) {
+    if m.job == 0 || m.in_process || now - m.clean_at < 100 { return }
+    let def = t.machines[m.kind.to_u64()]
+    if !def.clean { return }
+    m.clean_at = now
+    m.clean = clean(m.dim, m.pos, far_cell(def, m.pos, m.face))
+}
+
+/// Parts a quality lab has just measured, for the host.
+pub struct Inspected { pub dim: i32, pub pos: Pos, pub stack: Stack }
+
+// The grid is asked only when this machine's own 100 tick check is due.
+fn tick_machine_at(mut w: Work, i: u64, now: i64) {
+    let due = now - w.machines[i].power_at > 100
+    let grid = due && Work.grid_powered(w, w.machines[i].dim, w.machines[i].pos)
+    let cycles = w.machines[i].cycle_no
+    let measured = w.machines[i].inspecting
+    let made = w.machines[i].parts_made
+    tick_machine(w.t, mut w.machines[i], now, grid)
+    if w.machines[i].parts_made > made { w.noise(w.machines[i].dim, w.machines[i].pos, .Done, 0.6, if measured.is_empty() { 1.0 } else { 1.3 }) }
+    if w.machines[i].cycle_no != cycles { note_lab_run(mut w, i, (w.machines[i].parts_made - made).to_u32()) }
+    if !measured.is_empty() && w.machines[i].inspecting.is_empty() { w.inspected.push(Inspected { dim: w.machines[i].dim, pos: w.machines[i].pos, stack: measured }) }
+}
+
+/// Medicine that a machine just packed, or that the QC lab just tested. The game reads these every tick and clears them.
+@derive(Copy, Eq)
+pub struct LabRun {
+    pub dim: i32,
+    pub pos: Pos,
+    /// Index in `Tables.jobs`, whose `lot` is the medicine.
+    pub job: u32,
+    pub count: u32,
+    /// -1 for a pack, which nobody has tested yet.
+    pub grade: i32,
+}
+
+// Every machine comes here after each cycle, so nothing in it may cost memory.
+fn note_lab_run(mut w: Work, i: u64, count: u32) {
+    let job = w.machines[i].job_of(w.t)
+    if job == u32.MAX || w.t.jobs[job.to_u64()].lot.len() == 0 { return }
+    let grade = if w.t.jobs[job.to_u64()].mark_inspected { std.num.max(w.machines[i].last_grade.to_i32(), 0) } else { -1 }
+    w.lab_runs.push(LabRun { dim: w.machines[i].dim, pos: w.machines[i].pos, job: job, count: count, grade: grade })
+}
+
+// Arc and vacuum furnaces run on the grid; asked right before a scan for the next melt.
+fn tick_smelter_at(mut w: Work, i: u64) {
+    if w.smelters[i].kind != 0 && w.smelters[i].units == 0 && w.smelters[i].check >= 9 {
+        w.smelters[i].grid = Work.grid_powered(w, w.smelters[i].dim, w.smelters[i].pos)
+    }
+    let melting = w.smelters[i].units > 0
+    tick_smelter(w.t, mut w.smelters[i], w.time)
+    if melting && w.smelters[i].units == 0 { w.noise(w.smelters[i].dim, w.smelters[i].pos, .Quench, 0.5, 1.0) }
+}

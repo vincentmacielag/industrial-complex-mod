@@ -1,0 +1,197 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The Port Office in the world: looking a spot over, the search for its sea route, and what closes a port again. The
+// rules and the page are ic_sea's.
+
+const PORT_OFFICE: str = "port_office"
+/// The kind of a `View` on a survey.
+const OFFICE_VIEW: u32 = 3
+/// Deep water is looked for every `WATER_STEP` blocks, `WATER_STEPS` steps to each side.
+const WATER_STEPS: i64 = 12
+const WATER_STEP: i64 = 4
+const WATER_DEEP: i64 = 4
+const WATER_SPOTS: u64 = 16
+const ROAD_LONG: i64 = 8
+
+fn say_port(player: u32, text: str) needs { marrow.WorldWrite } { let _ = ic_host.tell(player, "[Port] $text") }
+
+/// Whose land this is, as an account: a deed's, or that of the dry dock here. "" when nobody's.
+fn land_account(g: Game, at: ic_sea.Pos) -> str {
+    if g.realty.land.at(at.x, at.z) is .Owned { deed } {
+        let d = g.realty.land.deeds[deed]
+        return if d.company != "" { "b:${d.company}" } else { ic_sea.player_account(d.owner.key) }
+    }
+    for i in 0..g.waters.sea.docks.len() {
+        if g.waters.sea.slips[i].owner != 0 && g.waters.sea.docks[i].has(at.x, at.z) { return ic_sea.player_account(g.waters.sea.slips[i].owner) }
+    }
+    ""
+}
+
+/// The nearest deep water at sea level, when there is enough of it.
+fn Terrain.harbour_water(mut t: Terrain, at: ic_sea.Pos) -> Option<(i64, i64)> needs { marrow.WorldRead } {
+    let (spots, near): (u64, i64) = (0, i64.MAX)
+    let best = (at.x, at.z)
+    for i in -WATER_STEPS..=WATER_STEPS {
+        for j in -WATER_STEPS..=WATER_STEPS {
+            let (dx, dz) = (i * WATER_STEP, j * WATER_STEP)
+            let .Some((top, deep)) = t.sea_at(at.x + dx, at.z + dz) else { continue }
+            if deep < WATER_DEEP || top < SEA_LEVEL - 2 || top > SEA_LEVEL + 2 { continue }
+            spots += 1
+            let d = dx * dx + dz * dz + (top - at.y) * (top - at.y)
+            if d < near {
+                near = d
+                best = (at.x + dx, at.z + dz)
+            }
+        }
+    }
+    if spots >= WATER_SPOTS { .Some(best) } else { .None }
+}
+
+/// Whether a flat strip, 3 wide and level with the office, leaves it on one side with room for a truck above.
+fn Terrain.truck_access(mut t: Terrain, at: ic_sea.Pos) -> bool needs { marrow.WorldRead } {
+    for side in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] { if t.strip_clear(at, side.0, side.1) { return true } }
+    false
+}
+
+fn Terrain.strip_clear(mut t: Terrain, at: ic_sea.Pos, dx: i64, dz: i64) -> bool needs { marrow.WorldRead } {
+    for i in 1..=ROAD_LONG {
+        for w in -1..2i64 {
+            let (x, z) = (at.x + dx * i - dz * w, at.z + dz * i + dx * w)
+            for up in -1..3i64 {
+                let state = ic_host.get_block(SEA_DIM, x.to_i32(), (at.y + up).to_i32(), z.to_i32())
+                if state == ic_host.UNLOADED || t.shape(state).count > 0 != up < 0 { return false }
+            }
+        }
+    }
+    true
+}
+
+fn Game.look_over(mut g: Game, key: u64, office: ic_sea.Pos) -> ic_sea.Survey needs { marrow.WorldRead } {
+    let account = land_account(g, office)
+    let may = account != "" && ic_sea.role_in(g.trade.market, account, key) >= ic_market.PARTNER
+    ic_sea.Survey { key: key, office: office, account: account, may: may, water: g.garage.terrain.harbour_water(office), road: g.garage.terrain.truck_access(office) }
+}
+
+fn route_from(mut map: ic_site.NatMap, a: ic_sea.Atlas, x: i64, z: i64) -> ic_sea.SeaRoute { ic_sea.SeaRoute.new({ x, z => map.height(x, z) }, a, x, z) }
+fn route_on(mut r: ic_sea.SeaRoute, mut map: ic_site.NatMap, a: ic_sea.Atlas) { r.step({ x, z => map.height(x, z) }, a) }
+
+/// Looks a spot over and starts the search for its sea route. One search runs at a time.
+fn Game.survey(mut g: Game, key: u64, office: ic_sea.Pos) needs { marrow.WorldRead } {
+    let mine = g.waters.route.is_some() && g.waters.searcher == key
+    if mine && g.waters.surveys.any({ s => s.key == key && s.office == office }) { return }
+    g.waters.surveys.retain { s => s.key != key }
+    let s = g.look_over(key, office)
+    if s.sound() && s.water is .Some((x, z)) && g.waters.company.port_of(s.account) is .None {
+        if g.waters.route.is_some() && !mine { s.step = .Busy } else {
+            s.step = .Searching
+            g.waters.searcher = key
+            g.waters.route = .Some(route_from(mut g.realty.map, g.waters.company.atlas, x, z))
+        }
+    }
+    g.waters.surveys.push(s)
+}
+
+/// A little of the search each tick.
+fn search_route(mut g: Game) needs { marrow.WorldWrite } {
+    let .Some(route) = std.mem.replace(mut g.waters.route, .None) else { return }
+    route_on(mut route, mut g.realty.map, g.waters.company.atlas)
+    if !route.done {
+        g.waters.route = .Some(route)
+        return
+    }
+    let key = g.waters.searcher
+    let at = g.waters.surveys.find_index({ s => s.key == key && s.step == .Searching }) ?? return
+    g.waters.surveys[at].finish(move route, g.trade.market.now)
+    if present(g, key) is .Some(player) { say_port(player, g.waters.company.route_says(g.waters.surveys[at])) }
+}
+
+/// Pays for the port the player had surveyed. What to tell them.
+fn Game.open_port(mut g: Game, key: u64) -> str needs { marrow.WorldRead } {
+    let now = g.trade.market.now
+    let .Some(at) = g.waters.surveys.find_index({ s => s.key == key && s.good(now) }) else { return "Survey the spot first: right-click your Port Office." }
+    let s = g.waters.surveys[at].clone()
+    let o = s.office
+    if !is_block(SEA_DIM, o, PORT_OFFICE) { return "Place a Port Office on the surveyed spot ${o.x} ${o.y} ${o.z} and stand near it." }
+    let again = g.look_over(key, o)
+    if again.account != s.account || again.water is .None || !again.road { return "Something about the spot has changed since the survey. Right-click the Port Office to survey again. Nothing was paid." }
+    let done = g.waters.company.open_port(mut g.trade.market, s.account, key, o, s.ways)
+    if done.ok { g.waters.surveys.retain { x => x.key != key } }
+    done.says
+}
+
+/// Every few seconds: closes the ports whose land or office is gone, and lets the line call.
+fn ports_tick(mut g: Game) needs { marrow.WorldRead } {
+    g.waters.company.run_ports(mut g.trade.market)
+    for i in 0..g.waters.company.ports.len() {
+        if !g.waters.company.port_open(i) { continue }
+        let at = g.waters.company.ports[i].office
+        if land_account(g, at) != g.waters.company.port_owner(i) {
+            g.waters.company.close_port(i, "the land is no longer yours")
+        } else if ic_host.is_loaded(SEA_DIM, at.x.to_i32(), at.z.to_i32()) && !is_block(SEA_DIM, at, PORT_OFFICE) {
+            g.waters.company.close_port(i, "the Port Office is gone")
+        }
+    }
+}
+
+// ---- the block, its page and the command ----
+
+/// A stack in the hand goes into the warehouse. An empty hand surveys the spot, or asks after an open port.
+fn port_office_use(mut g: Game, ev: ic_host.Event, key: u64) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let player = ev.player_id
+    if ev.dim != SEA_DIM {
+        say_port(player, "Ports only work in the overworld.")
+        return .None
+    }
+    let v = View { area: .Sea, kind: OFFICE_VIEW, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+    let port = g.waters.company.port_here(desk_pos(v))
+    let holds = ic_host.player_stack_get(player, ic_host.selected_slot(player)).count > 0 && ev.flags & ic_host.FLAG_SNEAK == 0
+    let .Some(i) = port else {
+        if holds {
+            say_port(player, "The port is not open yet. Right-click with an empty hand to survey the spot.")
+            return .None
+        }
+        g.survey(key, desk_pos(v))
+        return .Some(v)
+    }
+    let (account, place) = (g.waters.company.port_owner(i), g.waters.company.ports[i].place)
+    let whose = ic_sea.account_name(g.trade.market, account)
+    if holds { say_port(player, store_held(mut g, player, key, account, place)) }
+    else if ic_sea.role_in(g.trade.market, account, key) < 0 { say_port(player, "This port belongs to $whose.") }
+    else { say_port(player, "${g.waters.company.ports[i].name} of $whose: ${g.waters.company.used(account, place)} of ${g.waters.company.capacity(account, place)} stacks stored. Right-click with a stack to store it; send and take out at a Dispatch Desk.") }
+    .None
+}
+
+fn port_office_page(g: Game, key: u64, v: View) -> Option<ic_ui.Page> {
+    let at = g.waters.surveys.find_index({ s => s.key == key && s.office == desk_pos(v) })?
+    .Some(g.waters.company.page_survey(g.trade.market, g.waters.surveys[at]))
+}
+
+fn port_office_act(mut g: Game, player: u32, key: u64, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if act.verb == ic_sea.DO_SURVEY { g.survey(key, desk_pos(v)) }
+    if act.verb != ic_sea.DO_OPEN_PORT { return "" }
+    // Only the price that was shown is what the player agreed to.
+    let at = g.waters.surveys.find_index({ s => s.key == key && s.office == desk_pos(v) }) ?? return ""
+    if g.waters.company.licence_price(g.waters.surveys[at].account) != act.a { return "The price has changed: look again." }
+    let says = g.open_port(key)
+    // An open port has no survey any more, so the page closes.
+    if g.waters.company.port_here(desk_pos(v)) is .Some(_) { say_port(player, says) }
+    says
+}
+
+/// /cargoport: the player's ports, `survey` for the spot they stand on, `open` to pay for the one surveyed.
+fn port_command(mut g: Game, player: u32, what: str) -> str needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let key = g.trade.account(player)
+    if what == "open" { return "[Port] ${g.open_port(key)}" }
+    if what == "survey" {
+        let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return "" }
+        if dim != SEA_DIM { return "[Port] Ports only work in the overworld." }
+        let v = View { area: .Sea, kind: OFFICE_VIEW, dim: dim, x: cell(x).to_i32(), y: cell(y).to_i32(), z: cell(z).to_i32() }
+        g.survey(key, desk_pos(v))
+        let _ = g.open(player, v)
+        return ""
+    }
+    if what != "" { return "/cargoport, /cargoport survey, /cargoport open" }
+    let lines = g.waters.company.port_lines(g.trade.market, key)
+    for line in lines { say_port(player, line) }
+    if lines.is_empty() { "[Port] You have no port. Buy a Port Office at Harbor Supply Co., or check a spot for free with /cargoport survey." } else { "" }
+}

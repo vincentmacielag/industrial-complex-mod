@@ -1,0 +1,234 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The names over people's heads, and the signs other areas hang over their props with `Names.hang`. The server tells each
+// player who is near them, only when that changes; the client draws the names over whoever of them is on its stage.
+
+pub const CH_NAMES: str = "indcomplex:names"
+
+// The original shows staff by name within 20 blocks, townsfolk within 9 and only in plain sight.
+const STAFF_BLOCKS: f64 = 20.0
+const TOWN_BLOCKS: f64 = 9.0
+const FLAG_BLOCKS: f64 = 48.0
+/// Names are told this much earlier, so that they are there in time.
+const EARLY_BLOCKS: f64 = 3.0
+const MAX_NAMES: u64 = 64
+const NAMES_TICKS: u64 = 10
+/// So many signs at most are told besides the names.
+const MAX_SIGNS: u64 = 48
+
+/// One name: `job` is the small line above it, "" for none. A sign over a thing also has how high above its prop it
+/// hangs, in quarters of a block at the finest, from how many blocks away it is read, and its colour.
+pub struct NameTag { pub prop: u64, pub town: bool, pub name: str, pub job: str, pub high: f64 = 0.0, pub far: u8 = 0, pub color: u32 = 0xFFFFFFFF }
+
+/// A sign an area has hung up, and where.
+pub struct HungName { pub tag: NameTag, pub dim: i32, pub x: f64, pub y: f64, pub z: f64 }
+
+/// Who a player was last told of.
+struct Told { player: u32, ids: Vec<u32>, signs: Vec<u64> }
+
+pub struct Names { told: Vec<Told>, near: Vec<u32>, hung: Vec<HungName>, signs: Vec<u64> }
+
+pub fn Names.new() -> Names { Names { told: [], near: Vec.with_capacity<u32>(MAX_NAMES), hung: [], signs: Vec.with_capacity<u64>(MAX_SIGNS) } }
+
+/// Hangs a sign over a prop of any area, or changes the one that hangs there.
+pub fn Names.hang(mut n: Names, move h: HungName) {
+    n.unhang(h.tag.prop)
+    n.hung.push(h)
+}
+
+/// Hangs it up only when it says something new; else it just goes along with what it hangs over.
+fn Names.carry(mut n: Names, move h: HungName) {
+    let prop = h.tag.prop
+    if n.hung.find_index({ o => o.tag.prop == prop }) is .Some(i) && n.hung[i].tag.name == h.tag.name {
+        n.hung[i].dim = h.dim
+        n.hung[i].x = h.x
+        n.hung[i].y = h.y
+        n.hung[i].z = h.z
+        return
+    }
+    n.hang(h)
+}
+
+pub fn Names.unhang(mut n: Names, prop: u64) {
+    n.hung.retain { h => h.tag.prop != prop }
+    // Whoever has read it is told anew.
+    for i in 0..n.told.len() { n.told[i].signs.retain { s => s != prop } }
+}
+
+fn Names.find_signs(mut n: Names, dim: i32, x: f64, y: f64, z: f64) {
+    n.signs.clear()
+    for h in n.hung {
+        let far = h.tag.far.to_f64() + EARLY_BLOCKS
+        if h.dim != dim || n.signs.len() == MAX_SIGNS { continue }
+        if (h.x - x) * (h.x - x) + (h.y - y) * (h.y - y) + (h.z - z) * (h.z - z) < far * far { n.signs.push(h.tag.prop) }
+    }
+}
+
+pub fn Names.forget(mut n: Names, player: u32) {
+    for i in 0..n.told.len() {
+        if n.told[i].player == player {
+            let _ = n.told.swap_remove(i) ?? return
+            return
+        }
+    }
+}
+
+/// Tells every player in turn whom they have near.
+fn tell_names(mut g: Game, c: Crowd) needs { marrow.Net } {
+    if g.folk.cast.relined {
+        g.folk.names.told.clear()
+        g.folk.cast.relined = false
+    }
+    for p in 0..c.count {
+        if (g.clock + c.ids[p].to_u64()) % NAMES_TICKS != 0 { continue }
+        g.folk.find_near(c.dims[p], c.xs[p].to_f64() + 0.5, c.ys[p].to_f64(), c.zs[p].to_f64() + 0.5)
+        g.folk.names.find_signs(c.dims[p], c.xs[p].to_f64() + 0.5, c.ys[p].to_f64(), c.zs[p].to_f64() + 0.5)
+        flags_near(mut g, c.dims[p], c.xs[p].to_f64(), c.zs[p].to_f64())
+        let i = g.folk.names.told_of(c.ids[p])
+        if g.folk.names.told[i].ids == g.folk.names.near && g.folk.names.told[i].signs == g.folk.names.signs { continue }
+        let tags: Vec<NameTag> = []
+        for id in g.folk.names.near {
+            let tag = if id >= FLAG_IDS { flag_tag(g, id) } else { tag_of(g.folk, id) }
+            let yours = your_crew(g, id, c.ids[p])
+            if yours != "" {
+                tag.name = yours
+                tag.color = 0xFFC23DFF
+            }
+            tags.push(move tag)
+        }
+        for h in g.folk.names.hung { if g.folk.names.signs.contains(h.tag.prop) { tags.push(h.tag.clone()) } }
+        // a packet that is lost is tried again next time
+        if ic_host.send_player(c.ids[p], ic_host.channel_hash(CH_NAMES), names_pack(tags)) {
+            g.folk.names.told[i].ids = g.folk.names.near.clone()
+            g.folk.names.told[i].signs = g.folk.names.signs.clone()
+        }
+    }
+}
+
+fn Names.told_of(mut n: Names, player: u32) -> u64 {
+    for i in 0..n.told.len() { if n.told[i].player == player { return i } }
+    n.told.push(Told { player: player, ids: [], signs: [] })
+    n.told.len() - 1
+}
+
+/// Residents are townsfolk; workers and other areas' people are staff.
+fn is_staff(f: Folk, b: ic_people.Body) -> bool { b.order.role == ic_people.STEADY || b.id >= ic_people.CAST_IDS }
+
+fn Folk.find_near(mut f: Folk, dim: i32, x: f64, y: f64, z: f64) {
+    f.names.near.clear()
+    for b in f.crowd.bodies {
+        if !b.near || b.dim != dim || f.names.near.len() == MAX_NAMES { continue }
+        let far = (if is_staff(f, b) { STAFF_BLOCKS } else { TOWN_BLOCKS }) + EARLY_BLOCKS
+        if (b.x - x) * (b.x - x) + (b.y - y) * (b.y - y) + (b.z - z) * (b.z - z) < far * far { f.names.near.push(b.id) }
+    }
+}
+
+fn tag_of(f: Folk, id: u32) -> NameTag {
+    let tag = NameTag { prop: ic_scene.prop_id(Area.People.number(), id.to_u64()), town: false, name: "", job: "" }
+    if f.cast.find(id) is .Some(m) {
+        tag.name = f.cast.members[m].name.clone()
+        tag.color = f.cast.members[m].color
+        let (area, key) = (f.cast.members[m].area, f.cast.members[m].key)
+        let row: Option<u64> = if area == Area.Regions.number() { seller_row(key) } else if area == Area.People.number() { .Some(key) } else { .None }
+        if row is .Some(row) {
+            let man = f.people.t.towns.rows[row]
+            // soldiers and guards of a place are nobody's staff
+            tag.job = if man.trader || man.guard { "" } else { ic_people.staff_line(f.people.t, man.role, man.company) }
+        } else { tag.job = f.cast.members[m].line.clone() }
+    } else if f.people.workers.find(id) is .Some((slot, i)) {
+        tag.name = f.people.workers.workers[slot][i].name.clone()
+        let role = f.people.workers.workers[slot][i].role.clone()
+        tag.job = f.line_of(role, if role == "guard" { "ironclad_security" } else { "machinist_union" })
+    } else {
+        tag.town = true
+        for i in 0..f.people.len() {
+            if f.people.ids[i] == id.to_i64() { tag.name = "${f.people.names[i]} \u{B7} ${ic_people.role_title(f.people.t, f.people.role_of(i))}" }
+        }
+    }
+    tag
+}
+
+// ---- the packet: a count, then for each the prop, whether they are townsfolk, how high, from how far and in which colour,
+// and two texts with their length in front ----
+
+pub fn names_pack(tags: Vec<NameTag>) -> Vec<u8> {
+    let out: Vec<u8> = [tags.len().to_u8()]
+    for t in tags {
+        for k in 0..8u32 { out.push(((t.prop >> (k * 8)) & 255).to_u8()) }
+        out.push(if t.town { 1 } else { 0 })
+        out.push(std.f64.clamp(t.high * 4.0 + 0.5, 0.0, 255.0).to_u8())
+        out.push(t.far)
+        for k in 0..4u32 { out.push(((t.color >> (k * 8)) & 255).to_u8()) }
+        pack_text(mut out, t.name)
+        pack_text(mut out, t.job)
+    }
+    out
+}
+
+fn pack_text(mut out: Vec<u8>, text: str) {
+    let raw: [u8] = text
+    // a text too long is left out rather than cut in the middle of a letter
+    if raw.len() > 200 {
+        out.push(0)
+        return
+    }
+    out.push(raw.len().to_u8())
+    for b in raw { out.push(b) }
+}
+
+/// `.None` when the packet makes no sense.
+pub fn names_unpack(raw: [u8]) -> Option<Vec<NameTag>> {
+    if raw.len() == 0 { return .None }
+    let out: Vec<NameTag> = []
+    let at: u64 = 1
+    for _i in 0..raw[0].to_u64() {
+        if raw.len() < at + 16 { return .None }
+        let t = NameTag { prop: std.bytes.load_u64_le(raw, at), town: raw[at + 8] == 1, name: "", job: "", high: raw[at + 9].to_f64() / 4.0, far: raw[at + 10], color: std.bytes.load_u32_le(raw, at + 11) }
+        at += 15
+        let name = unpack_text(raw, at)?
+        at += 1 + raw[at].to_u64()
+        let job = unpack_text(raw, at)?
+        at += 1 + raw[at].to_u64()
+        t.name = name
+        t.job = job
+        out.push(move t)
+    }
+    .Some(out)
+}
+
+fn unpack_text(raw: [u8], at: u64) -> Option<str> {
+    if at >= raw.len() || raw.len() < at + 1 + raw[at].to_u64() { return .None }
+    try { .Some(std.text.from_utf8(raw[at + 1..at + 1 + raw[at].to_u64()].to_vec())?) } catch { std.Malformed { .. } => .None }
+}
+
+// ---- the client's side ----
+
+/// Blocks per pixel of the font over a head, and how much smaller the line above is.
+const NAME_SIZE: f64 = 0.025
+const JOB_SIZE: f64 = 0.7
+/// The job's top over the name's, in pixels of the font: its nine small ones, and the edge of the name's plate.
+const JOB_UP: f64 = 7.7
+
+/// Draws the names of whoever is near the camera.
+pub fn names_draw(tags: Vec<NameTag>, stage: ic_scene.Stage, mut words: ic_host.FloatWords, now: f64) needs { marrow.Gpu, marrow.WorldRead } {
+    if tags.len() == 0 { return }
+    let (dim, cx, cy, cz) = ic_host.camera_at()
+    let flag = ic_scene.model_key("company_flag")
+    words.clear()
+    for t in tags {
+        let .Some(i) = stage.find(t.prop) else { continue }
+        let p = stage.at(i, now)
+        let (dx, dy, dz) = (p.x - cx, p.y + (if t.far > 0 { t.high } else { EYES }) - cy, p.z - cz)
+        let far = ic_core.sqrt(dx * dx + dy * dy + dz * dz)
+        if t.name.len() == 0 || far < 0.3 || far > (if p.model == flag { FLAG_BLOCKS } else if t.far > 0 { t.far.to_f64() } else if t.town { TOWN_BLOCKS } else { STAFF_BLOCKS }) { continue }
+        if t.town && ic_host.room_along(dim, cx, cy, cz, dx / far, dy / far, dz / far, far) < far - 0.1 { continue }
+        if t.far == LOCO_SIGN {
+            loco_name(t.name, p, mut words)
+            continue
+        }
+        let top = p.y + (if p.model == flag { 3.85 } else if t.far > 0 { t.high } else if p.flags & 15 == ic_mesh.DO_LIE { 0.9 } else { 2.3 })
+        words.add(t.name, p.x, top, p.z, NAME_SIZE, t.color)
+        if t.job.len() > 0 { words.add(t.job, p.x, top + JOB_UP * NAME_SIZE, p.z, NAME_SIZE * JOB_SIZE, 0xD0D0D0FF) }
+    }
+    words.draw()
+}

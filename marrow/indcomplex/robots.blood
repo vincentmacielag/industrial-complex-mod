@@ -1,0 +1,409 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Robots in the world: putting them down, clicking on them, where they can walk, and the orders of won contracts.
+
+const APP_BOT: u32 = 2
+const APP_SHOP: u32 = 3
+const CLICK_REACH: f64 = 5.0
+const SIDE_STEPS: [(i64, i64, i64); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
+
+fn bot_view(id: u32) -> View { View { area: .Work, kind: APP_BOT, id: id.to_i64(), anchored: false } }
+
+/// What a robot meets there. Iron doors stay shut for it.
+fn way_at(b: Builds, r: Realty, dim: i32, p: ic_work.Pos) -> ic_work.Way needs { marrow.WorldRead } {
+    let s = ic_build.Spot { dim: dim, x: p.x.to_i32(), y: p.y.to_i32(), z: p.z.to_i32() }
+    if ic_host.is_open(dim, s.x, s.y, s.z) { return .Room }
+    if b.looks.at(s) is .Some(_) {
+        let .Some(d) = b.looks.find(s) else { return .Solid }
+        let by: Vec<u64> = if r.asked && dim == 0 && r.land.at(p.x, p.z) != .Free { [] } else { b.doors.placers(d) }
+        return .Garage(by)
+    }
+    let name = ic_host.block_name(dim, s.x, s.y, s.z)
+    if name.starts_with("indcomplex:charging_dock") { return .Room }
+    if name.contains("_fence_gate[") { return .Gate }
+    if name.contains("hinge=") { return if name.contains("open=true") { .Doorway } else if name.starts_with("minecraft:iron_door") { .Solid } else { .Door } }
+    if name.contains("_fence") || name.starts_with("minecraft:") && name.contains("_wall[") { .Fence } else { .Solid }
+}
+
+/// Doors that sound unlike the plain wooden ones.
+const DOOR_NOISES: [(str, str); 6] = [("cherry", "cherry_wood_door"), ("bamboo", "bamboo_wood_door"), ("crimson", "nether_wood_door"), ("warped", "nether_wood_door"), ("copper", "copper_door"), ("steel", "copper_door")]
+
+/// Opens or shuts a gate, or both halves of a door by its lower one. False when nothing there was to move.
+fn swing(at: ic_build.Spot, open: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let from: str = "open=${!open}"
+    let to: str = "open=$open"
+    let what = ic_host.block_name(at.dim, at.x, at.y, at.z)
+    let gate = what.contains("_fence_gate[")
+    if !what.contains(from) || !gate && !what.contains("half=lower") { return false }
+    let _ = ic_host.set_named_block(at.dim, at.x, at.y, at.z, what.replace(from, to))
+    let kind: str = if gate { "fence_gate" } else { "wooden_door" }
+    if !gate {
+        let upper = ic_host.block_name(at.dim, at.x, at.y + 1, at.z)
+        if upper.contains("half=upper") { let _ = ic_host.set_named_block(at.dim, at.x, at.y + 1, at.z, upper.replace(from, to)) }
+        for (stuff, noise) in DOOR_NOISES { if what.contains(stuff) { kind = noise.clone() } }
+    }
+    ic_host.noise("minecraft:block.$kind.${if open { "open" } else { "close" }}", at.dim, at.x.to_f64() + 0.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5, 1.0, 1.0)
+    true
+}
+
+/// Robots open what is shut on their way, and shut doors and gates behind them once nobody is in there. A garage door shuts by itself.
+fn open_for_robots(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for (dim, p) in std.mem.replace(mut g.work.knocks, []) {
+        let s = ic_build.Spot { dim: dim, x: p.x.to_i32(), y: p.y.to_i32(), z: p.z.to_i32() }
+        if g.build.looks.find(s) is .Some(d) { let_through(mut g.build.doors, g.build.looks, d, g.clock) }
+        else if swing(s, true) { g.build.ajar.push(s) }
+    }
+    if g.clock % 4 != 0 { return }
+    for s in std.mem.replace(mut g.build.ajar, []) {
+        if !ic_host.is_loaded(s.dim, s.x, s.z) { continue }
+        let (x, y, z) = (s.x.to_f64(), s.y.to_f64(), s.z.to_f64())
+        let near = g.work.bots.any({ b => !b.packed && b.dim == s.dim && (b.x - x - 0.5) * (b.x - x - 0.5) + (b.y - y) * (b.y - y) + (b.z - z - 0.5) * (b.z - z - 0.5) < 3.2 })
+        if near || ic_host.is_taken(s.dim, (x - 0.6, y - 0.5, z - 0.6), (x + 1.6, y + 1.5, z + 1.6), 0.0, true) { g.build.ajar.push(s) } else { let _ = swing(s, false) }
+    }
+}
+
+/// The robot the player looks at, nearer than whatever else is in reach.
+fn bot_in_sight(g: Game, player: u32) -> Option<u32> needs { marrow.WorldRead } {
+    if g.work.bots.len() == 0 { return .None }
+    let (dim, eye, dir) = ic_host.sight(player)?
+    let best: Option<u32> = .None
+    let nearest = CLICK_REACH
+    for b in g.work.bots {
+        if b.packed || b.dim != dim { continue }
+        let def = g.work.t.robots[b.def.to_u64()]
+        let half = if def.wide() { 0.45 } else { 0.3 }
+        let tall = if def.wide() { 0.8 } else { 1.95 }
+        // Where the line of sight enters its box.
+        let (near, far) = (0.0f64, nearest)
+        for (from, step, low, high) in [(eye.0, dir.0, b.x - half, b.x + half), (eye.1, dir.1, b.y, b.y + tall), (eye.2, dir.2, b.z - half, b.z + half)] {
+            if std.f64.abs(step) < 0.000001 {
+                if from < low || from > high { far = -1.0 }
+                continue
+            }
+            let (s, t) = ((low - from) / step, (high - from) / step)
+            near = std.num.max(near, std.num.min(s, t))
+            far = std.num.min(far, std.num.max(s, t))
+        }
+        if near <= far && near < nearest {
+            nearest = near
+            best = .Some(b.id)
+        }
+    }
+    best
+}
+
+fn robots_full_text() -> str { "You already run ${ic_work.HUMANOIDS_EACH} humanoid robots, the most one owner can." }
+
+/// A click on a block: a robot in front of it is what was meant, and a robot in the hand is put down there.
+fn robot_click(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let tablet = is_task_tablet(g, ev.item_hash)
+    if bot_in_sight(g, ev.player_id) is .Some(id) {
+        if tablet { tablet_picks_bot(g, ev.player_id, id) }
+        return g.open(ev.player_id, bot_view(id))
+    }
+    if tablet && ev.face != ic_host.FACE_AIR {
+        tablet_on_block(mut g, ev)
+        return true
+    }
+    if kit_click(mut g, ev) { return true }
+    let slot = ic_host.selected_slot(ev.player_id)
+    let hand = ic_host.player_stack_get(ev.player_id, slot)
+    let held = stack_of(g, hand)
+    if held.is_empty() || g.work.t.robot_item(held.id) is .None { return false }
+    let key = g.trade.account(ev.player_id)
+    if key == 0 { return true }
+    let at = ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    if !ic_host.is_open(ev.dim, ev.x, ev.y, ev.z) {
+        let (dx, dy, dz) = SIDE_STEPS[std.num.min(ev.face, 5).to_u64()]
+        at = at.offset(dx, dy, dz)
+    }
+    if !(way_at(g.build, g.realty, ev.dim, at) is .Room) || !(way_at(g.build, g.realty, ev.dim, at.offset(0, 1, 0)) is .Room) {
+        let _ = ic_host.tell(ev.player_id, "There is no room for the robot there.")
+        return true
+    }
+    if g.work.robots_full(held.id, key) {
+        let _ = ic_host.tell(ev.player_id, robots_full_text())
+        return true
+    }
+    if !take_stack(ev.player_id, slot.to_u64(), 1) { return true }
+    tablet_used(mut g, ev.player_id, hand.bits)
+    if g.work.place_robot(held, key, ic_host.player_name(ev.player_id), ev.dim, at) is .Some(id) && g.work.bot_at(id) is .Some(i) {
+        if held.wear & 0x7FFF == 0 { let _ = ic_host.tell(ev.player_id, g.work.start_auto(i)) }
+    }
+    true
+}
+
+fn robot_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if key == 0 { return .None }
+    if v.kind == APP_STAFF { return staff_page(mut g, key, v) }
+    if v.kind == APP_SHOP {
+        let p = g.work.shop_page(key, v.tab, v.id.to_u32())
+        if p.tab == 3 { offers_list(g, key, mut p) }
+        return .Some(p)
+    }
+    let i = g.work.bot_at(v.id.to_u32())?
+    if g.work.bots[i].packed { .None } else { .Some(g.work.bot_page(i, key)) }
+}
+
+fn robot_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if key == 0 { return "" }
+    if act.verb == ic_work.DO_STAFF {
+        let s = g.session(player)
+        g.sessions[s].view = .Some(View { area: .Work, kind: APP_STAFF, id: act.a, anchored: false })
+        return ""
+    }
+    if v.kind == APP_STAFF { return staff_act(mut g, key, v, act) }
+    if v.kind == APP_SHOP {
+        if act.verb == DO_TAKE_ORDER { return take_by_hand(mut g, key, act.a) }
+        if act.verb == ic_work.DO_BUY_PARTS { return parts_now(mut g, key, act.a) }
+        let s = g.session(player)
+        if ic_work.picked_item(act) is .Some(item) { g.sessions[s].view = .Some(View { id: item.to_i64(), ..v }) }
+        else if act.verb == ic_work.DO_SHOW_BOT && act.a > 0 && act.a <= 0xFFFF { g.sessions[s].view = .Some(bot_view(act.a.to_u32())) }
+        else { return g.work.shop_act(key, act) }
+        return ""
+    }
+    let .Some(i) = g.work.bot_at(v.id.to_u32()) else { return "" }
+    if act.verb != ic_work.DO_PICK_UP { return g.work.bot_act(i, key, act) }
+    if g.work.bots[i].owner != key || g.work.bots[i].packed { return "Only ${g.work.bots[i].owner_name} can pick this robot up." }
+    g.scene.remove(bot_prop(g.work.bots[i].id))
+    g.folk.names.unhang(bot_prop(g.work.bots[i].id))
+    for st in g.work.pick_up(i) {
+        let gift = ic_market.Gift { item: g.work.t.items.ids[st.id.to_u64()].clone(), count: st.count.to_i64(), piece: goods_piece(st) }
+        g.trade.give(player, gift)
+    }
+    "Picked up."
+}
+
+// The lowest four bits of a block's prop are its dimension, and none has the number 7, or 6 for a drone.
+fn bot_prop(id: u32) -> u64 { ic_scene.prop_id(Area.Work.number(), (id.to_u64() << 4) | 7) }
+
+const BOT_NAME_FAR: u8 = 64
+const BOT_NAME_LONG: u64 = 120
+
+/// A long line ends after a whole word.
+fn short_line(text: str) -> str {
+    if text.len() <= BOT_NAME_LONG { return text.clone() }
+    let end = BOT_NAME_LONG
+    while end > 0 && text.byte(end) != 32 { end -= 1 }
+    "${text[0..end]} ..."
+}
+
+fn robots_go(mut g: Game, c: Crowd) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.work.time % 40 == 0 {
+        contract_orders(mut g)
+        know_barred(mut g)
+    }
+    for d in g.work.drones {
+        g.scene.put(ic_scene.prop_id(Area.Work.number(), (d.id.to_u64() << 4) | 6), ic_scene.Prop {
+            model: ic_scene.model_key("cargo_drone"), look: if d.loaded() { 1 } else { 0 }, flags: ic_mesh.MF_FLYING, dim: d.dim, x: d.at[0], y: d.at[1], z: d.at[2], yaw: d.yaw,
+            // It leans into the way it flies, 18 degrees at most.
+            pitch: std.f64.min(0.05, ic_core.hypot(d.speed[0], d.speed[2]) * 0.0722), spin: 8.0 })
+    }
+    // hired people do orders without any robot
+    if g.work.bots.len() == 0 && !g.work.orders.any({ o => !o.over() }) { return }
+    lend_chests(mut g, false)
+    robots_step(mut g.work, g.trade, g.build, g.realty, c, g.awake)
+    chests_back(mut g)
+    know_sellers(mut g)
+    for i in 0..g.work.bots.len() {
+        let b = g.work.bots[i]
+        if b.packed { continue }
+        // Its name and what it does, over its head.
+        if (g.work.time + b.id.to_i64()) % 10 == 0 {
+            let def = g.work.t.robots[b.def.to_u64()]
+            let tall = if def.id == "agv_robot" { 0.8 } else { 1.95 }
+            g.folk.names.carry(HungName { dim: b.dim, x: b.x, y: b.y, z: b.z, tag: NameTag { prop: bot_prop(b.id), town: false, name: short_line("${def.display}: ${g.work.bot_text(i)}"), job: "", high: tall + 0.5, far: BOT_NAME_FAR } })
+        }
+        let shows = b.shows()
+        g.scene.put(bot_prop(b.id), ic_scene.Prop {
+            model: ic_scene.model_key(g.work.t.robots[b.def.to_u64()].id), look: (shows >> 1) & 1, flags: (if shows & 1 != 0 { ic_mesh.MF_ENGINE } else { 0 }) | (shows & 4) << 16,
+            aim_pitch: if shows & 8 != 0 { 0.09 } else { 0.0 }, dim: b.dim, x: b.x, y: b.y, z: b.z, yaw: b.yaw,
+            spin: if shows & 1 != 0 { 1.5 } else { 0.0 },
+        })
+    }
+    for load in std.mem.replace(mut g.work.dock_loads, []) {
+        let key = dock_spot(load.dim, load.at.x.to_i32(), load.at.y.to_i32(), load.at.z.to_i32())
+        let took = g.trade.market.dock_feed(load.owner, 0, key, stack_goods(g.work.t, load.stack), g.trade.market.now)
+        g.work.dock_refused(load, (load.stack.count.to_i64() - took).to_u32())
+    }
+    for id in std.mem.replace(mut g.work.ship_asked, []) { if g.work.order_at(id) is .Some(o) { ship_order(mut g, o) } }
+}
+
+/// A stack of a robot or a hopper as the market sees it.
+fn stack_goods(t: ic_work.Tables, st: ic_work.Stack) -> ic_market.Held {
+    ic_market.Held { slot: 0, item: t.items.ids[st.id.to_u64()].clone(), count: st.count.to_i64(), piece: goods_piece(st), plain: true }
+}
+
+/// Goods somebody bought fly to their drone pad, if they have one with a drone to spare. Gives back what was not sent.
+fn fly_in(mut g: Game, player: u32, move gifts: Vec<ic_market.Gift>) -> Vec<ic_market.Gift> needs { marrow.WorldRead } {
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return gifts }
+    let key = g.trade.accounts.lookup(player) ?? return gifts
+    let cargo: Vec<ic_work.Stack> = []
+    for gift in gifts {
+        let id = g.work.t.item(gift.item)
+        // A price stamp or a maker's name would be lost in a store of ours.
+        if id == 0 || gift.piece.paid > 0 || gift.piece.brand.len() > 0 || gift.piece.extra != "" || gift.piece.named != "" { return gifts }
+        let left = gift.count.to_u32()
+        while left > 0 {
+            let n = std.num.min(left, g.work.t.items.max_stack[id.to_u64()])
+            cargo.push(ic_work.Stack { id: id, count: n, wear: marks_of(gift.piece).wear, grade: gift.piece.grade.to_i8(), inspected: gift.piece.inspected })
+            left -= n
+        }
+    }
+    let from = ic_work.Pos.new(std.f64.floor(x).to_i64(), std.f64.floor(y).to_i64(), std.f64.floor(z).to_i64())
+    if g.work.fly(key, dim, from, cargo, { d, p => ic_host.is_loaded(d, p.x.to_i32(), p.z.to_i32()) }).len() == 0 { [] } else { gifts }
+}
+
+fn robots_step(mut w: ic_work.Work, t: Trade, b: Builds, r: Realty, c: Crowd, awake: Map<ic_work.Chunk, bool>) needs { marrow.WorldRead } {
+    ic_work.robots_tick(mut w, { dim, p => runs(c, awake, dim, p) }, { dim, p => way_at(b, r, dim, p) }, { key => {
+        for i in 0..c.count { if t.accounts.lookup(c.ids[i]) == .Some(key) && ic_host.server_player_pose(c.ids[i]) is .Some((dim, x, y, z, _yaw)) { return .Some((dim, x, y, z)) } }
+        .None
+    } })
+}
+
+/// Opens an order for every contract a robot's owner won, and closes those whose contract is over.
+fn contract_orders(mut g: Game) {
+    g.work.sides = []
+    for b in g.trade.market.biz.list { for m in b.members { g.work.sides.push(ic_work.Side { who: m.u, account: "b:${b.id}" }) } }
+    for i in 0..g.work.orders.len() {
+        let o = g.work.orders[i].clone()
+        if o.contract == 0 { continue }
+        let at = g.trade.market.contract_at(o.contract)
+        if o.over() {
+            if at >= 0 { continue }
+            let _ = g.work.orders.try_remove(i)
+            break
+        }
+        let state = if at < 0 { 5u64 } else { g.trade.market.board.contracts[at.to_u64()].state }
+        let mine = at >= 0 && g.trade.market.board.contracts[at.to_u64()].winner == o.owner
+        let quick = state == 0 && g.trade.market.board.contracts[at.to_u64()].kind == 1
+        if state == 1 && mine || quick {
+            let c = g.trade.market.board.contracts[at.to_u64()]
+            g.work.orders[i].deadline = g.work.time + (if quick { c.close_at } else { c.deliver_by }) - g.trade.market.now
+            // Some may have gone into the dock by hand.
+            if c.kind == 3 { g.work.orders[i].held = c.delivered } else {
+                let going = g.trade.market.on_the_way(o.contract)
+                let why = if going { "" } else { way_blocked(g, o) }
+                g.work.order_way(i, going, why)
+            }
+            continue
+        }
+        if (state == 3 || state == 6) && mine {
+            if state == 3 { contract_in(mut g, o.contract, g.trade.market.board.contracts[at.to_u64()].win_bid) }
+            g.work.order_done(i)
+        } else { g.work.order_lost(i) }
+        // The list may be shorter now; the rest comes in two seconds.
+        break
+    }
+    for k in 0..g.trade.market.board.contracts.len() {
+        let c = g.trade.market.board.contracts[k]
+        // Those for an orbit or a launch are not made for the crate.
+        if c.state == 1 && c.winner != 0 && !c.launch_only && c.kind != 2 && c.mark == "" { let _ = open_order(mut g, k, c.winner) }
+    }
+    // Most ticks there is nobody to tell anything.
+    if g.work.orders.is_empty() && g.work.bots.is_empty() && g.work.letters.is_empty() && g.work.nags.is_empty() { return }
+    let here: Vec<u64> = []
+    for player in g.trade.accounts.keys_view() { here.push(g.trade.accounts.lookup(player) ?? 0) }
+    g.work.nag(here)
+}
+
+/// What the owners of open orders may not make: parts above their reputation, and guns without the licence of the land a machine stands on.
+fn know_barred(mut g: Game) needs { marrow.WorldRead } {
+    g.work.barred = []
+    let owners: Vec<u64> = []
+    for o in g.work.orders { if !o.over() && !owners.contains(o.owner) { owners.push(o.owner) } }
+    if owners.is_empty() { return }
+    let gated: Vec<(u32, str)> = []
+    let kinds: Set<u32> = Set.new()
+    for j in 0..g.work.t.jobs.len() {
+        let item = g.work.t.jobs[j].output
+        let id = g.work.t.items.ids[item.to_u64()].clone()
+        let need = g.trade.market.job_rep(id)
+        if need > 0 { for who in owners { if g.trade.market.rep(who) < need && !g.work.barred.any({ b => b.who == who && b.item == item }) {
+            g.work.barred.push(ic_work.Barred { who: who, item: item, why: "Too little reputation for ${g.work.t.items.name(item)}" })
+        } } }
+        let licence = g.trade.market.licence_kind_for(id)
+        if licence == "" { continue }
+        gated.push((j.to_u32(), licence.clone()))
+        for k in 0..g.work.t.machines.len() { if g.work.t.machines[k].jobs.contains(j.to_u32()) { let _ = kinds.insert(k.to_u32()) } }
+    }
+    for i in 0..g.work.machines.len() {
+        let (kind, dim, pos) = (g.work.machines[i].kind, g.work.machines[i].dim, g.work.machines[i].pos)
+        if !kinds.contains(kind) { continue }
+        let nation = nation_at(mut g, dim, pos.x, pos.z)
+        for who in owners {
+            if !g.work.may_use(who, dim, pos) { continue }
+            for (j, licence) in gated {
+                let item = g.work.t.jobs[j.to_u64()].output
+                if !g.work.t.machines[kind.to_u64()].jobs.contains(j) || g.trade.market.machine_allowed(who, g.work.t.items.ids[item.to_u64()], nation) { continue }
+                g.work.barred.push(ic_work.Barred { who: who, item: item, at: .Some((dim, pos)),
+                    why: "Need a ${g.trade.market.licence_name(licence)} for ${g.trade.market.nation_name(nation)} for ${g.work.t.items.name(item)}" })
+            }
+        }
+    }
+}
+
+/// Answers who sells what a stuck order is short of. Prices are of the day.
+fn know_sellers(mut g: Game) {
+    let day = g.trade.market.now / DAY
+    if g.trade.market.now % DAY == 0 { g.work.sellers = [] }
+    for (who, item) in std.mem.replace(mut g.work.sellers_asked, []) {
+        let id = g.work.t.items.ids[item.to_u64()].clone()
+        let (shop, price) = g.trade.market.cheapest_sent(id, day)
+        g.work.sellers.push(ic_work.Seller { who: who, item: item, buy: g.trade.market.who_sells(who, id, day), shop: shop, price: price })
+    }
+}
+
+fn Trade.plays(t: Trade, key: u64) -> bool {
+    for player in t.accounts.keys_view() { if t.accounts.lookup(player) == .Some(key) { return true } }
+    false
+}
+
+/// The account an order is sent and paid for: that of the manager who took it, else what its owner pays with.
+fn robots_account(g: Game, o: ic_work.ShopOrder) -> str { if o.account == "" { g.trade.pays_with(o.owner) } else { o.account.clone() } }
+
+/// The crate the order's goods go into.
+fn crate_for(g: Game, o: ic_work.ShopOrder) -> Option<(i32, ic_work.Pos)> {
+    let .Some(v) = g.work.view_of(o.owner) else { return .None }
+    let .Some(p) = v.crate_at else { return .None }
+    .Some((v.dim, p))
+}
+
+/// Why nothing can bring an order's goods to the customer. Not looked at while its owner is away or without a crate.
+fn way_blocked(g: Game, o: ic_work.ShopOrder) -> str {
+    let .Some((dim, p)) = crate_for(g, o) else { return o.no_way.clone() }
+    if !g.trade.plays(o.owner) { return o.no_way.clone() }
+    let way = crate_way(g, p)
+    g.trade.market.ship_no_way(spot_at(g, o.owner, dim, p.x, p.z), o.contract, if way == "" { o.ship_by } else { way }, g.trade.market.now)
+}
+
+/// The robots of this player get the order of a contract.
+fn open_order(mut g: Game, k: u64, who: u64) -> bool {
+    let c = g.trade.market.board.contracts[k]
+    let quick = c.kind == 1
+    let due = g.work.time + (if quick { c.close_at } else { c.deliver_by }) - g.trade.market.now
+    g.work.order_contract(ic_work.ShopOrder { id: 0, owner: who, contract: c.id, item: g.work.t.item(c.item), qty: c.qty, min_grade: c.min_grade.to_i8(), deadline: std.num.max(due, 1),
+        account: g.work.contract_account(c.id), pay: if quick { c.budget } else { c.win_bid }, sea: c.kind == 3, medicine: g.trade.market.is_medicine(c.item), customer: c.client })
+}
+
+/// The goods are in the crate and a robot stands there: books the way to the customer, or says why not.
+fn ship_order(mut g: Game, i: u64) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let o = g.work.orders[i].clone()
+    if o.over() || o.contract == 0 || o.sea || g.trade.market.on_the_way(o.contract) { return }
+    let .Some((dim, p)) = crate_for(g, o) else { return }
+    let .Some(cell) = g.work.cell_at(dim, p) else { return }
+    if !g.trade.plays(o.owner) && !g.work.on_shift(robots_account(g, o)) { return g.work.order_shipped(i, "Waiting for owner to be online") }
+    let own = crate_way(g, p)
+    let spot = spot_at(g, o.owner, dim, p.x, p.z)
+    let held: Vec<ic_market.Held> = []
+    crate_holds(g, cell, 0, mut held)
+    let gifts: Vec<ic_market.Gift> = []
+    let said = send_crate(mut g.trade.market, mut g.work, cell, o.owner, spot, o.contract, if own == "" { o.ship_by } else { own }, held, mut gifts)
+    let booked = ic_market.is_booked(said)
+    if g.garage.rider_of(o.owner) is .Some(r) {
+        for gift in gifts { g.trade.give(r.id, gift) }
+    }
+    g.work.order_shipped(i, if booked { "" } else { said })
+}

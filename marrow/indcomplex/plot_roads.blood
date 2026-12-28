@@ -1,0 +1,241 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Roads from bought land, laid a little each tick where the land is loaded. What nature did not put there is never
+// touched; with no way through, nothing is changed.
+
+const ROAD_LOOK: u64 = 100
+const SQUARES_A_TICK: u64 = 60
+const COLUMNS_A_STEP: u64 = 32
+/// Over this much air a road becomes a bridge.
+const BRIDGE_HIGH: i64 = 12
+
+/// The chunk that is being laid.
+@derive(Copy)
+struct RoadWork { road: u64, chunk: ic_build.RoadChunk, next: i64, left: u64 }
+
+pub struct PlotRoads {
+    pub roads: Vec<ic_build.PlotRoad>
+    search: Option<ic_build.RoadSearch>
+    work: Option<RoadWork>
+    /// Chunks where something built stands on the way: tried again after a restart.
+    later: Vec<(u64, ic_build.RoadChunk)>
+}
+
+pub fn PlotRoads.new() -> PlotRoads { PlotRoads { roads: [], search: .None, work: .None, later: [] } }
+
+/// Whether the world made this block and nobody built with it, as the building crews see it.
+fn grew_there(mut known: ic_build.Sense, state: u32) -> bool needs { marrow.Data, marrow.WorldRead } {
+    provide { Ground.Site } { known.of(state) } & (ic_build.SOFT | ic_build.EARTH | ic_build.WILD_LOG) != 0
+}
+
+/// Part of a road that is there already.
+fn on_road(roads: ic_rail.Roads, x: i64, z: i64) -> bool {
+    roads.nearest(x.to_f64() + 0.5, z.to_f64() + 0.5, 12.0) is .Some(r) && r.dist <= roads.roads[r.road].width / 2.0 + 0.5
+}
+
+/// Bought as empty land: parcels, bare lots, mine and quarry claims, and shipyards.
+fn is_empty_land(land: ic_site.Land, d: ic_site.Deed) -> bool {
+    if d.what is .Parcel { .. } { return true }
+    land.lot(d) is .Some(l) && (land.lots[l].bare || ["mine_claim", "quarry_claim", "drydock"].to_vec().contains(land.lots[l].kind))
+}
+
+/// The number a sold oil plot has in the list of roads; no deed gets that far.
+const OIL_ROAD: u64 = 1u64 << 48
+
+/// Land that should have a road: what was bought empty, and sold oil plots.
+struct RoadLand { id: u64, area: ic_site.Area }
+
+fn road_lands(g: Game) -> Vec<RoadLand> {
+    let out: Vec<RoadLand> = []
+    for d in g.realty.land.deeds { if is_empty_land(g.realty.land, d) { out.push(RoadLand { id: d.id, area: d.area }) } }
+    for i in 0..g.work.oil.plots.len() {
+        let row = g.work.plot_row(i)
+        let r = ic_work.plot_rect(g.work.t, row, "box")
+        out.push(RoadLand { id: OIL_ROAD + row, area: ic_site.Area { x0: r[0], z0: r[1], x1: r[2], z1: r[3] } })
+    }
+    out
+}
+
+fn plot_roads_tick(mut g: Game, crowd: Crowd) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if !g.realty.open || crowd.count == 0 { return }
+    if std.mem.replace(mut g.estate.roads.search, .None) is .Some(s) {
+        search_on(mut g, move s, crowd)
+        return
+    }
+    if g.clock % ROAD_LOOK == 33 { search_next(mut g, crowd) } else if g.clock % 2 == 0 { lay_on(mut g) }
+}
+
+/// Begins with the first plot without a road whose middle is loaded.
+fn search_next(mut g: Game, crowd: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for d in road_lands(g) {
+        if g.estate.roads.roads.any({ r => r.deed == d.id }) { continue }
+        let (x, z) = d.area.middle()
+        if !ic_host.is_loaded(0, x.to_i32(), z.to_i32()) { continue }
+        let near = d.area.grow(ic_build.PLOT_ROAD_REACH)
+        let spots: Vec<ic_build.RoadSpot> = []
+        for r in g.streets.roads.roads { if r.kind != ic_rail.TEST_ROAD { for i in 0..r.path.len() {
+            let (px, pz) = (whole(r.path.x[i]), whole(r.path.z[i]))
+            if near.has(px, pz) { spots.push(ic_build.RoadSpot { x: px, z: pz, level: std.f64.floor(r.path.y[i] * 2.0 + 0.5).to_i64() }) }
+        } } }
+        g.estate.roads.search = ic_build.RoadSearch.new(d.id, d.area, spots, g.realty.land.ground_of_others(d.id))
+        if g.estate.roads.search is .None { road_over(mut g, d.id, .Failed { why: "no built road lies within ${ic_build.PLOT_ROAD_REACH} blocks." }, crowd) }
+        return
+    }
+}
+
+/// Some more of the search, until this tick's time is used up; the map tells the height where nothing is loaded.
+fn search_some(mut map: ic_site.NatMap, roads: ic_rail.Roads, mut known: ic_build.Sense, mut s: ic_build.RoadSearch) -> ic_build.RoadFound needs { marrow.Core, marrow.Data, marrow.WorldRead } {
+    let begun = ic_host.clock_ns()
+    for _ in 0..SQUARES_A_TICK {
+        let found = s.step(1, { x, z =>
+            if ic_host.ground_top(0, x.to_i32(), z.to_i32()) is .Some(top) && ic_host.is_loaded(0, x.to_i32(), z.to_i32()) {
+                let y = top
+                while y > WORLD_FLOOR && ic_host.block_name(0, x.to_i32(), y, z.to_i32()).contains("_log") { y -= 1 }
+                .Some(y.to_i64() + 1)
+            } else { .Some(jround_height(map.height(x.to_f64(), z.to_f64())) + 1) }
+        }, { x, z =>
+            if !ic_host.is_loaded(0, x.to_i32(), z.to_i32()) || on_road(roads, x, z) { false } else {
+                match ic_host.ground_top(0, x.to_i32(), z.to_i32()) { .Some(y) => !grew_there(mut known, ic_host.get_block(0, x.to_i32(), y, z.to_i32())), .None => false }
+            }
+        })
+        if !(found is .Searching) || ic_host.clock_ns() - begun >= LAND_NS { return found }
+    }
+    .Searching
+}
+
+fn jround_height(h: f64) -> i64 { std.f64.floor(h + 0.5).to_i64() }
+
+fn search_on(mut g: Game, move s: ic_build.RoadSearch, crowd: Crowd) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let found = search_some(mut g.realty.map, g.streets.roads, mut g.campus.sense, mut s)
+    if found is .Searching { g.estate.roads.search = .Some(move s) } else { road_over(mut g, s.deed, found, crowd) }
+}
+
+fn road_over(mut g: Game, deed: u64, found: ic_build.RoadFound, crowd: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let lands = road_lands(g)
+    let .Some(i) = lands.find_index({ l => l.id == deed }) else { return }
+    let (x, z) = lands[i].area.middle()
+    let none: Vec<ic_build.RoadSpot> = []
+    let (spots, said) = match found {
+        .Road { spots } => (spots.clone(), "[Land] A road is being laid from your plot at $x, $z to the nearest road."),
+        .Failed { why } => (none, "[Land] No road could be run to your plot at $x, $z: $why Nothing was changed."),
+        .Searching => return,
+    }
+    g.estate.roads.roads.push(ic_build.PlotRoad { deed: deed, state: if spots.is_empty() { .Impossible } else { .Laying }, spots: spots, laid: [] })
+    for p in 0..crowd.count {
+        let key = g.trade.account(crowd.ids[p])
+        let theirs = if g.realty.land.deed(deed) is .Some(n) { g.realty.land.deeds[n].shared_with(who_is(g, crowd.ids[p], key)) } else { deed >= OIL_ROAD && own_plots(g, key).contains(deed - OIL_ROAD) }
+        if theirs { let _ = ic_host.tell(crowd.ids[p], said) }
+    }
+}
+
+fn lay_on(mut g: Game) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.estate.roads.work is .None { g.estate.roads.work = next_chunk(g.estate.roads) }
+    let .Some(w) = g.estate.roads.work else { return }
+    let (cx, cz) = (w.chunk.x, w.chunk.z)
+    if !ic_host.is_loaded(0, (cx * 16).to_i32(), (cz * 16).to_i32()) {
+        g.estate.roads.work = .None
+        return
+    }
+    let road = g.estate.roads.roads[w.road].clone()
+    for _n in 0..COLUMNS_A_STEP {
+        let (x, z) = (cx * 16 + (w.next >> 4), cz * 16 + (w.next & 15))
+        w.next += 1
+        if road.column(x, z) is .Some(c) && !on_road(g.streets.roads, x, z) && !lay_column(g.realty.land, mut g.campus.sense, road.deed, c, x, z) && !c.ends { w.left += 1 }
+    }
+    if w.next < 256 {
+        g.estate.roads.work = .Some(w)
+        return
+    }
+    g.estate.roads.work = .None
+    if w.left > 0 { g.estate.roads.later.push((road.deed, w.chunk)) } else { g.estate.roads.roads[w.road].laid.push(w.chunk) }
+    let laid = g.estate.roads.roads[w.road].laid
+    if road.chunks().all({ c => laid.contains(c) }) {
+        g.estate.roads.roads[w.road].state = .Done
+        // trucks may use it
+        let _ = g.streets.roads.add(ic_rail.STREET, "", "plot road ${road.deed}", 9.0, road.spots.map({ p => (p.x.to_f64() + 0.5, p.level.to_f64() / 2.0, p.z.to_f64() + 0.5, 0u8) }))
+    }
+}
+
+fn next_chunk(r: PlotRoads) -> Option<RoadWork> needs { marrow.WorldRead } {
+    for i in 0..r.roads.len() {
+        if r.roads[i].state != .Laying { continue }
+        for c in r.roads[i].chunks() {
+            if r.roads[i].laid.contains(c) || r.later.contains((r.roads[i].deed, c)) || !ic_host.is_loaded(0, (c.x * 16).to_i32(), (c.z * 16).to_i32()) { continue }
+            return .Some(RoadWork { road: i, chunk: c, next: 0, left: 0 })
+        }
+    }
+    .None
+}
+
+/// One column of a plot's road, down to firm ground or on a bridge. False when something built or somebody else's land is in the way.
+fn lay_column(land: ic_site.Land, mut known: ic_build.Sense, deed: u64, c: ic_build.RoadColumn, x: i64, z: i64) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let y = c.y()
+    if ic_host.get_block(0, x.to_i32(), y.to_i32(), z.to_i32()) == crew_number(c.block()) { return true }
+    if land.deeds.any({ d => d.id != deed && d.area.has(x, z) }) { return false }
+    let .Some(bed) = road_bed(mut known, x, z, y) else { return false }
+    let pile = RoadPile { y: y, top: c.block(), fill: BRIDGE_HIGH }
+    if bed.wet || y - bed.ground > BRIDGE_HIGH {
+        pile.fill = 0
+        pile.under = "minecraft:smooth_stone"
+        if c.is_pier() { pile.pier = "minecraft:stone_bricks" }
+        if c.is_edge() { pile.over = "minecraft:stone_brick_wall" }
+    }
+    lay_pile(pile, bed, x, z)
+    true
+}
+
+// ---- one column of any road ----
+
+/// A column as a road finds it: its highest ground, the ground at or below the road, and whether there is water in between.
+struct RoadBed { surface: i64, ground: i64, top: i64, wet: bool }
+
+/// What a road puts into a column. Under its top lie up to `fill` blocks of earth, or a bridge with a pier down to the ground.
+struct RoadPile {
+    y: i64, top: str
+    over: str = "", under: str = "", pier: str = ""
+    fill: i64 = 0
+    /// So many blocks above it are cleared.
+    clear: i64 = 400
+}
+
+/// Nothing when something built stands there. A bridge may go over what lies deep under the water.
+fn road_bed(mut known: ic_build.Sense, x: i64, z: i64, y: i64) -> Option<RoadBed> needs { marrow.Data, marrow.WorldRead } {
+    let bottom = WORLD_FLOOR.to_i64() + 1
+    let h = std.num.max(crew_ground(x, z) + 24, y + 5)
+    let bed = RoadBed { surface: bottom, ground: bottom, top: h, wet: false }
+    while h > bottom {
+        let state = ic_host.get_block(0, x.to_i32(), h.to_i32(), z.to_i32())
+        if !grew_there(mut known, state) {
+            if !bed.wet || h >= y - 3 { return .None }
+            bed.ground = h
+            break
+        }
+        if ic_host.matter(state).fluid { if h <= y { bed.wet = true } } else if is_earth(mut known, state) {
+            if bed.surface == bottom { bed.surface = h }
+            if h <= y {
+                bed.ground = h
+                break
+            }
+        }
+        h -= 1
+    }
+    .Some(bed)
+}
+
+/// Whether it bears a road: no plant and no tree.
+fn is_earth(mut known: ic_build.Sense, state: u32) -> bool needs { marrow.Data, marrow.WorldRead } { provide { Ground.Site } { known.of(state) } & ic_build.EARTH != 0 }
+
+fn lay_pile(p: RoadPile, bed: RoadBed, x: i64, z: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let h = std.num.min(bed.top, p.y + p.clear)
+    while h > p.y {
+        if ic_host.get_block(0, x.to_i32(), h.to_i32(), z.to_i32()) != 0 { ic_host.set_block(0, x.to_i32(), h.to_i32(), z.to_i32(), 0) }
+        h -= 1
+    }
+    put_road(x, p.y, z, p.top)
+    for k in std.num.max(bed.ground + 1, p.y - p.fill)..p.y { put_road(x, k, z, "minecraft:dirt") }
+    if p.pier != "" { for k in bed.ground + 1..p.y { put_road(x, k, z, p.pier) } }
+    if p.under != "" { put_road(x, p.y - 1, z, p.under) }
+    if p.over != "" { put_road(x, p.y + 1, z, p.over) }
+}
+
+fn put_road(x: i64, y: i64, z: i64, name: str) needs { marrow.WorldRead, marrow.WorldWrite } { ic_host.set_block(0, x.to_i32(), y.to_i32(), z.to_i32(), crew_number(name)) }
