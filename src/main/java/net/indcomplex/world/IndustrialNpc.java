@@ -63,6 +63,7 @@ public class IndustrialNpc extends PathfinderMob {
     private BlockPos from;         // where the stack in the hand was taken from
     private Object toldOn;         // the owner's connection that was told about oldRoute (once per login)
     private BlockPos lastAt; private int stillSecs;
+    public int stillSecs() { return stillSecs; }
     public final net.indcomplex.orders.WorkerJob order = new net.indcomplex.orders.WorkerJob(this);   // open orders
     public UUID owner() { return owner; }
     public final java.util.Map<BlockPos, net.indcomplex.orders.WorkerJob> fab = new java.util.LinkedHashMap<>();
@@ -504,6 +505,11 @@ public class IndustrialNpc extends PathfinderMob {
         if (!level().isClientSide && isHired() && role().equals("miner")) { if (net.indcomplex.mining.OreApi.on()) discard(); return; }
         pathing.tick();
         if (level().isClientSide || !isHired() || !(level() instanceof ServerLevel sl)) return;
+        if (tickCount % 20 == 10) {
+            if (!paused && ((carriesForOrders() && !role().equals("loader"))
+                    || (net.indcomplex.chips.FabRole.of(role()) != null && order.busy()))) order.carry(sl);
+            return;
+        }
         if (tickCount % 20 != 0) return;
         // Rescue hired workers wedged in glass panes/wall pillars/doorframes or stacked vertically on top of each other
         BlockPos bp = blockPosition();
@@ -543,12 +549,15 @@ public class IndustrialNpc extends PathfinderMob {
         if (tickCount % 40 == 0 && net.indcomplex.chips.FabCrew.note(this)) return;
         if (paused) { order.gone(); net.indcomplex.chips.FabCrew.gone(this); return; }
         if (net.indcomplex.chips.FabRole.of(role()) != null && !net.indcomplex.chips.FabRole.porter(role())) {
-            if (tickCount % 40 != 0) return;
-            net.indcomplex.chips.FabCrew.work(this, sl);
-            if (!getMainHandItem().isEmpty() || order.fetches(sl)) order.carry(sl); else order.rest();   // 043 crew
+            if (tickCount % 40 == 0) {
+                net.indcomplex.chips.FabCrew.work(this, sl);
+                if (!getMainHandItem().isEmpty() || order.fetches(sl)) order.carry(sl); else order.rest();   // 043 crew
+            } else if (order.busy()) {
+                order.carry(sl);
+            }
             return;
         }
-        if (carriesForOrders()) { if (tickCount % (role().equals("loader") ? 40 : 20) == 0) order.carry(sl); return; }
+        if (carriesForOrders()) { if (tickCount % (role().equals("loader") ? 20 : 10) == 0) order.carry(sl); return; }
         switch (role()) {
             case "loader" -> { if (tickCount % 40 == 0 && routeByHand) loaderStep(sl); }
             case "hauler" -> { if (routeByHand) haulerStep(sl); }
@@ -805,7 +814,10 @@ public class IndustrialNpc extends PathfinderMob {
                 }
             } else { best = 1e9; since = npc.tickCount; if (d <= 2.0) tries = 0; }
             if (d > 2.0) {
-                if (npc.getNavigation().isDone()) npc.getNavigation().moveTo(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5, 0.9);
+                if (npc.getNavigation().isDone() && !npc.carriesForOrders()) {
+                    var p = npc.getNavigation().createPath(spot, 0);
+                    if (p != null && p.canReach()) npc.getNavigation().moveTo(p, 1.0);
+                }
             } else if (!(npc.carriesForOrders() || net.indcomplex.chips.FabCrew.station(npc))) {
                 npc.getNavigation().stop();
                 ProductionMachineBlockEntity be = npc.machineBe();

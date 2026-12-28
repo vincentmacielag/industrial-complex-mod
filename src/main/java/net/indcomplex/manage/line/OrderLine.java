@@ -289,7 +289,7 @@ public final class OrderLine extends StaffLine {
                 case "resume" -> { if (o.contractId >= 0) net.indcomplex.chain.ChainRun.releaseContract(p.server, o.contractId); m.setPaused(o.id, false); return Outcome.yes("Order " + o.id + " running again."); }
                 case "buy" -> { String none = o.contractId < 0 ? "" : m.cannotMake(o.owner, o.item); if (!none.isEmpty()) return Outcome.no(none + ". Nothing was bought."); if (net.indcomplex.managerbuy.PartsNow.on()) { var said = net.indcomplex.managerbuy.PartsNow.press(p, o); return said.ok() ? Outcome.yes(said.text()) : Outcome.no(said.text()); } m.setBuyMissing(o.id, true); return Outcome.yes("Missing parts will be bought."); }
                 case "nobuy" -> { m.setBuyMissing(o.id, false); return Outcome.yes("Missing parts will not be bought."); }
-                case "cancel" -> { m.cancel(o.id); return Outcome.yes("Order " + o.id + " cancelled."); }
+                case "cancel" -> { m.cancel(o.id); if (o.contractId >= 0) net.indcomplex.chain.ChainRun.cancelContractOrder(p.server, o.contractId); return Outcome.yes("Order " + o.id + " cancelled."); }
                 default -> { return Outcome.no("That button does nothing here."); }
             }
         }
@@ -312,6 +312,7 @@ public final class OrderLine extends StaffLine {
         if (action.equals("robots")) {
             int kind = c.kind == ContractBoard.QUICK ? Order.QUICK : Order.BID;
             for (Order x : m.orders(p.getUUID())) if (x.contractId == c.id && !x.state.over()) return Outcome.no("Your robots already have it (order #" + x.id + ").");
+            net.indcomplex.chain.ChainData.clearCancelled(p.server, c.id);
             Order o = m.create(p.getUUID(), kind, c.id, c.item, c.qty);
             if (o != null) {
                 mark(p, account, c.id);
@@ -342,9 +343,10 @@ public final class OrderLine extends StaffLine {
         d.own.retainAll(d.contracts.keySet());
         long busy = d.contracts.entrySet().stream().filter(e -> account.equals(e.getValue()) && !d.own.contains(e.getKey())).count();
         if (!m.hasHands(boss.getUUID())) return false;
-        // won & accepted contracts: hand them to the robots or hired factory crew immediately
+        // won & accepted contracts: hand them to the robots or hired factory crew immediately (unless explicitly cancelled)
         for (ContractBoard.Contract c : b.contracts) {
             if ((c.kind != ContractBoard.BID && c.kind != ContractBoard.QUICK) || c.state != ContractBoard.S_AWARDED || !mine(c.item) || !boss.getUUID().equals(c.winner) || !account.equals(d.contracts.get(c.id))) continue;
+            if (net.indcomplex.chain.ChainData.isCancelled(boss.server, c.id)) continue;
             if (m.orders(boss.getUUID()).stream().anyMatch(o -> o.contractId == c.id && !o.state.over())) continue;
             var created = Crew.as(boss, account, () -> m.create(boss.getUUID(), c.kind == ContractBoard.QUICK ? Order.QUICK : Order.BID, c.id, c.item, c.qty));
             if (created != null) { m.setBuyMissing(created.id, true); return true; }

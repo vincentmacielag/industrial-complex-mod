@@ -592,6 +592,7 @@ final class RobotJob {
     }
 
     private boolean here0(BlockPos at, BlockPos from) {
+        if (Math.abs(at.getY() - from.getY()) > 16) return false;
         return !(e.level() instanceof net.minecraft.server.level.ServerLevel lv) || net.indcomplex.orders.Sites.same(lv, at, from);
     }
 
@@ -599,10 +600,10 @@ final class RobotJob {
         for (Order o : orders) {
             if (o.state.over() || o.state == Order.State.SHIPPING || o.paused || !om().mayWork(e, o)) continue;
             BlockPos target = om().target(o);
-            if (target == null) continue;
+            if (target == null || !here(e.blockPosition(), target)) continue;
             Item item = BuiltInRegistries.ITEM.get(net.minecraft.resources.ResourceLocation.parse(o.item));
             for (BlockPos p : om().sources(o, item)) {
-                if (p.equals(target) || !here(target, p)) continue;
+                if (p.equals(target) || !here(e.blockPosition(), p) || !here(target, p)) continue;
                 IItemHandler h = om().supply(e.level(), p);
                 if (h == null || !take(o, h, target, true)) continue;
                 if (net.indcomplex.shop.Crew.on() && !om().robotReserve("crate:" + o.id, e)) break;

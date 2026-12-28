@@ -69,6 +69,15 @@ public final class ChainData extends SavedData {
 
     final Map<Integer, Plan> plans = new LinkedHashMap<>();
     public final Set<Integer> released = new HashSet<>();
+    /** Contracts whose production order the player explicitly cancelled: never auto-respawned until manually restarted. */
+    public final Set<Integer> cancelled = new HashSet<>();
+
+    public static boolean isCancelled(MinecraftServer s, int cid) { return s != null && cid >= 0 && get(s).cancelled.contains(cid); }
+    public static void clearCancelled(MinecraftServer s, int cid) {
+        if (s == null || cid < 0) return;
+        ChainData d = get(s);
+        if (d.cancelled.remove(cid)) d.setDirty();
+    }
 
     static ChainData get(MinecraftServer s) {
         return s.overworld().getDataStorage().computeIfAbsent(new SavedData.Factory<>(ChainData::new, ChainData::load, null), "indc_chain");
@@ -118,6 +127,7 @@ public final class ChainData extends SavedData {
         }
         tag.put("plans", all);
         tag.putIntArray("released", released.stream().mapToInt(Integer::intValue).toArray());
+        tag.putIntArray("cancelled", cancelled.stream().mapToInt(Integer::intValue).toArray());
         return tag;
     }
 
@@ -151,6 +161,7 @@ public final class ChainData extends SavedData {
             d.plans.put(p.cid, p);
         }
         for (int id : tag.getIntArray("released")) d.released.add(id);
+        for (int id : tag.getIntArray("cancelled")) d.cancelled.add(id);
         return d;
     }
 }

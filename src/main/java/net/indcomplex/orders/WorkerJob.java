@@ -49,7 +49,7 @@ import java.util.UUID;
  */
 public final class WorkerJob {
     private static final int FEED_SETS = 16;       // larger batch stocking so crews keep machines continuously fed
-    private static final int STUCK = 60;           // 3s (> 40-tick carry() interval) without getting closer before stepping cleanly along the verified route
+    private static final int STUCK = 40;           // 2s (> 20-tick carry() interval) without getting closer before stepping cleanly along the verified route
     private static final int HAND_OVER = 50;       // 043 crew: ticks before goods change hands where no way on foot leads
     private final IndustrialNpc npc;
     private String ran = "";                        // the part this worker started for an order, "" = none
@@ -589,14 +589,19 @@ public final class WorkerJob {
             boolean next = stand == null;
             while (legs.size() > 1) {
                 BlockPos cur = legs.peek();
-                double thresh = nearDoor(sl, cur) ? 2.25 : 9.0;
-                if (npc.distanceToSqr(cur.getX() + 0.5, cur.getY(), cur.getZ() + 0.5) < thresh) {
+                if (Math.abs(npc.getY() - cur.getY()) <= 1.2 && npc.distanceToSqr(cur.getX() + 0.5, cur.getY(), cur.getZ() + 0.5) < 2.25) {
                     legs.poll();
                     next = true;
                 } else break;
             }
             stand = legs.peek();
-            if (next) { nearest = 1e9; gainAt = now; npc.getNavigation().moveTo(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5, 1.15); }
+            if (next) {
+                nearest = 1e9;
+                gainAt = now;
+                var legPath = npc.getNavigation().createPath(stand, 0);
+                if (legPath != null && legPath.canReach()) npc.getNavigation().moveTo(legPath, 1.35);
+                else gainAt = now - STUCK;
+            }
             double d = Math.sqrt(npc.distanceToSqr(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5));
             if (d < nearest - 0.5) { nearest = d; gainAt = now; }
             if (now - gainAt < STUCK) { walk = stand; return false; }
@@ -617,7 +622,8 @@ public final class WorkerJob {
                     if (legs.isEmpty()) { stand = null; goal = null; goalKind = 0; drop(); return true; }
                     stand = legs.peek();
                     walk = stand;
-                    npc.getNavigation().moveTo(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5, 1.15);
+                    var nextPath = npc.getNavigation().createPath(stand, 0);
+                    if (nextPath != null && nextPath.canReach()) npc.getNavigation().moveTo(nextPath, 1.35);
                     return false;
                 }
             }

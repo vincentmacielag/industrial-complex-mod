@@ -184,12 +184,27 @@ public final class PlantDesk {
         return plantOf(item);
     }
 
-    /** True when this order belongs to one of the given plants (direct product, facility manual order, or plant chain sub-part). */
-    private static boolean orderBelongs(Desk d, List<Plant> plants, Order o) {
+    /** True when this order belongs to one of the given plants (direct product, facility manual order, or sub-part whose machine stands here). */
+    private static boolean orderBelongs(MinecraftServer s, Desk d, List<Plant> plants, Order o) {
         if (d != null && d.orders.contains(o.id)) return true;
         if (plants.stream().anyMatch(x -> Floor.plantOrder(o, x))) return true;
         Plant pl = plantOfItem(o.item);
-        return pl != null && plants.contains(pl);
+        if (pl == null || !plants.contains(pl)) return false;
+        if (o.kind == Order.MANUAL) return true;
+        if (s == null || d == null || d.box == null || d.box.length != 4) return true;
+        Item it = Prices.item(o.item);
+        if (it == null) return false;
+        List<Job> jobs = OrderManager.jobs(it);
+        if (jobs.isEmpty()) return false;
+        if (jobs.stream().anyMatch(j -> Jobs.SITE.contains(j.id()))) return true;
+        for (ShopRegistry.Rec r : FabCrew.machines(s, pl, d.box[0], d.box[1], d.box[2], d.box[3])) {
+            String tid = r.snap.getString("typeId");
+            for (net.indcomplex.machine.MachineType mt : net.indcomplex.machine.MachineType.values()) {
+                if (!mt.id.equals(tid)) continue;
+                for (Job j : jobs) if (mt.canRun(j) && net.indcomplex.machine.brand.Sizing.fits(mt, j)) return true;
+            }
+        }
+        return false;
     }
 
     /** Records contract payout against at most ONE matching facility desk (preferring the desk holding originPos, else a desk of owner whose plant makes itemId). */
@@ -674,7 +689,7 @@ public final class PlantDesk {
         if (!plants.isEmpty()) {
             List<Order> openOrders = new ArrayList<>();
             for (Order o : OrderManager.get(s).openOrders())
-                if (!o.state.over() && sameTeamOrder(p, q, o) && orderBelongs(d, plants, o)) openOrders.add(o);
+                if (!o.state.over() && sameTeamOrder(p, q, o) && orderBelongs(s, d, plants, o)) openOrders.add(o);
             openOrders.sort(Comparator.<Order>comparingInt(PlantDesk::orderSortKey).thenComparingInt(o -> o.id));
             for (Order o : openOrders) active.add(order(p, q, o));
 
@@ -850,14 +865,17 @@ public final class PlantDesk {
             long pay = c.kind == ContractBoard.QUICK ? c.budget : c.winBid;
             long until = c.state == ContractBoard.S_BIDDING ? c.closeAt : c.deliverBy;
             long mins = Math.max(0, (until - Bank.now(s)) / 1200);
-            prefix = shortMoney(pay) + " \u00b7 " + mins + "m left";
+            String buyer = net.indcomplex.chain.ChainNet.issuerName(c);
+            prefix = (buyer.isEmpty() ? "" : buyer + " \u00b7 ") + shortMoney(pay) + " \u00b7 " + mins + "m left";
         } else {
-            prefix = "Stock order";
+            prefix = "Stock order (in-house)";
         }
 
         String held = net.indcomplex.managerbuy.Supplies.heldReason(s, q.account, o.id);
         String skip = o.state == Order.State.BLOCKED && !o.paused ? net.indcomplex.managerbuy.Supplies.lastSkip(o.owner) : "";
-        String noteText = o.note.isEmpty() ? "Being planned." : brief(o.note);
+        String noteText = o.paused && (o.note.isEmpty() || o.note.equals("Paused"))
+                ? (c != null ? "Paused (click Resume to build now, or open Supply Chain)." : "Paused.")
+                : (o.note.isEmpty() ? "Being planned." : brief(o.note));
         StringBuilder detail = new StringBuilder(prefix).append(" \u2014 ").append(noteText);
         if (!o.shipProblem.isEmpty() && !noteText.contains(o.shipProblem)) detail.append(" Ship: ").append(o.shipProblem);
         if (!held.isEmpty()) {
@@ -968,6 +986,7 @@ public final class PlantDesk {
             Order o = om.order(a.getInt("order"));
             if (o == null || o.state.over() || !canOrder(p, q, o)) return Outcome.no("That order is gone.");
             om.cancel(o.id);
+            if (o.contractId >= 0) net.indcomplex.chain.ChainRun.cancelContractOrder(s, o.contractId);
             for (Desk dk : DeskData.get(s).desks) { dk.orders.remove(o.id); dk.held.remove(o.id); }
             DeskData.get(s).setDirty();
             return Outcome.yes("Order #" + o.id + " cancelled.");

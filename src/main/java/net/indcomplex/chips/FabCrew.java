@@ -556,10 +556,14 @@ public final class FabCrew {
             }
         }
         if (n.distanceToSqr(to.getX() + 0.5, to.getY(), to.getZ() + 0.5) <= 4) { if (pm.running()) n.swing(InteractionHand.MAIN_HAND); return; }
-        if (!n.getNavigation().moveTo(to.getX() + 0.5, to.getY(), to.getZ() + 0.5, 0.9)) {
-            if (s.length == 4 && to.getX() >= s[0] && to.getX() <= s[2] && to.getZ() >= s[1] && to.getZ() <= s[3] && ChunkGate.has(sl, to)) {
-                var box = n.getBoundingBox().move(to.getX() + 0.5 - n.getX(), to.getY() - n.getY(), to.getZ() + 0.5 - n.getZ());
-                if (sl.noCollision(n, box.deflate(0.05))) n.teleportTo(to.getX() + 0.5, to.getY(), to.getZ() + 0.5);
+        var path = n.getNavigation().createPath(to, 0);
+        boolean canWalk = path != null && path.canReach() && n.stillSecs() < 4;
+        if (canWalk && n.getNavigation().moveTo(path, 1.1)) return;
+        if (s.length == 4 && to.getX() >= s[0] && to.getX() <= s[2] && to.getZ() >= s[1] && to.getZ() <= s[3] && ChunkGate.has(sl, to)) {
+            var box = n.getBoundingBox().move(to.getX() + 0.5 - n.getX(), to.getY() - n.getY(), to.getZ() + 0.5 - n.getZ());
+            if (sl.noCollision(n, box.deflate(0.05))) {
+                n.teleportTo(to.getX() + 0.5, to.getY(), to.getZ() + 0.5);
+                n.getNavigation().stop();
             }
         }
     }

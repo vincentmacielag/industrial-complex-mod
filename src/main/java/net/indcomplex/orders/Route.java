@@ -31,7 +31,7 @@ import java.util.UUID;
  * one hall. This one looks at a few cells every tick, all workers together at most half a millisecond, and hands out short legs.
  */
 final class Route {
-    private static final int CELLS = 30_000, FAR = 160, LEG = 4;
+    private static final int CELLS = 30_000, FAR = 160, LEG = 8;
     private static final long BUDGET = 500_000, SLICE = 150_000;   // nanoseconds a tick, for everybody; per-route round-robin slice
     private static final Deque<Route> QUEUE = new ArrayDeque<>();
 

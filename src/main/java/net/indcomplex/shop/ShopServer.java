@@ -140,7 +140,7 @@ public final class ShopServer {
         t.put("machines", ml);
         t.putString("sel", sel == null ? "" : sel);
 
-        ListTag cl = new ListTag();
+        List<CompoundTag> crewEntries = new ArrayList<>();
         for (IndustrialNpc n : ws) {
             CompoundTag c = new CompoundTag();
             c.putString("kind", "npc"); c.putString("id", n.getUUID().toString());
@@ -148,14 +148,17 @@ public final class ShopServer {
             c.putBoolean("paused", n.isPaused());
             c.putString("status", workerStatus(p, n, reg));
             if (n.machinePos() != null) c.putString("mkey", n.level().dimension().location() + "|" + n.machinePos().asLong());
-            c.putString("dim", n.level().dimension().location().toString()); c.putInt("px", n.blockPosition().getX()); c.putInt("pz", n.blockPosition().getZ());
-            cl.add(c);
+            String dim = n.level().dimension().location().toString();
+            int px = n.blockPosition().getX(), pz = n.blockPosition().getZ();
+            c.putString("dim", dim); c.putInt("px", px); c.putInt("pz", pz);
+            c.putString("site", crewSiteLabel(p.server, n.role(), dim, px, pz));
+            crewEntries.add(c);
             reg.last.computeIfAbsent(p.getUUID(), k -> new HashMap<>()).put(c.getString("id"), c.copy()); reg.setDirty();
         }
         // workers whose chunk is not loaded: keep the last known entry, greyed ("far away")
         var cache = reg.last.computeIfAbsent(p.getUUID(), k -> new HashMap<>());
         Set<String> live = new HashSet<>();
-        for (int i = 0; i < cl.size(); i++) live.add(cl.getCompound(i).getString("id"));
+        for (CompoundTag c : crewEntries) live.add(c.getString("id"));
         for (var it = cache.entrySet().iterator(); it.hasNext(); ) {
             var en = it.next();
             if (live.contains(en.getKey())) continue;
@@ -164,16 +167,18 @@ public final class ShopServer {
             for (net.minecraft.server.level.ServerLevel l : p.server.getAllLevels()) if (l.dimension().location().toString().equals(c.getString("dim"))) lv = l;
             if (lv == null || net.indcomplex.core.ChunkGate.hasChunk(lv, c.getInt("px") >> 4, c.getInt("pz") >> 4)) { it.remove(); reg.setDirty(); continue; }   // chunk loaded but worker gone = fired/dead
             CompoundTag f = c.copy(); f.putBoolean("far", true);
+            if (f.getString("site").isEmpty()) f.putString("site", crewSiteLabel(p.server, f.getString("role"), f.getString("dim"), f.getInt("px"), f.getInt("pz")));
             f.putString("status", "Far away: not loaded (last seen near " + c.getInt("px") + " " + c.getInt("pz") + "). Come closer to change it.");
-            cl.add(f);
+            crewEntries.add(f);
         }
         for (ServerLevel lv : p.server.getAllLevels())
             for (var sg : lv.getEntities(net.minecraft.world.level.entity.EntityTypeTest.forClass(net.indcomplex.security.SecurityGuard.class), g -> net.indcomplex.business.Business.canUse(p, g.getOwnerId()) && !g.isRemoved())) {
                 CompoundTag c = new CompoundTag();
                 c.putString("kind", "npc"); c.putBoolean("guard", true); c.putString("id", sg.getUUID().toString());
                 c.putString("name", "Guard"); c.putString("role", "guard"); c.putInt("wage", wage("guard"));
+                c.putString("site", crewSiteLabel(p.server, "guard", lv.dimension().location().toString(), sg.blockPosition().getX(), sg.blockPosition().getZ()));
                 c.putString("status", "Guarding near " + sg.blockPosition().toShortString() + (sg.getHealth() < sg.getMaxHealth() * 0.5f ? " (hurt)" : ""));
-                cl.add(c);
+                crewEntries.add(c);
             }
         for (AutomatonEntity b : bots) {
             CompoundTag c = new CompoundTag();
@@ -182,13 +187,14 @@ public final class ShopServer {
             c.putString("status", b.statusText());
             c.putInt("bat", Math.round(b.batteryFrac() * 100));
             c.putInt("mode", b.mode().ordinal());
+            c.putString("site", crewSiteLabel(p.server, "", b.level().dimension().location().toString(), b.blockPosition().getX(), b.blockPosition().getZ()));
             if (Crew.on()) {
                 c.putBoolean("crewfix", true);
                 c.putBoolean("auto", b.isAuto());
                 c.putBoolean("canAuto", b.maxMachines() > 0);
                 c.putString("order", net.indcomplex.orders.OrderManager.get(p.server).robotOrder(b));
             }
-            cl.add(c);
+            crewEntries.add(c);
         }
         for (var f : far) {
             CompoundTag c = new CompoundTag();
@@ -199,16 +205,58 @@ public final class ShopServer {
             c.putInt("bat", f.battery);
             c.putInt("mode", f.mode);
             c.putBoolean("farbot", true);
+            c.putString("site", crewSiteLabel(p.server, "", f.dim, f.pos.getX(), f.pos.getZ()));
             if (Crew.on()) {
                 c.putBoolean("crewfix", true);
                 c.putBoolean("auto", f.pending.equals("auto") || f.auto && !f.pending.equals("off"));
                 c.putBoolean("canAuto", f.max > 0);
                 c.putString("order", f.order);
             }
-            cl.add(c);
+            crewEntries.add(c);
         }
+        crewEntries.sort(java.util.Comparator.comparing((CompoundTag c) -> c.getString("site"))
+                .thenComparing(c -> c.getString("kind").equals("bot"))
+                .thenComparing(c -> c.getString("name")));
+        ListTag cl = new ListTag();
+        cl.addAll(crewEntries);
         t.put("crew", cl);
         return t;
+    }
+
+    /** Human-readable facility label for a worker or robot so Shop Floor -> Crew can group & filter by facility. */
+    private static String crewSiteLabel(net.minecraft.server.MinecraftServer s, String role, String dim, int x, int z) {
+        var fr = role == null || role.isEmpty() ? null : net.indcomplex.chips.FabRole.of(role);
+        if (fr != null) return fr.plant.title;
+        if ("minecraft:overworld".equals(dim)) {
+            // Check nearest FabRole plant machine within 24 blocks first (distinguishes Chip Fab vs Jet Factory on shared plots)
+            net.indcomplex.chips.FabRole.Plant bestPlant = null;
+            double bestDist = 24.0 * 24.0;
+            for (var r : ShopRegistry.get(s).recs.values()) {
+                if (!"minecraft:overworld".equals(r.dim)) continue;
+                double dx = r.pos.getX() - x, dz = r.pos.getZ() - z;
+                double d2 = dx * dx + dz * dz;
+                if (d2 > bestDist) continue;
+                String tid = r.snap.getString("typeId");
+                for (var mt : MachineType.values()) {
+                    if (!mt.id.equals(tid)) continue;
+                    for (var pl : net.indcomplex.chips.FabRole.Plant.values()) {
+                        if (pl.has(mt)) { bestPlant = pl; bestDist = d2; break; }
+                    }
+                    break;
+                }
+            }
+            if (bestPlant != null) return bestPlant.title;
+            var claim = PropertyData.get(s.overworld()).claimAt(x, z);
+            if (claim != null) {
+                if (claim.business != null && !claim.business.isEmpty()) return claim.business;
+                if (claim.company()) {
+                    var biz = net.indcomplex.business.BizData.get(s).biz.get(claim.biz);
+                    if (biz != null && biz.name != null && !biz.name.isEmpty()) return biz.name;
+                }
+                return "Workshop (" + claim.center(64).getX() + ", " + claim.center(64).getZ() + ")";
+            }
+        }
+        return "Unassigned (" + x + ", " + z + ")";
     }
 
     static String workerStatus(ServerPlayer p, IndustrialNpc n, ShopRegistry reg) {

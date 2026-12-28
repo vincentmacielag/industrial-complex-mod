@@ -164,6 +164,7 @@ public final class DefenseContracts {
         }
         String warn = Sides.warning(p, nation, total);
         if (!warn.isEmpty()) p.sendSystemMessage(Component.literal("[Defense Contract] " + warn));
+        net.indcomplex.chain.ChainNet.autoStart(p, c);
         return c;
     }
 

@@ -327,11 +327,26 @@ public final class Share {
         for (Haul h : Hauls.get(server).list) if (h.order == o.id) {
             Map<Item, Integer> m = new LinkedHashMap<>();
             for (ItemStack s : h.goods) m.merge(s.getItem(), s.getCount(), Integer::sum);
-            out.add("On the road from " + h.from.getX() + ", " + h.from.getZ() + ": " + list(m, 4) + (h.arrive > clock ? ", here in about " + minutes(h.arrive - clock) + " min (the haulage firm, " + Money.fmt(h.fee) + ")." : ", arrived, waiting for room in a chest there."));
+            String fromLabel = haulPlaceName(server, h.from);
+            out.add("On the road from " + fromLabel + ": " + list(m, 4) + (h.arrive > clock ? ", here in about " + minutes(h.arrive - clock) + " min (the haulage firm, " + Money.fmt(h.fee) + ")." : ", arrived, waiting for room in a chest there."));
         }
         String wait = st.waits.get(o.id);
         if (wait != null) out.add(wait);
         return String.join(" ", out);
+    }
+
+    private static String haulPlaceName(MinecraftServer s, BlockPos at) {
+        if (s == null || at == null) return "";
+        String coords = at.getX() + ", " + at.getZ();
+        var claim = net.indcomplex.property.PropertyData.get(s.overworld()).claimAt(at.getX(), at.getZ());
+        if (claim != null) {
+            if (claim.business != null && !claim.business.isEmpty()) return claim.business + " (" + coords + ")";
+            if (claim.company()) {
+                var biz = net.indcomplex.business.BizData.get(s).biz.get(claim.biz);
+                if (biz != null && biz.name != null && !biz.name.isEmpty()) return biz.name + " (" + coords + ")";
+            }
+        }
+        return coords;
     }
 
     private static long minutes(long ticks) { return Math.max(1, (ticks + 1199) / 1200); }

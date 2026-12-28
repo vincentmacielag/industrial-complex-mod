@@ -1044,11 +1044,49 @@ public final class OrderManager {
         return "Order #" + now.id + ": " + what(now) + more;
     }
 
-    /** What a resting robot on Auto says: why its order is stuck, once, or why it has nothing. */
+    /** What a resting robot on Auto says: why its order is stuck, once, or why it has nothing AT ITS OWN FACILITY. */
     public String restingText(AutomatonEntity a) {
         Order stuck = data().orders.values().stream().filter(o -> a.getUUID().equals(o.bot) && o.state == Order.State.BLOCKED).min(urgent()).orElse(null);
         if (stuck != null) return "Stuck #" + stuck.id + ": " + reason(stuck.note);
         boolean has = data().orders.values().stream().anyMatch(o -> a.getUUID().equals(o.bot) && !o.state.over());
+        if (a.level() instanceof ServerLevel lv && a.owner != null) {
+            BlockPos here = a.blockPosition();
+            View v = views.get(a.owner);
+            if (v != null && v.level == lv) {
+                boolean anyLocalTask = false, anyStaffedLocal = false;
+                for (Task t : v.tasks) {
+                    if (!Sites.same(lv, here, t.machine())) continue;
+                    anyLocalTask = true;
+                    if (v.operated.containsKey(t.machine())) anyStaffedLocal = true;
+                }
+                if (!anyLocalTask) {
+                    boolean anyLocalMachine = v.store != null && v.store.machines().stream().anyMatch(mp -> Sites.same(lv, here, mp));
+                    boolean anyLocalOperated = v.operated.keySet().stream().anyMatch(mp -> Sites.same(lv, here, mp));
+                    if (anyLocalOperated) return "Standing by here (machines at this facility are staffed by crew; ready to haul or tend free machines)";
+                    if (anyLocalMachine) return has ? "Waiting for a free machine at this facility" : "Idle at this facility (no open machine tasks here right now)";
+                } else if (anyStaffedLocal) {
+                    return "Standing by here (machines at this facility are staffed by crew; ready to haul or tend free machines)";
+                }
+            }
+            // Only show idleWhy if it does not refer to a distant facility on a different plot
+            String why = idleWhy(a.owner);
+            if (!has && why.contains("(at ")) {
+                int i = why.indexOf("(at ");
+                int j = why.indexOf(')', i);
+                if (j > i + 4) {
+                    String[] parts = why.substring(i + 4, j).trim().split("\\s+");
+                    if (parts.length >= 2) {
+                        try {
+                            int wx = Integer.parseInt(parts[0]), wz = Integer.parseInt(parts[1]);
+                            if (!Sites.same(lv, here, new BlockPos(wx, here.getY(), wz))) {
+                                return "Standing by at this facility (no free unstaffed tasks here right now)";
+                            }
+                        } catch (NumberFormatException ignored) {}
+                    }
+                }
+            }
+            return (has ? "Waiting: " : "Idle, nothing to do: ") + why;
+        }
         return (has ? "Waiting: " : "Idle, nothing to do: ") + idleWhy(a.owner);
     }
 
@@ -1915,7 +1953,11 @@ public final class OrderManager {
     /** This robot stands at another place of the owner than the order. */
     private boolean stray(AutomatonEntity a, Order o) {
         View v = views.get(o.owner);
-        return v != null && v.level != null && !v.unread && a.level() == v.level && Yards.away(v.level, o, target(o), a.autoAt != null ? a.autoAt : a.blockPosition());
+        if (v == null || v.level == null || a.level() != v.level) return false;
+        BlockPos botAt = a.autoAt != null ? a.autoAt : a.blockPosition();
+        BlockPos tgt = target(o);
+        if (tgt != null && !Sites.same(v.level, tgt, botAt)) return true;
+        return !v.unread && Yards.away(v.level, o, tgt, botAt);
     }
 
     /** After the look: work held at a place the order is not made at goes back, and runs that stand still give their machine to an order. */
@@ -2752,6 +2794,7 @@ public final class OrderManager {
 
     /** Chests, barrels, shelving, crates: not furnaces, hoppers, droppers or anything that works by itself. */
     static boolean storage(BlockEntity be) {
+        if (be instanceof net.minecraft.world.level.block.entity.RandomizableContainerBlockEntity rc && rc.getLootTable() != null) return false;
         return be instanceof BaseContainerBlockEntity && !(be instanceof AbstractFurnaceBlockEntity || be instanceof HopperBlockEntity
                 || be instanceof BrewingStandBlockEntity || be instanceof DispenserBlockEntity);
     }

@@ -121,7 +121,14 @@ public final class Walker {
             boolean inTarget = false;
             for (BlockPos cell : cells) if (cell.getX() == bp.getX() && cell.getZ() == bp.getZ()) { inTarget = true; break; }
             if (inTarget) continue;
-            if (ChunkGate.has(l, bp) && l.getBlockState(bp).isSolidRender(l, bp)) return true;
+            if (ChunkGate.has(l, bp)) {
+                var st = l.getBlockState(bp);
+                Block blk = st.getBlock();
+                if (!st.getCollisionShape(l, bp).isEmpty()
+                        && !(blk instanceof DoorBlock)
+                        && !(blk instanceof FenceGateBlock)
+                        && !(blk instanceof net.indcomplex.doors.DoorPanelBlock)) return true;
+            }
         }
         return false;
     }

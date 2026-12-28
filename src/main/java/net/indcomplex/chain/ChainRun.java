@@ -67,7 +67,7 @@ import java.util.UUID;
  * saved, so a restart orders nothing twice.
  */
 public final class ChainRun {
-    static final int EVERY = 100, CARRY = 200, STACKS = 18, ORDERS = 10, DEPTH = 6, RETRY = 200;
+    static final int EVERY = 60, CARRY = 40, STACKS = 18, ORDERS = 10, DEPTH = 6, RETRY = 200;
     /** The self check has no shops and no staff of its own: it sets these. */
     static long lead = Supplies.LEAD;
     static boolean noCrewNeeded;
@@ -121,6 +121,10 @@ public final class ChainRun {
             ContractBoard.Contract c = cb.find(cid);
             return c == null || c.state != ContractBoard.S_AWARDED;
         })) d.setDirty();
+        if (!d.cancelled.isEmpty() && d.cancelled.removeIf(cid -> {
+            ContractBoard.Contract c = cb.find(cid);
+            return c == null || c.state != ContractBoard.S_AWARDED;
+        })) d.setDirty();
         for (Plan plan : List.copyOf(d.plans.values())) {
             if (!noCrewNeeded && plan.begun && !plan.manual && plan.mode.isEmpty()) {
                 ContractBoard.Contract c = cb.find(plan.cid);
@@ -170,6 +174,27 @@ public final class ChainRun {
             if (Crew.role(p.server, plan.root, plan.owner) < BizData.PARTNER) continue;
             tryHealSingleSite(p.server, plan, c, d);
         }
+    }
+
+    /** Stops any supply chain plan and suppresses auto-respawn when the player explicitly cancels a contract's order. */
+    public static void cancelContractOrder(MinecraftServer s, int contractId) {
+        if (s == null || contractId < 0) return;
+        ChainData d = ChainData.get(s);
+        d.cancelled.add(contractId);
+        Plan plan = d.plans.get(contractId);
+        if (plan != null) {
+            plan.on = false;
+            OrderManager om = OrderManager.get(s);
+            for (Line l : plan.lines.values()) {
+                if (l.order < 0) continue;
+                int id = l.order;
+                l.order = -1; l.qty = 0; l.inputs = 0; l.account = "";
+                Order sub = om.order(id);
+                if (sub != null && !sub.state.over()) om.cancel(id);
+            }
+            if (plan.loads.isEmpty()) d.plans.remove(contractId);
+        }
+        d.setDirty();
     }
 
     /** Releases a contract's supply chain hold when the player explicitly clicks Resume on its production order. */
@@ -544,10 +569,12 @@ public final class ChainRun {
     }
     private static int sum(List<ItemStack> l) { int n = 0; for (ItemStack x : l) n += x.getCount(); return n; }
 
-    /** Puts as much of the load as fits into the facility's chests (never its Shipping Crate: what lies there counts as finished). */
-    private int put(Site x, List<ItemStack> goods) {
+    /** Puts as much of the load as fits into the facility's chests (never its Shipping Crate: what lies there counts as finished), nearest the consuming machine first. */
+    private int put(Site x, List<ItemStack> goods, BlockPos anchor) {
+        List<BlockEntity> dests = new ArrayList<>(boxes(x));
+        if (anchor != null) dests.sort(Comparator.comparingDouble(be -> be.getBlockPos().distSqr(anchor)));
         int done = 0;
-        for (ItemStack g : goods) for (int pass = 0; pass < 2; pass++) for (BlockEntity be : boxes(x)) {
+        for (ItemStack g : goods) for (int pass = 0; pass < 2; pass++) for (BlockEntity be : dests) {
             if (g.isEmpty() || !OrderManager.keepsSupplies(be)) continue;
             Container k = (Container) be;
             for (int i = 0; i < k.getContainerSize() && !g.isEmpty(); i++) {
@@ -565,6 +592,42 @@ public final class ChainRun {
         }
         goods.removeIf(ItemStack::isEmpty);
         return done;
+    }
+
+    /** Picks the machine on site x that will actually consume this arriving item (so multi-plant plots deliver to the right building's bins). */
+    private BlockPos anchorFor(Site x, String itemId, String path) {
+        if (x == null || x.machines.isEmpty()) return x == null ? null : x.at;
+        Item it = Prices.item(itemId);
+        ItemStack probe = it == null ? ItemStack.EMPTY : new ItemStack(it);
+        // 1. Prefer machines on x that build the immediate parent product in path (and accept itemId)
+        if (path != null && !path.isEmpty()) {
+            int cut = path.lastIndexOf('>');
+            if (cut > 0) {
+                String before = path.substring(0, cut);
+                int prev = before.lastIndexOf('>');
+                String parentId = prev >= 0 ? before.substring(prev + 1) : before;
+                Item parentItem = Prices.item(parentId);
+                if (parentItem != null) {
+                    for (Job j : OrderManager.jobs(parentItem)) {
+                        for (var e : x.machines.entrySet()) {
+                            if (e.getValue().canRun(j) && net.indcomplex.machine.brand.Sizing.fits(e.getValue(), j)) return e.getKey();
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Fallback: any machine on x whose jobs take this item as an input
+        if (!probe.isEmpty()) {
+            for (var e : x.machines.entrySet()) {
+                for (Job j : net.indcomplex.machine.Jobs.forMachine(e.getValue())) {
+                    if (!net.indcomplex.machine.brand.Sizing.fits(e.getValue(), j)) continue;
+                    for (Job.Input in : j.inputs()) {
+                        if (in.ingredient().test(probe)) return e.getKey();
+                    }
+                }
+            }
+        }
+        return x.at;
     }
 
     // ------------------------------------------------------------------ money
@@ -689,7 +752,7 @@ public final class ChainRun {
             Site x = sites.get(l.site);
             if (x == null) { Hooks.deliver.deliver(p, l.goods, "Supply chain"); it.remove(); continue; }   // the land was sold on the way
             if (!x.loaded) continue;
-            int n = put(x, l.goods);
+            int n = put(x, l.goods, anchorFor(x, l.item, l.path));
             if (line != null && !plan.over) { line.got += n; line.site = x.key; }
             if (l.goods.isEmpty()) it.remove();
             else if (line != null) say(line, "No room in the chests of " + x.name + " for " + l.count() + " pieces that arrived", "place", "Open the facility", x);
@@ -886,9 +949,26 @@ public final class ChainRun {
             boolean parts = kinds.length == 1 && !OrderManager.jobs(x).isEmpty();
             boolean desk = isDeskPart(id);
             Maker subMaker = parts && !desk ? maker(x, m.site) : null;
-            boolean foldSameSite = depth >= 1 && parts && !desk && !"buy".equals(plan.mode.get(id))
+            boolean isSiteSupply = subMaker != null && net.indcomplex.machine.Jobs.SITE.contains(subMaker.job.id());
+            boolean foldPure = (depth >= 1 || isSiteSupply) && parts && !desk && !"buy".equals(plan.mode.get(id))
                     && subMaker != null && subMaker.site == m.site && sameSiteTree(x, m.site, depth + 1, parents + ">" + id);
-            if (parts && !foldSameSite && (Supplies.usable(x) || desk || (subMaker != null && subMaker.site != m.site))) {
+            boolean foldRecurse = !foldPure && c != null && !YardChain.ship(c) && parts && !desk && !"buy".equals(plan.mode.get(id))
+                    && subMaker != null && subMaker.site == m.site && depth < DEPTH && !(">" + parents + ">").contains(">" + id + ">")
+                    && (depth >= 1 || hasDeepSubParts(subMaker));
+            if (foldRecurse) {
+                if (n > 0) {
+                    CompoundTag row = new CompoundTag();
+                    row.putString("path", path + ">" + id); row.putString("item", id); row.putInt("depth", depth + 1); row.putInt("need", n); row.putString("mode", "inner");
+                    row.putString("tag", "MAKING");
+                    row.putString("where", siteLabel(m.site, id)); row.putString("state", "Made in the same order");
+                    rows.add(row);
+                    makingRows++;
+                    int local = Math.min(n, chestOnly(m.site, x));
+                    if (!act && local > 0) virtual.merge(m.site.key + id, local, Integer::sum);
+                    int remSub = n - local;
+                    if (remSub > 0 && !children(subMaker, path + ">" + id, parents + ">" + id, in(remSub, subMaker.job.outCount()), depth + 1)) all = false;
+                }
+            } else if (parts && !foldPure && (Supplies.usable(x) || desk || (subMaker != null && subMaker.site != m.site))) {
                 line(path + ">" + id, parents, id, n, m.site, depth + 1, null);
                 Line k = plan.lines.get(path + ">" + id);
                 if (k == null || k.got < n) all = false;
@@ -898,7 +978,7 @@ public final class ChainRun {
                 CompoundTag row = new CompoundTag();   // wafers & same-site sub-parts: made at the same place, as a part of the same order
                 row.putString("path", path + ">" + id); row.putString("item", id); row.putInt("depth", depth + 1); row.putInt("need", n); row.putString("mode", "inner");
                 row.putString("tag", "MAKING");
-                row.putString("where", m.site.name); row.putString("state", "Made in the same order"); 
+                row.putString("where", siteLabel(m.site, id)); row.putString("state", "Made in the same order");
                 rows.add(row);
                 makingRows++;
             }
@@ -906,7 +986,20 @@ public final class ChainRun {
         return all;
     }
 
-    /** True when x and all of its craftable sub-parts can be built in-place at site (with plain inputs), so no separate crate sub-order is needed. */
+    /** True when subMaker builds a multi-step sub-assembly (one of its inputs is itself a crafted part, not just a rolled plate or fab supply). */
+    private static boolean hasDeepSubParts(Maker subMaker) {
+        if (subMaker == null) return false;
+        for (Job.Input in : subMaker.job.inputs()) {
+            ItemStack[] kinds = in.ingredient().getItems();
+            if (kinds.length != 1) continue;
+            for (Job j : OrderManager.jobs(kinds[0].getItem())) {
+                if (j.kind() != MachineType.Kind.ROLL && !net.indcomplex.machine.Jobs.SITE.contains(j.id())) return true;
+            }
+        }
+        return false;
+    }
+
+    /** True when x and all of its craftable sub-parts can be built in-place at site (with plain/unowned buyable inputs), so no separate crate sub-order is needed. */
     private boolean sameSiteTree(Item x, Site site, int depth, String parents) {
         if (depth > DEPTH) return false;
         Maker sub = maker(x, site);
@@ -1078,7 +1171,7 @@ public final class ChainRun {
         Maker m = maker(it, null);
         if (m != null && !m.site.account.isEmpty()) activeAccounts.add(m.site.account);
         if (act && l.retry <= now && l.said < now) { l.why = ""; l.fix = ""; }
-        if (act && o == null && m != null && l.retry <= now && (m.site.crew || !m.site.loaded)) {
+        if (act && o == null && !data.cancelled.contains(plan.cid) && m != null && l.retry <= now && (m.site.crew || !m.site.loaded)) {
             int oKind = c.kind == ContractBoard.EXPORT ? Order.EXPORT : c.kind == ContractBoard.QUICK ? Order.QUICK : Order.BID;
             o = om.create(plan.owner, oKind, c.id, c.item, c.qty);
             if (o == null) { l.retry = now + RETRY; say(l, "Nobody at " + m.site.name + " takes this order", "hire", "Hire a crew", m.site); }
@@ -1099,6 +1192,8 @@ public final class ChainRun {
             if (o == null) { state = have >= c.qty ? "Done" : "Waits for its order"; colour = 3; }
             else if (!plan.released) { state = "Waits for its parts below"; colour = 3; }
             else { state = made(o); colour = o.state == Order.State.BLOCKED && !o.awaiting() ? 3 : 1; }
+        } else if (!plan.begun && o != null && !o.paused) {
+            state = made(o); colour = o.state == Order.State.BLOCKED && !o.awaiting() ? 3 : 1;
         }
         String fix = "", label = "";
         if (!l.why.isEmpty() && plan.on) { state = l.why + "."; fix = l.fix; label = l.label; colour = 2; stuck++; }

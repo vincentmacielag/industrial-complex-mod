@@ -255,7 +255,7 @@ public final class Triggers {
         Order o = m.order(n);
         if (o == null || !Business.canUse(p.getUUID(), o.owner)) return fail(src, "You have no order #" + n + ".");
         switch (what) {
-            case "cancel" -> { m.cancel(n); say(src, "Order #" + n + " cancelled."); }
+            case "cancel" -> { m.cancel(n); if (o.contractId >= 0) net.indcomplex.chain.ChainRun.cancelContractOrder(src.getServer(), o.contractId); say(src, "Order #" + n + " cancelled."); }
             case "pause" -> { boolean next = !o.paused; if (!next && o.contractId >= 0) net.indcomplex.chain.ChainRun.releaseContract(src.getServer(), o.contractId); m.setPaused(n, next); say(src, "Order #" + n + (o.paused ? " paused." : " goes on.")); }
             default -> {
                 if (!SHIP.contains(arg)) return fail(src, "Ship by: " + String.join(", ", SHIP) + ".");

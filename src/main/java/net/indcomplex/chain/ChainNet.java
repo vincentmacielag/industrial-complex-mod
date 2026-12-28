@@ -169,7 +169,7 @@ public final class ChainNet {
         }
         ManageData md = ManageData.get(s);
         ChainData cd = ChainData.get(s);
-        if (cd.released.contains(c.id)) return false;
+        if (cd.released.contains(c.id) || cd.cancelled.contains(c.id)) return false;
         Plan existing = cd.plans.get(c.id);
         if (existing != null && existing.begun) return false;
         // Single-company non-ship, non-defense factory contracts run directly inside OrderManager with buyMissing enabled.
@@ -217,7 +217,7 @@ public final class ChainNet {
         ChainData cd = ChainData.get(s);
         for (ContractBoard.Contract c : ContractBoard.get(s).contracts) {
             if (c.state != ContractBoard.S_AWARDED || !boss.getUUID().equals(c.winner)) continue;
-            if (cd.released.contains(c.id)) continue;
+            if (cd.released.contains(c.id) || cd.cancelled.contains(c.id)) continue;
             Plan existing = cd.plans.get(c.id);
             if (existing != null && existing.begun) continue;
             String bound = md.contracts.get(c.id);
@@ -327,7 +327,37 @@ public final class ChainNet {
         t.putInt("stuck", stuck);
         t.putString("account", root(p.server, c));
         if (ship) t.putInt("pct", YardChain.progressPct(p.server.overworld(), c, p.getUUID()));
+        else {
+            int pPct = productPct(p.server, c, c.winner != null ? c.winner : p.getUUID(), 0);
+            if (pPct > 0) t.putInt("pct", pPct);
+        }
         return t;
+    }
+
+    private static final java.util.regex.Pattern STEP_PAT = java.util.regex.Pattern.compile("step\\s+(\\d+)\\s+of\\s+(\\d+)");
+
+    private static net.indcomplex.orders.Order activeOrder(MinecraftServer s, java.util.UUID owner, int cid) {
+        if (s == null || owner == null || cid < 0) return null;
+        for (var o : OrderManager.get(s).openOrders()) if (o.contractId == cid && owner.equals(o.owner)) return o;
+        return null;
+    }
+
+    /** Computes completion % for a non-ship product order, blending live step X of Y progress so multi-step builds never look stuck at 0%. */
+    private static int productPct(MinecraftServer s, ContractBoard.Contract c, java.util.UUID owner, int haveTop) {
+        if (c == null || c.qty <= 0) return 100;
+        if (haveTop >= c.qty) return 100;
+        int base = Math.min(99, (int) Math.round(100.0 * haveTop / c.qty));
+        var o = activeOrder(s, owner, c.id);
+        if (o != null && o.note != null && !o.note.isEmpty()) {
+            var m = STEP_PAT.matcher(o.note);
+            if (m.find()) {
+                int step = Integer.parseInt(m.group(1));
+                int total = Math.max(1, Integer.parseInt(m.group(2)));
+                int stepPct = Math.min(99, Math.max(1, (int) Math.round(100.0 * step / total)));
+                return Math.max(base, stepPct);
+            }
+        }
+        return base;
     }
 
     /** The button for a contract's row: empty when there is nothing to show. */
@@ -371,7 +401,9 @@ public final class ChainNet {
         t.putString("root", x.root); t.putString("rootName", ChainRun.nameOf(p.server, x.root));
         t.putLong("pay", c.winBid); t.putLong("spent", x.spent); t.putLong("todo", r.todo);
         t.putLong("limit", x.limit > 0 ? x.limit : round(x.spent + r.todo + r.todo / 8));
-        t.putBoolean("on", x.on); t.putBoolean("begun", x.begun); t.putInt("stuck", r.stuck);
+        var directOrder = ship ? null : activeOrder(p.server, x.owner, c.id);
+        boolean directRunning = !x.begun && directOrder != null && !directOrder.paused;
+        t.putBoolean("on", x.on || directRunning); t.putBoolean("begun", x.begun || directRunning); t.putInt("stuck", r.stuck);
         t.putString("dock", !ship ? "none" : x.dock.isEmpty() ? "" : YardChain.title(x.dock));
         String stall = ship && !x.dock.isEmpty() ? YardChain.stall(p.server.overworld(), x.dock) : null;
         t.putString("stall", stall == null ? "" : stall);
@@ -381,7 +413,7 @@ public final class ChainNet {
             pct = YardChain.progressPct(p.server.overworld(), c, p.getUUID());
         } else {
             int haveTop = r.rows.isEmpty() ? 0 : r.rows.get(0).getInt("have");
-            pct = c.qty <= 0 ? 100 : Math.min(100, (int) Math.round(100.0 * haveTop / c.qty));
+            pct = productPct(p.server, c, x.owner, haveTop);
         }
         t.putInt("pct", pct);
         t.putInt("totalRows", r.rows.size());
@@ -428,15 +460,23 @@ public final class ChainNet {
             case "start" -> {
                 if (x.on) return Outcome.yes("It is running.");
                 ChainData.get(s).released.remove(c.id);
+                ChainData.get(s).cancelled.remove(c.id);
                 if (x.limit <= 0) x.limit = Math.max(1_000, d.getLong("limit"));
                 x.on = true; x.begun = true; x.manual = true; x.wake = 0;
                 for (Line l : x.lines.values()) { l.retry = 0; if (l.order >= 0) om.setPaused(l.order, false); }
                 return Outcome.yes("Started. At most " + Money.fmt(x.limit) + " are spent. Orders and purchases go out as each line needs them.");
             }
             case "stop" -> {
+                boolean wasDirect = !x.begun;
                 x.on = false;
                 for (Line l : x.lines.values()) if (l.order >= 0) om.setPaused(l.order, true);
-                if (!YardChain.ship(c) && !x.released) for (var o : om.openOrders()) if (o.contractId == c.id) om.setPaused(o.id, false);
+                if (!YardChain.ship(c)) {
+                    if (wasDirect) {
+                        for (var o : om.openOrders()) if (o.contractId == c.id && x.owner.equals(o.owner)) om.setPaused(o.id, true);
+                    } else if (!x.released) {
+                        for (var o : om.openOrders()) if (o.contractId == c.id) om.setPaused(o.id, false);
+                    }
+                }
                 return Outcome.yes("Stopped. Nothing more is bought, open orders are paused, goods on the way still arrive.");
             }
             case "limit" -> {

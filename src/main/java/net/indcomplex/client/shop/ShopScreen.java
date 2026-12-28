@@ -38,7 +38,7 @@ public class ShopScreen extends Screen {
     private CompoundTag st = new CompoundTag();
     private CompoundTag auto;               // Automate checklist (when not null we show it)
     private int autoX, autoY, autoZ;
-    private String sel = "";
+    private String sel = "", crewSite = "";
     private int jobIdx, cycles = 10, scrollM, scrollC, scrollH, tick;
     private final net.indcomplex.client.news.Scroll bar = new net.indcomplex.client.news.Scroll();
     private String lastMsg = "";
@@ -266,15 +266,40 @@ public class ShopScreen extends Screen {
 
     // ---- crew
     private void drawCrew(GuiGraphics g, int mx, int my) {
-        List<CompoundTag> cs = crew();
+        List<CompoundTag> allCrew = crew();
         int top = py + 34, bot = py + ph - 24, x = px + 4, w = pw - 8;
         g.fill(x, top, x + w, bot, PANEL);
-        if (cs.isEmpty()) {
+        if (allCrew.isEmpty()) {
             txt(g, "No workers or robots yet.", x + 8, top + 6, TEXT, w);
             txt(g, "HIRE tab: machinists, loaders, haulers, salespeople, guards.", x + 8, top + 18, DIM, w - 12);
             txt(g, "Robots: buy at Skyfield Robotics, place one, open it with the Task Tablet.", x + 8, top + 28, DIM, w - 12);
             return;
         }
+        // Facility filter bar so players can separate staff & robots by which facility they belong to
+        java.util.LinkedHashMap<String, Integer> siteCounts = new java.util.LinkedHashMap<>();
+        for (CompoundTag c : allCrew) {
+            String s = c.getString("site");
+            if (!s.isEmpty()) siteCounts.merge(s, 1, Integer::sum);
+        }
+        if (!crewSite.isEmpty() && !siteCounts.containsKey(crewSite)) crewSite = "";
+        if (siteCounts.size() > 1) {
+            int fx = x + 2, fy = top + 2, rowH = 12;
+            String allLbl = "All (" + allCrew.size() + ")";
+            int allW = Math.min(w - 8, font.width(allLbl) + 8);
+            btn(g, mx, my, fx, fy, allW, 11, allLbl, true, crewSite.isEmpty(), () -> { crewSite = ""; scrollC = 0; });
+            fx += allW + 3;
+            for (var e : siteCounts.entrySet()) {
+                String sName = e.getKey();
+                String shortName = sName.length() > 16 ? sName.substring(0, 15) + "." : sName;
+                String lbl = shortName + " (" + e.getValue() + ")";
+                int pwBtn = Math.min(w - 8, font.width(lbl) + 8);
+                if (fx + pwBtn > x + w - 4) { fx = x + 2; fy += rowH; }
+                btn(g, mx, my, fx, fy, pwBtn, 11, lbl, true, sName.equals(crewSite), () -> { crewSite = sName; scrollC = 0; });
+                fx += pwBtn + 3;
+            }
+            top = fy + 14;
+        }
+        List<CompoundTag> cs = crewSite.isEmpty() ? allCrew : allCrew.stream().filter(c -> crewSite.equals(c.getString("site"))).toList();
         List<List<net.minecraft.util.FormattedCharSequence>> names = new ArrayList<>(), stats = new ArrayList<>();
         int[] hs = new int[cs.size()], nameH = new int[cs.size()];
         for (int i = 0; i < cs.size(); i++) {
@@ -282,13 +307,14 @@ public class ShopScreen extends Screen {
             boolean npc = c.getString("kind").equals("npc");
             boolean cf = c.getBoolean("crewfix");
             String what = cf && c.getBoolean("canAuto") ? (c.getBoolean("auto") ? "Auto" : "Manual") : net.indcomplex.chips.FabRole.of(c.getString("role")) != null ? net.indcomplex.chips.FabRole.of(c.getString("role")).title : c.getString("role");
-            names.add(font.split(Component.literal(c.getString("name") + "  (" + what + (npc ? ", $" + c.getInt("wage") + "/day" : ", battery " + c.getInt("bat") + "%") + ")"), w - 194));
+            String siteTag = crewSite.isEmpty() && !c.getString("site").isEmpty() ? " [" + c.getString("site") + "]" : "";
+            names.add(font.split(Component.literal(c.getString("name") + "  (" + what + (npc ? ", $" + c.getInt("wage") + "/day" : ", battery " + c.getInt("bat") + "%") + ")" + siteTag), w - 194));
             stats.add(new ArrayList<>(font.split(Component.literal(c.getString("status")), w - 14)));
             if (!c.getString("order").isEmpty()) stats.get(i).addAll(0, font.split(Component.literal(c.getString("order")), w - 14));
             nameH[i] = Math.max(28, 5 + names.get(i).size() * 9);
             hs[i] = nameH[i] + stats.get(i).size() * 9 + 4;
         }
-        if (cs.stream().anyMatch(c -> c.getBoolean("crewfix"))) {
+        if (allCrew.stream().anyMatch(c -> c.getBoolean("crewfix"))) {
             int bw = (w - 8) / 3;
             btn(g, mx, my, x + 2, top + 2, bw, 11, "All robots: Auto", true, true, () -> allRobots("allauto"));
             btn(g, mx, my, x + 4 + bw, top + 2, bw, 11, "All off", true, false, () -> allRobots("alloff"));

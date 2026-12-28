@@ -462,6 +462,7 @@ public final class Floor {
             Order o = om.order(a.getInt("order"));
             if (o == null || !canControl(p, q, o.owner) || !plantOrder(o, plant)) return Outcome.no("That order is not yours to cancel.");
             om.cancel(o.id);
+            if (o.contractId >= 0) net.indcomplex.chain.ChainRun.cancelContractOrder(p.server, o.contractId);
             return Outcome.yes("Order #" + o.id + " cancelled.");
         }
         if (action.equals("floor:resume") || action.equals("floor:pause")) {
