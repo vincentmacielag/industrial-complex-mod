@@ -89,10 +89,13 @@ public final class AegisAshoreBuilder {
 
         int cx = (claim.x0 + claim.x1) / 2;
         int cz = (claim.z0 + claim.z1) / 2;
+        loadFootprint(lv, cx, cz);
         if (!ChunkGate.hasBlock(lv, cx, cz)) {
             return "Move closer to the center of your coastal plot so the land is loaded.";
         }
         int baseY = Math.max(lv.getSeaLevel() + 1, lv.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, cx, cz));
+        String blocked = obstruction(lv, claim, cx, baseY, cz);
+        if (blocked != null) return blocked;
         BlockPos origin = new BlockPos(cx, baseY, cz);
 
         String company = Business.payerOf(sp);
@@ -112,10 +115,49 @@ public final class AegisAshoreBuilder {
                 + " (SPY-6 1150m radar + Mk 41 VLS + LRASM/JASSM pads + Ground Defense). Linked to Aegis CEC!";
     }
 
+    /** Loads every chunk intersecting the 41x41 compound footprint so remote/edge builds never slice the station. */
+    private static void loadFootprint(ServerLevel lv, int ox, int oz) {
+        int y = lv.getSeaLevel();
+        for (int cx = (ox - HALF) >> 4; cx <= (ox + HALF) >> 4; cx++) {
+            for (int cz = (oz - HALF) >> 4; cz <= (oz + HALF) >> 4; cz++) {
+                ChunkGate.loadBriefly(lv, new BlockPos((cx << 4) + 8, y, (cz << 4) + 8));
+            }
+        }
+    }
+
+    /** Refuses to overwrite existing buildings, active orders, machines, chests, or other block entities in the 41x41 footprint. */
+    private static String obstruction(ServerLevel lv, Claim claim, int ox, int oy, int oz) {
+        int x0 = ox - HALF, x1 = ox + HALF, z0 = oz - HALF, z1 = oz + HALF;
+        for (var s : net.indcomplex.construct.ConstructData.get(lv).sites.values()) {
+            if (s.x1b >= x0 && s.x0b <= x1 && s.z1b >= z0 && s.z0b <= z1) {
+                return "Cannot build Aegis Ashore here: an existing building stands in the 41x41 footprint.";
+            }
+        }
+        String taken = net.indcomplex.campus.Campus.spotTaken(lv, x0, z0, x1, z1);
+        if (taken != null) return "Cannot build Aegis Ashore here: " + taken;
+        for (int cx = x0 >> 4; cx <= x1 >> 4; cx++) {
+            for (int cz = z0 >> 4; cz <= z1 >> 4; cz++) {
+                var chunk = lv.getChunkSource().getChunkNow(cx, cz);
+                if (chunk == null) continue;
+                for (BlockPos q : chunk.getBlockEntitiesPos()) {
+                    if (q.getX() < x0 || q.getX() > x1 || q.getZ() < z0 || q.getZ() > z1) continue;
+                    if (q.getY() < oy - 2 || q.getY() > oy + 18) continue;
+                    if (claim != null && (claim.signs.contains(q.asLong()) || claim.signPos == q.asLong())) continue;
+                    var be = chunk.getBlockEntity(q);
+                    if (be == null || be instanceof net.minecraft.world.RandomizableContainer r && r.getLootTable() != null) continue;
+                    return "Cannot build Aegis Ashore here: " + be.getBlockState().getBlock().getName().getString()
+                            + " stands at " + q.toShortString() + ". Clear the 41x41 center or pick an empty coastal claim.";
+                }
+            }
+        }
+        return null;
+    }
+
     /** Physically constructs the Aegis Ashore compound in the world and returns its Station record. */
     public static AegisAshoreData.Station construct(ServerLevel lv, BlockPos origin, UUID owner, String company,
                                                     String faction, int claimId, String name) {
         int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+        loadFootprint(lv, ox, oz);
         BlockState concrete = Blocks.LIGHT_GRAY_CONCRETE.defaultBlockState();
         BlockState darkConc = Blocks.GRAY_CONCRETE.defaultBlockState();
         BlockState tarmac = Blocks.BLACK_CONCRETE.defaultBlockState();

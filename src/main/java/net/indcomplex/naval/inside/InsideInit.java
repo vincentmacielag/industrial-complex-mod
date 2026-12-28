@@ -44,6 +44,7 @@ public final class InsideInit {
         Checks.add("inside_use", InsideCheck::use);
         Checks.add("inside_people", InsideCheck::people);
         Checks.add("all_interiors", InsideCheck::allInteriors);
+        Checks.add("fleet_audit_e2e", FleetAuditCheck::run);
     }
 
     /** /indc ship room &lt;id&gt; [across] [along] [yaw] [pitch], /indc ship inside &lt;doors open 0|1&gt; &lt;crew bits&gt;: for looking at the rooms. */

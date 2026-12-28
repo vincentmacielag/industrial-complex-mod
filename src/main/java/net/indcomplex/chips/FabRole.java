@@ -101,14 +101,15 @@ public enum FabRole {
     WP_MUNITIONS(Plant.WEAPONS, "wp_munitions", "Munitions Handler", 600, "smelter_worker", "kind:MUNITIONS", "",
             "Assembles interceptors, missiles, heavy shells and air defense guns in the Munitions Cell", "no missiles or heavy shells are built"),
     WP_TEST(Plant.WEAPONS, "wp_test", "Test Engineer", 700, "steelworker", "kind:ASSEMBLY quality_lab", "",
-            "Tests and inspects weapons assemblies and components", "components are not tested");
+            "Tests and inspects weapons assemblies and components", "components are not tested"),
+    WP_HANDLER(Plant.WEAPONS, "wp_handler", "Armory Handler", 350);
 
     /** The kind of factory: its crew, the machines that make it one, and what can be ordered (nothing for weapons). */
     public enum Plant {
         CHIP("Chip Fab", "chip", 4, ""),
         COMPUTER("Computer Plant", "computer", 4, "boxed_cpu ram_kit graphics_card laptop gaming_desktop workstation loaded_server_rack desktop_computer compute_server storage_server ai_server network_switch network_key sensor_suite radar_processor radar_console command_console video_wall_panel lockdown_switch mri_scanner flight_computer engine_control_unit inertial_nav_unit star_tracker satcom_unit encrypted_radio"),
         PHARMA("Pharma Plant", "medicine", 4, "allergy_tablets rehydration_salts saline_vials vaccine_vials injector_pens painkillers antidote trauma_kit adrenaline_shot stim_shot"),
-        JET("Jet Factory", "aircraft", 1, "jet_engine turbojet_engine turbofan_ti_engine turbofan_cf_engine civil_plane private_jet passenger_airliner business_jet airliner fighter_jet stealth_jet helicopter attack_helicopter transport_helicopter heavy_lift_helicopter"),
+        JET("Jet Factory", "aircraft", 1, "jet_engine turbojet_engine turbofan_ti_engine turbofan_cf_engine civil_plane private_jet passenger_airliner business_jet airliner transport_aircraft fighter_jet stealth_jet jet_light_w jet_light_e jet_medium_e jet_strike_w jet_stealth_e bomber_stealth_w bomber_fast_w bomber_heavy_w bomber_fast_e bomber_heavy_e helicopter attack_helicopter transport_helicopter heavy_lift_helicopter heli_attack_e heli_transport_e"),
         ROCKET("Rocket Factory", "space", 1, "rocket_engine heavy_rocket_engine vacuum_rocket_engine orbital_rocket fuel_tank payload_fairing"),
         /** 043: the Satellite Assembly Station. */
         SATELLITE("Satellite Workshop", "satellite", 1, "comms_satellite gps_satellite recon_satellite"),
@@ -117,8 +118,8 @@ public enum FabRole {
         /** 040 parity2: furnaces. Has no machines with orders: its desk runs it (hq.my.Ingots). */
         INGOT("Ingot Mill", "ingot", 16, ""),
         /** 043 defense_industry: Armor Plant and Weapons Plant crews. */
-        ARMOR("Armor Plant", "armor", 1, "heavy_engine_pack track_set wheel_drive_set rotor_gearbox armored_hull armored_turret armored_truck"),
-        WEAPONS("Weapons Plant", "weapons", 1, "fire_control_set seeker_head laser_unit compact_radar mission_computer weapon_station_set cockpit_set");
+        ARMOR("Armor Plant", "armor", 1, "heavy_engine_pack track_set wheel_drive_set rotor_gearbox armored_hull armored_turret heavy_gun autocannon armored_truck tank tank_e ifv_w ifv_e apc carrier_e mrap_w mrap_e shorad_w shorad_e laser_w missile_battery sam_long_e array_radar sam_radar_e coastal_asm_launcher coastal_asm_launcher_e heavy_naval_radar"),
+        WEAPONS("Weapons Plant", "weapons", 1, "fire_control_set seeker_head laser_unit compact_radar mission_computer weapon_station_set cockpit_set radar_dish radar_dish_e aa_gun aa_gun_e shore_battery tactical_missile anti_ship_missile anti_ship_missile_e interceptor_missile interceptor_e short_missile_e air_missile_e tow_missile spike_missile atgm_missile_e sentry_cram sentry_cram_e sentry_bofors sentry_bofors_e sentry_5in sentry_5in_e sentry_light sentry_light_e sentry_heavy sentry_heavy_e sentry_rifle sentry_rifle_e sentry_50 sentry_50_e sentry_robot_e ammo_30mm_belt ammo_130mm_shell");
 
         /** 040 parity2: metal works that many workshops also have; such a place stays a workshop when more stands on it. */
         public boolean metal() { return this == MILL || this == INGOT; }

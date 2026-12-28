@@ -247,6 +247,9 @@ public class TabletScreen extends Screen {
             case WANTED -> drawWanted(g, mx, my);
         }
         drawStatusBar(g, mx, my);
+        if (homeTip != null && !homeTip.isEmpty()) {
+            g.renderTooltip(font, Component.literal(homeTip), mx, my);
+        }
         if (System.currentTimeMillis() < noticeUntil) {
             var lines = font.split(net.minecraft.network.chat.Component.literal(notice), pw - 40);
             int top = py + ph - 14 - lines.size() * 10;
@@ -278,7 +281,7 @@ public class TabletScreen extends Screen {
 
     // ---- home
 
-    private static final String[] IDS = {"market", "contracts", "bank", "news", "wanted"}, LABELS = {"Market", "Contracts", "Bank", "News", "Wanted"};
+    private static final String[] IDS = {"market", "contracts", "bank", "news", "wanted", "world_map"}, LABELS = {"Market", "Contracts", "Bank", "News", "Wanted", "World Map"};
     private HomeLayout home;
     private int homeScroll;
     private boolean dragBar;
@@ -287,21 +290,34 @@ public class TabletScreen extends Screen {
     private double pressX, pressY;
     private int pressScroll;
     private Area swipeArea;   // null = the home page
-    private static int lastScroll;
+    private static int lastScroll, lastCat;
     /** Active home category tab: 0 = All, 1..4 = Business / Build & Sites / Defense & World / Market & Tools. */
     private int homeCat = 0;
+    private String homeTip = "";
     private static final String[] CAT_TABS = {"All", "Business", "Build & Sites", "Defense & World", "Market & Tools"};
-    /** Coming back from an app: show the same rows as before. */
-    TabletScreen keepScroll() { homeScroll = lastScroll; return this; }
+    /** Coming back from an app: show the same category and rows as before. */
+    TabletScreen keepScroll() { homeCat = lastCat; homeScroll = lastScroll; return this; }
 
     // Clean 4-category organization: every registered app has an intentional home (0 apps dumped into MORE).
     private static final String[][] GROUPS = {
             {"BUSINESS", "mybusinesses", "companies", "business", "cargo", "shipping", "hauling", "trains", "power_plants", "power", "refinery", "mill", "services"},
             {"BUILD & SITES", "sites", "coastal_yard", "milbase_build", "launch_site", "property", "land", "builders", "machines"},
-            {"DEFENSE & WORLD", "nations", "war", "base", "defenses", "defense", "security", "flights", "moonjobs"},
+            {"DEFENSE & WORLD", "nations", "world_map", "war", "base", "defenses", "defense", "aegis_radar", "aegis_ashore", "ground_patrol", "security", "flights", "moonjobs"},
             {"MARKET & TOOLS", "market", "contracts", "bank", "shop", "licenses", "news", "wanted", "underworld", "progress", "guide", "graphics"}};
     private record Tile(String id, TabletApps.App app) {}
     private record Tiles(List<Tile> all, List<String> heads, int[] sizes) {}
+
+    private static String tileLabel(Tile t) {
+        return switch (t.id()) {
+            case "cargo" -> "Freight Co.";
+            case "shipping" -> "Deliveries";
+            case "hauling" -> "Trucking Jobs";
+            case "machines" -> "Machine Store";
+            case "shop" -> "Machine Control";
+            case "world_map" -> "World Map";
+            default -> t.app() != null ? t.app().label() : LABELS[java.util.Arrays.asList(IDS).indexOf(t.id())];
+        };
+    }
 
     private static Tiles tiles() { return tilesForCategory(0); }
 
@@ -328,13 +344,15 @@ public class TabletScreen extends Screen {
     private HomeLayout layoutHome(Tiles tiles) {
         int widest = 0;
         for (String s : LABELS) widest = Math.max(widest, font.width(s));
-        for (Tile t : tiles.all()) if (t.app() != null) widest = Math.max(widest, font.width(t.app().label()));
+        for (Tile t : tiles.all()) widest = Math.max(widest, font.width(tileLabel(t)));
         return HomeLayout.of(width, height, tiles.sizes(), widest);
     }
 
     /** The scrolling page (category pills + split hero/news header + apps) is cut off at its own edges. */
     private void drawHome(GuiGraphics g, int mx, int my) {
+        homeTip = "";
         g.fillGradient(px, py, px + pw, py + ph, 0xFF142138, 0xFF0A101C);
+        lastCat = homeCat;
         Tiles tiles = tilesForCategory(homeCat);
         final HomeLayout l = home = layoutHome(tiles);
         homeScroll = lastScroll = l.clamp(homeScroll);
@@ -354,7 +372,7 @@ public class TabletScreen extends Screen {
             if (on) g.renderOutline(pillX, cy, pwPill, 13, 0xFF60A5FA);
             txtC(g, lbl, pillX + pwPill / 2, cy + 3, on ? 0xFFFFFFFF : hov ? TEXT : DIM);
             final int pickCat = ci;
-            pageZone(l, pillX, cy, pwPill, 13, () -> { homeCat = pickCat; homeScroll = 0; });
+            pageZone(l, pillX, cy, pwPill, 13, () -> { homeCat = lastCat = pickCat; homeScroll = lastScroll = 0; });
             pillX += pwPill + 3;
         }
 
@@ -393,10 +411,10 @@ public class TabletScreen extends Screen {
             roundRect(g, hx, cardY, heroW, cardH, 4, hHov ? 0xFF284366 : 0xFF1A2D46);
             g.fill(hx, cardY + 3, hx + 3, cardY + cardH - 3, 0xFFF59E0B);
             g.renderOutline(hx, cardY, heroW, cardH, hHov ? 0xFFFBBF24 : 0xFF334E73);
-            txt(g, "MY COMPANY", hx + 8, cardY + 5, AMBER);
-            txt(g, "HQ, Staff & Fleet", hx + 8, cardY + 17, TEXT);
-            txt(g, clip("Balance: " + Money.fmt(st.getLong("bal")), heroW - 14), hx + 8, cardY + 28, GREEN);
-            txt(g, "Open Dashboard >", hx + 8, cardY + 36, hHov ? 0xFFFFFFFF : 0xFF93C5FD);
+            txt(g, "MY COMPANY", hx + 8, cardY + 4, AMBER);
+            txt(g, "HQ, Staff & Fleet", hx + 8, cardY + 14, TEXT);
+            txt(g, clip("Balance: " + Money.fmt(st.getLong("bal")), heroW - 14), hx + 8, cardY + 25, GREEN);
+            txt(g, "Open Dashboard >", hx + 8, cardY + 35, hHov ? 0xFFFFFFFF : 0xFF93C5FD);
             pageZone(l, hx, cardY, heroW, cardH, myCo.open());
         }
         // app tiles by group: the built-in five and every app another module registered in TabletApps
@@ -405,12 +423,14 @@ public class TabletScreen extends Screen {
         int tile = HomeLayout.TILE;
         for (int i = 0; i < tiles.heads().size(); i++) {
             int hy = l.vy() + l.headY()[i] - homeScroll;
+            if (!l.inView(hy, HomeLayout.HEAD)) continue;
             txt(g, tiles.heads().get(i), l.vx() + 2, hy + 1, 0xFF93C5FD);
             g.fill(l.vx() + font.width(tiles.heads().get(i)) + 8, hy + 5, l.vx() + l.vw(), hy + 6, 0x3360A5FA);
         }
         for (int i = 0; i < tiles.all().size(); i++) {
-            TabletApps.App app = tiles.all().get(i).app();
-            String key = tiles.all().get(i).id();
+            Tile tileObj = tiles.all().get(i);
+            TabletApps.App app = tileObj.app();
+            String key = tileObj.id();
             int x = l.tileX(i), y = l.tileY(i, homeScroll);
             if (!l.inView(y - 5, tile + 5 + HomeLayout.LABEL)) continue;
             boolean hov = over && in(mx, my, x, y, tile, tile + 12);
@@ -422,7 +442,7 @@ public class TabletScreen extends Screen {
                 g.pose().pushPose(); g.pose().translate(x, y, 0); g.pose().scale(tile / 46f, tile / 46f, 1f);
                 drawIcon(g, key, 0, 0, 46); g.pose().popPose();
             } else TabletApps.drawIcon(g, app, x, y, tile);
-            String label = app == null ? LABELS[java.util.Arrays.asList(IDS).indexOf(key)] : app.label();
+            String label = tileLabel(tileObj);
             txtC(g, clip(label, l.cell() - 2), x + tile / 2, y + tile + 3, hov ? 0xFFFFFFFF : TEXT);
             int badge = app != null ? app.badge().getAsInt() : key.equals("news") ? unread : key.equals("wanted") ? wantedN : 0;
             if (badge > 0) {
@@ -450,8 +470,10 @@ public class TabletScreen extends Screen {
         txt(g, "Type to search", px + 12, by + 3, sh ? TEXT : DIM);
         zone(px + 8, by, sw, 13, () -> net.indcomplex.client.guide.GuideScreen.openSearch(""));
         if (homeScroll < l.maxScroll() && px + sw + 16 + font.width("Scroll for more apps") <= px + pw - 154) txt(g, "Scroll for more apps", px + sw + 16, by + 3, AMBER);
-        button(g, mx, my, px + pw - 150, by, 72, 13, "Spawn", true, () -> travelCmd("spawn"));
-        button(g, mx, my, px + pw - 74, by, 66, 13, "Back", false, () -> travelCmd("back"));
+        button(g, mx, my, px + pw - 150, by, 72, 13, "TP Spawn", true, () -> travelCmd("spawn"));
+        if (in(mx, my, px + pw - 150, by, 72, 13)) homeTip = "Teleport to world spawn (/spawn)";
+        button(g, mx, my, px + pw - 74, by, 66, 13, "TP Back", false, () -> travelCmd("back"));
+        if (in(mx, my, px + pw - 74, by, 66, 13)) homeTip = "Teleport to your previous location (/back)";
         // stock ticker strip
         int ty = l.tickY();
         g.fill(px, ty, px + pw, py + ph, 0xFF05080D);
@@ -507,6 +529,10 @@ public class TabletScreen extends Screen {
         switch (app) {
             case "news" -> openNews();
             case "wanted" -> { mode = Mode.WANTED; send("refresh", a -> { }); }
+            case "world_map" -> {
+                Minecraft.getInstance().setScreen(new net.indcomplex.client.diplo.WorldMapScreen());
+                try { PacketDistributor.sendToServer(new net.indcomplex.factions.Diplo.ReqPayload("open", "", "")); } catch (Throwable ignored) {}
+            }
             default -> send(app, a -> { });
         }
     }
@@ -548,6 +574,17 @@ public class TabletScreen extends Screen {
                 g.fill(x + 7, y + 15, x + 22, y + 26, 0xFF6C6755);
                 for (int i = 0; i < 3; i++) g.fill(x + 25, y + 15 + i * 4, x + s - 7, y + 16 + i * 4, INK2);
                 for (int i = 0; i < 4; i++) { g.fill(x + 7, y + 29 + i * 3, x + 22, y + 30 + i * 3, INK2); g.fill(x + 25, y + 29 + i * 3, x + s - 7, y + 30 + i * 3, INK2); }
+            }
+            case "world_map" -> {
+                roundRect(g, x, y, s, s, 8, 0xFF0E5A78);
+                g.fillGradient(x + 2, y + 2, x + s - 2, y + s / 2, 0x2AFFFFFF, 0x00FFFFFF);
+                g.fill(x + 8, y + 10, x + 22, y + 24, 0xFF2D8A4E);
+                g.fill(x + 12, y + 14, x + 26, y + 28, 0xFF3CA35E);
+                g.fill(x + 25, y + 20, x + 38, y + 35, 0xFF2D8A4E);
+                g.fill(x + 30, y + 10, x + 38, y + 16, 0xFF3CA35E);
+                g.fill(x + 20, y + 14, x + 24, y + 18, AMBER);
+                g.fill(x + 31, y + 26, x + 35, y + 30, RED);
+                g.renderOutline(x + 6, y + 7, s - 12, s - 14, 0x8893C5FD);
             }
             default -> {
                 roundRect(g, x, y, s, s, 8, 0xFF7A1717);

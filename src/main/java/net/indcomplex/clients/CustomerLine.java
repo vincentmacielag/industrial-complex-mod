@@ -90,8 +90,9 @@ public final class CustomerLine extends StaffLine {
 
     @Override public boolean work(ServerPlayer boss, String account) {
         if (!Clients.on() || Roster.api.count(boss.server, account, StaffRole.MANAGER) == 0) return false;
-        if (Crew.role(boss.server, account, boss.getUUID()) != net.indcomplex.business.BizData.OWNER) return false;
-        if (!OrderManager.get(boss.server).hasRobot(boss.getUUID())) return false;
+        // allow owner or co-op partner to run when hands (robots or hired crew) are available
+        if (Crew.role(boss.server, account, boss.getUUID()) < net.indcomplex.business.BizData.PARTNER) return false;
+        if (!OrderManager.get(boss.server).hasHands(boss.getUUID())) return false;
         ClientData d = ClientData.get(boss.server);
         String seller = seller(account);
         if (ClientOrders.running(d, seller) >= ClientOrders.limit(d, seller)) return false;

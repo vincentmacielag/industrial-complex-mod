@@ -48,7 +48,10 @@ public final class InsidePlan {
     /** From z0 at y0 up to z1 at y1. hatch = straight up. */
     public record Ladder(String id, boolean hatch, int a, int b, float x, float w, float z0, float y0, float z1, float y1, int dir, float[] well) {
         public float at(double z) { return (float) (y0 + (y1 - y0) * Math.max(0, Math.min(1, (z - z0) / (z1 - z0)))); }
-        public boolean over(double px, double pz) { return Math.abs(px - x) <= w / 2 + 0.12 && pz >= Math.min(z0, z1) - 0.06 && pz <= Math.max(z0, z1) + 0.06; }
+        public boolean over(double px, double pz) { return over(px, y0, pz); }
+        public boolean over(double px, double py, double pz) {
+            return Math.abs(px - x) <= w / 2 + 0.12 && pz >= Math.min(z0, z1) - 0.06 && pz <= Math.max(z0, z1) + 0.06;
+        }
     }
 
     public final String ship, mesh;
@@ -162,7 +165,25 @@ public final class InsidePlan {
         for (Ladder l : ladders) if (l.well.length == 4 && x > l.well[0] && x < l.well[2] && z > l.well[1] && z < l.well[3] && y >= rooms.get(l.a).box[4] - 0.01 && y < l.y1) return l.a;
         return -1;
     }
+    /** True if the point lies inside any room cell, doorway, or ladder shaft/well (each inflated by margin). */
+    public boolean inInterior(double x, double y, double z, double margin) {
+        for (Room r : rooms) if (inInflated(r.box, x, y, z, margin)) for (float[] c : r.cells) if (inInflated(c, x, y, z, margin)) return true;
+        for (Door d : doors) if (!d.type.equals("hatch") && inInflated(d.hole, x, y, z, margin)) return true;
+        for (Ladder l : ladders) {
+            if (l.well.length == 4) {
+                double yLo = Math.min(l.y0, rooms.get(l.a).box[4] - 0.01) - margin;
+                double yHi = l.b < 0 ? l.y1 - 0.01 : l.y1 + margin;
+                if (x >= l.well[0] - margin && x <= l.well[2] + margin && z >= l.well[1] - margin && z <= l.well[3] + margin && y >= yLo && y <= yHi) return true;
+            }
+            if (!l.hatch) {
+                double zLo = Math.min(l.z0, l.z1) - margin, zHi = Math.max(l.z0, l.z1) + margin;
+                if (x >= l.x - l.w / 2 - margin && x <= l.x + l.w / 2 + margin && z >= zLo && z <= zHi && y >= l.y0 - margin && y <= l.y1 + margin) return true;
+            }
+        }
+        return false;
+    }
     static boolean in(float[] b, double x, double y, double z) { return x > b[0] && x < b[3] && y >= b[1] && y < b[4] && z > b[2] && z < b[5]; }
+    private static boolean inInflated(float[] b, double x, double y, double z, double m) { return x >= b[0] - m && x <= b[3] + m && y >= b[1] - m && y <= b[4] + m && z >= b[2] - m && z <= b[5] + m; }
 
     private static String str(JsonObject o, String k) { return o.has(k) && !o.get(k).isJsonNull() ? o.get(k).getAsString() : ""; }
     private static float[] row(JsonElement e) { JsonArray a = e.getAsJsonArray(); float[] r = new float[a.size()]; for (int i = 0; i < r.length; i++) r[i] = a.get(i).getAsFloat(); return r; }

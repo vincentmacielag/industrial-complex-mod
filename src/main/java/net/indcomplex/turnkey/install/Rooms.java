@@ -52,9 +52,15 @@ public final class Rooms {
             top.merge(column(q.getX(), q.getZ()), q.getY(), Math::max);
         }
         List<Spot> out = new ArrayList<>(own);
-        for (int i = 0; i < out.size(); i++) if (out.get(i).auto()) {
-            Spot found = findAny(out.get(i), out, cells, top, x0, z0, x1, z1);
-            if (found != null) out.set(i, found);
+        // Always resolve required ("needed") spots before optional ones so optional machines never starve core slots
+        for (boolean wantNeeded : new boolean[]{true, false}) {
+            for (int i = 0; i < out.size(); i++) {
+                Spot s = out.get(i);
+                if (s.auto() && s.needed() == wantNeeded) {
+                    Spot found = findAny(s, out, cells, top, x0, z0, x1, z1);
+                    if (found != null) out.set(i, found);
+                }
+            }
         }
         return List.copyOf(out);
     }
@@ -100,7 +106,8 @@ public final class Rooms {
                             && v - spotPad <= s.v() + s.d() - 1 && v + d + spotPad - 1 >= s.v()) continue at;
                 for (int x = u; x < u + w; x++) for (int z = v; z < v + d; z++) {
                     if (roofed && top.getOrDefault(column(x, z), 0) < t.y() + t.h()) continue at;
-                    if (!cells.containsKey(q.set(x, t.y() - 1, z))) continue at;
+                    BlockState floor = cells.get(q.set(x, t.y() - 1, z));
+                    if (floor == null || !floor.isFaceSturdy(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, BlockPos.ZERO, net.minecraft.core.Direction.UP)) continue at;
                     for (int y = t.y(); y < t.y() + t.h(); y++) if (cells.containsKey(q.set(x, y, z))) continue at;
                 }
                 int doorPad = wallPad > 0 ? 2 : 1;

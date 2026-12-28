@@ -30,7 +30,7 @@ public record HomeLayout(int px, int py, int pw, int ph, int vx, int vy, int vw,
         int y = CARD_Y + CARD_H + 5, i = 0;
         for (int g = 0; g < groups.length; g++) {
             headY[g] = y;
-            int top = y + (groups.length > 1 ? HEAD : 0) + 6;
+            int top = y + HEAD + 6;
             for (int k = 0; k < groups[g]; k++, i++) { colOf[i] = k % cols; yOf[i] = top + (k / cols) * ROW; }
             y = top + ((groups[g] + cols - 1) / cols) * ROW - 6;
         }

@@ -25,6 +25,7 @@ import static net.indcomplex.client.news.BuyUi.*;
 public final class EquipScreen extends FitScreen {
     private static final int W = 420, H = 234, LEFT = 120, TOP = 57, BOTTOM = H - 24;
     private final BuyUi ui = new BuyUi();
+    private final net.minecraft.client.gui.screens.Screen prev;
     private CompoundTag page = new CompoundTag();
     private final String first;
     private boolean gens = true;
@@ -35,7 +36,7 @@ public final class EquipScreen extends FitScreen {
 
     private String focus = "", framed = "";
 
-    private EquipScreen(String key) { super(Component.literal("Equipment")); first = key; }
+    private EquipScreen(String key) { super(Component.literal("Equipment")); first = key; prev = Minecraft.getInstance().screen; }
     public static void open(String key, String spot) {
         EquipScreen s = new EquipScreen(key);
         s.focus = spot;
@@ -74,7 +75,13 @@ public final class EquipScreen extends FitScreen {
         tip = "";
         g.fill(x - 1, y - 1, x + W + 1, y + H + 1, EDGE);
         g.fill(x, y, x + W, y + H, BG);
-        g.drawString(font, "Equipment: bought and installed for you", x + 6, y + 5, TXT, false);
+        ui.button(g, font, x + 4, y + 3, 44, 13, "< Back", true, TXT, mx, my, () -> {
+            if (prev != null) Minecraft.getInstance().setScreen(prev);
+            else net.indcomplex.client.news.TabletApps.home();
+        });
+        g.drawString(font, cut(font, "Equipment: bought and installed for you", W - 138), x + 52, y + 5, TXT, false);
+        ui.button(g, font, x + W - 80, y + 3, 36, 13, "Home", true, TXT, mx, my, net.indcomplex.client.news.TabletApps::home);
+        ui.button(g, font, x + W - 40, y + 3, 36, 13, "Close", true, TXT, mx, my, this::onClose);
         ListTag list = page.getList("list", Tag.TAG_COMPOUND);
         if (list.isEmpty()) g.drawString(font, !page.contains("on") ? "Asking the builders..." : "No building of yours has places for equipment yet.", x + 8, y + 26, DIM, false);
         side = Math.max(0, Math.min(side, list.size() - 12));

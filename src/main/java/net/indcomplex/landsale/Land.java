@@ -59,7 +59,7 @@ public final class Land {
         for (int cx = a.x0() >> 4; cx <= a.x1() >> 4; cx++)
             for (int cz = a.z0() >> 4; cz <= a.z1() >> 4; cz++) {
                 boolean mine = false;
-                for (Claim c : d.deeds) if (buyer.equals(c.owner) && c.contains(cx * 16, cz * 16)) { mine = true; break; }
+                for (Claim c : d.deeds) if ((buyer.equals(c.owner) || c.isMember(buyer)) && c.contains(cx * 16, cz * 16)) { mine = true; break; }
                 if (!mine) chunks++;
             }
         BlockPos town = Hooks.townCenter.get(ow);
@@ -159,7 +159,7 @@ public final class Land {
         String biz = Business.payerOf(p);
         long end = System.nanoTime() + SEARCH;
         List<Claim> mine = new ArrayList<>(PropertyData.get(ow).deeds);
-        mine.removeIf(c -> !p.getUUID().equals(c.owner) || !biz.equals(c.biz));
+        mine.removeIf(c -> biz.isEmpty() ? !p.getUUID().equals(c.owner) || c.company() : !c.company() || !biz.equals(c.biz));
         mine.sort(Comparator.comparingLong(c -> Math.abs((long) (c.x0 + c.x1) / 2 - p.getBlockX()) + Math.abs((long) (c.z0 + c.z1) / 2 - p.getBlockZ())));
         int side = size.side, half = side / 2;
         for (Claim c : mine) {

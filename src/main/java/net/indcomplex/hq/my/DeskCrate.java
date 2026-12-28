@@ -57,22 +57,72 @@ final class DeskCrate {
 
     static long price() { return Prices.base(ID); }
 
+    /** Safely parses a desk's plant name, or null when untyped (single-plant plot). */
+    static Plant plantOf(Desk d) {
+        if (d == null || d.plant == null || d.plant.isEmpty()) return null;
+        try { return Plant.valueOf(d.plant); } catch (IllegalArgumentException e) { return null; }
+    }
+
+    /** Collects every Plant with machines inside the desk box, mapped to their machine positions. */
+    static Map<Plant, List<BlockPos>> plantMachines(MinecraftServer s, int[] box) {
+        Map<Plant, List<BlockPos>> byPlant = new EnumMap<>(Plant.class);
+        if (box == null || box.length != 4 || box[2] < box[0] || box[3] < box[1]) return byPlant;
+        for (Plant pl : Plant.values()) {
+            List<ShopRegistry.Rec> recs = net.indcomplex.chips.FabCrew.machines(s, pl, box[0], box[1], box[2], box[3]);
+            if (recs.isEmpty()) continue;
+            List<BlockPos> pos = new ArrayList<>(recs.size());
+            for (ShopRegistry.Rec r : recs) pos.add(r.pos);
+            byPlant.put(pl, pos);
+        }
+        return byPlant;
+    }
+
+    /** Returns which plant in {@code byPlant} has the machine closest to {@code cratePos}, or null if empty. */
+    static Plant closestPlant(BlockPos cratePos, Map<Plant, List<BlockPos>> byPlant) {
+        Plant best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (var e : byPlant.entrySet()) {
+            for (BlockPos m : e.getValue()) {
+                double d2 = m.distSqr(cratePos);
+                if (d2 < bestDist) {
+                    bestDist = d2;
+                    best = e.getKey();
+                }
+            }
+        }
+        return best;
+    }
+
+    /**
+     * True when this crate belongs to {@code plant} on a multi-plant mega-deed.
+     * Single-plant plots (plant == null or fewer than 2 plants with machines in box) return true (100% unchanged).
+     */
+    static boolean belongsToPlant(BlockPos cratePos, Plant plant, Map<Plant, List<BlockPos>> byPlant) {
+        if (plant == null || byPlant.size() < 2) return true;
+        List<BlockPos> mine = byPlant.get(plant);
+        if (mine == null || mine.isEmpty()) return false;
+        return closestPlant(cratePos, byPlant) == plant;
+    }
+
     /** The facility's crate this player's goods can go into, in reach of one of its machines; only = this one or none (-1 = the nearest). One that is not loaded is taken only by that name. */
     static BlockPos near(MinecraftServer s, Desk d, UUID who, long only) {
         return near(s, d, who, only, null);
     }
 
-    /** Plant-aware crate lookup: measures distance to this plant's machines (falling back to all machines in the desk box) and prefers crates with free space. */
+    /** Plant-aware crate lookup: measures distance to this plant's machines (falling back to all machines only on single-plant plots) and never hijacks another plant's crate on multi-plant claims. */
     static BlockPos near(MinecraftServer s, Desk d, UUID who, long only, Plant plant) {
         if (d.crates.isEmpty()) return null;
         ServerLevel ow = s.overworld();
         Claim home = PlantDesk.home(s, d);
         if (home == null) return null;
+        if (plant == null) plant = plantOf(d);
+        Map<Plant, List<BlockPos>> byPlant = plant != null ? plantMachines(s, d.box) : Map.of();
+        boolean multiPlant = plant != null && byPlant.size() >= 2;
         List<ShopRegistry.Rec> targets = new ArrayList<>();
         if (plant != null && d.box != null && d.box.length == 4) {
             targets.addAll(net.indcomplex.chips.FabCrew.machines(s, plant, d.box[0], d.box[1], d.box[2], d.box[3]));
         }
-        if (targets.isEmpty() && d.box != null && d.box.length == 4) {
+        if (targets.isEmpty() && !multiPlant && d.box != null && d.box.length == 4) {
             for (ShopRegistry.Rec r : ShopRegistry.get(s).recs.values()) {
                 if ("minecraft:overworld".equals(r.dim) && r.pos.getX() >= d.box[0] && r.pos.getZ() >= d.box[1]
                         && r.pos.getX() <= d.box[2] && r.pos.getZ() <= d.box[3]) targets.add(r);
@@ -84,6 +134,7 @@ final class DeskCrate {
         for (long k : d.crates.keySet()) {
             if (only != -1 && k != only) continue;
             BlockPos at = BlockPos.of(k);
+            if (multiPlant && only == -1 && !belongsToPlant(at, plant, byPlant)) continue;
             boolean loaded = ChunkGate.has(ow, at);
             if (!loaded && only == -1) continue;
             boolean room = true;

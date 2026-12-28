@@ -52,12 +52,6 @@ public final class PatrolModel {
             r.pop();
         }
         r.push();
-        r.pose.translate(-0.50f, 3.22f, -0.15f);
-        r.pose.mulPose(com.mojang.math.Axis.ZP.rotationDegrees(b.turnVis * -9f));
-        r.scale(2);
-        MeshDraw.part(r, m, far, "wheel");
-        r.pop();
-        r.push();
         r.pose.translate(0, 6.55f, -2.75f);
         r.pose.mulPose(com.mojang.math.Axis.YP.rotationDegrees(time * 14f));
         r.scale(2);

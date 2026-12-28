@@ -118,7 +118,8 @@ public final class FabMakeCheck {
         ConstructData.get(ow).sites.put(SITE, fab);
         for (Placed at : Spots.placed(fab)) {
             if (!at.spot().needed() || at.spot().generator()) continue;
-            MachineType t = Arrays.stream(MachineType.values()).filter(m -> at.spot().item().equals("indcomplex:" + m.id)).findFirst().orElseThrow();
+            MachineType t = Arrays.stream(MachineType.values()).filter(m -> at.spot().item().equals("indcomplex:" + m.id)).findFirst().orElse(null);
+            if (t == null) continue;
             int x = 0, z = 0;
             for (BlockPos q : Multiblock.cells(BlockPos.ZERO, at.facing(), t)) { x = Math.min(x, q.getX()); z = Math.min(z, q.getZ()); }
             BlockPos origin = at.min().offset(-x, 0, -z);

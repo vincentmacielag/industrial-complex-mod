@@ -9,10 +9,14 @@
 package net.indcomplex.client.naval.inside;
 
 import net.indcomplex.naval.ShipBase;
+import net.indcomplex.naval.WarShip;
 import net.indcomplex.naval.inside.Inside;
+import net.indcomplex.naval.inside.InsideAir;
 import net.indcomplex.naval.inside.InsidePlan;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.culling.Frustum;
+import net.minecraft.core.BlockPos;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -25,23 +29,80 @@ public final class InsideSight {
     static final int OUTSIDE = -1;
     private static final int STEPS = 2;
     private static final double WINDOWS = 16, FAR = 48;
+    private static final double CAMERA_MARGIN = 0.30;
 
-    /** The camera is in a room of some ship. */
+    // Tiny per-frame/per-tick cache so high-frequency callers (ClientLevel.doAnimateTick runs 667x/tick) are O(1)
+    private static Object sealedCacheLevel;
+    private static long sealedCacheTick = Long.MIN_VALUE;
+    private static float sealedCachePt = Float.NaN;
+    private static double sealedCacheX = Double.NaN, sealedCacheY = Double.NaN, sealedCacheZ = Double.NaN;
+    private static boolean sealedCacheResult;
+
+    /** The main camera is in a room of some ship. */
     public static boolean cameraInside() {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.level == null || !net.indcomplex.core.Lanes.on(net.indcomplex.naval.inside.InsideSolids.LANE)) return false;
-        Vec3 c = mc.gameRenderer.getMainCamera().getPosition();
-        for (ShipBase s : mc.level.getEntitiesOfClass(ShipBase.class, new AABB(c, c).inflate(140))) {
+        return mc.gameRenderer != null && cameraInside(mc.gameRenderer.getMainCamera().getPosition());
+    }
+
+    /** The given camera position is inside a room, doorway/sill, or hatch/ladder well of some ship (with 0.30m margin). */
+    public static boolean cameraInside(Vec3 pos) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null || pos == null || !net.indcomplex.core.Lanes.on(net.indcomplex.naval.inside.InsideSolids.LANE)) return false;
+        float pt = mc.getTimer().getGameTimeDeltaPartialTick(false);
+        for (ShipBase s : mc.level.getEntitiesOfClass(ShipBase.class, new AABB(pos, pos).inflate(140))) {
             Inside in = s.inside();
             if (in == null || s.sinking()) continue;
             InsidePlan p = in.plan();
             if (p == null) continue;
-            Vec3 l = local(s, c, mc.getTimer().getGameTimeDeltaPartialTick(false));
-            if (p.roomAt(l.x, l.y, l.z) >= 0) return true;
-            // Also check slightly below camera eye (e.g. standing near ceiling of a submarine compartment)
-            if (p.roomAt(l.x, l.y - 0.5, l.z) >= 0) return true;
+            Vec3 l = local(s, pos, pt);
+            if (InsideAir.roomAtMargin(p, l.x, l.y, l.z, CAMERA_MARGIN) >= 0) return true;
         }
         return false;
+    }
+
+    /**
+     * True when the camera is inside a sealed ship/submarine hull where exterior ocean water must never be drawn:
+     * any compartment of a submarine, or any windowless below-waterline compartment of a surface ship.
+     */
+    public static boolean cameraInSealedHull() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null || mc.gameRenderer == null || !net.indcomplex.core.Lanes.on(net.indcomplex.naval.inside.InsideSolids.LANE)) return false;
+        Vec3 pos = mc.gameRenderer.getMainCamera().getPosition();
+        long tick = mc.level.getGameTime();
+        float pt = mc.getTimer().getGameTimeDeltaPartialTick(false);
+        if (mc.level == sealedCacheLevel && tick == sealedCacheTick && pt == sealedCachePt && pos.x == sealedCacheX && pos.y == sealedCacheY && pos.z == sealedCacheZ) {
+            return sealedCacheResult;
+        }
+        boolean sealed = false;
+        for (ShipBase s : mc.level.getEntitiesOfClass(ShipBase.class, new AABB(pos, pos).inflate(140))) {
+            Inside in = s.inside();
+            if (in == null || s.sinking()) continue;
+            InsidePlan p = in.plan();
+            if (p == null) continue;
+            Vec3 l = local(s, pos, pt);
+            int r = InsideAir.roomAtMargin(p, l.x, l.y, l.z, CAMERA_MARGIN);
+            if (r < 0) continue;
+            if (s instanceof WarShip ws && ws.cls().isSub()) {
+                sealed = true;
+                break;
+            }
+            if (!p.windowRoom.contains(r)) {
+                InsidePlan.Room rm = p.rooms.get(r);
+                if (mc.level.getFluidState(BlockPos.containing(pos)).is(FluidTags.WATER)
+                        || mc.level.getFluidState(BlockPos.containing(pos.x, s.getY() + rm.box[1] + 0.5, pos.z)).is(FluidTags.WATER)) {
+                    sealed = true;
+                    break;
+                }
+            }
+        }
+        sealedCacheLevel = mc.level;
+        sealedCacheTick = tick;
+        sealedCachePt = pt;
+        sealedCacheX = pos.x;
+        sealedCacheY = pos.y;
+        sealedCacheZ = pos.z;
+        sealedCacheResult = sealed;
+        return sealed;
     }
     /** World to ship frame, where the ship is drawn now. */
     static Vec3 local(ShipBase s, Vec3 w, float pt) {

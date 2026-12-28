@@ -295,10 +295,10 @@ public final class Supplies {
     /** The most anybody pays for one: a buyer, or somebody at a counter at list price. */
     static double pays(Item i, long day) { return Math.max(worth(i), Prices.topAny(Prices.idOf(i), day)); }
 
-    /** Never a finished weapon, vehicle or robot, a machine, or anything no job takes. */
+    /** Never a finished weapon, vehicle or robot, a machine, or anything no job takes (except fusion_fuel_cell for fusion power refueling). */
     static boolean importable(Item item) {
         String id = Prices.idOf(item), cat = Prices.cat(id);
-        return (input(item) || item instanceof MachineItems.InsertItem) && worth(item) > 0 && !cat.equals(Prices.MACHINE) && !cat.equals("ARMS")
+        return (input(item) || item instanceof MachineItems.InsertItem || id.equals("indcomplex:fusion_fuel_cell")) && worth(item) > 0 && !cat.equals(Prices.MACHINE) && !cat.equals("ARMS")
                 && !(cat.equals(Prices.BOUGHT) && item instanceof net.minecraft.world.item.BlockItem) && !Prices.path(id).matches(NEVER) && !Prices.path(id).matches(ARMED) && usable(item);
     }
     private static final String ARMED = ".*(warhead|missile|torpedo|bomb|rifle|carbine|pistol|shotgun|minigun|grenade|ammo|_shells|rail_slug|artillery|mortar|_jet|airliner|helicopter|spacecraft|satellite|orbital_rocket).*";
@@ -351,11 +351,54 @@ public final class Supplies {
         Offer f = n <= 0 ? null : offer(boss, owner, item, n);
         return f == null ? null : new Quote(f.price, f.shop);
     }
+    private static final Set<String> GEN_DIESEL_ORDERS = Set.of(
+            "indcomplex:heavy_naval_radar", "indcomplex:array_radar", "indcomplex:sam_radar_e");
+
+    private static boolean orderAllowsGenDiesel(String orderItem, Item item) {
+        if (orderItem == null || item == null || !"indcomplex:gen_diesel".equals(Prices.idOf(item))) return false;
+        if (GEN_DIESEL_ORDERS.contains(orderItem)) return true;
+        Item out = Prices.item(orderItem);
+        if (out == null) return false;
+        for (Job j : OrderManager.jobs(out)) {
+            for (Job.Input in : j.inputs()) {
+                for (ItemStack s : in.ingredient().getItems()) if (s.is(item)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static Offer offerGenDiesel(ServerPlayer boss, UUID owner, Item item, int n) {
+        if (boss == null || item == null || n <= 0) return null;
+        MinecraftServer s = boss.server;
+        EconData d = EconData.get(s);
+        String id = Prices.idOf(item);
+        long day = marketDay(s);
+        double factor = (Hooks.hasPerk.has(boss, "comms") ? 1.0 : 1.10) + (MarketEvents.has(day, MarketEvents.Type.PORT_CLOSURE) ? 0.15 : 0);
+        Offer best = null;
+        if (!noShops) for (String sup : Catalog.suppliers()) {
+            if (net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup) || !ordinary(sup) && !d.isKnown(owner, sup) && !d.isKnown(boss.getUUID(), sup)) continue;
+            if (d.tier(boss.getUUID()) < Catalog.tierReq(sup)) continue;
+            long u = Catalog.unit(sup, id, day, n);
+            if (u <= 0) continue;
+            long price = Math.round(u * (double) n * factor);
+            if (best == null || price < best.price) best = new Offer(sup, Companies.get(sup).name(), price);
+        }
+        if (best == null) {
+            double w = worth(item);
+            if (w > 0) best = new Offer(IMPORT, "Import", (long) Math.ceil(w * 1.5 * n * factor));
+        }
+        return best;
+    }
+
     /** 043 defense_industry: quote with contract-scoped Parts Desk fallback for signed country defense contracts. */
     public static Quote quoteForContract(ServerPlayer boss, UUID owner, int contractId, Item item, int n) {
         Quote base = quote(boss, owner, item, n);
         if (contractId >= 0 && boss != null) {
             ContractBoard.Contract c = ContractBoard.get(boss.server).find(contractId);
+            if (base == null && c != null && orderAllowsGenDiesel(c.item, item)) {
+                Offer gd = offerGenDiesel(boss, owner, item, n);
+                if (gd != null) base = new Quote(gd.price, gd.shop);
+            }
             if (c != null && net.indcomplex.defense.industry.DefenseContracts.ours(c)) {
                 Quote desk = net.indcomplex.defense.industry.PartsDesk.quote(boss.server, c, item, n);
                 if (desk != null && (base == null || desk.price() < base.price())) return desk;
@@ -366,6 +409,9 @@ public final class Supplies {
     /** Order-aware offer: checks regular Market shops plus contract-scoped Defense Parts Desk when applicable. */
     static Offer offerFor(ServerPlayer boss, UUID owner, Order o, Item item, int n) {
         Offer base = offer(boss, owner, item, n);
+        if (base == null && o != null && orderAllowsGenDiesel(o.item, item)) {
+            base = offerGenDiesel(boss, owner, item, n);
+        }
         if (o != null && o.contractId >= 0 && boss != null) {
             ContractBoard.Contract c = ContractBoard.get(boss.server).find(o.contractId);
             if (c != null && net.indcomplex.defense.industry.DefenseContracts.ours(c)) {
@@ -391,7 +437,11 @@ public final class Supplies {
     /** {@link OrderManager#shortage}, with the raw material of what no shop sells and the fab crew melts (silicon) in place of the part. null = nothing can be seen.
      *  self = bought without asking: silicon whose material is there is then not imported for a mere power cut. */
     static Needs needs(ServerPlayer boss, UUID owner, Map<Item, Integer> coming, boolean self) {
-        OrderManager.Shortage sh = OrderManager.get(boss.server).shortage(owner, coming, i -> offer(boss, owner, i, 1) != null);
+        return needs(boss, owner, coming, self, o -> true);
+    }
+
+    static Needs needs(ServerPlayer boss, UUID owner, Map<Item, Integer> coming, boolean self, java.util.function.Predicate<Order> buyable) {
+        OrderManager.Shortage sh = OrderManager.get(boss.server).shortage(owner, coming, i -> offer(boss, owner, i, 1) != null, buyable);
         if (sh == null) return null;
         Item mg = item(SILICON);
         Map<Integer, Integer> melts = new HashMap<>();
@@ -402,10 +452,54 @@ public final class Supplies {
         boolean cut = self && melt.lacks().startsWith("give ");   // only the power is off
         boolean can = melt.lacks().isEmpty() || cut;
         int made = melt.made() + (cut ? melt.cold() : 0);
-        Map<Item, Integer> left = new HashMap<>(sh.left());
+        Map<Item, Integer> globalLeft = new HashMap<>(sh.left());
         List<SmeltRecipe> ways = Smelters.ALL.stream().filter(r -> r.output().get() == mg).toList();
+        Set<Item> smeltInputs = new java.util.HashSet<>();
+        for (SmeltRecipe r : ways) for (SmeltRecipe.In in : r.inputs()) smeltInputs.addAll(in.items());
+        // Track local-yard smelt inputs per Chip Fab yard so distant-yard Quartz/Coal never suppresses buying Quartz/Coal for the Chip Fab's yard
+        Map<String, Map<Item, Integer>> localLeftByYard = new HashMap<>();
         for (OrderManager.Lack l : sh.orders()) {
             if (!l.blockers().isEmpty() || !l.missing().containsKey(mg)) continue;
+            BlockPos ref = l.chest() != null ? l.chest() : sh.chest();
+            Map<Item, Integer> left;
+            if (ref != null && sh.level() != null && !smeltInputs.isEmpty()) {
+                ServerLevel lv = sh.level();
+                int y = net.indcomplex.orders.Share.yard(lv, owner, ref);
+                String yKey = y >= 0 ? "y:" + y : "p:" + ref.asLong();
+                left = localLeftByYard.computeIfAbsent(yKey, k -> {
+                    Map<Item, Integer> loc = new HashMap<>();
+                    OrderManager om = OrderManager.get(boss.server);
+                    Set<BlockPos> seen = new java.util.HashSet<>();
+                    for (BlockPos q : om.spare(owner, lv, ref)) {
+                        if (!seen.add(q) || !ChunkGate.has(lv, q) || outbox(lv, q)) continue;
+                        if (!(Sites.same(lv, ref, q) || net.indcomplex.orders.Share.walk(lv, owner, ref, q) || net.indcomplex.chips.FabCrew.together(boss.server, owner, ref, q))) continue;
+                        IItemHandler h = om.supply(lv, q);
+                        if (h == null) continue;
+                        for (int slot = 0; slot < h.getSlots(); slot++) {
+                            ItemStack st = h.getStackInSlot(slot);
+                            if (!st.isEmpty() && smeltInputs.contains(st.getItem())) loc.merge(st.getItem(), st.getCount(), Integer::sum);
+                        }
+                    }
+                    Map<Item, Integer> farParcels = new HashMap<>();
+                    for (SupplyData.Parcel p : SupplyData.get(boss.server).parcels) {
+                        if (!owner.equals(p.owner)) continue;
+                        Item pi = item(p.item);
+                        if (!smeltInputs.contains(pi)) continue;
+                        BlockPos pp = BlockPos.of(p.pos);
+                        if (!(Sites.same(lv, ref, pp) || net.indcomplex.orders.Share.walk(lv, owner, ref, pp) || net.indcomplex.chips.FabCrew.together(boss.server, owner, ref, pp)))
+                            farParcels.merge(pi, p.count, Integer::sum);
+                    }
+                    for (Item si : smeltInputs) {
+                        int localComing = Math.max(0, coming.getOrDefault(si, 0) - farParcels.getOrDefault(si, 0));
+                        int cap = loc.getOrDefault(si, 0) + localComing;
+                        int avail = Math.min(globalLeft.getOrDefault(si, 0), cap);
+                        if (avail > 0) loc.put(si, avail); else loc.remove(si);
+                    }
+                    return loc;
+                });
+            } else {
+                left = globalLeft;
+            }
             int n = l.missing().get(mg);
             melts.put(l.order(), n);
             int ready = Math.min(n, made);
@@ -422,6 +516,7 @@ public final class Supplies {
                 for (SmeltRecipe.In in : r.inputs()) {
                     Item most = in.items().stream().max(Comparator.comparingInt(i -> left.getOrDefault(i, 0))).orElseThrow();
                     left.merge(most, -in.count * units, Integer::sum);
+                    if (left != globalLeft) globalLeft.merge(most, -in.count * units, Integer::sum);
                 }
                 n -= units * r.outCount();
             }
@@ -456,6 +551,7 @@ public final class Supplies {
             best.forEach((i, want) -> {
                 int have = Math.min(want, left.getOrDefault(i, 0));
                 left.merge(i, -have, Integer::sum);
+                if (left != globalLeft && have > 0) globalLeft.merge(i, -have, Integer::sum);
                 if (want > have) l.missing().merge(i, want - have, Integer::sum);
             });
         }
@@ -539,20 +635,42 @@ public final class Supplies {
     }
 
     public static String deliveryLine(MinecraftServer s, Order o, Map<Item, Integer> missing, java.util.Collection<String> problems) {
-        if (missing.isEmpty() || !problems.isEmpty() || !stopLine(s, o).startsWith("Your manager orders")) return "";
+        if (missing.isEmpty() && problems.isEmpty()) return "";
         long now = Bank.now(s), arrive = 0;
+        Map<Item, Integer> allComing = comingForDisplay(s, o.owner);
+        int comingInsertLevel = allComing.entrySet().stream()
+                .filter(e -> e.getValue() > 0 && e.getKey() instanceof MachineItems.InsertItem)
+                .mapToInt(e -> ((MachineItems.InsertItem) e.getKey()).level).max().orElse(0);
+        boolean hasInsertComing = false;
+        for (String prob : problems) {
+            int need = OrderManager.insertLevel(prob);
+            if (need > 0 && need <= comingInsertLevel) hasInsertComing = true;
+            else return "";
+        }
         Map<Item, Integer> coming = new HashMap<>();
+        Set<Item> kinds = new java.util.HashSet<>();
         for (SupplyData.Parcel p : SupplyData.get(s).parcels) {
             Item i = item(p.item);
-            if (!p.owner.equals(o.owner) || !missing.containsKey(i)) continue;
-            coming.merge(i, p.count, Integer::sum);
-            arrive = Math.max(arrive, p.arrive);
+            if (!p.owner.equals(o.owner)) continue;
+            if (missing.containsKey(i)) { coming.merge(i, p.count, Integer::sum); arrive = Math.max(arrive, p.arrive); kinds.add(i); }
+            else if (hasInsertComing && i instanceof MachineItems.InsertItem) { arrive = Math.max(arrive, p.arrive); kinds.add(i); }
         }
+        final boolean insertComing = hasInsertComing;
         net.indcomplex.chain.ChainNet.comingLoads(s, o.owner).forEach((i, n) -> {
-            if (missing.containsKey(i)) coming.merge(i, n, Integer::sum);
+            if (missing.containsKey(i)) { coming.merge(i, n, Integer::sum); kinds.add(i); }
+            else if (insertComing && i instanceof MachineItems.InsertItem) kinds.add(i);
         });
-        if (!coming.isEmpty()) arrive = Math.max(arrive, net.indcomplex.chain.ChainNet.latestLoadArrival(s, o.owner, coming.keySet()));
+        net.indcomplex.orders.Share.haulsComing(s, o.owner).forEach((i, n) -> {
+            if (missing.containsKey(i)) { coming.merge(i, n, Integer::sum); kinds.add(i); }
+            else if (insertComing && i instanceof MachineItems.InsertItem) kinds.add(i);
+        });
+        if (!kinds.isEmpty()) {
+            arrive = Math.max(arrive, net.indcomplex.chain.ChainNet.latestLoadArrival(s, o.owner, kinds));
+            arrive = Math.max(arrive, net.indcomplex.orders.Share.latestHaulArrival(s, o.owner, kinds));
+        }
+        boolean managerBuying = stopLine(s, o).startsWith("Your manager orders");
         List<String> here = new ArrayList<>(), later = new ArrayList<>();
+        if (hasInsertComing) here.add("a cutting insert");
         String melted = "";
         for (var e : missing.entrySet()) {
             if (Prices.idOf(e.getKey()).equals(SILICON) && coming.getOrDefault(e.getKey(), 0) < e.getValue()
@@ -564,22 +682,29 @@ public final class Supplies {
             int n = Math.min(e.getValue(), coming.getOrDefault(e.getKey(), 0));
             if (n > 0) here.add(n + "x " + name);
             if (n >= e.getValue()) continue;
-            if (imported(s, e.getKey(), marketDay(s)) <= 0 && (!allowed(e.getKey()) || Catalog.suppliers().stream().noneMatch(sup -> !net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup)
+            if (!orderAllowsGenDiesel(o.item, e.getKey()) && imported(s, e.getKey(), marketDay(s)) <= 0 && (!allowed(e.getKey()) || Catalog.suppliers().stream().noneMatch(sup -> !net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup)
                     && Catalog.unit(sup, Prices.idOf(e.getKey()), marketDay(s), 1) > 0) && wholesale(Prices.idOf(e.getKey()), marketDay(s)) <= 0)) return "";
-            later.add((e.getValue() - n) + "x " + name);
+            if (managerBuying) later.add((e.getValue() - n) + "x " + name);
         }
-        if (here.isEmpty() && melted.isEmpty()) return "";
+        if (here.isEmpty() && (!managerBuying || melted.isEmpty())) return "";
         String out = Order.WAITING + ":";
         if (!here.isEmpty()) out += " " + String.join(", ", here) + (arrive > now ? ", here in about " + formatEta(arrive - now) : ", arrived, waiting for room in a chest.");
         if (!later.isEmpty()) out += " Your manager still has to order " + String.join(", ", later) + ".";
         return out + melted;
     }
 
-    /** What has been paid for and is not in a chest yet, for all this owner's orders together (unified with non-dock Supply Chain loads). */
+    /** What has been paid for and is not in a chest yet, for all this owner's orders together (unified with non-dock Supply Chain loads; Share hauls are already in OrderManager's base coming ledger). */
     public static Map<Item, Integer> coming(MinecraftServer s, UUID owner) {
         Map<Item, Integer> out = new HashMap<>();
         for (SupplyData.Parcel p : SupplyData.get(s).parcels) if (p.owner.equals(owner)) out.merge(item(p.item), p.count, Integer::sum);
         net.indcomplex.chain.ChainNet.comingLoads(s, owner).forEach((i, n) -> out.merge(i, n, Integer::sum));
+        return out;
+    }
+
+    /** Like {@link #coming}, plus inter-yard Share hauls, for order status display (onTheWay / deliveryLine) without double-counting in shortage(). */
+    public static Map<Item, Integer> comingForDisplay(MinecraftServer s, UUID owner) {
+        Map<Item, Integer> out = coming(s, owner);
+        net.indcomplex.orders.Share.haulsComing(s, owner).forEach((i, n) -> out.merge(i, n, Integer::sum));
         return out;
     }
 
@@ -650,6 +775,7 @@ public final class Supplies {
         long now = Bank.now(s), arrive = 0;
         for (SupplyData.Parcel p : SupplyData.get(s).parcels) if (p.owner.equals(owner) && kinds.contains(item(p.item))) arrive = Math.max(arrive, p.arrive);
         arrive = Math.max(arrive, net.indcomplex.chain.ChainNet.latestLoadArrival(s, owner, kinds));
+        arrive = Math.max(arrive, net.indcomplex.orders.Share.latestHaulArrival(s, owner, kinds));
         return "On the way: " + String.join(", ", here) + (arrive > now ? ", about " + formatEta(arrive - now) : ", arrived, waiting for room in a chest.") + (melts.isEmpty() ? "" : " " + melts);
     }
 
@@ -753,13 +879,18 @@ public final class Supplies {
         List<Want> wants = new ArrayList<>();
         Set<Integer> open = new LinkedHashSet<>(), looked = new LinkedHashSet<>();
         for (UUID owner : owners(boss, account)) {
-            boolean any = false;
-            for (Order o : om.orders(owner)) if (!o.state.over() && accountOf(m, data, o).equals(account)) { open.add(o.id); any = true; }
+            boolean any = false, active = false;
+            for (Order o : om.orders(owner)) if (!o.state.over() && accountOf(m, data, o).equals(account)) {
+                open.add(o.id);
+                any = true;
+                if (!o.paused && o.state != Order.State.SHIPPING && o.noWay.isEmpty()) active = true;
+            }
             if (!any) continue;
             tidy(s, owner);
-            if (a.budget <= 0) continue;
+            if (a.budget <= 0 || !active) continue;
             Map<Item, Integer> coming = coming(s, owner);
-            Needs needs = needs(boss, owner, coming, true);
+            java.util.function.Predicate<Order> buyable = o -> accountOf(m, data, o).equals(account) && !a.held.containsKey(o.id);
+            Needs needs = needs(boss, owner, coming, true, buyable);
             if (needs == null) {
                 LAST_SKIP.put(owner, "Facility chunks not all loaded");
                 Long lastLog = SKIP_LOGGED.get(owner);
@@ -956,6 +1087,18 @@ public final class Supplies {
                 if (left <= 0) break;
                 left = put(lv, to, item, left, p.imported);
             }
+            if (left > 0) {
+                // Sibling racks/chests may sit just across an adjacent unloaded chunk border: load 3x3 chunks around at once and retry
+                for (int dx = -16; dx <= 16; dx += 16) for (int dz = -16; dz <= 16; dz += 16) {
+                    BlockPos nb = at.offset(dx, 0, dz);
+                    if (!ChunkGate.has(lv, nb)) ChunkGate.loadBriefly(lv, nb);
+                }
+                List<BlockPos> retryInto = rooms ? stores(s, p.owner, lv, at) : targets(s, p.owner, lv, at);
+                for (BlockPos to : retryInto) {
+                    if (left <= 0) break;
+                    left = put(lv, to, item, left, p.imported);
+                }
+            }
             if (left != p.count) toldFull.remove(p.owner);
             if (left != p.count) { p.count = left; data.setDirty(); }
             if (left <= 0) it.remove();
@@ -1043,7 +1186,6 @@ public final class Supplies {
                 if (k.owner == null || (!owner.equals(k.owner) && !k.isMember(owner))) continue;
                 for (int cx = k.x0 >> 4; cx <= k.x1 >> 4; cx++) {
                     for (int cz = k.z0 >> 4; cz <= k.z1 >> 4; cz++) {
-                        if (scannedChunks.size() >= 160) break;
                         long ck = net.minecraft.world.level.ChunkPos.asLong(cx, cz);
                         if (!scannedChunks.add(ck)) continue;
                         var ch = lv.getChunkSource().getChunkNow(cx, cz);

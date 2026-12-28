@@ -329,17 +329,19 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
 
         // footer / status
         g.fill(px, py + ph - 16, px + pw, py + ph, HEAD);
+        boolean showHome = !st.getBoolean("person") && net.indcomplex.core.Lanes.on("menus");
+        int footMax = pw - (showHome ? 114 : 68);
         String msg = st.getString("msg");
-        if (!msg.isEmpty()) txt(g, clip(msg, pw - 90), px + 8, py + ph - 12, st.getBoolean("ok") ? GREEN : RED);
+        if (!msg.isEmpty()) txt(g, clip(msg, footMax), px + 8, py + ph - 12, st.getBoolean("ok") ? GREEN : RED);
         else {
             ListTag evs = st.getList("events", Tag.TAG_STRING);
             if (!evs.isEmpty()) {
                 String e = evs.getString((int) ((System.currentTimeMillis() / 3500) % evs.size()));
-                txt(g, clip("EVENT: " + e, pw - 90), px + 8, py + ph - 12, AMBER);
-            } else txt(g, "Prices change every day. Sealed bids: lowest wins.", px + 8, py + ph - 12, 0xFF55627A);
+                txt(g, clip("EVENT: " + e, footMax), px + 8, py + ph - 12, AMBER);
+            } else txt(g, clip("Prices change every day. Sealed bids: lowest wins.", footMax), px + 8, py + ph - 12, 0xFF55627A);
         }
         txtR(g, "Esc: close", px + pw - 8, py + ph - 12, 0xFF55627A);
-        if (!st.getBoolean("person") && net.indcomplex.core.Lanes.on("menus"))
+        if (showHome)
             button(g, mx, my, px + pw - 100, py + ph - 14, 36, 12, "Home", true, true, net.indcomplex.client.news.TabletApps::home);
 
         if (!tip.isEmpty()) g.renderTooltip(font, tip, mx, my);

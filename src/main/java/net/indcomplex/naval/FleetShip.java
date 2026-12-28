@@ -128,6 +128,9 @@ public class FleetShip extends WarShip {
     }
     @Override public LivingEntity getControllingPassenger() { return null; }
     @Override public boolean isGunner(net.minecraft.world.entity.Entity e) { return false; }
+    @Override public boolean canBeRiddenUnderFluidType(net.neoforged.neoforge.fluids.FluidType type, net.minecraft.world.entity.Entity rider) {
+        return cls().isSub() || super.canBeRiddenUnderFluidType(type, rider);
+    }
     @Override public boolean engineOn() { return !getPassengers().isEmpty() || visSpeed > 0.02; }
     @Override protected void addPassenger(net.minecraft.world.entity.Entity e) { super.addPassenger(e); if (e instanceof ServerPlayer p) ops.joined(p); }
     @Override protected void removePassenger(net.minecraft.world.entity.Entity e) { super.removePassenger(e); if (!level().isClientSide) ops.left(e); }
@@ -452,13 +455,13 @@ public class FleetShip extends WarShip {
         if (level() instanceof ServerLevel sl) {
             for (var e : getPassengers()) if (e instanceof LivingEntity le) le.setAirSupply(le.getMaxAirSupply());
             double rad = insideLength() * 0.55 + 2.0;
-            boolean anyPlayer = false;
+            boolean anyPlayer = !getPassengers().isEmpty();
             for (Player p : sl.getEntitiesOfClass(Player.class, new AABB(getX() - rad, getY() - 2, getZ() - rad, getX() + rad, getY() + insideHeight() + 2, getZ() + rad))) {
                 anyPlayer = true;
                 if (p.getVehicle() == this || inside.roomOf(p) >= 0) p.setAirSupply(p.getMaxAirSupply());
             }
-            // Trim ocean kelp/seagrass intersecting interior rooms so underwater plants never poke through the submarine deck
-            if (anyPlayer && tickCount % 20 == 5) {
+            // Trim ocean kelp/seagrass/sea pickles intersecting interior rooms so underwater plants never poke through the submarine deck
+            if (anyPlayer && tickCount % 5 == 0) {
                 var plan = inside.plan();
                 if (plan != null) {
                     double yawRad = getYRot() * Mth.DEG_TO_RAD, ca = Math.cos(yawRad), sa = Math.sin(yawRad);
@@ -473,7 +476,8 @@ public class FleetShip extends WarShip {
                                     mp.set(bx, Mth.floor(getY() + ly), bz);
                                     var st = sl.getBlockState(mp);
                                     if (st.is(net.minecraft.world.level.block.Blocks.KELP) || st.is(net.minecraft.world.level.block.Blocks.KELP_PLANT)
-                                            || st.is(net.minecraft.world.level.block.Blocks.SEAGRASS) || st.is(net.minecraft.world.level.block.Blocks.TALL_SEAGRASS)) {
+                                            || st.is(net.minecraft.world.level.block.Blocks.SEAGRASS) || st.is(net.minecraft.world.level.block.Blocks.TALL_SEAGRASS)
+                                            || st.is(net.minecraft.world.level.block.Blocks.SEA_PICKLE)) {
                                         sl.setBlock(mp, net.minecraft.world.level.block.Blocks.WATER.defaultBlockState(), 2);
                                     }
                                 }

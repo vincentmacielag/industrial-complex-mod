@@ -53,7 +53,7 @@ public final class Overlap {
         PropertyData d = PropertyData.get(ow);
         for (Claim c : d.lots.values()) if (claim(out, a, c) && first) return true;
         for (Claim c : d.exts) if (claim(out, a, c) && first) return true;
-        for (Claim c : d.deeds) if ((buyer == null || !buyer.equals(c.owner)) && claim(out, a, c) && first) return true;
+        for (Claim c : d.deeds) if ((buyer == null || !c.isMember(buyer)) && claim(out, a, c) && first) return true;
         for (int[] b : plannedBoxes()) if (a.intersects(new Area(b[0], b[1], b[2], b[3]))) { add(out, "planned", "Something of the world map is going to be built", b[0], b[1]); if (first) return true; break; }
         if (Hooks.planned(a.box())) { add(out, "planned", "A site is already set aside for a building", a.cx(), a.cz()); if (first) return true; }
         if (net.indcomplex.oil.site.OilLand.reserved(ow, a)) { add(out, "oilplot", "An oil plot for sale lies here (/oilplots)", a.cx(), a.cz()); if (first) return true; }
@@ -112,11 +112,13 @@ public final class Overlap {
             add(out, "neighbour", "Another owner's land is closer than " + LandNumbers.NEIGHBOUR + " blocks", c.x0, c.z0); if (first) return out; break;
         }
         LandData land = LandData.get(ow.getServer());
-        for (Claim c : d.deeds) if (buyer != null && buyer.equals(c.owner) && land.isParcel(c.id) && a.intersects(Area.of(c))) {
+        for (Claim c : d.deeds) if (buyer != null && c.isMember(buyer) && land.isParcel(c.id) && a.intersects(Area.of(c))) {
             add(out, "own", "Your own parcel already covers part of this", c.x0, c.z0); if (first) return out; break;
         }
         for (var s : net.indcomplex.construct.ConstructData.get(ow).sites.values()) {
-            if (s.owner.equals(buyer) || !a.grow(4).intersects(new Area(Math.min(s.x0b, s.x1b), Math.min(s.z0b, s.z1b), Math.max(s.x0b, s.x1b), Math.max(s.z0b, s.z1b)))) continue;
+            boolean ours = buyer != null && (s.owner.equals(buyer) || net.indcomplex.business.Business.canUse(buyer, s.owner)
+                    || (s.payer != null && !s.payer.isEmpty() && net.indcomplex.business.Business.isMember(s.payer, buyer)));
+            if (ours || !a.grow(4).intersects(new Area(Math.min(s.x0b, s.x1b), Math.min(s.z0b, s.z1b), Math.max(s.x0b, s.x1b), Math.max(s.z0b, s.z1b)))) continue;
             add(out, "building", "Another player's building stands", s.x0b, s.z0b); if (first) return out; break;
         }
         // gang sites, desert towns and pharma houses count against parcels only: one of them may be a player's own

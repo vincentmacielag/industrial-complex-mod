@@ -17,9 +17,11 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.saveddata.SavedData;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /** 043 chain: the supply chain of every contract somebody opened: what each line has, its open order, and all goods under way. */
@@ -66,6 +68,7 @@ public final class ChainData extends SavedData {
     }
 
     final Map<Integer, Plan> plans = new LinkedHashMap<>();
+    public final Set<Integer> released = new HashSet<>();
 
     static ChainData get(MinecraftServer s) {
         return s.overworld().getDataStorage().computeIfAbsent(new SavedData.Factory<>(ChainData::new, ChainData::load, null), "indc_chain");
@@ -114,6 +117,7 @@ public final class ChainData extends SavedData {
             all.add(t);
         }
         tag.put("plans", all);
+        tag.putIntArray("released", released.stream().mapToInt(Integer::intValue).toArray());
         return tag;
     }
 
@@ -146,6 +150,7 @@ public final class ChainData extends SavedData {
             }
             d.plans.put(p.cid, p);
         }
+        for (int id : tag.getIntArray("released")) d.released.add(id);
         return d;
     }
 }

@@ -148,9 +148,9 @@ final class Yards {
             });
         }
         private boolean sameLand(BlockPos p) {
-            if (homeLand < 0) return true;
+            if (homeLand < 0) return near(home, p);
             int l = landmassOf(p);
-            return l < 0 || l == homeLand;
+            return l < 0 ? near(home, p) : l == homeLand;
         }
 
         private boolean near(BlockPos from, BlockPos p) {
@@ -178,9 +178,8 @@ final class Yards {
             else home = to != null ? to : spots.isEmpty() ? null : spots.get(0).pos;
             if (drives(lv, o)) {
                 BlockPos ref = home != null ? home : to;
-                driving = true;
                 homeLand = landmassOf(ref);
-                if (homeLand < 0) { home = null; to = null; }
+                driving = homeLand >= 0;
             }
         }
 
@@ -222,6 +221,7 @@ final class Yards {
             Local own = local(ledger, spots);
             Planner.Ledger here = own.start.copy();
             Set<BlockPos> before = new java.util.HashSet<>(used);
+            for (Planner.Spot s : own.near) s.onHome = home != null && near(home, s.pos);
             Planner.Result p = Planner.plan(o.id, item, need, o.minGrade, here, own.near, used);
             if (!p.clean() && !dry && (home != null || driving && homeLand >= 0)) far(o, item, need, p, ledger, own.start, spots, own.near, before, own.away, own.where);
             if (!p.tasks.isEmpty() || p.problems.isEmpty()) spent(own, here);   // else the order takes nothing (the caller gives the ledger back)
@@ -231,11 +231,29 @@ final class Yards {
 
         private final Map<String, List<Planner.Spot>> nears = new HashMap<>();
         private List<Planner.Spot> nearOf;
+        BlockPos homePos() { return home; }
+
+        /** Deducts unfetched inputs already committed to a held task at {@code at} so another yard does not double-subtract them in local(). */
+        int reserve(BlockPos at, Item item, int n) {
+            if (!on() || n <= 0) return 0;
+            int got = 0;
+            for (int round = 0; round < 2 && got < n; round++) for (Pile p : piles) {
+                if (got >= n || p.coming || !p.stack.is(item) || round == 0 && !near(at, p.at)) continue;
+                int t = Math.min(n - got, p.n);
+                p.n -= t;
+                got += t;
+            }
+            return got;
+        }
+
         Local local(Planner.Ledger ledger, List<Planner.Spot> spots) {
             Map<Item, Integer> away = new HashMap<>(), checked = new HashMap<>(), later = new HashMap<>();
             Map<Item, BlockPos> where = new HashMap<>();
             Planner.Ledger start = ledger.copy();
-            if (!on() || !driving && home == null || driving && homeLand < 0) return new Local(start, spots, away, checked, later, where);
+            if (!on() || !driving && home == null || driving && homeLand < 0) {
+                for (Planner.Spot s : spots) s.onHome = home != null && near(home, s.pos);
+                return new Local(start, spots, away, checked, later, where);
+            }
             for (Pile p : piles) {
                 if (p.n <= 0 || here(p.at)) continue;
                 Item i = p.stack.getItem();
@@ -249,6 +267,7 @@ final class Yards {
             if (nearOf != spots) { nears.clear(); nearOf = spots; }   // the same list for every order of a place: the planner remembers what these machines make
             String key = driving ? "L:" + homeLand : "H:" + home.asLong();
             List<Planner.Spot> near = nears.computeIfAbsent(key, h -> spots.stream().filter(s -> here(s.pos)).toList());
+            for (Planner.Spot s : near) s.onHome = home != null && near(home, s.pos);
             return new Local(start, near, away, checked, later, where);
         }
         /** This order's plan stands: what it takes is gone for the next one, what lies elsewhere is not. */

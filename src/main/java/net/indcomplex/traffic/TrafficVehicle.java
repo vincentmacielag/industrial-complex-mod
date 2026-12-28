@@ -24,6 +24,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
@@ -31,8 +32,11 @@ import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ambient.AmbientCreature;
+import net.minecraft.world.entity.animal.WaterAnimal;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.entity.PartEntity;
@@ -54,9 +58,10 @@ public class TrafficVehicle extends Entity {
     // server state
     Route route; double s, speed; int age;
     long convoyId; int unit;
-    int blocked, fleeTicks, hornCd, blockedByBlock;
+    int blocked, fleeTicks, hornCd, blockedByBlock, passThroughTicks, freeDriveTicks;
+    boolean reversedOnce;
     double personal = 0.92 + Math.random() * 0.16, lane = 1.15, gap = 999, y0 = Double.NaN;
-    boolean gapIsLiving;
+    boolean gapIsLiving, gapIsTraffic;
     long lastWanted; UUID attacker; long attackedAt;
     int looted;
     public boolean show;
@@ -104,11 +109,24 @@ public class TrafficVehicle extends Entity {
     @Override protected void addAdditionalSaveData(CompoundTag t) {}
     @Override public boolean isInvulnerableTo(DamageSource s) { return super.isInvulnerableTo(s) || s.is(net.minecraft.tags.DamageTypeTags.IS_FIRE) || s.is(net.minecraft.tags.DamageTypeTags.IS_FALL); }
 
+    static double laneForWidth(float width) {
+        if (width <= 0) return 1.15;
+        if (width <= 4f) return 0.75;
+        if (width <= 6f) return 0.95;
+        return 1.15;
+    }
+
     // ------------------------------------------------------------------ creation
     public static TrafficVehicle spawn(ServerLevel sl, int kind, Route route, double s, int color, String nation, long convoyId, int unit) {
         EntityType<?> t = Traffic.TYPES[kind].get();
         TrafficVehicle v = new TrafficVehicle(t, sl, kind);
         v.route = route; v.s = s; v.convoyId = convoyId; v.unit = unit;
+        if (route != null && route.n >= 2) {
+            double[] sp = new double[3]; route.pos(s, sp);
+            RoadNet net = RoadNet.get(sl);
+            RoadNet.Hit h = net.nearest(sp[0], sp[2], 6, -1, true, false);
+            if (h != null) v.lane = laneForWidth(net.roads.get(h.road()).width);
+        }
         v.entityData.set(COLOR, color); v.entityData.set(NATION, nation == null ? "" : nation);
         v.entityData.set(HEALTH, Kinds.HP[kind]);
         v.addTag(TAG);
@@ -127,6 +145,32 @@ public class TrafficVehicle extends Entity {
     }
 
     private void updateParts() {
+        if (parts.length == 0) return;
+        if (!level().isClientSide && route != null && route.n >= 2 && s >= 0) {
+            double[] pp = new double[3];
+            for (TrafficPart p : parts) {
+                double ps = s + p.off;
+                double wx, wy, wz;
+                if (ps >= 0 && ps <= route.len) {
+                    route.pos(ps, pp);
+                    float py = route.yaw(ps);
+                    double prx = -Math.cos(py * Mth.DEG_TO_RAD), prz = -Math.sin(py * Mth.DEG_TO_RAD);
+                    wx = pp[0] + prx * lane; wy = pp[1]; wz = pp[2] + prz * lane;
+                } else {
+                    double clamped = Mth.clamp(ps, 0, route.len);
+                    double extra = ps - clamped;
+                    route.pos(clamped, pp);
+                    float py = route.yaw(clamped);
+                    double pfx = -Math.sin(py * Mth.DEG_TO_RAD), pfz = Math.cos(py * Mth.DEG_TO_RAD);
+                    double prx = -Math.cos(py * Mth.DEG_TO_RAD), prz = -Math.sin(py * Mth.DEG_TO_RAD);
+                    wx = pp[0] + prx * lane + pfx * extra;
+                    wy = pp[1];
+                    wz = pp[2] + prz * lane + pfz * extra;
+                }
+                p.setPos(wx, wy, wz); p.xo = p.xOld = wx; p.yo = p.yOld = wy; p.zo = p.zOld = wz;
+            }
+            return;
+        }
         for (TrafficPart p : parts) {
             Vec3 w = position().add(new Vec3(0, 0, p.off).yRot(-getYRot() * Mth.DEG_TO_RAD));
             p.setPos(w.x, w.y, w.z); p.xo = p.xOld = w.x; p.yo = p.yOld = w.y; p.zo = p.zOld = w.z;
@@ -181,7 +225,9 @@ public class TrafficVehicle extends Entity {
 
     private void freeTick(ServerLevel sl) {
         double dt = 0.05;
+        if (passThroughTicks > 0) passThroughTicks--;
         if (age % 3 == 0) scan(sl);
+        if (isRemoved()) return;
         double cruise = cruise();
         if (fleeTicks > 0) cruise *= 1.45;
         double safe = gap > 90 ? 99 : Math.sqrt(2 * 6.5 * Math.max(0, gap - 2.0));
@@ -193,11 +239,34 @@ public class TrafficVehicle extends Entity {
         // stuck behind something
         if (speed < 0.15 && gap < 10) {
             blocked++;
+            freeDriveTicks = 0;
             if (gapIsLiving && blocked >= 30 && hornCd == 0) { horn(sl); hornCd = 70; }
-            if (blocked > 20 * 25) { reverseRoute(sl); blocked = 0; }
-        } else blocked = Math.max(0, blocked - 2);
+            if (blocked >= 60 && gapIsTraffic && !gapIsLiving && blockedByBlock == 0 && passThroughTicks == 0) {
+                passThroughTicks = 80;
+                blocked = 0;
+                gap = 999;
+            } else if (blocked > 20 * 10) {
+                if (reversedOnce) { discard(); return; }
+                reversedOnce = true;
+                reverseRoute(sl);
+                return;
+            }
+        } else {
+            blocked = Math.max(0, blocked - 2);
+            if (speed > 2.5) {
+                freeDriveTicks++;
+                if (freeDriveTicks > 20) reversedOnce = false;
+            } else {
+                freeDriveTicks = 0;
+            }
+        }
         s += speed * dt;
-        if (s > route.len - 30) extend(sl);
+        if (s > route.len - 30 && (age % 10 == 0 || s >= route.len - 1)) extend(sl);
+        if (isRemoved()) return;
+        if (s >= route.len - 1) {
+            handleRoadEnd(sl);
+            return;
+        }
         place(false);
     }
 
@@ -209,7 +278,11 @@ public class TrafficVehicle extends Entity {
         route = c.route; s = c.s - c.offset(unit); speed = c.speed;
         if (c.ent.length > unit) c.ent[unit] = getUUID();
         boolean lead = true;
-        for (int i = 0; i < unit; i++) if (c.alive(i)) { lead = false; break; }
+        for (int i = 0; i < unit; i++) {
+            if (!c.alive(i)) continue;
+            Entity prev = (c.ent != null && i < c.ent.length && c.ent[i] != null) ? sl.getEntity(c.ent[i]) : null;
+            if (prev != null && !prev.isRemoved()) { lead = false; break; }
+        }
         if (lead && age % 3 == 0) { scan(sl); c.gap = gap; c.gapT = sl.getGameTime(); }
         setFlag(F_BRAKE, c.speed < 0.3 || sl.getGameTime() < c.holdUntil);
         if (s < 0) { setPos(route.first()[0], route.first()[1] - 40, route.first()[2]); return; }   // not on the road yet
@@ -277,26 +350,71 @@ public class TrafficVehicle extends Entity {
     private void extend(ServerLevel sl) {
         RoadNet net = RoadNet.get(sl);
         double[] e = route.last();
-        RoadNet.Hit h = net.nearest(e[0], e[2], 14);
-        if (h == null) return;
+        RoadNet.Hit h = net.nearest(e[0], e[2], 8, -1, true, true);
+        if (h == null) {
+            if (s >= route.len - 1) handleRoadEnd(sl);
+            return;
+        }
         RoadNet.Road r = net.roads.get(h.road());
         float hy = route.yaw(route.len);
         float ry = r.yawAt(h.d());
         int dir = Math.abs(Mth.wrapDegrees(hy - ry)) < 90 ? 1 : -1;
         Route ext = net.wander(r, h.d(), dir, 450, TrafficData.RNG);
+        if (ext.n < 2 || ext.len < 15) {
+            if (s >= route.len - 1) handleRoadEnd(sl);
+            return;
+        }
         Route nr = route.tail(Math.max(0, s - 12));
-        s = Math.min(s, 12);
+        double tailLen = nr.len;
         nr.addAll(ext);
+        if (nr.len - tailLen < 15) {
+            if (s >= route.len - 1) handleRoadEnd(sl);
+            return;
+        }
+        s = Math.min(s, 12);
+        lane = lane + (laneForWidth(r.width) - lane) * 0.5;
         route = nr;
     }
+
+    private void handleRoadEnd(ServerLevel sl) {
+        if (reversedOnce) { discard(); return; }
+        reversedOnce = true;
+        reverseRoute(sl);
+    }
+
     private void reverseRoute(ServerLevel sl) {
         RoadNet net = RoadNet.get(sl);
-        RoadNet.Hit h = net.nearest(getX(), getZ(), 12);
+        RoadNet.Hit h = net.nearest(getX(), getZ(), 12, -1, true, true);
+        if (h == null) h = net.nearest(getX(), getZ(), 12, -1, true, false);
         if (h == null) { discard(); return; }
         RoadNet.Road r = net.roads.get(h.road());
         int dir = Math.abs(Mth.wrapDegrees(getYRot() - r.yawAt(h.d()))) < 90 ? -1 : 1;
         route = net.wander(r, h.d(), dir, 450, TrafficData.RNG); s = 0; speed = 0;
-        if (route.n < 2) discard();
+        if (route.n < 2 || route.len < 6) { discard(); return; }
+        lane = laneForWidth(r.width);
+        gap = 999; blocked = 0; blockedByBlock = 0; passThroughTicks = 0; freeDriveTicks = 0;
+        place(true);
+        setYRot(route.yaw(0));
+        yRotO = getYRot();
+    }
+
+    static boolean hasFullBlockObstacle(ServerLevel sl, double cx, double yMin, double yMax, double cz, double halfXZ) {
+        int x0 = Mth.floor(cx - halfXZ), x1 = Mth.floor(cx + halfXZ);
+        int y0 = Mth.floor(yMin), y1 = Mth.floor(yMax);
+        int z0 = Mth.floor(cz - halfXZ), z1 = Mth.floor(cz + halfXZ);
+        BlockPos.MutableBlockPos bp = new BlockPos.MutableBlockPos();
+        for (int x = x0; x <= x1; x++) {
+            for (int z = z0; z <= z1; z++) {
+                for (int y = y0; y <= y1; y++) {
+                    bp.set(x, y, z);
+                    if (!sl.isLoaded(bp)) continue;
+                    BlockState st = sl.getBlockState(bp);
+                    if (st.isAir() || st.is(BlockTags.LEAVES)) continue;
+                    if (st.isCollisionShapeFullBlock(sl, bp)) return true;
+                }
+            }
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------ what is in front of me
@@ -306,9 +424,11 @@ public class TrafficVehicle extends Entity {
         double yaw = getYRot() * Mth.DEG_TO_RAD, fx = -Math.sin(yaw), fz = Math.cos(yaw), rx = -Math.cos(yaw), rz = -Math.sin(yaw);
         double mx = getX() + fx * range * 0.5, mz = getZ() + fz * range * 0.5;
         double rad = range * 0.5 + 3;
-        AABB box = new AABB(mx - rad, getY() - 1, mz - rad, mx + rad, getY() + 3.2, mz + rad);
-        double best = 999; boolean living = false;
+        AABB box = new AABB(mx - rad, getY() - 1.7, mz - rad, mx + rad, getY() + 2.2, mz + rad);
+        double best = 999; boolean living = false, traffic = false;
         List<Entity> es = sl.getEntities(this, box, e -> !e.isRemoved() && !e.isSpectator() && e != this
+                && !(e instanceof WaterAnimal) && !(e instanceof AmbientCreature)
+                && Math.abs(e.getY() - getY()) <= 1.6
                 && (e instanceof LivingEntity || e instanceof VehicleBase || e instanceof TrafficVehicle || e instanceof TrafficPart)
                 && !(e instanceof TrafficPart tp && tp.getParent() == this));
         for (Entity e : es) {
@@ -317,26 +437,62 @@ public class TrafficVehicle extends Entity {
             if (fwd <= 0) continue;
             double ew = Math.max(e.getBbWidth(), 1.2) / 2;
             double limit = W / 2 + 0.5 + ew;
+            boolean emptyParkedVb = false;
             TrafficVehicle other = e instanceof TrafficVehicle tv ? tv : e instanceof TrafficPart tp ? tp.getParent() : null;
             if (other != null) {
+                if (passThroughTicks > 0 && other.speed < 0.3) continue; // break nose-to-nose traffic jams cleanly without ping-ponging blocked
                 double ofx = -Math.sin(other.getYRot() * Mth.DEG_TO_RAD), ofz = Math.cos(other.getYRot() * Mth.DEG_TO_RAD);
                 double dot = ofx * fx + ofz * fz;
-                if (dot < -0.3) limit = Math.min(limit, 0.9 + (W - 1.8) * 0.25);
+                if (dot < 0.5) limit = Math.min(limit, 0.85 + (W - 1.8) * 0.22);
                 else if (other.convoyId != 0 && convoyId != 0 && other.convoyId == convoyId) continue;
+            } else if (e instanceof VehicleBase vb) {
+                boolean occupied = vb.getControllingPassenger() != null || !vb.getPassengers().isEmpty();
+                boolean moving = vb.getDeltaMovement().horizontalDistanceSqr() > 0.0009;
+                if (!occupied && !moving) {
+                    emptyParkedVb = true;
+                    limit = W * 0.45;
+                }
+            } else if (e instanceof LivingEntity) {
+                limit = W * 0.5 + 0.25;
             }
             if (Math.abs(lat) > limit) continue;
             double g = fwd - L / 2 - ew;
-            if (g < best) { best = g; living = e instanceof LivingEntity || e instanceof VehicleBase; }
+            if (g < best) {
+                best = g;
+                living = e instanceof LivingEntity || (e instanceof VehicleBase && !emptyParkedVb);
+                traffic = other != null;
+            }
         }
-        // blocks in the way (player walls, fallen trees)
+        // blocks in the way (player walls, fallen trees) — follow the route spline and test ONLY full-cube solid blocks
         boolean blk = false;
+        double[] pp = new double[3];
         for (double d : new double[]{L / 2 + 2.2, L / 2 + 5.5}) {
-            AABB b = new AABB(getX() + fx * d - 0.5, getY() + 0.7, getZ() + fz * d - 0.5, getX() + fx * d + 0.5, getY() + 1.4, getZ() + fz * d + 0.5);
-            if (!sl.noCollision(b)) { best = Math.min(best, d - L / 2 - 0.6); blk = true; break; }
+            double bx, by0, by1, bz;
+            if (route != null && route.n >= 2) {
+                double sd = Mth.clamp(s + d, 0, route.len);
+                route.pos(sd, pp);
+                float py = route.yaw(sd);
+                double prx = -Math.cos(py * Mth.DEG_TO_RAD), prz = -Math.sin(py * Mth.DEG_TO_RAD);
+                bx = pp[0] + prx * lane;
+                bz = pp[2] + prz * lane;
+                by0 = pp[1] + 0.9;
+                by1 = pp[1] + 1.8;
+            } else {
+                bx = getX() + fx * d;
+                bz = getZ() + fz * d;
+                by0 = getY() + 0.9;
+                by1 = getY() + 1.8;
+            }
+            if (hasFullBlockObstacle(sl, bx, by0, by1, bz, 0.45)) { best = Math.min(best, d - L / 2 - 0.6); blk = true; break; }
         }
         blockedByBlock = blk ? blockedByBlock + 3 : 0;
-        if (blockedByBlock > 60 && speed < 0.3) { blockedByBlock = 0; if (!isConvoy()) reverseRoute(sl); }
-        gap = best; gapIsLiving = living;
+        gap = best; gapIsLiving = living; gapIsTraffic = traffic;
+        if (blockedByBlock > 60 && speed < 0.3 && !isConvoy()) {
+            blockedByBlock = 0;
+            if (reversedOnce) { discard(); return; }
+            reversedOnce = true;
+            reverseRoute(sl);
+        }
     }
 
     private void horn(ServerLevel sl) {

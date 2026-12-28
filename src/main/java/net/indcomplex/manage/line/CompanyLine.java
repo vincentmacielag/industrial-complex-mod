@@ -51,7 +51,11 @@ public final class CompanyLine extends StaffLine {
     private static Container crate(ServerPlayer p, String account) {
         ManageData d = ManageData.get(p.server);
         BlockPos at = OrderManager.get(p.server).crateOf(p.getUUID());
-        if (at != null && Crew.role(p.server, account, p.getUUID()) == BizData.OWNER) {
+        if (at == null) {
+            java.util.UUID owner = net.indcomplex.manage.Away.owner(p.server, account);
+            if (owner != null) at = OrderManager.get(p.server).crateOf(owner);
+        }
+        if (at != null && Crew.role(p.server, account, p.getUUID()) >= BizData.PARTNER) {
             Long old = d.crates.put(account, at.asLong());
             if (old == null || old != at.asLong()) d.setDirty();
         }
@@ -110,6 +114,11 @@ public final class CompanyLine extends StaffLine {
     /** A robot order for what the offer still needs. null = it cannot be made. */
     private static Order make(ServerPlayer p, String account, CompanyOrders.Offer o, int n) {
         Order x = OrderManager.get(p.server).create(p.getUUID(), Order.MANUAL, -1, o.item, n);
+        if (x == null) {
+            java.util.UUID owner = net.indcomplex.manage.Away.owner(p.server, account);
+            if (owner != null && !owner.equals(p.getUUID()))
+                x = OrderManager.get(p.server).create(owner, Order.MANUAL, -1, o.item, n);
+        }
         if (x == null) return null;
         ManageData d = ManageData.get(p.server);
         d.made.put(key(account, o), x.id);
@@ -148,7 +157,7 @@ public final class CompanyLine extends StaffLine {
 
     @Override public boolean work(ServerPlayer boss, String account) {
         if (!on() || !runs(boss, account) || Roster.api.count(boss.server, account, StaffRole.MANAGER) == 0) return false;
-        if (Crew.role(boss.server, account, boss.getUUID()) != BizData.OWNER || CompanyOrders.filledEnoughToday(boss.server, boss.getUUID())) return false;
+        if (Crew.role(boss.server, account, boss.getUUID()) < BizData.PARTNER || CompanyOrders.filledEnoughToday(boss.server, boss.getUUID())) return false;
         ManageData d = ManageData.get(boss.server);
         Container crate = crate(boss, account);
         boolean busy = false;
@@ -167,7 +176,7 @@ public final class CompanyLine extends StaffLine {
             d.made.remove(key(account, o));   // the goods are gone or the robot order was cancelled: it may be made again
             d.setDirty();
         }
-        if (busy || !OrderManager.get(boss.server).hasCrate(boss)) return false;
+        if (busy || (crate == null && !OrderManager.get(boss.server).hasCrate(boss))) return false;
         for (CompanyOrders.Offer o : offers) {
             if (o.done || d.made.containsKey(key(account, o)) || !OrderPay.equipped(boss.server, boss, o.item)) continue;
             if (make(boss, account, o, o.qty) == null) continue;

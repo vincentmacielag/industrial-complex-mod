@@ -245,6 +245,24 @@ public final class DockOps {
         }
     }
 
+    /** Online dock owner, or any online co-op company member for a company dock (or same business as st.owner). */
+    private static ServerPlayer onlineMember(ServerLevel lv, DockDef d, DockData.State st) {
+        ServerPlayer o = Welders.owner(lv, st);
+        if (o != null) return o;
+        String biz = d == null ? "" : DockStaff.bizOf(lv, d.id);
+        UUID stOwner = null;
+        if (st.owner != null && !st.owner.isEmpty()) {
+            try { stOwner = UUID.fromString(st.owner); } catch (Exception ignored) {}
+        }
+        Claim c = claim(lv, d);
+        for (ServerPlayer sp : lv.getServer().getPlayerList().getPlayers()) {
+            if (!biz.isEmpty() && net.indcomplex.business.Business.isMember(biz, sp.getUUID())) return sp;
+            if (stOwner != null && net.indcomplex.business.Business.canUse(sp.getUUID(), stOwner)) return sp;
+            if (c != null && c.company() && c.isMember(sp.getUUID())) return sp;
+        }
+        return null;
+    }
+
     // ------------------------------------------------------------------ per-second progress
     public static void progress(ServerLevel lv, DockDef d, DockData data, DockData.State st) {
         ShipTypes.Type t = ShipTypes.get(st.ship);
@@ -254,8 +272,9 @@ public final class DockOps {
         if (Warships.is(t.id()) && YardDeals.stall(lv, d, st) != null) return;
         double f = frac(stg, st);
         double cap = stg.work() * f;
-        boolean welding = st.welders > 0 && Welders.ownerOnline(lv, st);
-        st.work = Math.min(cap, st.work + (Warships.is(t.id()) ? Welders.ownerOnline(lv, st) ? rate(d, st) : 0 : welding ? rate(d, st) : 1.0));
+        boolean online = onlineMember(lv, d, st) != null;
+        boolean welding = st.welders > 0 && online;
+        st.work = Math.min(cap, st.work + (Warships.is(t.id()) ? online ? rate(d, st) : 0 : welding ? rate(d, st) : 1.0));
         double done = stg.work() == 0 ? 1 : st.work / stg.work();
         List<int[]> cells = ShipModel.cells(t, st.stage, st.shape);
         int target = (int) Math.floor(cells.size() * Math.min(1.0, done));
@@ -274,7 +293,7 @@ public final class DockOps {
         if (st.placed >= cells.size() && st.work >= stg.work() - 1e-9 && f >= 1) {
             st.stage++; st.work = 0; st.placed = 0; st.delivered.clear();
             if (Warships.is(t.id())) YardDeals.stageDone(lv, d, st);
-            ServerPlayer o = Welders.owner(lv, st);
+            ServerPlayer o = onlineMember(lv, d, st);
             if (o != null) o.sendSystemMessage(Component.literal(st.stage >= ShipTypes.STAGES
                     ? d.name + ": the " + t.label() + " is finished. Open the project board to launch her."
                     : d.name + ": stage done. Next: " + t.stages().get(st.stage).name() + "."));
@@ -354,21 +373,25 @@ public final class DockOps {
                 else if (t != null && mode.startsWith("cargo:")) net.indcomplex.cargo.Cargo.dockLaunched(lv, d, t.id(), mode.substring(6));
                 else if (t != null && mode.equals("keep") && t.keep()) {
                     if (!st.extras.isEmpty()) {
-                        ServerPlayer o = Welders.owner(lv, st);
-                        if (o == null) { st.phaseTick = 39; break; }              // the fit-out parts need their owner
+                        ServerPlayer o = onlineMember(lv, d, st);
+                        if (o == null) { st.phaseTick = 39; break; }              // the fit-out parts need their owner or company partner
                         handBack(o, st);
                     }
                     spawnShip(lv, d, t);
                 }
                 else if (t != null) {
-                    ServerPlayer o = Welders.owner(lv, st);
-                    if (o == null) { st.phaseTick = 39; break; }                  // wait for the owner to be online
+                    ServerPlayer o = onlineMember(lv, d, st);
+                    if (o == null) { st.phaseTick = 39; break; }                  // wait for the owner or a company partner to be online
                     long extra = bonus(st);
                     if (extra > 0) {
                         Hooks.deposit.deposit(o, extra, "Ship fit-out: " + t.label());
                         o.sendSystemMessage(Component.literal("Fit-out bonus for the " + t.label() + ": +$" + String.format("%,d", extra)));
                     }
-                    if (!net.indcomplex.economy.OrderPay.launchDelivers(o, t)) {
+                    net.indcomplex.economy.ContractBoard.Contract shipOrder = net.indcomplex.economy.OrderPay.shipOrder(lv.getServer(), o.getUUID(), t.id());
+                    if (net.indcomplex.economy.OrderPay.launchDelivers(o, t)) {
+                        long paid = Math.max(t.payout(), shipOrder != null ? shipOrder.winBid : 0);
+                        net.indcomplex.hq.my.PlaceBook.take(lv.getServer(), "dock:" + d.id, paid);
+                    } else {
                         String biz = DockStaff.bizOf(lv, d.id);
                         if (!sellsFor(biz))
                              Hooks.deposit.deposit(o, t.payout(), "Ship sale: " + t.label());

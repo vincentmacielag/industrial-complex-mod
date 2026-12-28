@@ -223,7 +223,7 @@ final class HqTabs {
         if (!Business.canUse(p, o.owner)) return Outcome.no("That order is not yours.");
         switch (action) {
             case "pause" -> { om.setPaused(o.id, true); return Outcome.yes("Order " + o.id + " paused."); }
-            case "resume" -> { om.setPaused(o.id, false); return Outcome.yes("Order " + o.id + " running again."); }
+            case "resume" -> { if (o.contractId >= 0) net.indcomplex.chain.ChainRun.releaseContract(p.server, o.contractId); om.setPaused(o.id, false); return Outcome.yes("Order " + o.id + " running again."); }
             case "buy" -> { String none = o.contractId < 0 ? "" : OrderManager.get(p.server).cannotMake(o.owner, o.item); if (!none.isEmpty()) return Outcome.no(none + ". Nothing was bought."); if (net.indcomplex.managerbuy.PartsNow.on()) { var said = net.indcomplex.managerbuy.PartsNow.press(p, o); return said.ok() ? Outcome.yes(said.text()) : Outcome.no(said.text()); } om.setBuyMissing(o.id, true); return Outcome.yes("Missing parts will be bought."); }
             case "nobuy" -> { om.setBuyMissing(o.id, false); return Outcome.yes("Missing parts will not be bought."); }
             case "cancel" -> { om.cancel(o.id); return Outcome.yes("Order " + o.id + " cancelled."); }

@@ -331,10 +331,11 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
     private final java.util.List<ItemStack> used = new java.util.ArrayList<>();
     private int cycleNo;
 
-    /** How many parts this cycle: up to the machine's batch size, limited by stock and output room. */
+    /** How many parts this cycle: up to the machine's batch size, limited by cyclesLeft, stock and output room. */
     private int batchSize(Job job) {
         int n = brand().batchFor(machineType().batch);
         if (machineType().batch < 2 && brand().batch > 1f && cycleNo % 3 == 2) n = 2;
+        if (cyclesLeft > 0) n = Math.min(n, cyclesLeft);
         for (Job.Input in : job.inputs()) n = Math.min(n, count(in) / in.count());
         while (n > 1 && !fitsCycle(job, n)) n--;
         return Math.max(1, n);
@@ -469,7 +470,7 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
         ItemStack over = putOutput(out, false);
         keep(over);
         partsMade += out.getCount(); lastGrade = job.graded() ? out.get(Machines.GRADE.get()) : -1;
-        if (cyclesLeft > 0 && --cyclesLeft == 0) { cyclesLeft = -1; running = false; status = Status.IDLE; }
+        if (cyclesLeft > 0 && (cyclesLeft = Math.max(0, cyclesLeft - batch)) == 0) { cyclesLeft = -1; running = false; status = Status.IDLE; }
         batch = 1;
         cycleNo++;
         net.indcomplex.goods.Goods.wear(this);

@@ -26,8 +26,31 @@ public class BizScreen extends PanelScreen {
     private CompoundTag st;
     private int tab, color = 0, scrollHist;
     private final net.indcomplex.client.news.Scroll bar = new net.indcomplex.client.news.Scroll();
-    private boolean confirmClose;
+    private boolean confirmClose, confirmLeave;
+    private int pendingTab = -1;
+    private String tip = "";
     private EditBox name, amount, player;
+
+    /** Opens Company bank directly on the People & Invites tab for the given company. */
+    public static void openPeople(String bizId) {
+        CompoundTag init = new CompoundTag();
+        init.putInt("tab", 1);
+        init.putInt("sub", 0);
+        BizScreen s = new BizScreen(init);
+        s.pendingTab = 1;
+        net.minecraft.client.Minecraft.getInstance().setScreen(s);
+        if (bizId != null && !bizId.isEmpty()) {
+            CompoundTag c = new CompoundTag();
+            c.putString("id", bizId);
+            BizClient.send("select", c);
+        } else {
+            BizClient.send("refresh", new CompoundTag());
+        }
+    }
+
+    private void tipIf(int mx, int my, int x, int y, int w, int h, boolean disabled, String reason) {
+        if (disabled && mx >= x && mx < x + w && my >= y && my < y + h) tip = reason;
+    }
 
     BizScreen(CompoundTag t) {
         super("Company bank"); st = t;
@@ -43,11 +66,12 @@ public class BizScreen extends PanelScreen {
         if (shown != null && !shown.equals(cid)) {   // another company now: nothing typed for the old one may carry over
             if (name != null) name.setValue(t.getString("name"));
             if (amount != null) amount.setValue("");
-            confirmClose = false; amendInit = false; rows.clear(); sub = 0; scrollHist = 0;
+            confirmClose = false; confirmLeave = false; amendInit = false; rows.clear(); sub = 0; scrollHist = 0;
         }
         shown = cid;
         if (t.getBoolean("papers") && t.getBoolean("in")) { tab = 4; sub = 0; }
-        if (t.contains("tab")) { tab = t.getInt("tab"); sub = t.getInt("sub"); subSet = true; amendInit = false; confirmClose = false; }
+        if (t.contains("tab")) { tab = t.getInt("tab"); sub = t.getInt("sub"); subSet = true; amendInit = false; confirmClose = false; confirmLeave = false; }
+        if (pendingTab >= 0 && t.getBoolean("in")) { tab = pendingTab; pendingTab = -1; confirmClose = false; confirmLeave = false; }
         if (!t.getString("msg").isEmpty()) say(t.getString("msg"));
         if (name != null && t.getBoolean("in") && name.getValue().isEmpty()) name.setValue(t.getString("name"));
     }
@@ -70,6 +94,7 @@ public class BizScreen extends PanelScreen {
 
     @Override
     void draw(GuiGraphics g, int mx, int my) {
+        tip = "";
         name.setVisible(false); amount.setVisible(false); player.setVisible(false);
         text(g, "Company bank", px + 10, py + 8, TEXT);
         textR(g, "Your own money " + money(st.getLong("own")), px + W - 40, py + 4, DIM);
@@ -80,17 +105,23 @@ public class BizScreen extends PanelScreen {
             for (int i = 0; i < mine.size(); i++) if (mine.getCompound(i).getString("id").equals(st.getString("cid"))) at = i;
             final String next = mine.isEmpty() ? "" : mine.getCompound((at + 1) % mine.size()).getString("id");
             button(g, mx, my, px + 80, py + 3, 66, 18, "Next (" + (at + 1) + "/" + mine.size() + ")", mine.size() > 1, () -> act("select", a -> a.putString("id", next)));
+            tipIf(mx, my, px + 80, py + 3, 66, 18, mine.size() <= 1, "You only belong to 1 company.");
             button(g, mx, my, px + 149, py + 3, 36, 18, "+ New", !st.getBoolean("full")  , () -> { CompoundTag c = new CompoundTag(); c.putBoolean("newco", true); BizClient.send("refresh", c); });
+            tipIf(mx, my, px + 149, py + 3, 36, 18, st.getBoolean("full"), "You have reached the maximum number of companies.");
         } else if (st.getBoolean("newco")) button(g, mx, my, px + 80, py + 3, 108, 18, "Back to my company", true, () -> BizClient.send("refresh", new CompoundTag()));
         button(g, mx, my, px + W - 34, py + 3, 30, 18, "Home", true, this::back);
-        if (!st.getBoolean("in")) { drawNew(g, mx, my); return; }
+        if (!st.getBoolean("in")) {
+            drawNew(g, mx, my);
+            if (!tip.isEmpty()) g.renderTooltip(font, font.split(Component.literal(tip), 190), mx, my);
+            return;
+        }
         int role = st.getInt("role");
         // tabs
         for (int i = 0; i < TABS.length; i++) {
             int x = px + 8 + i * 56;
             button(g, mx, my, x, py + 30, 54, 16, i == 4 && st.getInt("pend") > 0 ? "Papers (" + st.getInt("pend") + ")" : TABS[i], true, i == tab ? BTN_GO : BTN, i == tab ? BTN_GO_HI : BTN_HI, () -> { }) ;
             final int ti = i;
-            zones.add(new Zone(x, py + 30, 54, 16, () -> { tab = ti; confirmClose = false; }));
+            zones.add(new Zone(x, py + 30, 54, 16, () -> { tab = ti; confirmClose = false; confirmLeave = false; }));
         }
         textR(g, font.plainSubstrByWidth(st.getString("name"), 72) + " (" + BizData.ROLE[role].charAt(0) + ")", px + W - 10, py + 34, 0xFF000000 | 0x808080 | st.getInt("color"));
         switch (tab) {
@@ -100,6 +131,7 @@ public class BizScreen extends PanelScreen {
             case 3 -> drawSettings(g, mx, my, role);
             default -> drawInPapers(g, mx, my, role);
         }
+        if (!tip.isEmpty()) g.renderTooltip(font, font.split(Component.literal(tip), 190), mx, my);
     }
 
     private static final class Row { String name; int share; long start, limit; boolean fixed; Row(String n, int s, long st, long l) { name = n; share = s; start = st; limit = l; } }
@@ -173,6 +205,7 @@ public class BizScreen extends PanelScreen {
         if (rows.size() < 6) {
             player.setVisible(true); player.setX(x); player.setY(ay); player.setWidth(100);
             button(g, mx, my, x + 104, ay, 44, 16, "Add", player.getValue().length() >= 2, () -> { rows.add(new Row(player.getValue().trim(), 0, 1000, 0)); player.setValue(""); even(); });
+            tipIf(mx, my, x + 104, ay, 44, 16, player.getValue().length() < 2, "Type a player's name (at least 2 characters) to add them.");
             ListTag on = st.getList("online", Tag.TAG_STRING);
             int ox = x + 154;
             for (int i = 0; i < on.size() && i < 3; i++) {
@@ -183,6 +216,7 @@ public class BizScreen extends PanelScreen {
         }
         int by = ay + 22;
         button(g, mx, my, x, by, 96, 16, "Even split", rows.size() > 1, this::even);
+        tipIf(mx, my, x, by, 96, 16, rows.size() <= 1, "Add another partner first to split shares evenly.");
         button(g, mx, my, x + 100, by, 170, 16, weekly ? "Profit: paid out weekly by share" : "Profit: stays in the account", true, weekly ? BTN_GO : BTN, weekly ? BTN_GO_HI : BTN_HI, () -> weekly = !weekly);
         textR(g, "Total " + sum + "%", px + W - 12, by + 4, sum == 100 ? GREEN : RED);
         boolean can = sum == 100 && (amend || (name.getValue().trim().length() >= 3 && rows.get(0).start + st.getLong("fee") <= st.getLong("own")));
@@ -194,6 +228,7 @@ public class BizScreen extends PanelScreen {
             c.put("parts", l);
         }));
         String hint = sum != 100 ? "Shares must add up to 100%." : amend ? "Every partner signs before it counts." : name.getValue().trim().length() < 3 ? "Type a company name." : !amend && rows.get(0).start + st.getLong("fee") > st.getLong("own") ? "You need " + money(rows.get(0).start + st.getLong("fee")) + " (your start money plus the fee)." : "Each partner signs and pays their start money. Then the account opens.";
+        tipIf(mx, my, x, by + 22, 210, 18, !can, hint);
         text(g, hint, x + 216, by + 27, can ? DIM : AMBER);
     }
 
@@ -238,6 +273,7 @@ public class BizScreen extends PanelScreen {
             } else if (q.getBoolean("me")) {
                 long need = q.getLong("st") + (d.getBoolean("mine") ? d.getLong("fee") : 0);
                 go(g, mx, my, x + 290, yy - 1, 110, 14, "Sign (pay " + money(need) + ")", st.getLong("own") >= need, () -> act("sign", a -> a.putString("id", id)));
+                tipIf(mx, my, x + 290, yy - 1, 110, 14, st.getLong("own") < need, "Not enough personal funds (" + money(need) + " needed).");
             } else text2(g, "waiting...", x + 292, yy + 2, 0xFF9A907A);
         }
         int by = y0 + h + 3;
@@ -262,7 +298,9 @@ public class BizScreen extends PanelScreen {
         amount.setVisible(true); amount.setX(x); amount.setY(y + 104);
         long n = parse(amount.getValue());
         go(g, mx, my, x + 96, y + 102, 100, 20, "Put in", n > 0 && st.getLong("own") >= n, () -> act("deposit", a -> a.putLong("n", n)));
+        tipIf(mx, my, x + 96, y + 102, 100, 20, !(n > 0 && st.getLong("own") >= n), n <= 0 ? "Type an amount first." : "You do not have that much personal money.");
         button(g, mx, my, x + 200, y + 102, 100, 20, "Take out", n > 0 && role >= 1 && st.getLong("bal") >= n, () -> act("withdraw", a -> a.putLong("n", n)));
+        tipIf(mx, my, x + 200, y + 102, 100, 20, !(n > 0 && role >= 1 && st.getLong("bal") >= n), role < 1 ? "Only Partners and Owners can take money out." : n <= 0 ? "Type an amount first." : "Company balance is lower than that amount.");
         if (role < 1) text(g, "Employees can put money in but not take it out.", x, y + 128, DIM);
         for (int i = 0; i < 3; i++) {
             long add = new long[]{100, 1000, 10000}[i];   // third button: 10000
@@ -296,12 +334,30 @@ public class BizScreen extends PanelScreen {
         if (role >= 1) {
             player.setVisible(true); player.setX(ix); player.setY(y + 12); player.setWidth(126);
             go(g, mx, my, ix, y + 32, 126, 18, "Send invite", player.getValue().length() >= 2, () -> act("invite", a -> a.putString("name", player.getValue().trim())));
+            tipIf(mx, my, ix, y + 32, 126, 18, player.getValue().length() < 2, "Type or pick an online player's name first.");
+            java.util.Set<String> inBiz = new java.util.HashSet<>();
+            for (int i = 0; i < ml.size(); i++) inBiz.add(ml.getCompound(i).getString("n").toLowerCase(java.util.Locale.ROOT));
+            if (mc().player != null) inBiz.add(mc().player.getGameProfile().getName().toLowerCase(java.util.Locale.ROOT));
+            java.util.LinkedHashSet<String> avail = new java.util.LinkedHashSet<>();
             ListTag on = st.getList("online", Tag.TAG_STRING);
-            text(g, "Online, no company:", ix, y + 58, DIM);
-            for (int i = 0; i < on.size() && i < 5; i++) {
+            for (int i = 0; i < on.size(); i++) {
                 String nm = on.getString(i);
-                button(g, mx, my, ix, y + 70 + i * 18, 126, 16, nm, true, () -> player.setValue(nm));
+                if (!nm.isEmpty() && !inBiz.contains(nm.toLowerCase(java.util.Locale.ROOT))) avail.add(nm);
             }
+            if (mc().getConnection() != null) {
+                for (var info : mc().getConnection().getOnlinePlayers()) {
+                    String nm = info.getProfile().getName();
+                    if (nm != null && !nm.isEmpty() && !inBiz.contains(nm.toLowerCase(java.util.Locale.ROOT))) avail.add(nm);
+                }
+            }
+            text(g, "Online players:", ix, y + 58, DIM);
+            int oi = 0;
+            for (String nm : avail) {
+                if (oi >= 5) break;
+                button(g, mx, my, ix, y + 70 + oi * 18, 126, 16, nm, true, () -> player.setValue(nm));
+                oi++;
+            }
+            if (avail.isEmpty()) text(g, "No other players online", ix, y + 72, DIM);
         } else text(g, "Partners and owners invite.", ix, y + 14, DIM);
         text(g, "Owner: sets roles. Partner: hires, fires, takes money out.", px + 10, py + H - 38, DIM);
         text(g, "Employee: uses machines and shelves, spends small amounts.", px + 10, py + H - 26, DIM);
@@ -331,16 +387,22 @@ public class BizScreen extends PanelScreen {
         boolean inc = st.getBoolean("income"); long lim = st.getLong("limit");
         text(g, "Contract money and shop sales", x, y + 36, TEXT);
         button(g, mx, my, x, y + 48, 200, 18, inc ? "Paid into the company: ON" : "Paid into the company: OFF", owner, inc ? BTN_GO : BTN, inc ? BTN_GO_HI : BTN_HI, () -> save(!inc, lim));
+        tipIf(mx, my, x, y + 48, 200, 18, !owner, "Only a company Owner can change payout settings.");
         text(g, "Most an employee may spend at once: " + money(lim), x, y + 76, TEXT);
         button(g, mx, my, x, y + 88, 40, 16, "-100", owner, () -> save(inc, lim - 100));
         button(g, mx, my, x + 44, y + 88, 40, 16, "+100", owner, () -> save(inc, lim + 100));
         button(g, mx, my, x + 88, y + 88, 46, 16, "+1000", owner, () -> save(inc, lim + 1000));
+        tipIf(mx, my, x, y + 88, 134, 16, !owner, "Only a company Owner can change employee spending limits.");
         go(g, mx, my, x + 198, y + 8, 70, 18, "Save name", owner, () -> save(inc, lim));
+        tipIf(mx, my, x + 198, y + 8, 70, 18, !owner, "Only a company Owner can rename the company.");
         int cx = px + 250;
         text(g, "Danger zone", cx, y + 52, RED);
-        button(g, mx, my, cx, y + 66, 160, 18, "Leave company", true, () -> act("leave", a -> { }));
+        button(g, mx, my, cx, y + 66, 160, 18, confirmLeave ? "Click again to leave" : "Leave company", true,
+                confirmLeave ? BTN_BAD : BTN, confirmLeave ? BTN_BAD_HI : BTN_HI, () -> {
+            if (confirmLeave) { act("leave", a -> { }); confirmLeave = false; } else { confirmLeave = true; confirmClose = false; } });
         button(g, mx, my, cx, y + 90, 160, 18, confirmClose ? "Click again to close it" : "Close company", owner, BTN_BAD, BTN_BAD_HI, () -> {
-            if (confirmClose) { act("close", a -> { }); confirmClose = false; } else confirmClose = true; });
+            if (confirmClose) { act("close", a -> { }); confirmClose = false; } else { confirmClose = true; confirmLeave = false; } });
+        tipIf(mx, my, cx, y + 90, 160, 18, !owner, "Only a company Owner can close the company.");
         text(g, "Closing splits the balance among owners.", cx, y + 112, DIM);
         if (!owner) text(g, "Only owners change settings.", x, y + 112, DIM);
     }

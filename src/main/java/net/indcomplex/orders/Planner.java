@@ -55,6 +55,7 @@ final class Planner {
         int baseGrade;
         boolean busy, reachable, soon;   // soon = it really runs an order's step now and is free after it (Share.soon)
         boolean crew;               // 0421: a hired worker runs it and a colleague carries: several sets can go in at once
+        boolean onHome;             // true when this machine is in the current order's own facility/yard
         final Set<String> jobs = new HashSet<>();                 // jobs it has on its list and that fit
         final Map<String, String> deny = new HashMap<>();         // job -> why this owner may not run it here
         final Map<Item, Integer> stock = new HashMap<>();
@@ -278,21 +279,28 @@ final class Planner {
             else if (wrongGrade) r.problems.add(name(item) + " needs grade " + "ABC".charAt(Math.min(2, minGrade)) + ": no precision kit or good enough machine");
             else r.problems.add("No machine of yours makes " + name(item) + ": needs a " + types(job));
         }
+        // 043 share: prefer reachable machines in this order's own facility/yard (even if awaiting a local insert) before sending work by truck to another yard
+        boolean hasHome = able.stream().anyMatch(s -> s.onHome && s.reachable && (s.soon || r.taken.contains(s.pos) || !s.busy));
+        if (hasHome) free.removeIf(s -> !s.onHome);
+        List<Spot> pool = hasHome ? able.stream().filter(s -> s.onHome).toList() : able;
         int level = job.insertLevel();
-        if (level > 0 && !able.isEmpty() && !ledger.insert(level)) {
+        if (level > 0 && !pool.isEmpty() && !ledger.insert(level)) {
             free.removeIf(s -> s.insert < level);
-            if (able.stream().noneMatch(s -> s.insert >= level))
+            if (pool.stream().noneMatch(s -> s.insert >= level))
                 r.problems.add("Needs a " + (level == 1 ? "carbide" : level == 2 ? "ceramic" : "CBN") + " insert in a supply chest");
         }
         // 043 share: a machine without an insert, and with no spare one in its yard, keeps no step from a machine that has one
-        List<Spot> cuts = level == 0 ? able : able.stream().filter(s -> s.insert >= level || ledger.insert(level) && spare(s, level)).toList();
-        if (cuts.isEmpty()) cuts = able;   // the only spare insert lies in another yard: it is driven like the material
-        else if (cuts.size() < able.size()) free.retainAll(cuts);
+        List<Spot> cuts = level == 0 ? pool : pool.stream().filter(s -> s.insert >= level || ledger.insert(level) && spare(s, level)).toList();
+        if (cuts.isEmpty()) cuts = pool;   // the only spare insert lies in another yard: it is driven like the material
+        else if (cuts.size() < pool.size()) free.retainAll(cuts);
         // 043 share: no truck for goods that a machine beside them takes as soon as it is free
         int close = cuts.stream().filter(s -> s.around != null && s.reachable && (s.soon || r.taken.contains(s.pos) || !s.busy)).mapToInt(s -> far(s, job)).min().orElse(99);
         free.removeIf(s -> s.around != null && far(s, job) > close);
-        // prefer the better-graded machine, then one that already holds some stock
-        free.sort(Comparator.comparingInt((Spot s) -> minGrade >= 0 ? s.bestGrade() : 0).thenComparingInt(s -> far(s, job)).thenComparingInt(s -> s.stock.isEmpty() ? 1 : 0));
+        // prefer the better-graded machine, then same-facility machine, then local stock, then one that already holds some stock
+        free.sort(Comparator.comparingInt((Spot s) -> minGrade >= 0 ? s.bestGrade() : 0)
+                .thenComparingInt(s -> s.onHome ? 0 : 1)
+                .thenComparingInt(s -> far(s, job))
+                .thenComparingInt(s -> s.stock.isEmpty() ? 1 : 0));
 
         int ready = sets;                        // sets whose material is really there
         List<Item> picks = new ArrayList<>();

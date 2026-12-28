@@ -8,7 +8,10 @@
  */
 package net.indcomplex.client.naval.inside;
 
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.math.Axis;
+import net.indcomplex.client.graphics.PackDraw;
 import net.indcomplex.client.mesh.Mesh;
 import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.mesh.Meshes;
@@ -83,6 +86,21 @@ public final class InsideDraw {
             c.push().scale(2);
             MeshDraw.part(c, m, false, "room_" + o.id + "_clear", 0xFFFFFFFF, false);
             c.pop();
+        }
+        // When looking down an open surfaced submarine hatch from exterior deck, mask out the ocean water plane inside the hatch opening.
+        if (here < 0 && !PackDraw.shadowPass() && s instanceof FleetShip fs && fs.cls().isSub() && !fs.submerged()) {
+            VertexConsumer mask = null;
+            PoseStack.Pose pose = r.pose.last();
+            for (InsidePlan.Door d : p.closing) {
+                if (!d.type().equals("hatch") || d.b() >= 0 || !InsideSight.ajar(s, d)) continue;
+                float[] h = d.hole();
+                float y = h[4] - 0.02f;
+                if (mask == null) mask = r.buffers().getBuffer(RenderType.waterMask());
+                mask.addVertex(pose, h[0], y, h[5]);
+                mask.addVertex(pose, h[3], y, h[5]);
+                mask.addVertex(pose, h[3], y, h[2]);
+                mask.addVertex(pose, h[0], y, h[2]);
+            }
         }
         // 2D HUD prompt is drawn via hudPrompt() in NavalClient so Iris/Photon shaders never draw an opaque black bar across doors
     }
@@ -224,7 +242,7 @@ public final class InsideDraw {
             String label;
             if (at <= Inside.STATION) {
                 InsidePlan.Station q = p.stations.get(Inside.STATION - at);
-                label = "[RMB] " + Component.translatable("screen.indcomplex.inside." + q.use()).getString();
+                label = "[RMB] " + net.indcomplex.naval.inside.InsideStations.label(s, q.use());
             } else if (at <= Inside.DOOR) {
                 int bit = Inside.DOOR - at;
                 if (bit < 0 || bit >= p.closing.length) continue;

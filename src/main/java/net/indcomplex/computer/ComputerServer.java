@@ -113,7 +113,7 @@ public final class ComputerServer {
                 Order o = om.create(be.owner, Order.MANUAL, -1, item, qty);
                 return o == null ? "Not possible: you need a robot, and it must be a part your machines can make." : "Order " + o.id + " added.";
             }
-            case "pause" -> { Order o = mine(sp, be, d.getInt("id")); if (o != null) om.setPaused(o.id, !o.paused); }
+            case "pause" -> { Order o = mine(sp, be, d.getInt("id")); if (o != null) { boolean next = !o.paused; if (!next && o.contractId >= 0) net.indcomplex.chain.ChainRun.releaseContract(sp.server, o.contractId); om.setPaused(o.id, next); } }
             case "cancel" -> { Order o = mine(sp, be, d.getInt("id")); if (o != null) { om.cancel(o.id); return "Order " + o.id + " cancelled."; } }
             case "ship" -> { Order o = mine(sp, be, d.getInt("id")); if (o != null) om.setShip(o.id, picked(d, o.shipMethod)); }
             case "set" -> {

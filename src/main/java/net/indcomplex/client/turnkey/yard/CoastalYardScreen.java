@@ -145,7 +145,7 @@ final class CoastalYardScreen extends FitScreen {
         g.fill(x + 6, y, x + W - 6, y + 18, 0xFF131C28);
         g.renderOutline(x + 6, y, W - 12, 18, 0xFF243447);
         if (cur == null) {
-            g.drawString(font, "No Coastal Shipyard built yet — survey an owned coastline on Overview & Build first.", x + 12, y + 5, WARN, false);
+            g.drawString(font, cut(font, "No Coastal Shipyard built yet — survey an owned coastline on Overview & Build first.", W - 24), x + 12, y + 5, WARN, false);
             return y + 22;
         }
         String info = cur.getString("name") + " (" + cur.getString("size").toUpperCase() + ") | " + cur.getString("ship");
@@ -196,7 +196,7 @@ final class CoastalYardScreen extends FitScreen {
         }
 
         g.drawString(font, cut(font, selSummary, W - 16), x + 8, y + 20, 0xFF9FB3C8, false);
-        g.drawString(font, "Base includes: Floodable Drydock + Gantry + Slipway + Project Board + Reserved Upgrade & Defense Pads", x + 8, y + 31, DIM, false);
+        g.drawString(font, cut(font, "Base includes: Floodable Drydock + Gantry + Slipway + Project Board + Reserved Upgrade & Defense Pads", W - 16), x + 8, y + 31, DIM, false);
 
         int cy = y + 44;
         ui.button(g, font, x + 6, cy, 108, 15, "Sea: " + DIRS[dirIdx], true, TXT, mx, my, () -> dirIdx = (dirIdx + 1) % DIRS.length);
@@ -219,7 +219,7 @@ final class CoastalYardScreen extends FitScreen {
                 g.drawString(font, cut(font, info, W - 24), x + 12, sy + 42, 0xFF93C5FD, false);
             }
         } else {
-            text(g, font, "Stand on owned coastline facing open ocean and press Survey (Free). After building the Base Shipyard, use the Upgrades, Equipment, Defenses and Staff tabs to customize everything from your phone.", x + 12, sy + 8, W - 24, 4, DIM);
+            text(g, font, "Stand on owned coastline facing open ocean and press Survey (Free). After building the Base Shipyard, use the Upgrades, Equipment, Defenses and Staff tabs to customize everything from your tablet.", x + 12, sy + 8, W - 24, 4, DIM);
         }
 
         long totalPrice = basePrice + (allWings ? wingsAdd : 0L);
@@ -247,7 +247,7 @@ final class CoastalYardScreen extends FitScreen {
             String wingsTxt = (cur.getBoolean("wingMfg") ? "[Mfg] " : "") + (cur.getBoolean("wingPort") ? "[Port] " : "") + (cur.getBoolean("wingCtrl") ? "[Ctrl] " : "") + subTag;
             if (wingsTxt.isEmpty()) wingsTxt = "Base Shipyard Only";
             g.drawString(font, cut(font, "Active Yard (" + yards.size() + "): " + cur.getString("name") + " — " + wingsTxt, W - 148), x + 12, oy + 5, TXT, false);
-            g.drawString(font, "Drydock: " + cur.getInt("x") + ", " + cur.getInt("z") + " | " + cur.getString("ship"), x + 12, oy + 16, 0xFF93C5FD, false);
+            g.drawString(font, cut(font, "Drydock: " + cur.getInt("x") + ", " + cur.getInt("z") + " | " + cur.getString("ship"), W - 148), x + 12, oy + 16, 0xFF93C5FD, false);
             ui.button(g, font, x + W - 134, oy + 6, 122, 15, "Manage & Upgrade >", true, ACC, mx, my, () -> { tab = "upgrades"; scroll = 0; });
         }
     }
@@ -265,7 +265,7 @@ final class CoastalYardScreen extends FitScreen {
             g.fill(x + 6, top, x + W - 6, top + 16, west ? 0xFF0E293D : 0xFF3E1219);
             g.renderOutline(x + 6, top, W - 12, 16, west ? 0xFF38BDF8 : 0xFFEF4444);
             String banner = west ? "SUBMARINE PROGRAM LOCKED: WESTERN (US/NATO) ONLY" : "SUBMARINE PROGRAM LOCKED: EASTERN (RUSSIA/PLAN) ONLY";
-            g.drawString(font, banner, x + 12, top + 4, west ? 0xFFFDE047 : 0xFFFCA5A5, false);
+            g.drawString(font, cut(font, banner, W - 24), x + 12, top + 4, west ? 0xFFFDE047 : 0xFFFCA5A5, false);
             listTop = top + 20;
         }
 
@@ -296,19 +296,19 @@ final class CoastalYardScreen extends FitScreen {
             g.renderOutline(x + 6, row, W - 16, cardH, outline);
 
             if (isSubWing && !built) {
-                g.drawString(font, w.getString("title") + "  (CHOOSE ONE SIDE — PERMANENT)", x + 12, row + 5, 0xFFFDE047, false);
+                g.drawString(font, cut(font, w.getString("title") + "  (CHOOSE ONE SIDE — PERMANENT)", W - 28), x + 12, row + 5, 0xFFFDE047, false);
                 text(g, font, w.getString("desc"), x + 12, row + 16, W - 28, 2, DIM);
                 int halfW = (W - 34) / 2;
                 boolean canWest = bal >= price && subBloc >= 0;
                 boolean canEast = bal >= price && subBloc <= 0;
-                ui.button(g, font, x + 12, row + 44, halfW, 18, "Build Western (US/NATO) ($14.5M)", canWest, canWest ? 0xFF38BDF8 : DIM, mx, my, () -> {
+                ui.button(g, font, x + 12, row + 44, halfW, 18, "Build Western (US/NATO) (" + Money.fmt(price) + ")", canWest, canWest ? 0xFF38BDF8 : DIM, mx, my, () -> {
                     CompoundTag d = new CompoundTag();
                     d.putString("wing", id);
                     d.putLong("shown", price);
                     d.putInt("subBloc", 1);
                     send("add_wing", d);
                 });
-                ui.button(g, font, x + 18 + halfW, row + 44, halfW, 18, "Build Eastern (Russia/PLAN) ($14.5M)", canEast, canEast ? 0xFFF87171 : DIM, mx, my, () -> {
+                ui.button(g, font, x + 18 + halfW, row + 44, halfW, 18, "Build Eastern (Russia/PLAN) (" + Money.fmt(price) + ")", canEast, canEast ? 0xFFF87171 : DIM, mx, my, () -> {
                     CompoundTag d = new CompoundTag();
                     d.putString("wing", id);
                     d.putLong("shown", price);

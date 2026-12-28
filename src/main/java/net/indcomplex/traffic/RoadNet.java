@@ -23,7 +23,7 @@ import java.util.*;
 public final class RoadNet extends SavedData {
     public static final int HIGHWAY = 0, STREET = 1, TEST = 2;
     private static final int CELL = 16;
-    static final double LINK_TOL = 36;
+    static final double LINK_TOL = 12;
 
     public record Link(double d, int other, double otherD, double gap) {}
     public record Hit(int road, double d, double dist, double y) {}
@@ -62,6 +62,7 @@ public final class RoadNet extends SavedData {
             return (float) (Mth.atan2(-(b[0] - a[0]), b[2] - a[2]) * Mth.RAD_TO_DEG);
         }
         public boolean bridgeAt(double d) { return (flags[seg(d)] & Route.BRIDGE) != 0; }
+        public boolean isDriveway() { return label != null && label.startsWith("plot road drive:"); }
     }
 
     public final List<Road> roads = new ArrayList<>();
@@ -169,7 +170,7 @@ public final class RoadNet extends SavedData {
 
     // ------------------------------------------------------------------ queries
     /** nearest road point within maxDist (horizontal), or null. skipRoad = road id to ignore (-1 none). */
-    public Hit nearest(double px, double pz, double maxDist, int skipRoad) {
+    public Hit nearest(double px, double pz, double maxDist, int skipRoad, boolean skipTest, boolean skipDriveway) {
         int rr = (int) Math.ceil(maxDist / CELL) + 1;
         int cx0 = Mth.floor(px) >> 4, cz0 = Mth.floor(pz) >> 4;
         double best = maxDist; Hit hit = null;
@@ -178,7 +179,10 @@ public final class RoadNet extends SavedData {
             if (l == null) continue;
             for (int[] sg : l) {
                 if (sg[0] == skipRoad) continue;
-                Road r = roads.get(sg[0]); int i = sg[1];
+                Road r = roads.get(sg[0]);
+                if (skipTest && r.kind == TEST) continue;
+                if (skipDriveway && r.isDriveway()) continue;
+                int i = sg[1];
                 double ax = r.x[i], az = r.z[i], bx = r.x[i + 1], bz = r.z[i + 1];
                 double dx = bx - ax, dz = bz - az, ll = dx * dx + dz * dz;
                 double t = ll < 1e-9 ? 0 : Mth.clamp(((px - ax) * dx + (pz - az) * dz) / ll, 0, 1);
@@ -188,7 +192,8 @@ public final class RoadNet extends SavedData {
         }
         return hit;
     }
-    public Hit nearest(double px, double pz, double maxDist) { return nearest(px, pz, maxDist, -1); }
+    public Hit nearest(double px, double pz, double maxDist, int skipRoad) { return nearest(px, pz, maxDist, skipRoad, false, false); }
+    public Hit nearest(double px, double pz, double maxDist) { return nearest(px, pz, maxDist, -1, false, false); }
 
     public int totalLength() { int s = 0; for (Road r : roads) s += (int) r.len; return s; }
 
@@ -199,13 +204,17 @@ public final class RoadNet extends SavedData {
         for (Road r : roads) r.links.clear();
         Set<String> done = new HashSet<>();
         for (Road r : roads) {
+            if (r.kind == TEST) continue;
             for (int e = 0; e < 2; e++) {
                 double d = e == 0 ? 0 : r.len;
                 double[] p = new double[3]; r.at(d, p);
-                Hit h = nearest(p[0], p[2], LINK_TOL, r.id);
+                Hit h = nearest(p[0], p[2], LINK_TOL, r.id, true, false);
                 if (h == null) continue;
                 Road o = roads.get(h.road());
-                String k = r.id < o.id ? r.id + ":" + Math.round(d) + ":" + o.id : o.id + ":" + Math.round(h.d()) + ":" + r.id;
+                if (o.kind == TEST) continue;
+                String k = r.id < o.id
+                        ? r.id + ":" + Math.round(d) + ":" + o.id + ":" + Math.round(h.d())
+                        : o.id + ":" + Math.round(h.d()) + ":" + r.id + ":" + Math.round(d);
                 if (!done.add(k)) continue;
                 r.links.add(new Link(d, o.id, h.d(), h.dist()));
                 o.links.add(new Link(h.d(), r.id, d, h.dist()));
@@ -234,24 +243,43 @@ public final class RoadNet extends SavedData {
         Route rt = new Route();
         double cur = d; int curDir = dir; Road road = r; int hops = 0;
         while (rt.len < maxLen && hops++ < 14) {
-            // next link ahead on this road, if any
+            // next link ahead on this road, if any (skip TEST roads and private building driveways)
             Link next = null;
-            for (Link l : road.links) { if (curDir > 0 ? l.d() > cur + 2 : l.d() < cur - 2) { if (next == null || Math.abs(l.d() - cur) < Math.abs(next.d() - cur)) next = l; } }
+            for (Link l : road.links) {
+                Road cand = roads.get(l.other());
+                if (cand.kind == TEST || cand.isDriveway()) continue;
+                if (curDir > 0 ? l.d() > cur + 2 : l.d() < cur - 2) {
+                    if (next == null || Math.abs(l.d() - cur) < Math.abs(next.d() - cur)) next = l;
+                }
+            }
             double end = curDir > 0 ? road.len : 0;
-            if (next != null && rnd.nextInt(100) < 55) {
-                append(rt, road, cur, next.d());
+            boolean atEndpoint = next != null && (curDir > 0 ? next.d() >= road.len - 1.0 : next.d() <= 1.0);
+            if (next != null && (atEndpoint || rnd.nextInt(100) < 55)) {
                 Road o = roads.get(next.other());
-                double[] p = new double[3]; o.at(next.otherD(), p);
-                rt.add(p[0], p[1], p[2]);
-                cur = next.otherD();
-                // leave the other road in a random direction (not back where we came from if it is a T end)
-                boolean canFwd = cur < o.len - 3, canBack = cur > 3;
-                curDir = canFwd && (!canBack || rnd.nextBoolean()) ? 1 : -1;
-                if (!canFwd && !canBack) break;
-                road = o;
+                double oCur = next.otherD();
+                boolean canFwd = oCur < o.len - 3, canBack = oCur > 3;
+                if (canFwd || canBack) {
+                    append(rt, road, cur, next.d());
+                    double[] p = new double[3]; o.at(oCur, p);
+                    rt.add(p[0], p[1], p[2], fl(o, oCur));
+                    cur = oCur;
+                    // leave the other road in a random direction (not back where we came from if it is a T end)
+                    curDir = canFwd && (!canBack || rnd.nextBoolean()) ? 1 : -1;
+                    road = o;
+                    continue;
+                }
+                if (atEndpoint) {
+                    append(rt, road, cur, end);
+                    cur = end; curDir = -curDir;
+                    if (rt.len > 40 && hops > 6) break;
+                    continue;
+                }
+            }
+            if (next != null && !atEndpoint) {
+                append(rt, road, cur, next.d());
+                cur = Mth.clamp(next.d() + curDir * 0.5, 0, road.len);
                 continue;
             }
-            if (next != null) { append(rt, road, cur, next.d()); cur = next.d() + curDir * 0.5; if (cur < 0 || cur > road.len) break; continue; }
             append(rt, road, cur, end);
             // dead end: turn around
             cur = end; curDir = -curDir;

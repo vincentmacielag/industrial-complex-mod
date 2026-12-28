@@ -67,12 +67,19 @@ public final class Estate {
         return c == null || c.kind != Claim.Kind.DEED ? null : holding(ow, c);
     }
 
-    /** The site's deed claims, in the order they joined; only those with the same owner and company as the first. */
+    /** True when two claims belong to the same owner side (same active company, or same personal owner). */
+    public static boolean sameHolder(Claim a, Claim b) {
+        if (a == null || b == null) return false;
+        if (a.company() && b.company()) return a.biz.equals(b.biz);
+        return !a.company() && !b.company() && java.util.Objects.equals(a.owner, b.owner);
+    }
+
+    /** The site's deed claims, in the order they joined; only those with the same owner or company as the first. */
     public static List<Claim> claims(ServerLevel ow, EstateData.Site s) {
         List<Claim> out = new ArrayList<>();
         PropertyData d = PropertyData.get(ow);
         for (int id : s.claims) for (Claim c : d.deeds) if (c.id == id) {
-            if (out.isEmpty() || java.util.Objects.equals(c.owner, out.get(0).owner) && java.util.Objects.equals(c.biz, out.get(0).biz)) out.add(c);
+            if (out.isEmpty() || sameHolder(c, out.get(0))) out.add(c);
             break;
         }
         return out;

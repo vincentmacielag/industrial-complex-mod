@@ -369,6 +369,7 @@ public class IndustrialNpc extends PathfinderMob {
         if (net.indcomplex.chips.FabRole.of(role()) != null) return npcName() + " works the whole factory and needs no route.";
         if (role().equals("guard")) { home = pos.above(); return npcName() + " will guard " + pos.toShortString() + "."; }
         BlockPos target = TaskClipboardItem.controllerAt(sl, pos) != null ? TaskClipboardItem.controllerAt(sl, pos) : pos;
+        target = net.indcomplex.storage.StorageBlock.floorCell(sl, target);
         if (handlerAt(sl, target) == null) return "That block holds no items. Sneak + right-click a chest or machine.";
         getNavigation().stop();
         if (carriesForOrders()) { order.gone(); returnCarried(); }   // what was carried for an order goes back first
@@ -419,6 +420,7 @@ public class IndustrialNpc extends PathfinderMob {
     // ---------------------------------------------------------------- machinist
     public void hire(BlockPos controller, UUID owner, long day) {
         this.machine = controller; this.owner = owner; this.lastPayDay = day; this.home = controller;
+        if (this.hiredAt == null) this.hiredAt = blockPosition();
         net.indcomplex.hq.my.Payer.mark(this);
     }
     public void hireWorker(UUID owner, long day, BlockPos home) { this.owner = owner; this.lastPayDay = day; this.home = home; this.hiredAt = home; net.indcomplex.hq.my.Payer.mark(this); }
@@ -449,11 +451,26 @@ public class IndustrialNpc extends PathfinderMob {
         if (carriesForOrders()) { order.gone(); returnCarried(); }
         BlockPos back = hiredAt != null ? hiredAt : home;
         if (back != null && net.indcomplex.core.ChunkGate.has(sl, back)) {
-            BlockPos spot = sl.getBlockState(back).getCollisionShape(sl, back).isEmpty() ? back : standNear(back);
-            teleportTo(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5);
+            BlockPos spot = validSpot(sl, back) ? back : standNear(back);
+            if (validSpot(sl, spot)) teleportTo(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5);
         }
         ServerPlayer p = owner == null ? null : sl.getServer().getPlayerList().getPlayer(owner);
         if (p != null) p.displayClientMessage(Component.literal(npcName() + ": " + cantReach), false);
+    }
+
+    private boolean validSpot(ServerLevel sl, BlockPos spot) {
+        if (spot == null || !net.indcomplex.core.ChunkGate.has(sl, spot)) return false;
+        var at = sl.getBlockState(spot);
+        var above = sl.getBlockState(spot.above());
+        var below = sl.getBlockState(spot.below());
+        if (!at.getFluidState().isEmpty() || !above.getFluidState().isEmpty()) return false;
+        var atShape = at.getCollisionShape(sl, spot);
+        if (!atShape.isEmpty() && atShape.max(Direction.Axis.Y) > 0.5) return false;
+        if (!above.getCollisionShape(sl, spot.above()).isEmpty()) return false;
+        var floor = below.getCollisionShape(sl, spot.below());
+        if (floor.isEmpty() || floor.max(Direction.Axis.Y) > 1.0) return false;
+        var box = getBoundingBox().move(spot.getX() + 0.5 - getX(), spot.getY() - getY(), spot.getZ() + 0.5 - getZ()).deflate(0.05);
+        return sl.noCollision(this, box);
     }
     public BlockPos machinePos() { return machine; }
     public boolean isPaused() { return paused; }
@@ -643,8 +660,22 @@ public class IndustrialNpc extends PathfinderMob {
     }
     /** The nearest free cell beside the target (the whole machine, not its controller block). */
     public BlockPos standNear(BlockPos t) {
-        BlockPos here = blockPosition();
-        return net.indcomplex.automation.Walker.stands(level(), t).stream().min(java.util.Comparator.comparingDouble(q -> q.distSqr(here))).orElse(t.above());
+        int[] s = getPersistentData().getIntArray("FabSite");
+        boolean hasSite = s.length == 4;
+        BlockPos anchor = home != null && !home.equals(BlockPos.ZERO) ? home : blockPosition();
+        var stands = net.indcomplex.automation.Walker.stands(level(), t);
+        if (!stands.isEmpty()) {
+            return stands.stream()
+                    .min(java.util.Comparator.<BlockPos, Boolean>comparing(q -> hasSite && !(q.getX() >= s[0] && q.getX() <= s[2] && q.getZ() >= s[1] && q.getZ() <= s[3]))
+                            .thenComparingDouble(q -> q.distSqr(anchor)))
+                    .orElse(stands.get(0));
+        }
+        BlockPos up = t.above();
+        if (level().getBlockState(up).getCollisionShape(level(), up).isEmpty()
+                && level().getBlockState(up.above()).getCollisionShape(level(), up.above()).isEmpty()) {
+            return up;
+        }
+        return blockPosition();
     }
 
     private void pay(ServerLevel sl) {
@@ -775,7 +806,7 @@ public class IndustrialNpc extends PathfinderMob {
             } else { best = 1e9; since = npc.tickCount; if (d <= 2.0) tries = 0; }
             if (d > 2.0) {
                 if (npc.getNavigation().isDone()) npc.getNavigation().moveTo(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5, 0.9);
-            } else {
+            } else if (!(npc.carriesForOrders() || net.indcomplex.chips.FabCrew.station(npc))) {
                 npc.getNavigation().stop();
                 ProductionMachineBlockEntity be = npc.machineBe();
                 if (be == null) return;

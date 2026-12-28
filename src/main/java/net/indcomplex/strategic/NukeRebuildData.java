@@ -8,12 +8,15 @@
  */
 package net.indcomplex.strategic;
 
+import net.indcomplex.aviation.CivilPlane;
 import net.indcomplex.core.ChunkGate;
 import net.indcomplex.core.ModSounds;
+import net.indcomplex.naval.FleetShip;
+import net.indcomplex.naval.WarShip;
+import net.indcomplex.vehicles.VehicleBase;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
-import net.minecraft.core.particles.DustParticleOptions;
 import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -27,39 +30,55 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.util.Mth;
+import net.minecraft.world.Clearable;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.saveddata.SavedData;
-import org.joml.Vector3f;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
  * Overworld SavedData ("indcomplex_nuke_rebuild") that:
- * 1) Snapshots every non-air block (and BlockEntity NBT) inside a nuclear blast zone BEFORE destruction.
- * 2) Automatically rebuilds each nuclear blast zone after 1 real-time hour (72,000 ticks) at 400 blocks/tick bottom-to-top.
- * 3) Drives persistent 30-second towering Mushroom Cloud particle & sound animations.
- * 4) Tracks global nuclear escalation & rare retaliatory strike timers persistently across restarts.
+ * 1) Snapshots every modified non-air block, BlockEntity NBT, and destroyed display aircraft BEFORE destruction.
+ * 2) Runs progressive expanding nuclear blast waves (up to 190-block scorch / 165-block full airport obliteration) at 20 TPS.
+ * 3) Automatically rebuilds each nuclear blast zone after 1 real-time hour (72,000 ticks) bottom-to-top.
+ * 4) Drives delayed thunder acoustics & light crater smolder while the client renders the 65-second 3D mushroom cloud.
+ * 5) Tracks global nuclear escalation & rare retaliatory strike timers persistently across restarts.
  */
 public final class NukeRebuildData extends SavedData {
     public static final String DATA_ID = "indcomplex_nuke_rebuild";
     public static final long REBUILD_DELAY_TICKS = 72_000L;       // Exact 1 real-time hour at 20 TPS
     public static final int BLOCKS_PER_TICK = 400;
-    public static final int CLOUD_DURATION_TICKS = 600;           // 30 seconds of mushroom cloud animation
+    public static final int MAX_BLOCKS_PER_TICK = 2400;
+    public static final int CLOUD_DURATION_TICKS = 1300;          // 65 seconds of colossal 3D mushroom cloud
     public static final long RETALIATION_COOLDOWN_TICKS = 144_000L; // Max 1 AI nuclear retaliation per 2 real hours
 
-    private static final DustParticleOptions DUST_WHITE = new DustParticleOptions(new Vector3f(1.0f, 0.97f, 0.88f), 4.0f);
-    private static final DustParticleOptions DUST_FIRE = new DustParticleOptions(new Vector3f(1.0f, 0.42f, 0.08f), 4.0f);
-    private static final DustParticleOptions DUST_ASH = new DustParticleOptions(new Vector3f(0.24f, 0.22f, 0.20f), 4.0f);
-    private static final DustParticleOptions DUST_FALLOUT = new DustParticleOptions(new Vector3f(0.62f, 0.88f, 0.22f), 3.0f);
+    public static final int CRATER_RADIUS = 56;
+    public static final int OBLITERATE_RADIUS = 165;              // 330m diameter — wipes out an entire international airport
+    public static final int SCORCH_RADIUS = 190;                  // 380m outer thermal/glass-shatter perimeter
+    public static final double DAMAGE_RADIUS = 200.0;
+    public static final float MAX_DAMAGE = 4500.0f;
 
     public static final class StrikeRecord {
         public int id;
@@ -75,6 +94,8 @@ public final class NukeRebuildData extends SavedData {
         public long[] positions = new long[0];
         public int[] stateIndices = new int[0];
         public final Map<Long, CompoundTag> blockEntities = new HashMap<>();
+        /** Saved airport display planes / landmark entities vaporized by the blast, respawned on rebuild. */
+        public final List<CompoundTag> savedEntities = new ArrayList<>();
 
         public CompoundTag save() {
             CompoundTag t = new CompoundTag();
@@ -104,6 +125,12 @@ public final class NukeRebuildData extends SavedData {
                 bes.add(entry);
             }
             t.put("bes", bes);
+
+            if (!savedEntities.isEmpty()) {
+                ListTag ents = new ListTag();
+                for (CompoundTag et : savedEntities) ents.add(et.copy());
+                t.put("ents", ents);
+            }
             return t;
         }
 
@@ -131,6 +158,10 @@ public final class NukeRebuildData extends SavedData {
             for (int i = 0; i < bes.size(); i++) {
                 CompoundTag entry = bes.getCompound(i);
                 r.blockEntities.put(entry.getLong("p"), entry.getCompound("nbt").copy());
+            }
+            ListTag ents = t.getList("ents", Tag.TAG_COMPOUND);
+            for (int i = 0; i < ents.size(); i++) {
+                r.savedEntities.add(ents.getCompound(i).copy());
             }
             return r;
         }
@@ -184,14 +215,59 @@ public final class NukeRebuildData extends SavedData {
         }
     }
 
+    /** Progressive expanding physical nuclear shockwave (~2.7s) synced to the 3D visual Mach-stem wave. */
+    private static final class ActiveWave {
+        final ServerLevel level;
+        final StrikeRecord rec;
+        final UUID launcherUuid;
+        final double centerX, centerY, centerZ;
+        final Map<BlockState, Integer> paletteMap = new LinkedHashMap<>();
+        final List<Long> posList = new ArrayList<>(65536);
+        final List<Integer> idxList = new ArrayList<>(65536);
+        final Set<Integer> damagedEntities = new HashSet<>();
+        double currentR = 0.0;
+        boolean flushed = false;
+
+        ActiveWave(ServerLevel level, StrikeRecord rec, UUID launcherUuid) {
+            this.level = level;
+            this.rec = rec;
+            this.launcherUuid = launcherUuid;
+            this.centerX = rec.center.getX() + 0.5;
+            this.centerY = rec.center.getY() + 0.5;
+            this.centerZ = rec.center.getZ() + 0.5;
+        }
+
+        void flushToRecord() {
+            if (posList.isEmpty()) return;
+            int oldLen = rec.positions.length;
+            int addLen = posList.size();
+            long[] newPos = new long[oldLen + addLen];
+            int[] newIdx = new int[oldLen + addLen];
+            if (oldLen > 0) {
+                System.arraycopy(rec.positions, 0, newPos, 0, oldLen);
+                System.arraycopy(rec.stateIndices, 0, newIdx, 0, oldLen);
+            }
+            for (int i = 0; i < addLen; i++) {
+                newPos[oldLen + i] = posList.get(i);
+                newIdx[oldLen + i] = idxList.get(i);
+            }
+            rec.positions = newPos;
+            rec.stateIndices = newIdx;
+            posList.clear();
+            idxList.clear();
+            flushed = true;
+        }
+    }
+
     public int nextId = 1;
     public final List<StrikeRecord> records = new ArrayList<>();
     public boolean nuclearTabooBroken;
     public long lastRetaliationTick = -RETALIATION_COOLDOWN_TICKS;
     public PendingRetaliation pendingRetaliation;
 
-    /** Runtime-only animated mushroom clouds (up to 30 seconds each). */
+    /** Runtime-only animated mushroom clouds & expanding shockwaves. */
     private static final List<ActiveCloud> CLOUDS = new ArrayList<>();
+    private static final List<ActiveWave> WAVES = new ArrayList<>();
 
     public static NukeRebuildData get(ServerLevel overworld) {
         return overworld.getDataStorage().computeIfAbsent(
@@ -220,6 +296,8 @@ public final class NukeRebuildData extends SavedData {
 
     @Override
     public CompoundTag save(CompoundTag t, HolderLookup.Provider reg) {
+        // Ensure any in-flight progressive blast wave flushes its already-snapshotted blocks before disk save
+        for (ActiveWave w : WAVES) w.flushToRecord();
         t.putInt("nextId", nextId);
         t.putBoolean("taboo", nuclearTabooBroken);
         t.putLong("lastRetal", lastRetaliationTick);
@@ -318,20 +396,58 @@ public final class NukeRebuildData extends SavedData {
         return rec;
     }
 
-    /** Spawns a persistent 30-second animated Mushroom Cloud at the impact site. */
+    /**
+     * Launches a full airport-wiping progressive thermonuclear blast wave at {@code center}.
+     * Vaporizes ground zero (r=0..42) immediately inside the white thermal flash, then expands
+     * outward ring-by-ring to r=190 (380m diameter) over ~2.7 seconds synced to the 3D shockwave,
+     * snapshotting every altered block, BlockEntity, and airport display plane for 1-hour rebuild.
+     */
+    public static StrikeRecord startNuclearBlast(ServerLevel sl, BlockPos center, String nation, String launchedBy, UUID launcherUuid) {
+        ServerLevel ow = sl.getServer().overworld();
+        NukeRebuildData data = get(ow);
+
+        StrikeRecord rec = new StrikeRecord();
+        rec.id = data.nextId++;
+        rec.center = center.immutable();
+        rec.radius = SCORCH_RADIUS;
+        rec.struckAtTick = ow.getGameTime();
+        rec.rebuildAtTick = rec.struckAtTick + REBUILD_DELAY_TICKS;
+        rec.nation = nation == null ? "" : nation;
+        rec.launchedBy = launchedBy == null ? "Unknown" : launchedBy;
+        data.records.add(rec);
+        data.setDirty();
+
+        ActiveWave wave = new ActiveWave(sl, rec, launcherUuid);
+        // Tick 0: Instant inner fireball core vaporization (0..42 blocks) inside the blinding white flash
+        advanceWave(wave, 42.0);
+        wave.flushToRecord();
+        data.setDirty();
+        WAVES.add(wave);
+
+        // Broadcast client-side War Thunder blinding flash + 65s towering 3D mushroom cloud + shockwave
+        SlbmNet.sendNukeDetonation(sl, center.getX() + 0.5, center.getY() + 0.5, center.getZ() + 0.5,
+                OBLITERATE_RADIUS, CLOUD_DURATION_TICKS);
+        spawnCloud(sl, center);
+        return rec;
+    }
+
+    /** Spawns server-side acoustic rumble & crater smolder tracking for a nuclear cloud. */
     public static void spawnCloud(ServerLevel sl, BlockPos center) {
         CLOUDS.add(new ActiveCloud(center.immutable()));
     }
 
     public static void clearRuntime() {
+        for (ActiveWave w : WAVES) w.flushToRecord();
+        WAVES.clear();
         CLOUDS.clear();
     }
 
-    /** ServerTickEvent.Post handler: animates mushroom clouds and runs 1-hour auto-rebuild jobs. */
+    /** ServerTickEvent.Post handler: advances expanding blast waves, acoustics, and 1-hour auto-rebuild jobs. */
     public static void tick(MinecraftServer server) {
         ServerLevel ow = server.overworld();
         long now = ow.getGameTime();
 
+        tickWaves(ow);
         tickClouds(ow);
 
         NukeRebuildData data = get(ow);
@@ -343,6 +459,15 @@ public final class NukeRebuildData extends SavedData {
             StrikeRecord rec = it.next();
             if (now < rec.rebuildAtTick) continue;
 
+            Iterator<ActiveWave> wit = WAVES.iterator();
+            while (wit.hasNext()) {
+                ActiveWave w = wit.next();
+                if (w.rec == rec) {
+                    w.flushToRecord();
+                    wit.remove();
+                }
+            }
+
             if (!rec.rebuilding) {
                 rec.rebuilding = true;
                 dirty = true;
@@ -353,12 +478,13 @@ public final class NukeRebuildData extends SavedData {
                         .withStyle(ChatFormatting.AQUA));
             }
 
-            // First clean up lingering fire/lava in the center on the very first rebuild step
+            // First clean up lingering fire/lava across the full blast zone on the very first rebuild step
             if (rec.restoredIndex == 0) {
                 clearSurfaceFire(ow, rec.center, rec.radius);
             }
 
-            int end = Math.min(rec.positions.length, rec.restoredIndex + BLOCKS_PER_TICK);
+            int batch = Math.max(BLOCKS_PER_TICK, Math.min(MAX_BLOCKS_PER_TICK, rec.positions.length / 180));
+            int end = Math.min(rec.positions.length, rec.restoredIndex + batch);
             int lastChunkX = Integer.MIN_VALUE, lastChunkZ = Integer.MIN_VALUE;
             for (int i = rec.restoredIndex; i < end; i++) {
                 BlockPos pos = BlockPos.of(rec.positions[i]);
@@ -386,6 +512,16 @@ public final class NukeRebuildData extends SavedData {
             dirty = true;
 
             if (rec.restoredIndex >= rec.positions.length) {
+                // Respawn any vaporized airport display planes / landmark entities
+                for (CompoundTag entTag : rec.savedEntities) {
+                    try {
+                        Entity restored = EntityType.loadEntityRecursive(entTag, ow, e -> e);
+                        if (restored != null) {
+                            ChunkGate.loadBriefly(ow, restored.blockPosition());
+                            ow.addFreshEntity(restored);
+                        }
+                    } catch (Throwable ignored) {}
+                }
                 String zone = rec.nation.isEmpty()
                         ? "(" + rec.center.getX() + ", " + rec.center.getZ() + ")"
                         : rec.nation + " (" + rec.center.getX() + ", " + rec.center.getZ() + ")";
@@ -398,10 +534,291 @@ public final class NukeRebuildData extends SavedData {
         if (dirty) data.setDirty();
     }
 
+    // ------------------------------------------------------------------ Progressive Airport-Wiping Nuclear Shockwave
+    private static void tickWaves(ServerLevel ow) {
+        if (WAVES.isEmpty()) return;
+        NukeRebuildData data = get(ow);
+        Iterator<ActiveWave> it = WAVES.iterator();
+        while (it.hasNext()) {
+            ActiveWave w = it.next();
+            double nextR = Math.min(SCORCH_RADIUS + 12.0, w.currentR + 3.0);
+            advanceWave(w, nextR);
+            if (w.currentR >= SCORCH_RADIUS + 12.0) {
+                w.flushToRecord();
+                data.setDirty();
+                it.remove();
+            }
+        }
+    }
+
+    private static void advanceWave(ActiveWave w, double targetR) {
+        ServerLevel sl = w.level;
+        BlockPos center = w.rec.center;
+        int cx = center.getX(), baseY = center.getY(), cz = center.getZ();
+        double r0 = w.currentR;
+        double r1 = targetR;
+        double r0Sq = r0 * r0;
+        double r1Sq = r1 * r1;
+        int iR1 = (int) Math.ceil(r1);
+        int iR0 = (int) Math.floor(r0);
+
+        // Preload chunks intersecting the annulus
+        int cMinX = (cx - iR1) >> 4, cMaxX = (cx + iR1) >> 4;
+        int cMinZ = (cz - iR1) >> 4, cMaxZ = (cz + iR1) >> 4;
+        for (int chx = cMinX; chx <= cMaxX; chx++) {
+            for (int chz = cMinZ; chz <= cMaxZ; chz++) {
+                int bx = (chx << 4) + 8 - cx;
+                int bz = (chz << 4) + 8 - cz;
+                double d = Math.hypot(bx, bz);
+                if (d + 14.0 >= r0 && d - 14.0 <= r1) {
+                    ChunkGate.loadBriefly(sl, new BlockPos((chx << 4) + 8, baseY, (chz << 4) + 8));
+                }
+            }
+        }
+
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+        int minBuild = sl.getMinBuildHeight() + 2;
+        int maxBuild = sl.getMaxBuildHeight() - 2;
+
+        for (int dx = -iR1; dx <= iR1; dx++) {
+            int dxSq = dx * dx;
+            int maxDz = (int) Math.floor(Math.sqrt(Math.max(0.0, r1Sq - dxSq)));
+            int innerDz = (iR0 > 0 && dxSq < r0Sq) ? (int) Math.floor(Math.sqrt(Math.max(0.0, r0Sq - dxSq))) : -1;
+            for (int dz = -maxDz; dz <= maxDz; dz++) {
+                if (innerDz > 0 && dz > -innerDz && dz < innerDz) {
+                    dz = innerDz - 1;
+                    continue;
+                }
+                int dSq = dxSq + dz * dz;
+                if (dSq < r0Sq || dSq >= r1Sq) continue;
+                double dist = Math.sqrt(dSq);
+                double ang = Math.atan2(dz, dx);
+                double jitter = Math.sin(ang * 5.0 + 0.7) * 5.5
+                        + Math.cos(ang * 9.0 - 1.1) * 3.5
+                        + Math.sin(ang * 15.0 + 2.3) * 2.0;
+                double effDist = dist + jitter;
+                if (effDist > SCORCH_RADIUS) continue;
+
+                int wx = cx + dx;
+                int wz = cz + dz;
+                int topY = Math.min(maxBuild, sl.getHeight(Heightmap.Types.MOTION_BLOCKING, wx, wz) - 1);
+                if (topY < minBuild) continue;
+
+                if (effDist <= CRATER_RADIUS) {
+                    // Zone 1: Wide saucer-shaped thermonuclear crater with glassed molten crust
+                    double norm = Math.min(1.0, Math.max(0.0, effDist / CRATER_RADIUS));
+                    int depth = (int) Math.round(22.0 * Math.pow(Math.max(0.0, 1.0 - norm * norm), 0.78));
+                    int craterBottom = Math.max(minBuild + 2, baseY - depth);
+                    int snapLow = Math.max(minBuild, craterBottom - 2);
+                    int snapHigh = Math.max(topY, craterBottom);
+
+                    for (int y = snapLow; y <= snapHigh; y++) {
+                        mp.set(wx, y, wz);
+                        BlockState st = sl.getBlockState(mp);
+                        if (st.isAir() || st.getDestroySpeed(sl, mp) < 0f) continue;
+                        snapshotBlock(w, mp, st);
+                        if (y > craterBottom) {
+                            clearAndSet(sl, mp, st, Blocks.AIR.defaultBlockState());
+                        } else if (!st.liquid()) {
+                            float roll = sl.random.nextFloat();
+                            BlockState floor;
+                            if (effDist < 34.0) {
+                                floor = roll < 0.30f ? Blocks.MAGMA_BLOCK.defaultBlockState()
+                                        : roll < 0.62f ? Blocks.BLACKSTONE.defaultBlockState()
+                                        : roll < 0.84f ? Blocks.BASALT.defaultBlockState()
+                                        : Blocks.OBSIDIAN.defaultBlockState();
+                            } else {
+                                floor = roll < 0.48f ? Blocks.BLACKSTONE.defaultBlockState()
+                                        : roll < 0.82f ? Blocks.BASALT.defaultBlockState()
+                                        : roll < 0.94f ? Blocks.DEEPSLATE.defaultBlockState()
+                                        : Blocks.MAGMA_BLOCK.defaultBlockState();
+                            }
+                            clearAndSet(sl, mp, st, floor);
+                        }
+                    }
+                    if (effDist > 18.0 && sl.random.nextFloat() < 0.015f) {
+                        mp.set(wx, craterBottom + 1, wz);
+                        if (sl.getBlockState(mp).isAir() && sl.getBlockState(mp.below()).isSolid()) {
+                            sl.setBlock(mp, Blocks.FIRE.defaultBlockState(), Block.UPDATE_CLIENTS);
+                        }
+                    }
+                } else if (effDist <= OBLITERATE_RADIUS) {
+                    // Zone 2: Full airport annihilation — vaporizes hangars, terminal, ATC tower, runway, apron, trees & lights
+                    int floorY;
+                    if (topY <= baseY + 54) {
+                        int dig = effDist < 88.0 ? 2 : (effDist < 130.0 ? 1 : 0);
+                        // Outer jagged ruins at 152..165 so perimeter looks genuinely blasted apart
+                        int ruinBump = (effDist > 152.0 && sl.random.nextFloat() < 0.14f) ? (1 + sl.random.nextInt(2)) : 0;
+                        floorY = Math.max(minBuild + 1, baseY - dig + ruinBump);
+                    } else {
+                        // Tall natural hillside: shear off structures/trees and upper blast layer cleanly
+                        floorY = Math.max(baseY, topY - 40);
+                    }
+                    int snapLow = Math.max(minBuild, floorY - 1);
+                    int snapHigh = Math.max(topY, floorY);
+
+                    for (int y = snapLow; y <= snapHigh; y++) {
+                        mp.set(wx, y, wz);
+                        BlockState st = sl.getBlockState(mp);
+                        if (st.isAir() || st.getDestroySpeed(sl, mp) < 0f) continue;
+
+                        if (y > floorY) {
+                            snapshotBlock(w, mp, st);
+                            clearAndSet(sl, mp, st, Blocks.AIR.defaultBlockState());
+                        } else if (y == floorY && !st.liquid()) {
+                            snapshotBlock(w, mp, st);
+                            float roll = sl.random.nextFloat();
+                            BlockState scorched;
+                            if (effDist < 105.0) {
+                                scorched = roll < 0.34f ? Blocks.BLACKSTONE.defaultBlockState()
+                                        : roll < 0.64f ? Blocks.BASALT.defaultBlockState()
+                                        : roll < 0.84f ? Blocks.COARSE_DIRT.defaultBlockState()
+                                        : roll < 0.96f ? Blocks.DEEPSLATE.defaultBlockState()
+                                        : Blocks.MAGMA_BLOCK.defaultBlockState();
+                            } else {
+                                scorched = roll < 0.32f ? Blocks.BASALT.defaultBlockState()
+                                        : roll < 0.62f ? Blocks.COARSE_DIRT.defaultBlockState()
+                                        : roll < 0.82f ? Blocks.GRAVEL.defaultBlockState()
+                                        : roll < 0.93f ? Blocks.DEEPSLATE.defaultBlockState()
+                                        : Blocks.COBBLESTONE.defaultBlockState();
+                            }
+                            clearAndSet(sl, mp, st, scorched);
+                        }
+                    }
+
+                    // Ignited wreckage fires across the wiped-out airport
+                    float fireChance = effDist < 120.0 ? 0.011f : 0.0055f;
+                    if (sl.random.nextFloat() < fireChance) {
+                        mp.set(wx, floorY + 1, wz);
+                        if (sl.getBlockState(mp).isAir() && sl.getBlockState(mp.below()).isSolid()) {
+                            sl.setBlock(mp, Blocks.FIRE.defaultBlockState(), Block.UPDATE_CLIENTS);
+                        }
+                    }
+                } else {
+                    // Zone 3 (165..190): Outer thermal scorch, stripped trees, shattered windows & charred earth
+                    int lowY = Math.max(minBuild, Math.min(baseY - 2, topY - 28));
+                    float scorchProb = 1.0f - (float) ((effDist - OBLITERATE_RADIUS) / (SCORCH_RADIUS - OBLITERATE_RADIUS));
+                    for (int y = lowY; y <= topY; y++) {
+                        mp.set(wx, y, wz);
+                        BlockState st = sl.getBlockState(mp);
+                        if (st.isAir() || st.getDestroySpeed(sl, mp) < 0f) continue;
+
+                        if (isFragileOrFoliage(st)) {
+                            snapshotBlock(w, mp, st);
+                            clearAndSet(sl, mp, st, Blocks.AIR.defaultBlockState());
+                        } else if (y == topY && !st.liquid() && sl.random.nextFloat() < scorchProb * 0.75f) {
+                            snapshotBlock(w, mp, st);
+                            BlockState charred = (st.is(Blocks.GRASS_BLOCK) || st.is(Blocks.DIRT) || st.is(Blocks.PODZOL))
+                                    ? (sl.random.nextFloat() < 0.6f ? Blocks.COARSE_DIRT.defaultBlockState() : Blocks.BASALT.defaultBlockState())
+                                    : (sl.random.nextFloat() < 0.5f ? Blocks.BASALT.defaultBlockState() : Blocks.DEEPSLATE.defaultBlockState());
+                            clearAndSet(sl, mp, st, charred);
+                        }
+                    }
+                    if (sl.random.nextFloat() < 0.0025f * scorchProb) {
+                        int fy = sl.getHeight(Heightmap.Types.MOTION_BLOCKING, wx, wz);
+                        mp.set(wx, fy, wz);
+                        if (sl.getBlockState(mp).isAir() && sl.getBlockState(mp.below()).isSolid()) {
+                            sl.setBlock(mp, Blocks.FIRE.defaultBlockState(), Block.UPDATE_CLIENTS);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sweep entities, vehicles, warships & airport display aircraft inside the expanding blast front
+        damageWaveEntities(w, r0, Math.min(DAMAGE_RADIUS, r1 + 12.0));
+        w.currentR = r1;
+    }
+
+    private static boolean isFragileOrFoliage(BlockState st) {
+        return st.is(BlockTags.LEAVES) || st.is(BlockTags.LOGS) || st.is(BlockTags.FLOWERS)
+                || st.is(BlockTags.SAPLINGS) || st.is(BlockTags.CROPS) || st.is(BlockTags.SNOW)
+                || st.is(Blocks.TALL_GRASS) || st.is(Blocks.SHORT_GRASS) || st.is(Blocks.FERN)
+                || st.is(Blocks.VINE) || st.is(Blocks.GLASS) || st.is(Blocks.GLASS_PANE)
+                || st.is(Blocks.ICE) || st.is(Blocks.PACKED_ICE) || st.is(Blocks.SEA_LANTERN);
+    }
+
+    private static void snapshotBlock(ActiveWave w, BlockPos pos, BlockState state) {
+        Integer palIdx = w.paletteMap.get(state);
+        if (palIdx == null) {
+            palIdx = w.rec.palette.size();
+            w.rec.palette.add(state);
+            w.paletteMap.put(state, palIdx);
+        }
+        long packed = pos.asLong();
+        w.posList.add(packed);
+        w.idxList.add(palIdx);
+        if (state.hasBlockEntity()) {
+            BlockEntity be = w.level.getBlockEntity(pos);
+            if (be != null) {
+                w.rec.blockEntities.put(packed, be.saveWithFullMetadata(w.level.registryAccess()));
+            }
+        }
+    }
+
+    private static void clearAndSet(ServerLevel sl, BlockPos pos, BlockState prev, BlockState next) {
+        // Clear container inventory AFTER snapshot so obliteration never spawns thousands of dropped items or dupes on rebuild
+        if (prev.hasBlockEntity() && next.isAir()) {
+            BlockEntity be = sl.getBlockEntity(pos);
+            if (be instanceof Clearable clr) clr.clearContent();
+        }
+        sl.setBlock(pos, next, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+    }
+
+    private static void damageWaveEntities(ActiveWave w, double r0, double r1) {
+        ServerLevel sl = w.level;
+        double search = r1 + 65.0;
+        AABB box = new AABB(w.centerX - search, w.centerY - 80.0, w.centerZ - search,
+                w.centerX + search, w.centerY + 140.0, w.centerZ + search);
+        ServerPlayer shooter = w.launcherUuid == null ? null : sl.getServer().getPlayerList().getPlayer(w.launcherUuid);
+        DamageSource src = sl.damageSources().explosion(null, shooter);
+        Vec3 c = new Vec3(w.centerX, w.centerY, w.centerZ);
+
+        for (Entity e : sl.getEntities((Entity) null, box, ent -> !ent.isRemoved() && ent.isAlive())) {
+            if (!w.damagedEntities.add(e.getId())) continue;
+            double horiz = Math.hypot(e.getX() - w.centerX, e.getZ() - w.centerZ);
+            double effDist = e instanceof WarShip ws ? Math.max(0.0, horiz - ws.cls().len * 0.45) : horiz;
+            if (effDist > r1) {
+                w.damagedEntities.remove(e.getId());
+                continue;
+            }
+            if (effDist > DAMAGE_RADIUS) continue;
+
+            // Airport display airliners are normally invulnerable — nuclear blast vaporizes them & saves them for 1-hour rebuild!
+            if (e instanceof CivilPlane cp && cp.display()) {
+                CompoundTag tag = new CompoundTag();
+                if (cp.save(tag)) {
+                    w.rec.savedEntities.add(tag);
+                }
+                sendFar(sl, ParticleTypes.EXPLOSION_EMITTER, cp.getX(), cp.getY() + 2.0, cp.getZ(), 4, 4.0, 2.0, 4.0, 0.0);
+                cp.discard();
+                continue;
+            }
+
+            double falloff = Math.max(0.20, 1.0 - (effDist / DAMAGE_RADIUS));
+            float dmg = (float) (MAX_DAMAGE * falloff + 400.0 * falloff);
+            if (e instanceof FleetShip fs) {
+                fs.takeHitAt(dmg, c, "player", w.launcherUuid);
+            } else if (e instanceof WarShip ws) {
+                ws.takeShellHit(dmg, "player", w.launcherUuid);
+            } else if (e instanceof VehicleBase vb) {
+                vb.hurt(src, dmg);
+            } else if (e instanceof LivingEntity le) {
+                float livingDmg = (float) (MAX_DAMAGE * falloff * falloff + 80.0 * falloff);
+                le.hurt(src, livingDmg);
+                Vec3 push = e.position().subtract(c);
+                double pl = Math.max(0.5, push.length());
+                le.push((push.x / pl) * 4.5 * falloff, 2.2 * falloff, (push.z / pl) * 4.5 * falloff);
+                if (le.isAlive()) {
+                    le.addEffect(new MobEffectInstance(MobEffects.WITHER, 260, 1));
+                    le.addEffect(new MobEffectInstance(MobEffects.BLINDNESS, 80, 0));
+                }
+            }
+        }
+    }
+
     private static void clearSurfaceFire(ServerLevel ow, BlockPos center, int radius) {
-        int r = Math.min(radius + 2, 58);
-        int minY = Math.max(ow.getMinBuildHeight() + 1, center.getY() - r);
-        int maxY = Math.min(ow.getMaxBuildHeight() - 1, center.getY() + r);
+        int r = Math.min(radius + 6, SCORCH_RADIUS + 14);
         for (int bx = center.getX() - r; bx <= center.getX() + r + 16; bx += 16) {
             for (int bz = center.getZ() - r; bz <= center.getZ() + r + 16; bz += 16) {
                 ChunkGate.loadBriefly(ow, new BlockPos(bx, center.getY(), bz));
@@ -409,16 +826,17 @@ public final class NukeRebuildData extends SavedData {
         }
         BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
         int rSq = r * r;
-        for (int y = minY; y <= maxY; y++) {
-            int dy = y - center.getY();
-            int maxH = (int) Math.floor(Math.sqrt(Math.max(0, rSq - dy * dy)));
-            for (int dx = -maxH; dx <= maxH; dx++) {
-                int maxDz = (int) Math.floor(Math.sqrt(Math.max(0, rSq - dy * dy - dx * dx)));
-                for (int dz = -maxDz; dz <= maxDz; dz++) {
-                    mp.set(center.getX() + dx, y, center.getZ() + dz);
+        for (int dx = -r; dx <= r; dx++) {
+            int maxDz = (int) Math.floor(Math.sqrt(Math.max(0, rSq - dx * dx)));
+            for (int dz = -maxDz; dz <= maxDz; dz++) {
+                int wx = center.getX() + dx;
+                int wz = center.getZ() + dz;
+                int sy = ow.getHeight(Heightmap.Types.MOTION_BLOCKING, wx, wz);
+                for (int y = Math.max(ow.getMinBuildHeight() + 1, sy - 4); y <= Math.min(ow.getMaxBuildHeight() - 1, sy + 2); y++) {
+                    mp.set(wx, y, wz);
                     BlockState st = ow.getBlockState(mp);
                     if (st.is(Blocks.FIRE) || st.is(Blocks.SOUL_FIRE)) {
-                        ow.setBlock(mp, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+                        ow.setBlock(mp, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
                     }
                 }
             }
@@ -481,7 +899,9 @@ public final class NukeRebuildData extends SavedData {
         }
     }
 
-    // ------------------------------------------------------------------ 30-second towering mushroom cloud
+    // ------------------------------------------------------------------ Server-side nuclear rumble & crater ash
+    // (The colossal volumetric 3D mushroom cloud, Wilson dome, Mach-stem shockwave, white-out flash & camera shake
+    //  are rendered client-side by NukeVfxClient via SlbmNet.NukeDetonation!)
     private static void tickClouds(ServerLevel sl) {
         if (CLOUDS.isEmpty()) return;
         Iterator<ActiveCloud> it = CLOUDS.iterator();
@@ -496,91 +916,24 @@ public final class NukeRebuildData extends SavedData {
             double cy = c.center.getY() + 1.0;
             double cz = c.center.getZ() + 0.5;
 
-            // Phase 1 (0..18 ticks): Blinding flash & incandescent core fireball
-            if (age <= 18) {
-                double fireR = 8.0 + age * 1.6;
-                sendFar(sl, ParticleTypes.FLASH, cx, cy + 12.0, cz, 2, 4.0, 4.0, 4.0, 0.0);
-                sendFar(sl, ParticleTypes.EXPLOSION_EMITTER, cx, cy + 6.0 + age * 1.1, cz, 3, fireR * 0.3, 6.0, fireR * 0.3, 0.0);
-                for (int i = 0; i < 16; i++) {
-                    double a = (Math.PI * 2.0 * i) / 16.0;
-                    sendFar(sl, DUST_WHITE, cx + Math.cos(a) * fireR, cy + 10.0 + age * 1.4, cz + Math.sin(a) * fireR, 2, 2.0, 2.0, 2.0, 0.0);
+            // Subtle drifting ash & glowing embers near the crater floor (never sparse dots in the sky)
+            if (age >= 15 && age < 900 && age % 6 == 0) {
+                sendFar(sl, ParticleTypes.ASH, cx, cy + 12.0, cz, 24, 55.0, 14.0, 55.0, 0.02);
+                if (age < 400) {
+                    sendFar(sl, ParticleTypes.LAVA, cx, cy + 4.0, cz, 8, 28.0, 4.0, 28.0, 0.05);
                 }
             }
 
-            // Phase 2 (0..110 ticks): Expanding ground shockwave dust ring
-            if (age <= 110 && age % 2 == 0) {
-                double shockR = 10.0 + age * 0.85;
-                int pts = 28;
-                for (int i = 0; i < pts; i++) {
-                    double a = (Math.PI * 2.0 * i) / pts + age * 0.05;
-                    double rx = cx + Math.cos(a) * shockR;
-                    double rz = cz + Math.sin(a) * shockR;
-                    sendFar(sl, age < 45 ? ParticleTypes.CLOUD : ParticleTypes.CAMPFIRE_SIGNAL_SMOKE, rx, cy + 2.5, rz, 1, 1.8, 1.5, 1.8, 0.02);
-                    if (age < 55 && i % 2 == 0) {
-                        sendFar(sl, ParticleTypes.FLAME, rx, cy + 1.5, rz, 1, 1.0, 1.0, 1.0, 0.04);
-                    }
-                }
-            }
-
-            // Phase 3 (10..600 ticks): Rising fiery stem towering 130+ blocks high
-            if (age >= 10 && age % 3 == 0) {
-                double stemTop = Math.min(132.0, 12.0 + age * 1.15);
-                double stemR = 9.0 + Math.min(8.0, age * 0.025);
-                for (double h = 4.0; h <= stemTop; h += 12.0) {
-                    for (int k = 0; k < 6; k++) {
-                        double a = (Math.PI * 2.0 * k) / 6.0 + h * 0.07 + age * 0.03;
-                        double r = stemR * (0.65 + 0.35 * (h / 135.0));
-                        double px = cx + Math.cos(a) * r;
-                        double pz = cz + Math.sin(a) * r;
-                        ParticleOptions pt = (age < 260 && (k % 2 == 0)) ? DUST_FIRE : ParticleTypes.CAMPFIRE_SIGNAL_SMOKE;
-                        sendFar(sl, pt, px, cy + h, pz, 1, 2.2, 2.5, 2.2, 0.03);
-                    }
-                }
-            }
-
-            // Phase 4 (35..600 ticks): Massive billowing radioactive mushroom cap at Y+95..Y+145
-            if (age >= 35 && age % 2 == 0) {
-                double riseT = Math.min(1.0, (age - 35) / 140.0);
-                double capY = cy + 52.0 + riseT * 78.0; // rises to +130 blocks
-                double capR = 18.0 + Math.min(36.0, (age - 35) * 0.14);
-                int rings = 20;
-                for (int i = 0; i < rings; i++) {
-                    double a = (Math.PI * 2.0 * i) / rings + age * 0.02;
-                    // Outer rolling torus
-                    double tx = cx + Math.cos(a) * capR;
-                    double tz = cz + Math.sin(a) * capR;
-                    sendFar(sl, ParticleTypes.CAMPFIRE_SIGNAL_SMOKE, tx, capY + 6.0, tz, 1, 3.5, 4.0, 3.5, 0.015);
-                    sendFar(sl, DUST_ASH, tx, capY + 12.0, tz, 1, 4.0, 3.0, 4.0, 0.0);
-
-                    // Fiery glowing underside of the cap
-                    if (age < 380 && i % 2 == 0) {
-                        double fx = cx + Math.cos(a) * (capR * 0.72);
-                        double fz = cz + Math.sin(a) * (capR * 0.72);
-                        sendFar(sl, DUST_FIRE, fx, capY - 5.0, fz, 1, 3.0, 2.0, 3.0, 0.0);
-                        sendFar(sl, ParticleTypes.FLAME, fx, capY - 7.0, fz, 1, 2.0, 1.5, 2.0, 0.02);
-                    }
-                    // High dome crown + radioactive shimmer
-                    if (i % 3 == 0) {
-                        double dx = cx + Math.cos(a) * (capR * 0.45);
-                        double dz = cz + Math.sin(a) * (capR * 0.45);
-                        sendFar(sl, ParticleTypes.LARGE_SMOKE, dx, capY + 20.0, dz, 1, 4.0, 3.0, 4.0, 0.01);
-                        if (age > 90) {
-                            sendFar(sl, DUST_FALLOUT, dx, capY - 12.0, dz, 1, 5.0, 4.0, 5.0, 0.0);
-                        }
-                    }
-                }
-            }
-
-            // Periodic booming thunder / nuclear rumble
-            if (age == 1 || age == 30 || age == 80 || age == 150) {
-                sl.playSound(null, cx, cy + 20.0, cz,
-                        age == 1 ? ModSounds.EXPLOSION_BIG.get() : SoundEvents.LIGHTNING_BOLT_THUNDER,
-                        SoundSource.WEATHER, 12.0f, age == 1 ? 0.55f : 0.65f);
+            // Rolling distant thermonuclear thunder rumbles
+            if (age == 35 || age == 95 || age == 180 || age == 320) {
+                sl.playSound(null, cx, cy + 30.0, cz,
+                        SoundEvents.LIGHTNING_BOLT_THUNDER,
+                        SoundSource.WEATHER, 24.0f, 0.42f + (age / 1200.0f));
             }
         }
     }
 
-    /** Sends particles with force=true so players up to 512 blocks away witness the mushroom cloud! */
+    /** Sends particles with force=true so players up to 520 blocks away see crater embers/ash. */
     private static void sendFar(ServerLevel sl, ParticleOptions p, double x, double y, double z,
                                 int count, double dx, double dy, double dz, double speed) {
         for (ServerPlayer sp : sl.players()) {

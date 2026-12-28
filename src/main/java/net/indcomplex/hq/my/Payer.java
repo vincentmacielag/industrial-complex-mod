@@ -20,7 +20,7 @@ import net.minecraft.server.level.ServerPlayer;
 public final class Payer {
     private Payer() {}
 
-    private static final String X = "IcLandX", Z = "IcLandZ";
+    private static final String X = "IcLandX", Z = "IcLandZ", BIZ = "IcLandBiz";
     private static Claim hiringOn;
     private static boolean active;
 
@@ -54,13 +54,20 @@ public final class Payer {
         if (hiringOn == null) return;
         n.getPersistentData().putInt(X, (hiringOn.x0 + hiringOn.x1) / 2);
         n.getPersistentData().putInt(Z, (hiringOn.z0 + hiringOn.z1) / 2);
+        if (hiringOn.company()) n.getPersistentData().putString(BIZ, hiringOn.biz);
+        else n.getPersistentData().remove(BIZ);
     }
 
     /** Hired from a facility page whose land the employer has no right to any more. */
     public static boolean lost(MinecraftServer s, IndustrialNpc n) {
         if (n.owner() == null || !n.getPersistentData().contains(X)) return false;
         Claim c = PropertyData.get(s.overworld()).claimAt(n.getPersistentData().getInt(X), n.getPersistentData().getInt(Z));
-        return c == null || !c.isMember(n.owner());
+        if (c == null) return true;
+        if (c.company()) {
+            String hiredBiz = n.getPersistentData().getString(BIZ);
+            if (hiredBiz.isEmpty() || hiredBiz.equals(c.biz)) return false;
+        }
+        return !c.isMember(n.owner());
     }
 
     /** Who pays this worker's daily wage: the company that has the land now, or the employer himself; null = as the employer pays anything. */
@@ -68,7 +75,11 @@ public final class Payer {
         if (n.owner() == null || !n.getPersistentData().contains(X)) return null;
         Claim c = PropertyData.get(s.overworld()).claimAt(n.getPersistentData().getInt(X), n.getPersistentData().getInt(Z));
         BizData.Biz b = c != null && c.company() ? BizData.get(s).biz.get(c.biz) : null;
-        return b != null && b.role(n.owner()) >= 0 ? "b:" + b.id : "p:" + n.owner();
+        if (b != null) {
+            String hiredBiz = n.getPersistentData().getString(BIZ);
+            if (b.role(n.owner()) >= 0 || hiredBiz.isEmpty() || hiredBiz.equals(b.id)) return "b:" + b.id;
+        }
+        return "p:" + n.owner();
     }
 
     /** May this account pay this much in one go? An employee or partner has a limit per payment. */

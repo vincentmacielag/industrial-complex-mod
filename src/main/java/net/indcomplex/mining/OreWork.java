@@ -59,8 +59,35 @@ public final class OreWork {
     }
 
     static String companyAccount(MinecraftServer s, UUID u) {
-        String id = BizData.get(s).memberOf.get(u);
-        return id == null || id.isEmpty() ? null : "biz:" + id;
+        if (s == null || u == null) return null;
+        ServerPlayer sp = s.getPlayerList().getPlayer(u);
+        if (sp != null) return companyAccount(sp);
+        BizData bd = BizData.get(s);
+        String id = bd.payAs.get(u);
+        if (id != null && !id.isEmpty()) {
+            BizData.Biz b = bd.biz.get(id);
+            if (b != null && b.role(u) >= 0) return "biz:" + id;
+        }
+        id = bd.memberOf.get(u);
+        if (id != null && !id.isEmpty()) {
+            BizData.Biz b = bd.biz.get(id);
+            if (b != null && b.role(u) >= 0) return "biz:" + id;
+        }
+        return null;
+    }
+
+    static String companyAccount(ServerPlayer pl) {
+        if (pl == null) return null;
+        String id = Business.payerOf(pl);
+        if (id.isEmpty()) {
+            BizData bd = BizData.get(pl.server);
+            String m = bd.memberOf.get(pl.getUUID());
+            if (m != null && !m.isEmpty()) {
+                BizData.Biz b = bd.biz.get(m);
+                if (b != null && b.role(pl.getUUID()) >= 0) id = m;
+            }
+        }
+        return id.isEmpty() ? null : "biz:" + id;
     }
 
     static boolean runs(MinecraftServer s, Claim c, UUID u) {
@@ -75,7 +102,7 @@ public final class OreWork {
     }
 
     static String store(ServerPlayer p, String siteId, boolean company) {
-        return storeOf(p, siteId, company ? companyAccount(p.server, p.getUUID()) : p.getUUID().toString());
+        return storeOf(p, siteId, company ? companyAccount(p) : p.getUUID().toString());
     }
 
     /** The section of exactly this account (a man with several companies gets the one the plot belongs to). */
@@ -427,7 +454,7 @@ public final class OreWork {
         MineSites.Site site = siteOfPad(pad);
         if (c == null || site == null) return "There is no such plot.";
         if (c.owner != null) return "That plot is taken.";
-        String acc = company ? companyAccount(s, pl.getUUID()) : pl.getUUID().toString();
+        String acc = company ? companyAccount(pl) : pl.getUUID().toString();
         if (acc == null) return "You are not in a company.";
         if (!OreApi.hasAccess(s, acc, site.id)) return "Buy access to " + site.name + " first: /indmine access " + site.id;
         String no = MineBuilder.refuseSale(pl, ow, c);
@@ -474,7 +501,7 @@ public final class OreWork {
     public static String mayMove(ServerPlayer pl, Claim c, boolean toCompany) {
         if (c == null || c.owner == null || !mineClaim(c) || !OreApi.on()) return null;
         MineSites.Site site = siteOfPad(c.key);
-        String acc = toCompany ? companyAccount(pl.server, pl.getUUID()) : pl.getUUID().toString();
+        String acc = toCompany ? companyAccount(pl) : pl.getUUID().toString();
         if (site == null || acc == null || OreApi.hasAccess(pl.server, acc, site.id)) return null;
         offer(pl, site);
         return (toCompany ? "The company needs" : "You need") + " site access to " + site.name + " first. See the chat.";
@@ -502,7 +529,7 @@ public final class OreWork {
     static void offer(ServerPlayer pl, MineSites.Site site) {
         String low = tooLow(pl, site);
         if (low != null) { say(pl, low); return; }
-        boolean company = companyAccount(pl.server, pl.getUUID()) != null;
+        boolean company = companyAccount(pl) != null;
         OreData d = OreData.get(pl.server);
         Boolean shed = MineShed.verdict(pl.server.overworld(), d, site);
         if (shed == null) {   // no price link until it is known whether a building can stand here
@@ -526,7 +553,7 @@ public final class OreWork {
     static String buyAccess(ServerPlayer pl, String siteId, int look, boolean company) {
         MineSites.Site site = MineSites.byId(siteId);
         if (site == null) return "There is no such mine or quarry.";
-        String acc = company ? companyAccount(pl.server, pl.getUUID()) : pl.getUUID().toString();
+        String acc = company ? companyAccount(pl) : pl.getUUID().toString();
         if (acc == null) return "You are not in a company.";
         if (OreApi.hasAccess(pl.server, acc, siteId)) return "Already has access to " + site.name + ".";
         String low = tooLow(pl, site);

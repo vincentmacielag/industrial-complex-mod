@@ -70,7 +70,7 @@ public final class NavalParts {
         part("combat_computer", 225_000, PCLINE, 3, 300f, null, "ai_chip", 16, "processor_chip", 48, "memory_chip", 64, "circuit_board", 64, "power_chip", 16, "electronics_enclosure", 8, "wiring_harness", 16);
         part("naval_vls_module", 112_000, NAVAL, 3, 240f, null, "launch_canister", 40, "welded_hull_section", 32, "servo_pack", 16, "cooling_fin_stack", 16, "switchgear_m", 8, "hull_plate", 64, "circuit_board", 32);
         part("naval_deck_gun", 300_000, NAVAL, 3, 600f, null, "servo_pack", 64, "launcher_turntable", 16, "radar_processor", 16, "sensor_suite", 16, "hull_plate", 64, "bearing_ring", 64, "gear", 64, "hydraulic_ram_rod", 64);
-        part("naval_ciws", 240_000, NAVAL, 3, 420f, null, "minigun", 16, "launcher_turntable", 4, "servo_pack", 32, "radar_processor", 16, "antenna_panel", 32, "sensor_suite", 12);
+        part("naval_ciws", 240_000, NAVAL, 3, 420f, null, "minigun", 4, "launcher_turntable", 4, "servo_pack", 32, "radar_processor", 16, "antenna_panel", 32, "sensor_suite", 12);
 
         buyer("ironvale_defense", 0.45, "naval_armor_panel", "naval_radar_face", "combat_computer", "naval_vls_module", "naval_deck_gun", "naval_ciws");
         buyer("port_authority", 0.5, "naval_hull_block", "naval_gas_turbine");

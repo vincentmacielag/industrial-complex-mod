@@ -39,7 +39,7 @@ public final class PowerLine extends StaffLine {
     private static List<Prop> props(ServerPlayer p, String account) {
         String biz = Crew.bizId(account);
         if (biz.isEmpty() && !p.getUUID().equals(Crew.person(account))) return List.of();
-        List<Claim> claims = PropertyData.get(p.server.overworld()).ownedBy(p.getUUID()).stream().filter(c -> (c.biz == null ? "" : c.biz).equals(biz)).toList();
+        List<Claim> claims = PropertyData.get(p.server.overworld()).accessibleBy(p.getUUID()).stream().filter(c -> (c.company() ? c.biz : "").equals(biz)).toList();
         if (claims.isEmpty()) return List.of();
         List<Prop> out = new ArrayList<>();
         for (Tag x : TownPower.snapshot(p).getList("props", Tag.TAG_COMPOUND)) {
@@ -155,7 +155,7 @@ public final class PowerLine extends StaffLine {
                         : "Bought when a tank is under a quarter. Used today: " + Money.fmt(k.spentDay == net.indcomplex.economy.Bank.day(p.server) ? k.spent : 0) + "." + (k.fuel.isEmpty() ? "" : " Last try: " + k.fuel + "."), "", a));
     }
 
-    private static String acc(Claim c) { return net.indcomplex.manage.Away.of(c.owner, c.biz); }
+    private static String acc(Claim c) { return net.indcomplex.manage.Away.of(c.owner, c.company() ? c.biz : ""); }
 
     @Override public boolean runs(ServerPlayer p, String account) { return !props(p, account).isEmpty() || Roster.api.count(p.server, account, StaffRole.POWER_OPERATOR) + Roster.api.count(p.server, account, StaffRole.FUEL_BUYER) > 0; }
 

@@ -319,8 +319,10 @@ final class TurnkeyCheck {
                     o = Install.origin(at.min(), at.facing(), type);
                     for (BlockPos q : Multiblock.cells(o, at.facing(), type))
                         if (!q.equals(o) && !(lv.getBlockEntity(q) instanceof MachinePartBlockEntity part && o.equals(part.controller()))) { broken += t.id() + " "; break; }
-                    var rec = ShopRegistry.get(server).recs.get(lv.dimension().location() + "|" + o.asLong());
-                    if (rec == null || !ID.equals(rec.owner)) notHis += t.id() + " ";
+                    if (lv.getBlockEntity(o) instanceof ProductionMachineBlockEntity) {
+                        var rec = ShopRegistry.get(server).recs.get(lv.dimension().location() + "|" + o.asLong());
+                        if (rec == null || !ID.equals(rec.owner)) notHis += t.id() + " ";
+                    }
                 }
                 BlockState state = lv.getBlockState(o);
                 if (state.getBlock() instanceof PieceBlock) {

@@ -54,6 +54,7 @@ public final class TrafficData extends SavedData {
         public UUID[] ent = new UUID[0];
         public final List<UUID> raiders = new ArrayList<>();
         public long contractNear; public boolean present;
+        public int stuckTicks, pushThroughTicks;
 
         public boolean alive(int i) { return i >= 0 && i < hp.length && hp[i] > 0; }
         public int trucks() { int n = 0; for (int i = 0; i < hp.length; i++) if (hp[i] > 0 && kind[i] == Kinds.MIL_TRUCK) n++; return n; }
@@ -161,8 +162,22 @@ public final class TrafficData extends SavedData {
             if ((c.route.flagAt(c.s) & Route.BRIDGE) != 0) target *= 0.8;
         }
         double g = now - c.gapT > 30 ? 999 : c.gap;
+        boolean held = now < c.holdUntil;
+        if (c.pushThroughTicks > 0) {
+            c.pushThroughTicks = Math.max(0, c.pushThroughTicks - dt);
+            g = 999;
+        } else if (!held && g < 12 && c.speed < 0.35) {
+            c.stuckTicks += dt;
+            if (c.stuckTicks >= 80) { // stuck 4s behind deadlocked civilian traffic -> push cleanly past it
+                c.stuckTicks = 0;
+                c.pushThroughTicks = 80;
+                g = 999;
+            }
+        } else {
+            c.stuckTicks = Math.max(0, c.stuckTicks - dt * 2);
+        }
         if (g < 60) target = Math.min(target, Math.sqrt(2 * 5.0 * Math.max(0, g - 2.5)));
-        if (now < c.holdUntil) target = 0;
+        if (held) target = 0;
         double a = (target > c.speed ? 2.0 : 6.0) * dt / 20.0;
         c.speed = target > c.speed ? Math.min(target, c.speed + a) : Math.max(target, c.speed - a);
         c.s += c.speed * dt / 20.0;

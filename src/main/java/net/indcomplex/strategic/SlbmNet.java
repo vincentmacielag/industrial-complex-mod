@@ -97,10 +97,32 @@ public final class SlbmNet {
         @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
     }
 
+    /** S2C: Triggers client-side War Thunder nuclear flash, expanding 3D mushroom cloud, shockwave & camera shake. */
+    public record NukeDetonation(double x, double y, double z, int blastRadius, int durationTicks) implements CustomPacketPayload {
+        public static final Type<NukeDetonation> TYPE = new Type<>(Reg.id("nuke_detonation"));
+        public static final StreamCodec<FriendlyByteBuf, NukeDetonation> CODEC = StreamCodec.of(
+                (b, v) -> {
+                    b.writeDouble(v.x);
+                    b.writeDouble(v.y);
+                    b.writeDouble(v.z);
+                    b.writeVarInt(v.blastRadius);
+                    b.writeVarInt(v.durationTicks);
+                },
+                b -> new NukeDetonation(b.readDouble(), b.readDouble(), b.readDouble(), b.readVarInt(), b.readVarInt()));
+        @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
+    }
+
+    @FunctionalInterface
+    public interface NukeDetonationHandler {
+        void onDetonation(double x, double y, double z, int blastRadius, int durationTicks);
+    }
+
     private static CompoundTag safeNbt(CompoundTag t) { return t == null ? new CompoundTag() : t; }
 
     /** Wired on client setup by StrategicClient. */
     public static Consumer<CompoundTag> clientHandler = t -> {};
+    /** Wired on client setup by StrategicClient for nuclear flash + 3D mushroom cloud VFX. */
+    public static NukeDetonationHandler nukeDetonationHandler = (x, y, z, r, dur) -> {};
 
     public static void register(RegisterPayloadHandlersEvent e) {
         var r = e.registrar("1").optional();
@@ -111,6 +133,18 @@ public final class SlbmNet {
             if (ctx.player() instanceof ServerPlayer sp) handleLaunch(sp, pkt);
         }));
         r.playToClient(Sync.TYPE, Sync.CODEC, (pkt, ctx) -> ctx.enqueueWork(() -> clientHandler.accept(pkt.data())));
+        r.playToClient(NukeDetonation.TYPE, NukeDetonation.CODEC, (pkt, ctx) -> ctx.enqueueWork(() ->
+                nukeDetonationHandler.onDetonation(pkt.x(), pkt.y(), pkt.z(), pkt.blastRadius(), pkt.durationTicks())));
+    }
+
+    /** Broadcasts nuclear detonation VFX (blinding white flash, 3D mushroom cloud, shockwave) to all players within 2,400 blocks. */
+    public static void sendNukeDetonation(ServerLevel sl, double x, double y, double z, int blastRadius, int durationTicks) {
+        NukeDetonation pkt = new NukeDetonation(x, y, z, blastRadius, durationTicks);
+        for (ServerPlayer sp : sl.players()) {
+            if (sp.distanceToSqr(x, y, z) <= 2400.0 * 2400.0) {
+                PacketDistributor.sendToPlayer(sp, pkt);
+            }
+        }
     }
 
     /** Server helper (e.g. from /indc slbm) to open the SLBM Launch Console for a player. */

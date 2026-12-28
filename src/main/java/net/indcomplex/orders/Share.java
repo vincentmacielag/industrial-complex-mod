@@ -268,7 +268,9 @@ public final class Share {
     static String lines(State st, MinecraftServer server, Order o, Planner.Result p, List<Planner.Spot> spots) {
         Item goal = Prices.item(o.item);
         if (!on() || goal == null) return "";
-        Place home = spots.stream().filter(s -> Planner.jobsFor(goal).stream().anyMatch(j -> s.jobs.contains(j.id()))).map(s -> st.places.get(s.pos)).filter(java.util.Objects::nonNull).findFirst().orElse(null);
+        Place home = spots.stream().filter(s -> Planner.jobsFor(goal).stream().anyMatch(j -> s.jobs.contains(j.id()) && !s.deny.containsKey(j.id())))
+                .sorted(java.util.Comparator.comparingInt((Planner.Spot s) -> s.onHome ? 0 : 1).thenComparingInt(s -> s.reachable ? 0 : 1))
+                .map(s -> st.places.get(s.pos)).filter(java.util.Objects::nonNull).findFirst().orElse(null);
         List<Item> chain = st.chain.computeIfAbsent(goal, g -> List.copyOf(Planner.plan(0, g, 1, -1, new Planner.Ledger(), spots, new HashSet<>()).makes.keySet()));
         List<String> out = new ArrayList<>();
         // what runs now
@@ -288,13 +290,22 @@ public final class Share {
             items.forEach((i, n) -> { int step = chain.indexOf(i) + 1; if (one.size() < 3) one.add(n + " " + Planner.name(i) + (step > 0 ? " (step " + step + " of " + chain.size() + ")" : "")); });
             out.add("Made " + at + ": " + String.join(", ", one) + (items.size() > 3 ? " and " + (items.size() - 3) + " more" : "") + ".");
         });
-        // what comes later from another building
+        // what comes later from another building (prefer a machine on the order's own facility/yard first so we never report a distant workshop when home can make it)
         Map<String, Map<Item, Integer>> later = new LinkedHashMap<>();
         List<Map.Entry<Item, Integer>> makes = new ArrayList<>(p.makes.entrySet());
         java.util.Collections.reverse(makes);   // the parts nearest to the product first
         for (var e : makes) {
             if (e.getKey() == goal || busy.contains(e.getKey()) || p.noMachine.containsKey(e.getKey())) continue;
-            Place at = spots.stream().filter(s -> Planner.jobsFor(e.getKey()).stream().anyMatch(j -> s.jobs.contains(j.id()) && !s.deny.containsKey(j.id()))).map(s -> st.places.get(s.pos)).filter(java.util.Objects::nonNull).findFirst().orElse(null);
+            Place at = null;
+            int bestRank = 9;
+            for (Planner.Spot s : spots) {
+                if (!Planner.jobsFor(e.getKey()).stream().anyMatch(j -> s.jobs.contains(j.id()) && !s.deny.containsKey(j.id()))) continue;
+                Place pl = st.places.get(s.pos);
+                if (pl == null) continue;
+                int rank = (home != null && pl.yard == home.yard && pl.title.equals(home.title) ? 0
+                        : home != null && pl.yard == home.yard ? 1 : 2) + (s.reachable ? 0 : 4);
+                if (rank < bestRank) { bestRank = rank; at = pl; }
+            }
             if (at != null && (home == null || at.yard != home.yard || !at.title.equals(home.title))) later.computeIfAbsent(where(home, at), k -> new LinkedHashMap<>()).put(e.getKey(), e.getValue());
         }
         later.forEach((at, items) -> out.add("To be made " + at + ": " + list(items, 4) + "."));
@@ -466,18 +477,19 @@ public final class Share {
             int y = to == null ? -1 : yard(lv, owner, to), n = om.loose(o);
             if (y < 0 || n <= 0) continue;
             Predicate<ItemStack> fits = s -> Contracts.matches(s, o.item, o.minGrade);
-            n -= speak(om, lv, boxes.getOrDefault(y, List.of()), fits, n, spoken, null, null, Integer.MAX_VALUE);
+            n -= road(lv.getServer(), owner, y, lv, fits);
+            if (n > 0) n -= speak(om, lv, boxes.getOrDefault(y, List.of()), fits, n, spoken, null, null, Integer.MAX_VALUE);
             if (n > 0) lacks.add(new Lack(o, to, fits, new int[]{n}));
         }
-        Set<String> pairs = new HashSet<>();
-        for (Haul h : Hauls.get(lv.getServer()).list) if (h.owner.equals(owner)) pairs.add(yard(lv, owner, h.from) + ">" + yard(lv, owner, h.to));
+        Map<String, Integer> pairCount = new HashMap<>();
+        for (Haul h : Hauls.get(lv.getServer()).list) if (h.owner.equals(owner)) pairCount.merge(yard(lv, owner, h.from) + ">" + yard(lv, owner, h.to), 1, Integer::sum);
         Set<String> refused = new HashSet<>();            // way + account that does not pay for it now
         Map<Integer, String> payer = new HashMap<>();
         for (Lack l : lacks) payer.computeIfAbsent(l.order.id, k -> SupplyLink.account(lv.getServer(), l.order));
         for (Lack first : lacks) for (var src : boxes.entrySet()) {
             int y = yard(lv, owner, first.to);
             String pair = src.getKey() + ">" + y;
-            if (src.getKey() == y || first.n[0] <= 0 || pairs.contains(pair) || refused.contains(pair + payer.get(first.order.id))) continue;
+            if (src.getKey() == y || first.n[0] <= 0 || pairCount.getOrDefault(pair, 0) >= 3 || refused.contains(pair + payer.get(first.order.id))) continue;
             // one truck takes everything that goes this way now
             List<int[]> slots = new ArrayList<>();
             List<BlockPos> at = new ArrayList<>();
@@ -532,7 +544,7 @@ public final class Share {
                 no.accept("Too far to carry: " + list(what, 4) + " " + place + ". The haulage firm brings it for " + Money.fmt(plan[0]) + " in about " + minutes(takes) + " min, but " + why + ".");
                 continue;
             }   // paid first: nothing rides for free
-            pairs.add(pair);
+            pairCount.merge(pair, 1, Integer::sum);
             for (int id : rides) if (lacks.stream().noneMatch(l -> l.order.id == id && l.n[0] > 0)) st.waits.remove(id);
             Haul h = new Haul();
             for (int i = 0; i < slots.size(); i++) {
@@ -553,6 +565,28 @@ public final class Share {
         int n = 0;
         for (Haul h : Hauls.get(s).list) if (h.owner.equals(owner) && yard(lv, owner, h.to) == yard) for (ItemStack g : h.goods) if (fits.test(g)) n += g.getCount();
         return n;
+    }
+
+    /** Inter-yard haulage goods currently in transit for this owner (unified with SupplyData.parcels so Managers never double-buy or mark in-transit orders stuck). */
+    public static Map<Item, Integer> haulsComing(MinecraftServer s, UUID owner) {
+        Map<Item, Integer> out = new HashMap<>();
+        if (s == null || owner == null) return out;
+        for (Haul h : Hauls.get(s).list) {
+            if (!owner.equals(h.owner)) continue;
+            for (ItemStack g : h.goods) if (!g.isEmpty()) out.merge(g.getItem(), g.getCount(), Integer::sum);
+        }
+        return out;
+    }
+
+    /** Latest arrival tick among inter-yard haulage trucks carrying any item in kinds (0 if none). */
+    public static long latestHaulArrival(MinecraftServer s, UUID owner, Set<Item> kinds) {
+        if (s == null || owner == null || kinds == null || kinds.isEmpty()) return 0;
+        long arrive = 0;
+        for (Haul h : Hauls.get(s).list) {
+            if (!owner.equals(h.owner)) continue;
+            for (ItemStack g : h.goods) if (!g.isEmpty() && kinds.contains(g.getItem())) { arrive = Math.max(arrive, h.arrive); break; }
+        }
+        return arrive;
     }
 
     /** Sets up to n of the fitting goods aside; returns how many there were. got = {container, {slot, count}}. */
@@ -622,7 +656,27 @@ public final class Share {
                 if (s.isEmpty()) h.goods.remove(i); else h.goods.set(i, s);
             }
             if (h.goods.isEmpty()) d.list.remove(h);
-            else if (!h.told) { h.told = true; Bank.tell(lv.getServer(), h.owner, "The haulage firm waits at " + h.to.getX() + ", " + h.to.getZ() + ": no room in a chest there.", false); }
+            else {
+                // Sibling storage racks/bins may sit across an adjacent unloaded chunk border: load 3x3 chunks around end once and retry
+                for (int dx = -16; dx <= 16; dx += 16) for (int dz = -16; dz <= 16; dz += 16) {
+                    BlockPos nb = end.offset(dx, 0, dz);
+                    if (!ChunkGate.has(lv, nb)) ChunkGate.loadBriefly(lv, nb);
+                }
+                List<BlockPos> moreBoxes = new ArrayList<>(om.spare(h.owner, lv, end));
+                moreBoxes.removeIf(p -> !ChunkGate.has(lv, p) || lv.getBlockEntity(p) instanceof net.indcomplex.ship.ShipCrateBE || !(OrderManager.storage(lv.getBlockEntity(p))) || !Sites.mayUse(lv, h.owner, p));
+                moreBoxes.sort(java.util.Comparator.comparingDouble(p -> p.distSqr(end)));
+                for (int i = h.goods.size() - 1; i >= 0; i--) {
+                    ItemStack s = h.goods.get(i);
+                    for (BlockPos p : moreBoxes) {
+                        if (s.isEmpty()) break;
+                        IItemHandler to = walk(lv, h.owner, end, p) && ChunkGate.has(lv, p) ? Links.handler(lv, p) : null;
+                        if (to != null) s = ItemHandlerHelper.insertItemStacked(to, s.copy(), false);
+                    }
+                    if (s.isEmpty()) h.goods.remove(i); else h.goods.set(i, s);
+                }
+                if (h.goods.isEmpty()) d.list.remove(h);
+                else if (!h.told) { h.told = true; Bank.tell(lv.getServer(), h.owner, "The haulage firm waits at " + h.to.getX() + ", " + h.to.getZ() + ": no room in a chest there.", false); }
+            }
             d.setDirty();
             om.again(h.owner);
         }

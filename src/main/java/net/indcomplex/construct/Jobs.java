@@ -79,10 +79,19 @@ public final class Jobs {
     /** What the reserved ground of a launch site cost: it comes off the pad that goes there. */
     public static final long RESERVE = 5_000;
 
+    /** True when u owns this site or belongs to the active company that paid for it / holds its land. */
+    private static boolean mayManage(ServerLevel lv, Site s, UUID u) {
+        if (s == null || u == null) return false;
+        if (u.equals(s.owner)) return true;
+        if (s.payer != null && !s.payer.isEmpty() && net.indcomplex.business.Business.isMember(s.payer, u)) return true;
+        var c = net.indcomplex.property.PropertyData.get(lv).claimAt(s.cx, s.cz);
+        return c != null && c.isMember(u);
+    }
+
     public static Site reserve(ServerLevel lv, ServerPlayer p, String what, int x, int z) {
         if (!what.equals("launch_heron") && !what.equals("launch_anvil") || !net.indcomplex.turnkey.Turnkey.on()) return null;
         for (Site g : ConstructData.get(lv).sites.values())
-            if (g.done && g.what.equals("launch_ground") && x >= g.x0b && x <= g.x1b && z >= g.z0b && z <= g.z1b && p.getUUID().equals(g.owner)) return g;
+            if (g.done && g.what.equals("launch_ground") && x >= g.x0b && x <= g.x1b && z >= g.z0b && z <= g.z1b && mayManage(lv, g, p.getUUID())) return g;
         return null;
     }
 
@@ -153,7 +162,7 @@ public final class Jobs {
     public static Result upgrade(ServerPlayer p, int siteId, boolean free) {
         ServerLevel lv = p.server.overworld();
         Site old = ConstructData.get(lv).sites.get(siteId);
-        if (old == null || !old.owner.equals(p.getUUID())) return Result.no("That isn't your building.");
+        if (old == null || !mayManage(lv, old, p.getUUID())) return Result.no("That isn't your building.");
         if (!old.done) return Result.no("It is still being built.");
         long price = upgradeCost(old);
         if (price < 0) return Result.no("Already at the top tier.");
@@ -222,7 +231,7 @@ public final class Jobs {
         for (Site o : d.sites.values()) {
             if (o == old || o.x1b < plan.x0 || o.x0b > plan.x1 || o.z1b < plan.z0 || o.z0b > plan.z1) continue;
             if (!o.done) return Result.no("The crew is still working there.");
-            if (fort && !o.wall && o.owner.equals(p.getUUID()) && o.floorY == plan.floorY && flat(o, plan)) { yards.add(o); continue; }
+            if (fort && !o.wall && mayManage(lv, o, p.getUUID()) && o.floorY == plan.floorY && flat(o, plan)) { yards.add(o); continue; }
             if (!(s.wall && o.wall)) others.addAll(o.pos);
         }
         others.addAll(net.indcomplex.fort.FortOrders.standing(lv, plan.x0, plan.z0, plan.x1, plan.z1));
@@ -429,9 +438,13 @@ public final class Jobs {
             BlockPos q = s.pos.get(s.next);
             if (lv.getBlockState(q).hasBlockEntity() && !Halls.goes(s, q, lv.getBlockState(q)) && !fitting(lv, s.carry, q, lv.getBlockState(q))) continue;   // somebody put a chest there meanwhile
             if ((Halls.is(s.what) || s.care) && !Halls.stillClear(lv, s, q)) continue;
-            lv.setBlock(q, s.state.get(s.next), FLAGS);
+            BlockState st = s.state.get(s.next);
+            lv.setBlock(q, st, FLAGS);
             if (s.owner != null && lv.getBlockEntity(q) instanceof net.minecraft.world.level.block.entity.BaseContainerBlockEntity)
                 net.indcomplex.orders.Sites.put(lv, q, s.owner);
+            if (s.owner != null && lv == lv.getServer().overworld() && st.is(net.indcomplex.cargo.CargoBlocks.BAY.get())) {
+                net.indcomplex.cargo.CargoBlocks.registerBay(lv, q, s.owner, s.payer);
+            }
         }
     }
 
@@ -543,7 +556,7 @@ public final class Jobs {
         ServerLevel lv = p.server.overworld();
         ConstructData d = ConstructData.get(lv);
         Site s = d.sites.get(siteId);
-        if (s == null || !s.owner.equals(p.getUUID())) return Result.no("That isn't your job.");
+        if (s == null || !mayManage(lv, s, p.getUUID())) return Result.no("That isn't your job.");
         if (s.done) return Result.no("It is already finished.");
         cleanup(lv, s);
         repave(lv, s);
@@ -571,7 +584,7 @@ public final class Jobs {
         ServerLevel lv = p.server.overworld();
         ConstructData d = ConstructData.get(lv);
         Site s = d.sites.get(siteId);
-        if (s == null || !s.owner.equals(p.getUUID())) return Result.no("That isn't your building.");
+        if (s == null || !mayManage(lv, s, p.getUUID())) return Result.no("That isn't your building.");
         String no = GroundWork.cannot(lv, s);
         if (!no.isEmpty()) return Result.no(no);
         s.cleaning = 2;

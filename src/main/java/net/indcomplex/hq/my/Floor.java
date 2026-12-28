@@ -141,9 +141,21 @@ public final class Floor {
 
     static Map<FabRole, IndustrialNpc> crew(ServerPlayer p, Places.Place q) { return crew(p, q, Plant.CHIP); }
 
-    /** A crew works only on the orders of the player who hired them. */
+    /** A crew works on orders of the player who hired them, or any partner/owner on a company facility. */
     static boolean mine(ServerPlayer p, Map<FabRole, Member> crew) {
         return crew.values().stream().anyMatch(m -> p.getUUID().equals(m.owner()));
+    }
+
+    static boolean canControl(ServerPlayer p, Places.Place q, UUID owner) {
+        if (owner == null) return false;
+        if (p.getUUID().equals(owner)) return true;
+        return q != null && q.account.startsWith("b:")
+                && net.indcomplex.manage.Crew.role(p.server, q.account, p.getUUID()) >= net.indcomplex.business.BizData.PARTNER
+                && net.indcomplex.manage.Crew.role(p.server, q.account, owner) >= net.indcomplex.business.BizData.EMPLOYEE;
+    }
+
+    static boolean mine(ServerPlayer p, Places.Place q, Map<FabRole, Member> crew) {
+        return crew.values().stream().anyMatch(m -> canControl(p, q, m.owner()));
     }
 
     private static String crewName(Plant plant) { return plant.title.charAt(0) + plant.title.substring(1).toLowerCase(Locale.ROOT) + " crew"; }
@@ -214,7 +226,7 @@ public final class Floor {
         if (at.isEmpty()) out.add(row("floorall" + key, hired + "not paid", "No " + plant.word + " machine of yours stands here, so the crew does nothing and costs nothing. Buy machines, or let them go."));
         else out.add(row("floorall" + key, hired + Money.fmt(day) + " a game day",
                 missing > 0 ? "All the others: " + Money.fmt(missing) + " now (the first day), then " + Money.fmt(missing) + " a game day. Paid from " + payer + "."
-                        : mine(p, crew) ? plant == Plant.INGOT ? "The crew is complete. They melt what you pick on Make and sell." : "The crew is complete. They work on your open " + plant.word + " orders."
+                        : mine(p, q, crew) ? plant == Plant.INGOT ? "The crew is complete. They melt what you pick on Make and sell." : "The crew is complete. They work on your open " + plant.word + " orders."
                         : "The crew is complete. They work only for the player who hired them.",
                 missing == 0 ? new Action[0] : new Action[]{pay(p, "floor:all", "Hire all - " + payer, missing, all)}));
         for (FabRole r : roles) {
@@ -231,7 +243,7 @@ public final class Floor {
             }
             a.putString("ask", "Let " + m.name() + " (" + r.title + ") go?");
             String d = m.name() + ": " + (m.npc() != null ? FabCrew.status(m.npc()).replaceAll("\\.+$", "") : "Away from the loaded area") + ". " + r.does + ". " + Money.fmt(r.wage) + " a game day.";
-            if (p.getUUID().equals(m.owner())) out.add(row("floor" + r.id, r.title, d, new Action("floor:fire", "Let go", a, true)));
+            if (canControl(p, q, m.owner())) out.add(row("floor" + r.id, r.title, d, new Action("floor:fire", "Let go", a, true)));
             else out.add(row("floor" + r.id, r.title, d + " Hired by another player: only they can let them go."));
         }
         out.add(row("flooraway" + key, "While you are away", plant == Plant.INGOT ? "The furnaces need a Manager (further down) and only work while this land is loaded: somebody near it, or a machine beside them with an open order."
@@ -306,12 +318,12 @@ public final class Floor {
         Map<FabRole, Member> crew = team(p, q, plant);
         if (crew.isEmpty()) return;
         String key = plant == Plant.CHIP ? "" : "_" + plant.name().toLowerCase(Locale.ROOT);
-        if (!mine(p, crew)) {
+        if (!mine(p, q, crew)) {
             out.add(row("floorother" + key, "The crew works for another player", "Only the player who hired them can order from them."));
             return;
         }
-        for (Order o : OrderManager.get(p.server).orders(p.getUUID())) {
-            if (!plantOrder(o, plant)) continue;
+        for (Order o : OrderManager.get(p.server).openOrders()) {
+            if (!plantOrder(o, plant) || !canControl(p, q, o.owner)) continue;
             CompoundTag a = new CompoundTag();
             a.putInt("order", o.id);
             a.putString("plant", plant.name());
@@ -349,7 +361,7 @@ public final class Floor {
         boolean making = false;
         Set<String> waits = new LinkedHashSet<>();   // why nothing is made, from the crew themselves
         for (Member m : crew.values()) {
-            if (m.npc() == null || !p.getUUID().equals(m.owner())) continue;
+            if (m.npc() == null || !canControl(p, q, m.owner())) continue;
             String now = FabCrew.status(m.npc());
             if (now.startsWith("Making") || now.startsWith("Finish")) making = true;
             else if (now.equals("Paused")) waits.add(FabRole.title(m.npc().role()) + " is paused");
@@ -359,11 +371,13 @@ public final class Floor {
         if (hired < plant.roles().size()) out.add(row("floorbare" + key, crewName(plant) + ": " + hired + " of " + plant.roles().size() + " hired", "", staff));
         Action goMake = PlantDesk.on() ? PlantDesk.page("MAKE", "Open Production") : staff;
         int orders = 0;
-        for (Order o : OrderManager.get(p.server).orders(p.getUUID())) {
-            if (!plantOrder(o, plant)) continue;
+        for (Order o : OrderManager.get(p.server).openOrders()) {
+            boolean ours = o.owner != null && (p.getUUID().equals(o.owner)
+                    || (q.account.startsWith("b:") && net.indcomplex.manage.Crew.role(p.server, q.account, o.owner) >= net.indcomplex.business.BizData.EMPLOYEE));
+            if (!ours || !plantOrder(o, plant)) continue;
             orders++;
             boolean runs = making && !o.paused;
-            String state = !mine(p, crew) ? "" : runs ? "Making: " : "Waiting: ";
+            String state = !mine(p, q, crew) ? "" : runs ? "Making: " : "Waiting: ";
             String detail = runs || waits.isEmpty() ? PlantDesk.brief(o.note) : waits.stream().filter(w -> !w.isEmpty()).map(w -> Character.toUpperCase(w.charAt(0)) + w.substring(1)).distinct().collect(java.util.stream.Collectors.joining(". ")) + ".";
             if (PlantDesk.on()) out.add(row("floornow" + o.id, state + line(o), detail, goMake));
             else out.add(row("floornow" + o.id, state + line(o), detail));
@@ -378,8 +392,12 @@ public final class Floor {
         if (q.claim == null) return box;
         PropertyData pd = PropertyData.get(p.server.overworld());
         List<Claim> rest = new ArrayList<>(), found = new ArrayList<>(List.of(q.claim));
+        String qb = q.claim.company() ? q.claim.biz : "";
         for (Collection<Claim> all : List.of(pd.lots.values(), pd.deeds, pd.exts))
-            for (Claim c : all) if (c != q.claim && Objects.equals(c.owner, q.claim.owner) && Objects.equals(c.biz, q.claim.biz)) rest.add(c);
+            for (Claim c : all) {
+                String cb = c.company() ? c.biz : "";
+                if (c != q.claim && (qb.isEmpty() ? Objects.equals(c.owner, q.claim.owner) && cb.isEmpty() : qb.equals(cb))) rest.add(c);
+            }
         for (int i = 0; i < found.size(); i++) {
             Claim a = found.get(i);
             for (var it = rest.iterator(); it.hasNext(); ) {
@@ -442,13 +460,13 @@ public final class Floor {
         OrderManager om = OrderManager.get(p.server);
         if (action.equals("floor:cancel")) {
             Order o = om.order(a.getInt("order"));
-            if (o == null || !o.owner.equals(p.getUUID()) || !plantOrder(o, plant)) return Outcome.no("That order is not yours to cancel.");
+            if (o == null || !canControl(p, q, o.owner) || !plantOrder(o, plant)) return Outcome.no("That order is not yours to cancel.");
             om.cancel(o.id);
             return Outcome.yes("Order #" + o.id + " cancelled.");
         }
         if (action.equals("floor:resume") || action.equals("floor:pause")) {
             Order o = om.order(a.getInt("order"));
-            if (o == null || o.state.over() || !o.owner.equals(p.getUUID()) || !plantOrder(o, plant)) return Outcome.no("That order is not yours.");
+            if (o == null || o.state.over() || !canControl(p, q, o.owner) || !plantOrder(o, plant)) return Outcome.no("That order is not yours.");
             boolean resume = action.equals("floor:resume");
             om.setPaused(o.id, !resume);
             if (resume) {
@@ -467,8 +485,10 @@ public final class Floor {
             DeskData.Desk desk = PlantDesk.on() ? PlantDesk.peek(p.server, q) : null;
             if (desk != null && desk.paused) return Outcome.no("This facility is paused. Start it again first.");
             Map<FabRole, Member> crew = team(p, q, plant);
-            if (!crew.isEmpty() && !mine(p, crew)) return Outcome.no("The crew here works only for the player who hired them.");
-            Order o = om.create(p.getUUID(), Order.MANUAL, -1, item, qty);
+            if (!crew.isEmpty() && !mine(p, q, crew)) return Outcome.no("The crew here works only for the player who hired them.");
+            UUID maker = crew.values().stream().map(Member::owner).filter(u -> p.getUUID().equals(u)).findFirst()
+                    .orElseGet(() -> crew.values().stream().map(Member::owner).filter(u -> canControl(p, q, u)).findFirst().orElse(p.getUUID()));
+            Order o = om.create(maker, Order.MANUAL, -1, item, qty);
             PlantDesk.made(p, q, o);   // 040 parity: its parts are paid by the facility
             if (o == null) return Outcome.no("Hire the crew first: an order needs someone of your own to work on it.");
             return Outcome.yes(line(o) + " is on the list.");
@@ -478,7 +498,7 @@ public final class Floor {
         if (action.equals("floor:fire")) {
             Member m = asked == null ? null : team(p, q, plant).get(asked);
             if (m == null) return Outcome.no("That person does not work here any more.");
-            if (!p.getUUID().equals(m.owner())) return Outcome.no("Only the one who hired them can let them go.");
+            if (!canControl(p, q, m.owner())) return Outcome.no("Only the one who hired them can let them go.");
             ShopRegistry reg = ShopRegistry.get(p.server);
             if (m.npc() != null) m.npc().fire(p);
             else {

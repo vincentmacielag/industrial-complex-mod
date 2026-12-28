@@ -81,6 +81,9 @@ public class MyScreen extends FitScreen {
     private String filter = "", pick = "", pageFilter = "";
     private int qty = 1;
     private final List<String[]> items = new ArrayList<>();
+    private List<Component> tip;
+
+    private static String displayName(String raw) { return "Myself".equals(raw) ? "Personal (No Company)" : raw; }
 
     private record Hit(int x, int y, int w, int h, Runnable run) {
         boolean in(double mx, double my) { return mx >= x && mx < x + w && my >= y && my < y + h; }
@@ -242,6 +245,7 @@ public class MyScreen extends FitScreen {
 
     @Override protected void draw(GuiGraphics g, int mx, int my, float pt) {
         hits.clear();
+        tip = null;
         int x = (width - W) / 2, y = (height - H) / 2;
         g.fill(0, 0, width, height, 0x8C000000);
         g.fill(x - 1, y - 1, x + W + 1, y + H + 1, EDGE);
@@ -257,6 +261,10 @@ public class MyScreen extends FitScreen {
         // Top-right navigation controls
         int right = topBtn(g, x + W - 4, y + 3, "Close", mx, my, this::onClose);
         if (where.isEmpty()) right = topBtn(g, right, y + 3, "Home", mx, my, TabletApps::home);
+        if (!list && place.isEmpty() && account.startsWith("b:")) {
+            String bizId = account.substring(2);
+            right = topBtn(g, right, y + 3, "Members & Invites", mx, my, () -> net.indcomplex.client.business.BizScreen.openPeople(bizId));
+        }
 
         if (list) {
             g.drawString(font, "MY COMPANY", x + 8, y + 6, GOLD, false);
@@ -314,7 +322,7 @@ public class MyScreen extends FitScreen {
                 g.drawString(font, bal, rx, y + 6, GREEN, false);
                 rx -= 8;
             }
-            String name = data.getString("name");
+            String name = displayName(data.getString("name"));
             g.drawString(font, cut(name, Math.max(20, rx - nx)), nx, y + 6, GOLD, false);
 
             // Tab Bar (row 2 of header) with red/amber alert badges
@@ -389,9 +397,13 @@ public class MyScreen extends FitScreen {
         else if (list || cards) listPage(g, lx, ly, lw, lh, mx, my);
         else companyPage(g, lx, ly, lw, lh, mx, my);
 
-        if (order) btn(g, lx, y + H - footer - 18, 86, 15, "+ Robot Order", BTN, BTN_HI, EDGE, TXT, mx, my, 0, height,
-                () -> { picking = true; filter = ""; pick = ""; qty = 1; scroll.off = 0; });
-        if (foot1 != null && !picking) btn(g, lx, y + H - footer - 18, 102, 15, foot1, GREEN_BTN, GREEN_BTN_HI, GREEN, TXT, mx, my, 0, height,
+        int botX = lx;
+        if (order) {
+            btn(g, botX, y + H - footer - 18, 86, 15, "+ Robot Order", BTN, BTN_HI, EDGE, TXT, mx, my, 0, height,
+                    () -> { picking = true; filter = ""; pick = ""; qty = 1; scroll.off = 0; });
+            botX += 90;
+        }
+        if (foot1 != null && !picking) btn(g, botX, y + H - footer - 18, 102, 15, foot1, GREEN_BTN, GREEN_BTN_HI, GREEN, TXT, mx, my, 0, height,
                 list ? () -> MyClient.newCompany(where) : () -> go(account, "ADD"));
 
         // Footer
@@ -409,6 +421,7 @@ public class MyScreen extends FitScreen {
 
         if (ask != null) confirm(g, x, y, mx, my);
         if (typeRow != null) amount(g, x, y, mx, my);
+        if (tip != null && !tip.isEmpty() && ask == null && typeRow == null) g.renderComponentTooltip(font, tip, mx, my);
     }
 
     /** Compact 1-click operations control bar inside every Company page: Autonomous ON/OFF, Hire Manager, Auto-Buy budget, Integration link. */
@@ -430,18 +443,29 @@ public class MyScreen extends FitScreen {
             btn(g, cx, y + 3, mw, 14, mgrLbl, GREEN_BTN, GREEN_BTN_HI, GREEN, TXT, mx, my, 0, height,
                     () -> send("hire_manager", new CompoundTag()));
             cx += mw + 6;
-            g.drawString(font, "Hire a manager to auto-buy supplies & run contracts", cx, y + 6, AMBER, false);
+            int hintW = x + w - 6 - cx;
+            if (hintW > 20) g.drawString(font, cut("Hire a manager to auto-buy supplies & run contracts", hintW), cx, y + 6, AMBER, false);
         } else {
             cx += pill(g, cx, y + 5, "MANAGER", GREEN, GREEN_BG) + 5;
             String buyLbl = sup > 0 ? "Auto-Buy: " + shortMoney(sup) + "/d" : "Auto-Buy: OFF";
             int bw = font.width(buyLbl) + 12;
             btn(g, cx, y + 3, bw, 14, buyLbl, sup > 0 ? CYAN_BTN : GREY_BG, sup > 0 ? CYAN_BTN_HI : BTN_HI, sup > 0 ? CYAN : GREY, sup > 0 ? TXT : DIM, mx, my, 0, height,
                     () -> send("toggle_autobuy", new CompoundTag()));
+            if (mx >= cx && mx < cx + bw && my >= y + 3 && my < y + 17) {
+                tip = List.of(
+                        Component.literal(sup > 0 ? "Manager Auto-Buy: " + Money.fmt(sup) + "/day" : "Manager Auto-Buy: OFF"),
+                        Component.literal(sup > 0 ? "Click to turn automatic supply buying OFF." : "Click to turn ON automatic supply buying ($50,000/day)."));
+            }
             cx += bw + 3;
             if (sup > 0) {
                 btn(g, cx, y + 3, 16, 14, "+", BTN, BTN_HI, EDGE, TXT, mx, my, 0, height, () -> {
                     CompoundTag t = new CompoundTag(); t.putBoolean("bump", true); send("toggle_autobuy", t);
                 });
+                if (mx >= cx && mx < cx + 16 && my >= y + 3 && my < y + 17) {
+                    tip = List.of(
+                            Component.literal("Raise Daily Auto-Buy Budget"),
+                            Component.literal("Current: " + Money.fmt(sup) + "/day. Click to cycle ($50k -> $100k -> $250k -> $500k -> $1M -> $2.5M)."));
+                }
                 cx += 20;
             }
             String link = data.getString("flowLink");
@@ -490,10 +514,10 @@ public class MyScreen extends FitScreen {
             int sx = cx + i * (slotW + 4);
             int dot = stuck > 0 ? RED : on ? GREEN : AMBER;
             String pct = ch.contains("pct") ? " " + ch.getInt("pct") + "%" : "";
-            String title = cut(ch.getString("title") + pct, slotW - 76);
+            String title = cut(ch.getString("title") + pct, slotW - 84);
             g.fill(sx + 2, y + 7, sx + 6, y + 13, dot);
             g.drawString(font, title, sx + 9, y + 6, TXT, false);
-            int bw = 66;
+            int bw = 74;
             btn(g, sx + slotW - bw, y + 3, bw, 14, "Supply Chain", CYAN_BTN, CYAN_BTN_HI, CYAN, TXT, mx, my, 0, height, () -> openChain(cid));
         }
         if (pages > 1) {
@@ -653,7 +677,7 @@ public class MyScreen extends FitScreen {
                     g.drawString(font, money, rightLim - font.width(money), cy + 5, c.getLong("today") > 0 ? GREEN : DIM, false);
                     rightLim -= font.width(money) + 8;
                 }
-                g.drawString(font, cut(c.getString("name"), Math.max(20, rightLim - nameX)), nameX, cy + 5, e.isPlace() ? TXT : GOLD, false);
+                g.drawString(font, cut(displayName(c.getString("name")), Math.max(20, rightLim - nameX)), nameX, cy + 5, e.isPlace() ? TXT : GOLD, false);
 
                 int ty = cy + 16;
                 if (!e.isPlace() && c.contains("staffSum")) {
@@ -689,7 +713,7 @@ public class MyScreen extends FitScreen {
                     boolean isPlace = e.isPlace();
                     String key = c.getString("key"), to = c.getString("account");
                     hits.add(new Hit(left, hy, x + w - left, hh, () -> {
-                        if (isPlace) goPlace(key, "p:" + minecraft.player.getUUID(), "JOBS"); else go(to, "FACILITIES");
+                        if (isPlace) goPlace(key, to.isEmpty() ? "p:" + minecraft.player.getUUID() : to, "JOBS"); else go(to, "FACILITIES");
                     }));
                 }
             }

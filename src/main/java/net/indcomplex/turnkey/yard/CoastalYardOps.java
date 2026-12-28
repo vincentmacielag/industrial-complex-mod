@@ -166,7 +166,7 @@ public final class CoastalYardOps {
         Account paid = Account.charge(p, slot.price, "Install " + slot.title + " (" + e.name + ")");
         if (paid == null) return new OpResult(false, "You need " + Money.fmt(slot.price) + " (" + Business.payerName(p) + ").");
 
-        ServerLevel lv = p.serverLevel();
+        ServerLevel lv = p.server.overworld();
         DockDef d = DockDef.get(e.id);
         if (d == null) { d = e.toDockDef(); DockDef.registerDynamic(d); }
         CoastalYardBuilder.loadComplexChunks(lv, d);
@@ -177,6 +177,7 @@ public final class CoastalYardOps {
             boolean ok = DevCommands.place(lv, origin, facing, slot.machine);
             if (!ok) throw new IllegalStateException("Machine block not registered: " + slot.machine);
             if (lv.getBlockEntity(origin) instanceof ProductionMachineBlockEntity pmbe) {
+                ShopRegistry.owner(lv, origin, p.getUUID());
                 ShopRegistry.touchNow(pmbe);
             }
             e.installedEquip.add(slot.id);
@@ -254,7 +255,7 @@ public final class CoastalYardOps {
         Account paid = Account.charge(p, slot.price, "Install " + slot.title + " (" + e.name + ")");
         if (paid == null) return new OpResult(false, "You need " + Money.fmt(slot.price) + " (" + Business.payerName(p) + ").");
 
-        ServerLevel lv = p.serverLevel();
+        ServerLevel lv = p.server.overworld();
         DockDef d = DockDef.get(e.id);
         if (d == null) { d = e.toDockDef(); DockDef.registerDynamic(d); }
         CoastalYardBuilder.loadComplexChunks(lv, d);
@@ -376,7 +377,7 @@ public final class CoastalYardOps {
             return new OpResult(false, "Build the Nuclear Submarine Construction Complex first to hire " + role.title + "s.");
         }
 
-        ServerLevel lv = p.serverLevel();
+        ServerLevel lv = p.server.overworld();
         DockDef d = DockDef.get(e.id);
         if (d == null) { d = e.toDockDef(); DockDef.registerDynamic(d); }
         DockData dd = DockData.get(lv);

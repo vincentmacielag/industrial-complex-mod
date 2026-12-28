@@ -94,6 +94,23 @@ public final class CargoBlocks {
         return out;
     }
 
+    /**
+     * Registers a Loading Bay at pos in CargoData.bays under the active company account of the claim it stands on,
+     * else fallbackBiz (if active), else owner's personal UUID. Returns the resolved account key (or "").
+     */
+    public static String registerBay(ServerLevel lv, BlockPos pos, UUID owner, String fallbackBiz) {
+        if (lv == null || pos == null || lv != lv.getServer().overworld()) return "";
+        var claim = net.indcomplex.property.PropertyData.get(lv).claimAt(pos.getX(), pos.getZ());
+        String acc = "";
+        if (claim != null && claim.company()) acc = "biz:" + claim.biz;
+        else if (fallbackBiz != null && !fallbackBiz.isEmpty() && net.indcomplex.business.Business.nameOf(fallbackBiz) != null) acc = "biz:" + fallbackBiz;
+        else if (owner != null) acc = owner.toString();
+        else if (claim != null && claim.owner != null) acc = claim.owner.toString();
+        if (acc.isEmpty()) return "";
+        BayBlock.set(CargoData.get(lv.getServer()), pos, acc);
+        return acc;
+    }
+
     public abstract static class Facing extends HorizontalDirectionalBlock {
         Facing(Properties p) {
             super(p);
@@ -134,8 +151,9 @@ public final class CargoBlocks {
 
         @Override public void setPlacedBy(Level level, BlockPos pos, BlockState state, LivingEntity placer, ItemStack stack) {
             if (level instanceof ServerLevel sl && placer instanceof ServerPlayer p && sl == sl.getServer().overworld()) {
-                set(CargoData.get(sl.getServer()), pos, p.getUUID().toString());
-                p.sendSystemMessage(Component.literal("[Shipping] Loading Bay ready for your own goods. Right-click it with a stack to store it here."));
+                String acc = registerBay(sl, pos, p.getUUID(), net.indcomplex.business.Business.payerOf(p));
+                String who = acc.startsWith("biz:") ? Cargo.engine(sl.getServer()).env.name(acc) : "your own goods";
+                p.sendSystemMessage(Component.literal("[Shipping] Loading Bay ready for " + who + ". Right-click it with a stack to store it here."));
             } else if (placer instanceof ServerPlayer p)
                 p.sendSystemMessage(Component.literal("[Shipping] Trucks cannot come here: put the Loading Bay in the overworld."));
         }

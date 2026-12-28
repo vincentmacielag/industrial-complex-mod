@@ -117,12 +117,17 @@ public final class ChainRun {
         if (s.getTickCount() % EVERY != 37) return;
         ChainData d = ChainData.get(s);
         ContractBoard cb = ContractBoard.get(s);
+        if (!d.released.isEmpty() && d.released.removeIf(cid -> {
+            ContractBoard.Contract c = cb.find(cid);
+            return c == null || c.state != ContractBoard.S_AWARDED;
+        })) d.setDirty();
         for (Plan plan : List.copyOf(d.plans.values())) {
             if (!noCrewNeeded && plan.begun && !plan.manual && plan.mode.isEmpty()) {
                 ContractBoard.Contract c = cb.find(plan.cid);
                 if (c != null && c.state == ContractBoard.S_AWARDED && tryHealSingleSite(s, plan, c, d)) continue;
             }
             ServerPlayer p = s.getPlayerList().getPlayer(plan.owner);
+            if (p == null && plan.root != null && plan.root.startsWith("b:")) p = net.indcomplex.hq.my.Roster.api.boss(s, plan.root);
             if (p != null) round(p, plan);
         }
     }
@@ -137,7 +142,7 @@ public final class ChainRun {
     static void round(ServerPlayer p, Plan plan) {
         ContractBoard.Contract c = ContractBoard.get(p.server).find(plan.cid);
         ChainData d = ChainData.get(p.server);
-        boolean over = c == null || c.state != ContractBoard.S_AWARDED || Crew.role(p.server, plan.root, plan.owner) != BizData.OWNER;
+        boolean over = c == null || c.state != ContractBoard.S_AWARDED || Crew.role(p.server, plan.root, plan.owner) < BizData.PARTNER;
         if (!ChainNet.on()) plan.on = false;   // switched off: goods on the way still arrive
         if (!plan.begun) { if (over) { d.plans.remove(plan.cid); d.setDirty(); } return; }
         if (!over && tryHealSingleSite(p.server, plan, c, d)) return;
@@ -158,10 +163,11 @@ public final class ChainRun {
         ChainData d = ChainData.get(p.server);
         ContractBoard cb = ContractBoard.get(p.server);
         for (Plan plan : List.copyOf(d.plans.values())) {
-            if (!p.getUUID().equals(plan.owner) || !plan.begun) continue;
+            boolean coOp = plan.root != null && plan.root.startsWith("b:") && Crew.role(p.server, plan.root, p.getUUID()) >= BizData.PARTNER;
+            if (!p.getUUID().equals(plan.owner) && !coOp || !plan.begun) continue;
             ContractBoard.Contract c = cb.find(plan.cid);
             if (c == null || c.state != ContractBoard.S_AWARDED) continue;
-            if (Crew.role(p.server, plan.root, plan.owner) != BizData.OWNER) continue;
+            if (Crew.role(p.server, plan.root, plan.owner) < BizData.PARTNER) continue;
             tryHealSingleSite(p.server, plan, c, d);
         }
     }
@@ -170,19 +176,22 @@ public final class ChainRun {
     public static void releaseContract(MinecraftServer s, int contractId) {
         if (s == null || contractId < 0) return;
         ChainData d = ChainData.get(s);
+        boolean changed = d.released.add(contractId);
         Plan plan = d.plans.get(contractId);
-        if (plan == null) return;
-        plan.released = true;
-        if (!plan.manual && plan.mode.isEmpty() && plan.loads.isEmpty()) {
-            OrderManager om = OrderManager.get(s);
-            for (Line l : plan.lines.values()) {
-                if (l.order < 0) continue;
-                Order sub = om.order(l.order);
-                if (sub != null && !sub.state.over() && sub.kind == Order.MANUAL && sub.contractId != contractId) om.cancel(sub.id);
+        if (plan != null) {
+            plan.released = true;
+            changed = true;
+            if (!plan.manual && plan.mode.isEmpty() && plan.loads.isEmpty()) {
+                OrderManager om = OrderManager.get(s);
+                for (Line l : plan.lines.values()) {
+                    if (l.order < 0) continue;
+                    Order sub = om.order(l.order);
+                    if (sub != null && !sub.state.over() && sub.kind == Order.MANUAL && sub.contractId != contractId) om.cancel(sub.id);
+                }
+                d.plans.remove(contractId);
             }
-            d.plans.remove(contractId);
         }
-        d.setDirty();
+        if (changed) d.setDirty();
     }
 
     /** Probes whether fulfilling contract c genuinely spans >1 distinct owned account across the player's facilities. */
@@ -214,7 +223,7 @@ public final class ChainRun {
                     if (k.owner == null) continue;
                     String key = "c:" + k.kind.name() + ":" + k.id;
                     if (siteKeys.contains(key)) {
-                        accs.add(k.biz == null || k.biz.isEmpty() ? "p:" + k.owner : "b:" + k.biz);
+                        accs.add(k.company() ? "b:" + k.biz : "p:" + k.owner);
                         if (accs.size() > 1) return true;
                     }
                 }
@@ -271,8 +280,9 @@ public final class ChainRun {
         PropertyData pd = PropertyData.get(lv);
         for (List<Claim> all : List.of(new ArrayList<>(pd.lots.values()), pd.deeds, pd.exts)) for (Claim k : all) {
             if (k.owner == null) continue;
-            String account = k.biz == null || k.biz.isEmpty() ? "p:" + k.owner : "b:" + k.biz;
-            if (Crew.role(s, account, plan.owner) != BizData.OWNER) continue;
+            String account = k.company() ? "b:" + k.biz : "p:" + k.owner;
+            int role = Crew.role(s, account, plan.owner);
+            if (account.equals(plan.root) ? role < BizData.PARTNER : role != BizData.OWNER) continue;
             int yard = Share.yard(lv, plan.owner, k.center(64));
             String key = "c:" + k.kind.name() + ":" + k.id;
             Site site = sites.values().stream().filter(x -> x.yard == yard && yard >= 0 && x.account.equals(account)).findFirst().orElse(null);
@@ -289,18 +299,104 @@ public final class ChainRun {
             site.machines.put(r.pos, t);
             if (!lv.hasChunkAt(r.pos)) site.loaded = false;
         }
-        for (BlockPos h : om.hands(plan.owner)) { Site site = siteAt(h); if (site != null) site.crew = true; }
+        Set<UUID> handOwners = new HashSet<>();
+        handOwners.add(plan.owner);
+        if (p != null) handOwners.add(p.getUUID());
+        if (plan.root != null && plan.root.startsWith("b:")) {
+            BizData.Biz rb = BizData.get(s).biz.get(Crew.bizId(plan.root));
+            if (rb != null) handOwners.addAll(rb.members.keySet());
+        }
+        for (UUID u : handOwners) for (BlockPos h : om.hands(u)) { Site site = siteAt(h); if (site != null) site.crew = true; }
+        List<net.indcomplex.hq.my.Places.Place> knownPlaces = p != null && net.indcomplex.hq.my.Places.on() ? net.indcomplex.hq.my.Places.list(p) : List.of();
         for (Site x : sites.values()) {
             if (noCrewNeeded) x.crew = true;
-            if (x.name.isEmpty()) x.name = nameOf(s, x.account) + " at " + x.at.getX() + ", " + x.at.getZ();
+            if (x.name.isEmpty()) x.name = resolveSiteName(x, knownPlaces);
         }
+    }
+    private String resolveSiteName(Site x, List<net.indcomplex.hq.my.Places.Place> knownPlaces) {
+        String region = regionOf(x.at.getX(), x.at.getZ());
+        // 1. Try matching Places entries (covers custom names & single-facility labels)
+        List<net.indcomplex.hq.my.Places.Place> matched = new ArrayList<>();
+        for (var q : knownPlaces) {
+            boolean hit = false;
+            for (Claim c : x.claims) if (q.claims.contains(c)) { hit = true; break; }
+            if (hit) matched.add(q);
+        }
+        if (matched.size() == 1) {
+            var q = matched.get(0);
+            if (!q.auto && !q.name.isEmpty()) return q.name;
+            if (!q.label.isEmpty()) return region.isEmpty() ? q.label : q.label + " \u00b7 " + region;
+        }
+        // 2. Try FabCrew plants present on this site
+        List<String> plantTitles = new ArrayList<>();
+        for (var pl : net.indcomplex.chips.FabRole.Plant.values()) {
+            if (pl.metal()) continue;
+            if (x.claims.stream().anyMatch(k -> !net.indcomplex.chips.FabCrew.machines(s, pl, k.x0, k.z0, k.x1, k.z1).isEmpty())) {
+                plantTitles.add(pl.title);
+            }
+        }
+        if (plantTitles.isEmpty()) {
+            for (var pl : net.indcomplex.chips.FabRole.Plant.values()) {
+                if (!pl.metal()) continue;
+                if (x.claims.stream().anyMatch(k -> !net.indcomplex.chips.FabCrew.machines(s, pl, k.x0, k.z0, k.x1, k.z1).isEmpty())) {
+                    plantTitles.add(pl.title);
+                }
+            }
+        }
+        if (!plantTitles.isEmpty()) {
+            String base = plantTitles.size() == 1 ? plantTitles.get(0) : plantTitles.get(0) + " & " + plantTitles.get(1);
+            return region.isEmpty() ? base : base + " \u00b7 " + region;
+        }
+        // 3. Try ConstructData buildings on this site
+        net.indcomplex.construct.ConstructData cd = net.indcomplex.construct.ConstructData.get(lv);
+        for (var cs : cd.sites.values()) {
+            if (cs.wall) continue;
+            if (x.claims.stream().anyMatch(k -> k.contains(cs.cx, cs.cz))) {
+                var pc = net.indcomplex.construct.Catalogue.piece(cs.what);
+                if (pc != null && !pc.label().isEmpty()) return region.isEmpty() ? pc.label() : pc.label() + " \u00b7 " + region;
+            }
+        }
+        // 4. Company name or Personal Plot fallback
+        var b = BizData.get(s).biz.get(Crew.bizId(x.account));
+        if (b != null) return region.isEmpty() ? b.name + " (" + x.at.getX() + ", " + x.at.getZ() + ")" : b.name + " \u00b7 " + region;
+        return region.isEmpty() ? "Personal Plot (" + x.at.getX() + ", " + x.at.getZ() + ")" : "Personal Plot \u00b7 " + region;
+    }
+    private String siteLabel(Site x, String item) {
+        if (x == null) return "No facility";
+        // On a combined site holding multiple plants (e.g. Chip Fab + Jet Engine Plant), name the specific plant making item
+        if (x.name.contains(" & ")) {
+            String path = Prices.path(item);
+            String region = regionOf(x.at.getX(), x.at.getZ());
+            for (var pl : net.indcomplex.chips.FabRole.Plant.values()) {
+                boolean match = pl == net.indcomplex.chips.FabRole.Plant.CHIP
+                        ? path.equals("silicon_wafer") || net.indcomplex.economy.FabMade.CHIPS.contains(path)
+                        : pl.products.contains(path);
+                if (match && x.claims.stream().anyMatch(k -> !net.indcomplex.chips.FabCrew.machines(s, pl, k.x0, k.z0, k.x1, k.z1).isEmpty())) {
+                    return region.isEmpty() ? pl.title : pl.title + " \u00b7 " + region;
+                }
+            }
+        }
+        return x.name;
+    }
+    private static String regionOf(int x, int z) {
+        try {
+            var nm = net.indcomplex.map.NationMap.get();
+            if (nm != null) {
+                String nid = nm.nationAt(x, z);
+                if (nid != null && !nid.isEmpty()) {
+                    var n = net.indcomplex.factions.Nation.get(nid);
+                    return n != null && n.name() != null && !n.name().isEmpty() ? n.name() : nid.replace('_', ' ');
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "";
     }
     private static final Map<String, MachineType> TYPES = new HashMap<>();
     private static MachineType type(String id) { if (TYPES.isEmpty()) for (MachineType t : MachineType.values()) TYPES.put(t.id, t); return TYPES.get(id); }
     private Site siteAt(BlockPos q) { for (Site x : sites.values()) for (Claim k : x.claims) if (k.contains(q.getX(), q.getZ())) return x; return null; }
     static String nameOf(MinecraftServer s, String account) {
         var b = BizData.get(s).biz.get(Crew.bizId(account));
-        return b != null ? b.name : "Your own land";
+        return b != null ? b.name : "Personal";
     }
 
     /** Can goods move from this facility to where they are needed (carried on site, or by truck on the same landmass)? */
@@ -314,12 +410,16 @@ public final class ChainRun {
         return px != null && py != null && px.landmass() == py.landmass();
     }
 
-    /** Best machine for it: reachable by land first, then one with a crew, then on the site that needs it. */
+    /** Best machine for it: reachable by land first, then one with a crew, then on the site/account that needs it. */
     private Maker maker(Item item, Site near) {
         Maker best = null; int top = -1;
+        String prefAcc = near != null ? near.account : plan.root;
         for (Job j : OrderManager.jobs(item)) for (Site x : sites.values()) {
             if (x.machines.values().stream().noneMatch(t -> t.canRun(j) && net.indcomplex.machine.brand.Sizing.fits(t, j))) continue;
-            int v = (reachable(x, near) ? 4 : 0) + (x.crew || !x.loaded ? 2 : 0) + (x == near ? 1 : 0);
+            int v = (reachable(x, near) ? 16 : 0)
+                    + (x.crew || !x.loaded ? 8 : 0)
+                    + (near != null && x == near ? 4 : 0)
+                    + (prefAcc != null && !prefAcc.isEmpty() && prefAcc.equals(x.account) ? 2 : 0);
             if (v > top) { top = v; best = new Maker(j, x); }
         }
         return best;
@@ -353,16 +453,39 @@ public final class ChainRun {
         if (x.boxes != null) return x.boxes;
         x.boxes = new ArrayList<>();
         Set<Long> seen = new HashSet<>();
-        for (Claim k : x.claims) for (int cx = k.x0 >> 4; cx <= k.x1 >> 4; cx++) for (int cz = k.z0 >> 4; cz <= k.z1 >> 4; cz++) {
-            if (seen.size() > 160 || !lv.hasChunk(cx, cz) || !seen.add(ChunkPos.asLong(cx, cz))) continue;
-            for (BlockEntity be : lv.getChunk(cx, cz).getBlockEntities().values())
-                if (OrderManager.holds(be) && !be.isRemoved() && k.contains(be.getBlockPos().getX(), be.getBlockPos().getZ())) x.boxes.add(be);
+        java.util.function.BiConsumer<Integer, Integer> scanChunk = (cx, cz) -> {
+            long ck = ChunkPos.asLong(cx, cz);
+            if (!seen.add(ck)) return;
+            var ch = lv.getChunkSource().getChunkNow(cx, cz);
+            if (ch == null) return;
+            for (BlockEntity be : ch.getBlockEntities().values()) {
+                if (!OrderManager.holds(be) || be.isRemoved()) continue;
+                BlockPos bp = be.getBlockPos();
+                for (Claim k : x.claims) {
+                    if (k.contains(bp.getX(), bp.getZ())) { x.boxes.add(be); break; }
+                }
+            }
+        };
+        // Prioritize chunks around known machines and site anchor first (critical on large >160-chunk deeds)
+        for (BlockPos mp : x.machines.keySet()) {
+            int mcx = mp.getX() >> 4, mcz = mp.getZ() >> 4;
+            for (int dx = -2; dx <= 2; dx++) for (int dz = -2; dz <= 2; dz++) scanChunk.accept(mcx + dx, mcz + dz);
+        }
+        if (x.at != null) {
+            int acx = x.at.getX() >> 4, acz = x.at.getZ() >> 4;
+            for (int dx = -3; dx <= 3; dx++) for (int dz = -3; dz <= 3; dz++) scanChunk.accept(acx + dx, acz + dz);
+        }
+        // Scan all remaining loaded chunks inside this site's claims (getChunkNow never loads chunks)
+        for (Claim k : x.claims) {
+            for (int cx = k.x0 >> 4; cx <= k.x1 >> 4; cx++)
+                for (int cz = k.z0 >> 4; cz <= k.z1 >> 4; cz++)
+                    scanChunk.accept(cx, cz);
         }
         return x.boxes;
     }
     private BlockPos crate(Site x) {
         BlockPos best = null, bestOpen = null;
-        for (BlockEntity be : boxes(x)) if (be instanceof ShipCrateBE k && k.owner != null && (k.owner.equals(plan.owner) || !Crew.bizId(x.account).isEmpty() && Crew.role(s, x.account, k.owner) >= 0)) {
+        for (BlockEntity be : boxes(x)) if (be instanceof ShipCrateBE k && (k.owner == null || k.owner.equals(plan.owner) || !Crew.bizId(x.account).isEmpty() && Crew.role(s, x.account, k.owner) >= 0)) {
             BlockPos bp = be.getBlockPos();
             if (best == null || bp.distSqr(x.at) < best.distSqr(x.at)) best = bp;
             boolean open = false;
@@ -536,8 +659,13 @@ public final class ChainRun {
         for (Load l : plan.loads) want.add(l.site);
         if (plan.on) for (Site x : sites.values()) if (!x.machines.isEmpty() && want.size() < 8) want.add(x.key);
         want.stream().map(sites::get).filter(x -> x != null).limit(8).forEach(x -> {
-            ChunkPos at = new ChunkPos(x.at);
-            lv.getChunkSource().addRegionTicket(TICKET, at, 3, at);
+            Set<ChunkPos> chunks = new java.util.LinkedHashSet<>();
+            if (x.at != null) chunks.add(new ChunkPos(x.at));
+            for (BlockPos mp : x.machines.keySet()) {
+                if (chunks.size() >= 16) break;
+                chunks.add(new ChunkPos(mp));
+            }
+            for (ChunkPos cp : chunks) lv.getChunkSource().addRegionTicket(TICKET, cp, 3, cp);
         });
     }
 
@@ -678,8 +806,9 @@ public final class ChainRun {
             else if (stock > 0) { state = stock + " lie at " + store.name; colour = plan.on ? 3 : 0; }
             else if (l.ready > 0) { state = l.ready + " finished, waiting to be brought over"; colour = 3; }
         }
+        if (act && (coming > 0 || (l.order >= 0 && l.said < now))) { l.why = ""; l.fix = ""; l.label = ""; }
         String fix = "", label = "";
-        if (!l.why.isEmpty() && need > here && plan.on) { state = l.why + "."; fix = l.fix; label = l.label; colour = 2; stuck++; }
+        if (!l.why.isEmpty() && need > here && plan.on && coming == 0) { state = l.why + "."; fix = l.fix; label = l.label; colour = 2; stuck++; }
         else if (trouble && need > here) {
             colour = 2; stuck++;
             if (l.stopped) { fix = "again"; label = "Start it again"; }
@@ -736,7 +865,7 @@ public final class ChainRun {
         Supplies.Quote qShow = dockPart == null && isDeskPart(item) ? quote(it, Math.max(1, rem > 0 ? rem : need)) : null;
         String marketWhere = dockPart != null ? "Ship parts dealer"
                 : qShow != null && net.indcomplex.defense.industry.PartsDesk.SHOP_NAME.equals(qShow.shop()) ? "Defense Parts Desk" : "Parts market";
-        row.putString("where", mode.equals("make") && m != null ? m.site.name : stock > 0 && rem <= 0 ? "Own stock" : marketWhere);
+        row.putString("where", mode.equals("make") && m != null ? siteLabel(m.site, item) : stock > 0 && rem <= 0 ? "Own stock" : marketWhere);
         row.putString("state", state); row.putInt("colour", colour); row.putString("fix", fix); row.putString("label", label);
     }
 
@@ -756,15 +885,17 @@ public final class ChainRun {
             int n = i.count() * sets;
             boolean parts = kinds.length == 1 && !OrderManager.jobs(x).isEmpty();
             boolean desk = isDeskPart(id);
-            Maker subMaker = parts && !Supplies.usable(x) && !desk ? maker(x, m.site) : null;
-            if (parts && (Supplies.usable(x) || desk || (subMaker != null && subMaker.site != m.site))) {
+            Maker subMaker = parts && !desk ? maker(x, m.site) : null;
+            boolean foldSameSite = depth >= 1 && parts && !desk && !"buy".equals(plan.mode.get(id))
+                    && subMaker != null && subMaker.site == m.site && sameSiteTree(x, m.site, depth + 1, parents + ">" + id);
+            if (parts && !foldSameSite && (Supplies.usable(x) || desk || (subMaker != null && subMaker.site != m.site))) {
                 line(path + ">" + id, parents, id, n, m.site, depth + 1, null);
                 Line k = plan.lines.get(path + ">" + id);
                 if (k == null || k.got < n) all = false;
             } else {
                 todo += raw(x, n, 0);
                 if (!parts || n <= 0) continue;
-                CompoundTag row = new CompoundTag();   // wafers: made at the same place, as a part of the same order
+                CompoundTag row = new CompoundTag();   // wafers & same-site sub-parts: made at the same place, as a part of the same order
                 row.putString("path", path + ">" + id); row.putString("item", id); row.putInt("depth", depth + 1); row.putInt("need", n); row.putString("mode", "inner");
                 row.putString("tag", "MAKING");
                 row.putString("where", m.site.name); row.putString("state", "Made in the same order"); 
@@ -773,6 +904,23 @@ public final class ChainRun {
             }
         }
         return all;
+    }
+
+    /** True when x and all of its craftable sub-parts can be built in-place at site (with plain inputs), so no separate crate sub-order is needed. */
+    private boolean sameSiteTree(Item x, Site site, int depth, String parents) {
+        if (depth > DEPTH) return false;
+        Maker sub = maker(x, site);
+        if (sub == null || sub.site != site) return false;
+        for (Job.Input in : sub.job.inputs()) {
+            ItemStack[] kinds = in.ingredient().getItems();
+            if (kinds.length != 1) continue;
+            Item child = kinds[0].getItem();
+            String cid = Prices.idOf(child);
+            if (OrderManager.jobs(child).isEmpty()) continue;
+            if (isDeskPart(cid) || "buy".equals(plan.mode.get(cid)) || (">" + parents + ">").contains(">" + cid + ">")) return false;
+            if (!sameSiteTree(child, site, depth + 1, parents + ">" + cid)) return false;
+        }
+        return true;
     }
 
     /** What the plain material of n pieces costs, about. */
@@ -835,6 +983,7 @@ public final class ChainRun {
         x.path = path; x.item = l.item; x.from = from.key; x.to = b.asLong(); x.site = sink == null ? "" : sink.key; x.dock = sink == null ? plan.dock : ""; x.arrive = now + time;
         x.goods.addAll(goods);
         plan.loads.add(x);
+        l.why = ""; l.fix = ""; l.label = "";
         data.setDirty();
         return got;
     }
@@ -865,6 +1014,7 @@ public final class ChainRun {
         if (sink == null) x.dock = plan.dock; else { x.site = sink.key; x.to = sink.at.asLong(); }
         x.goods.addAll(Supplies.parcel(it, n, dockPart != null ? "" : q.shop()));
         plan.loads.add(x);
+        l.why = ""; l.fix = ""; l.label = "";
         data.setDirty();
         return n;
     }
@@ -876,7 +1026,7 @@ public final class ChainRun {
         if (crate == null) { say(l, m.site.name + " has no Shipping Crate of yours for the finished pieces", "place", "Open the facility", m.site); return; }
         Order o = om.create(plan.owner, Order.MANUAL, -1, l.item, sets * m.job.outCount());
         if (o == null) { say(l, "Nobody at " + m.site.name + " takes orders", "hire", "Hire a crew", m.site); return; }
-        l.retry = 0;
+        l.retry = 0; l.why = ""; l.fix = ""; l.label = "";
         l.order = o.id; l.qty = o.qty; l.inputs = sets; l.crate = crate.asLong(); l.account = m.site.account; l.maker = m.site.key;
         String under = path + ">";
         plan.lines.forEach((k, x) -> {
@@ -893,7 +1043,7 @@ public final class ChainRun {
         PartsNow.Auto cost = PartsNow.cost(p, o);
         Site x = sites.get(l.maker);
         if (cost.paid() <= 0) {
-            if (cost.why().startsWith("Your factory crew") || cost.why().contains("on the way")) return;
+            if (cost.why().startsWith("Your factory crew") || cost.why().toLowerCase(java.util.Locale.ROOT).contains("on the way")) return;
             say(l, o.note.isEmpty() ? cost.why() : o.note, "place", "Open the facility", x);
             return;
         }
@@ -957,6 +1107,6 @@ public final class ChainRun {
         if (have >= c.qty) doneRows++; else makingRows++;
         row.putString("path", c.item); row.putString("item", c.item); row.putInt("need", c.qty); row.putInt("have", have); row.putString("mode", "make");
         row.putString("tag", tag);
-        row.putString("where", m == null ? "No facility" : m.site.name); row.putString("state", state); row.putInt("colour", colour); row.putString("fix", fix); row.putString("label", label);
+        row.putString("where", m == null ? "No facility" : siteLabel(m.site, c.item)); row.putString("state", state); row.putInt("colour", colour); row.putString("fix", fix); row.putString("label", label);
     }
 }

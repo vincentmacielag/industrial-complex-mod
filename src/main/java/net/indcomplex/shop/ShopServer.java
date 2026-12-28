@@ -66,14 +66,14 @@ public final class ShopServer {
         List<IndustrialNpc> out = new ArrayList<>();
         for (ServerLevel lv : p.server.getAllLevels())
             out.addAll(lv.getEntities(net.minecraft.world.level.entity.EntityTypeTest.forClass(IndustrialNpc.class),
-                    n -> p.getUUID().equals(n.owner()) && !n.isRemoved()));
+                    n -> net.indcomplex.business.Business.canUse(p, n.owner()) && !n.isRemoved()));
         return out;
     }
     static List<AutomatonEntity> robots(ServerPlayer p) {
         List<AutomatonEntity> out = new ArrayList<>();
         for (ServerLevel lv : p.server.getAllLevels())
             out.addAll(lv.getEntities(net.minecraft.world.level.entity.EntityTypeTest.forClass(AutomatonEntity.class),
-                    n -> p.getUUID().equals(n.owner) && !n.isRemoved()));
+                    n -> net.indcomplex.business.Business.canUse(p, n.owner) && !n.isRemoved()));
         return out;
     }
 
@@ -84,7 +84,7 @@ public final class ShopServer {
         long gt = p.server.overworld().getGameTime();
         t.putString("msg", msg == null ? "" : msg);
         t.putLong("cash", Hooks.balance.balance(p));
-        t.putBoolean("prop", !PropertyData.get(p.server.overworld()).ownedBy(p.getUUID()).isEmpty());
+        t.putBoolean("prop", !PropertyData.get(p.server.overworld()).accessibleBy(p.getUUID()).isEmpty());
         CompoundTag w = new CompoundTag();
         for (String r : ROLES) w.putInt(r, wage(r));
         if (!net.indcomplex.estate.Estate.on()) w.remove("sorter");
@@ -97,7 +97,7 @@ public final class ShopServer {
         for (IndustrialNpc n : ws) for (BlockPos b : n.stations()) tended.add(b.asLong());
         for (AutomatonEntity b : bots) for (BlockPos m : b.machines) tended.add(m.asLong());
         for (ShopRegistry.Rec r : reg.recs.values()) if (bots.stream().anyMatch(b -> b.covers(r.pos))) tended.add(r.pos.asLong());
-        List<net.indcomplex.orders.RobotList.Rec> far = net.indcomplex.orders.RobotList.far(p.server, r -> r.owner.equals(p.getUUID()));   // robotsany
+        List<net.indcomplex.orders.RobotList.Rec> far = net.indcomplex.orders.RobotList.far(p.server, r -> net.indcomplex.business.Business.canUse(p, r.owner));   // robotsany
         for (var f : far) for (ShopRegistry.Rec r : reg.recs.values()) if (f.covers(r.pos)) tended.add(r.pos.asLong());
 
         ListTag ml = new ListTag();
@@ -168,7 +168,7 @@ public final class ShopServer {
             cl.add(f);
         }
         for (ServerLevel lv : p.server.getAllLevels())
-            for (var sg : lv.getEntities(net.minecraft.world.level.entity.EntityTypeTest.forClass(net.indcomplex.security.SecurityGuard.class), g -> p.getUUID().equals(g.getOwnerId()) && !g.isRemoved())) {
+            for (var sg : lv.getEntities(net.minecraft.world.level.entity.EntityTypeTest.forClass(net.indcomplex.security.SecurityGuard.class), g -> net.indcomplex.business.Business.canUse(p, g.getOwnerId()) && !g.isRemoved())) {
                 CompoundTag c = new CompoundTag();
                 c.putString("kind", "npc"); c.putBoolean("guard", true); c.putString("id", sg.getUUID().toString());
                 c.putString("name", "Guard"); c.putString("role", "guard"); c.putInt("wage", wage("guard"));
@@ -287,12 +287,18 @@ public final class ShopServer {
                 Entity e = null;
                 try { UUID id = UUID.fromString(d.getString("id")); for (ServerLevel lv : p.server.getAllLevels()) if (e == null) e = lv.getEntity(id); }
                 catch (IllegalArgumentException ex) { return ""; }
-                if (e instanceof net.indcomplex.security.SecurityGuard sg && p.getUUID().equals(sg.getOwnerId())) {
+                if (e instanceof net.indcomplex.security.SecurityGuard sg && net.indcomplex.business.Business.canUse(p, sg.getOwnerId())) {
                     if (!action.equals("fire")) return "Guards can only be let go here.";
                     sg.discard(); return "Guard let go.";
                 }
-                if (!(e instanceof IndustrialNpc n) || !p.getUUID().equals(n.owner())) return "That worker isn't yours.";
-                if (action.equals("fire")) { n.fire(p); var lc = ShopRegistry.get(p.server).last.get(p.getUUID()); if (lc != null) lc.remove(n.getUUID().toString()); return n.npcName() + " let go."; }
+                if (!(e instanceof IndustrialNpc n) || !net.indcomplex.business.Business.canUse(p, n.owner())) return "That worker isn't yours.";
+                if (action.equals("fire")) {
+                    n.fire(p);
+                    var lastMap = ShopRegistry.get(p.server).last;
+                    var lc = lastMap.get(p.getUUID()); if (lc != null) lc.remove(n.getUUID().toString());
+                    if (n.owner() != null) { var oc = lastMap.get(n.owner()); if (oc != null) oc.remove(n.getUUID().toString()); }
+                    return n.npcName() + " let go.";
+                }
                 if (action.equals("pause")) { n.setPaused(!n.isPaused()); return n.npcName() + (n.isPaused() ? " paused." : " back to work."); }
                 if (rec == null || !ShopRegistry.mayUse(p.server, p, rec)) return "Pick one of your machines.";
                 if (!n.role().equals("machinist")) return "Only machinists can be moved to a machine here. Others work from chests.";

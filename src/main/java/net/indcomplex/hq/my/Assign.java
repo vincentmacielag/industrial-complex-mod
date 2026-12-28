@@ -64,8 +64,11 @@ public final class Assign {
             if (c.kind != Claim.Kind.DEED) continue;
             for (EstateData.Site s : EstateData.get(ow.getServer()).sites.values()) {
                 if (!s.claims.contains(c.id)) continue;
-                for (Claim d : pd.deeds)
-                    if (s.claims.contains(d.id) && java.util.Objects.equals(d.owner, c.owner) && d.biz.equals(c.biz)) out.add(d);
+                String cb = c.company() ? c.biz : "";
+                for (Claim d : pd.deeds) {
+                    String db = d.company() ? d.biz : "";
+                    if (s.claims.contains(d.id) && (cb.isEmpty() ? java.util.Objects.equals(d.owner, c.owner) && db.isEmpty() : cb.equals(db))) out.add(d);
+                }
             }
         }
         return new ArrayList<>(out);
@@ -105,12 +108,12 @@ public final class Assign {
                 BizData.Biz from = bd.biz.get(c.biz);
                 if (from == null || from.role(u) < BizData.OWNER) return "Only an owner of " + c.ownerLabel() + " can move it.";
                 if (onSale(s, c.biz)) return from.name + " is offered for sale. Cancel the offer first.";
-            } else if (!c.owner.equals(u)) return "Only " + c.ownerName + ", who is on the deed, can move it.";
+            } else if (!c.owner.equals(u) && !c.heirs.containsKey(u)) return "Only " + c.ownerName + ", who is on the deed, can move it.";
             if (!accountOf(c).equals(to)) moving.add(c);
         }
         if (moving.isEmpty()) return (to.startsWith("b:") ? nameOf(s, to) + " already has it." : "It is already yours.");
         for (Claim c : moving) {
-            if (!c.heirs.isEmpty()) return "This land came from a closed company and stays as it is until it is sold.";
+            if (!c.heirs.isEmpty() && !(c.heirs.containsKey(u) && (c.heirs.size() == 1 || !c.company()))) return "This land came from a closed company and stays as it is until it is sold.";
             String held = net.indcomplex.landsale.Busy.whyMove(c);   // 042: a running refinery moves with all that is in it
             if (held != null) return held;
             String racks = net.indcomplex.datacenter.DataCenter.handover(s, c);
@@ -129,9 +132,9 @@ public final class Assign {
         if (cut != null) return cut;
         LandData land = LandData.get(s);
         int parcels = 0, held = 0;
-        for (Claim c : moving) if (c.kind == Claim.Kind.DEED && land.isParcel(c.id)) parcels++;
+        for (Claim c : moving) if (c.kind == Claim.Kind.DEED && land.isParcel(c.id) && !net.indcomplex.estate.Estate.extraPiece(c.id) && !c.key.startsWith("park_")) parcels++;
         for (Claim c : PropertyData.get(s.overworld()).deeds)
-            if (land.isParcel(c.id) && c.owner != null && accountOf(c).equals(to)) held++;
+            if (land.isParcel(c.id) && !net.indcomplex.estate.Estate.extraPiece(c.id) && !c.key.startsWith("park_") && c.owner != null && accountOf(c).equals(to)) held++;
         if (parcels > 0 && held + parcels > LandNumbers.MAX_PARCELS)
             return "No one may hold more than " + LandNumbers.MAX_PARCELS + " parcels: " + (to.startsWith("b:") ? nameOf(s, to) + " has " : "you have ") + held + " and this is " + parcels + " more.";
         return null;
@@ -221,6 +224,7 @@ public final class Assign {
             c.owner = u;
             c.ownerName = name;
             c.partners.remove(u);
+            if (c.heirs.containsKey(u)) { c.heirs.clear(); c.heirsOf = ""; }
             net.indcomplex.power.TownPower.ownerMoved(ow, c);
             if (c.kind == Claim.Kind.EXT) PropertyExt.refresh(ow, c);
             else if (c.kind == Claim.Kind.LOT) BuildQueue.refreshSigns(ow, c);
@@ -363,7 +367,8 @@ public final class Assign {
     /** The "Belongs to" line of a facility page, with its Move and Rename buttons. */
     static Row belongs(ServerPlayer p, Places.Place q) {
         List<Action> buttons = new ArrayList<>();
-        boolean can = his(p, q.account) && (q.shop != null || !q.claims.isEmpty());
+        boolean heirCan = q.claims.stream().anyMatch(c -> !c.company() && c.heirs.containsKey(p.getUUID()));
+        boolean can = (his(p, q.account) || heirCan) && (q.shop != null || !q.claims.isEmpty());
         if (can) {
             if (!q.account.equals("p:" + p.getUUID())) buttons.add(moveTo(p, q, "p:" + p.getUUID(), "Move to Myself"));
             for (BizData.Biz b : BizData.get(p.server).biz.values())

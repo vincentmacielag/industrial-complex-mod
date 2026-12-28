@@ -87,7 +87,7 @@ public final class Sites {
         }
         boolean shared = shared(lv, c, owner);
         if (!shared) return by == null || by.equals(owner);
-        if (by == null) return false;   // nobody on record on a shared lot: /robots mine
+        if (by == null) return b != null;   // company claims & estates allow Construction Crew / turnkey chests for any company member; personal shared lots still need /robots mine
         if (owner.equals(by)) return true;
         return b != null && b.role(by) >= 0;
     }
@@ -103,7 +103,7 @@ public final class Sites {
 
     static boolean old(ServerLevel lv, UUID owner, BlockPos p) {
         Claim c = claim(lv, p);
-        return c != null && c.isMember(owner) && shared(lv, c, owner) && !Placed.get(lv).by.containsKey(p.asLong())
+        return c != null && !c.company() && c.isMember(owner) && shared(lv, c, owner) && !Placed.get(lv).by.containsKey(p.asLong())
                 && !(lv.getBlockEntity(p) instanceof net.minecraft.world.level.block.entity.RandomizableContainerBlockEntity r && r.getLootTable() != null);
     }
 

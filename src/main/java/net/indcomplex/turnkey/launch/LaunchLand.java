@@ -43,19 +43,63 @@ final class LaunchLand {
         Area a = Area.of(c);
         if (OilLand.isOilPlot(c)) return OIL;
         for (OilPlots.Plot p : OilPlots.all()) if (a.intersects(OilLand.area(p))) return OIL;
-        if (c.x1 - c.x0 + 1 < LandSize.M.side || c.z1 - c.z0 + 1 < LandSize.M.side) return SMALL;
+        Area sq = square(ow, c);
+        if (sq == null) return SMALL;
+        boolean joined = !a.contains(sq);
+        if (joined) {
+            for (OilPlots.Plot p : OilPlots.all()) if (sq.intersects(OilLand.area(p))) return OIL;
+        }
+        int x0 = joined ? sq.x0() : c.x0, z0 = joined ? sq.z0() : c.z0, x1 = joined ? sq.x1() : c.x1, z1 = joined ? sq.z1() : c.z1;
         for (ConstructData.Site s : ConstructData.get(ow).sites.values())
-            if (s.x1b >= c.x0 && s.x0b <= c.x1 && s.z1b >= c.z0 && s.z0b <= c.z1) return BUILT;
-        if (PadBuy.overlaps(ow.getServer(), c.x0, c.z0, c.x1, c.z1)) return BUILT;
-        if (Campus.spotTaken(ow, c.x0, c.z0, c.x1, c.z1) != null || Campus.orderOn(ow.getServer(), c.kind, c.id) != null
-                || !FortOrders.pending(ow, c.x0, c.z0, c.x1, c.z1).isEmpty() || Busy.why(c) != null) return BUSY;
+            if (s.x1b >= x0 && s.x0b <= x1 && s.z1b >= z0 && s.z0b <= z1) return BUILT;
+        if (PadBuy.overlaps(ow.getServer(), x0, z0, x1, z1)) return BUILT;
+        if (Campus.spotTaken(ow, x0, z0, x1, z1) != null || Campus.orderOn(ow.getServer(), c.kind, c.id) != null
+                || !FortOrders.pending(ow, x0, z0, x1, z1).isEmpty() || Busy.why(c) != null) return BUSY;
+        if (joined) {
+            for (Claim g : joinedGroup(ow, c)) {
+                if (g.id == c.id || !sq.intersects(Area.of(g))) continue;
+                if (OilLand.isOilPlot(g)) return OIL;
+                if (Campus.orderOn(ow.getServer(), g.kind, g.id) != null || Busy.why(g) != null) return BUSY;
+            }
+        }
         return "";
+    }
+
+    /** Adjacent parcels that form one site with c (Estate site or touching same-owner/company deeds). */
+    private static List<Claim> joinedGroup(ServerLevel ow, Claim c) {
+        List<Claim> group = new ArrayList<>(net.indcomplex.campus.SiteLand.group(ow, c));
+        var site = net.indcomplex.estate.Estate.siteAt(ow, c.center(64));
+        if (site != null) {
+            for (Claim o : net.indcomplex.estate.Estate.claims(ow, site)) {
+                if (group.stream().noneMatch(x -> x.id == o.id)) group.add(o);
+            }
+        }
+        return group;
     }
 
     /** the square in the middle of the plot the site goes on: the same as campus/SiteLand.place */
     static Area square(Claim c) {
         int side = LandSize.M.side, x = c.x0 + (c.x1 - c.x0 + 1 - side) / 2, z = c.z0 + (c.z1 - c.z0 + 1 - side) / 2;
         return new Area(x, z, x + side - 1, z + side - 1);
+    }
+
+    /** The 192x192 launch square on c alone or across joined adjacent parcels; null when too small. */
+    static Area square(ServerLevel ow, Claim c) {
+        int side = LandSize.M.side;
+        if (c.x1 - c.x0 + 1 >= side && c.z1 - c.z0 + 1 >= side) return square(c);
+        List<Claim> group = joinedGroup(ow, c);
+        if (group.size() < 2) return null;
+        int[] own = {c.x0, c.z0, c.x1, c.z1};
+        int[][] land = net.indcomplex.campus.SiteLand.boxes(group);
+        int[] at = net.indcomplex.campus.SiteLand.place(own, land, side, side);
+        if (at != null) return new Area(at[0], at[1], at[0] + side - 1, at[1] + side - 1);
+        int gx0 = Integer.MAX_VALUE, gz0 = Integer.MAX_VALUE, gx1 = Integer.MIN_VALUE, gz1 = Integer.MIN_VALUE;
+        for (int[] b : land) { gx0 = Math.min(gx0, b[0]); gz0 = Math.min(gz0, b[1]); gx1 = Math.max(gx1, b[2]); gz1 = Math.max(gz1, b[3]); }
+        if (gx1 - gx0 + 1 < side || gz1 - gz0 + 1 < side) return null;
+        int mx = gx0 + (gx1 - gx0 + 1 - side) / 2, mz = gz0 + (gz1 - gz0 + 1 - side) / 2;
+        if (net.indcomplex.campus.SiteLand.covers(land, mx, mz, mx + side - 1, mz + side - 1))
+            return new Area(mx, mz, mx + side - 1, mz + side - 1);
+        return null;
     }
 
     /** 192x192 launch site footprint centered on (cx, cz). */
@@ -110,7 +154,9 @@ final class LaunchLand {
     }
 
     static String things(ServerLevel ow, Claim c, boolean fresh) {
-        return things(ow, square(c), q -> c.signs.contains(q.asLong()) || c.signPos == q.asLong() || isClaimSign(ow, q), fresh);
+        Area sq = square(ow, c);
+        if (sq == null) return SMALL;
+        return things(ow, sq, q -> c.signs.contains(q.asLong()) || c.signPos == q.asLong() || isClaimSign(ow, q), fresh);
     }
     /** Machines, chests, signs and anything built there, also where nothing is loaded. "" = none, WAIT = still being read. fresh = look again now. */
     static String things(ServerLevel ow, Area a, Predicate<BlockPos> skip, boolean fresh) {
@@ -140,9 +186,11 @@ final class LaunchLand {
         return why;
     }
     static String underHim(ServerPlayer p, Choice ch) {
+        ServerLevel ow = p.server.overworld();
         for (Claim c : ch.all) {
-            if (!c.contains(p.getBlockX(), p.getBlockZ()) || ch.ok.contains(c) || ch.checking.contains(c) || !why(p.server.overworld(), c).isEmpty()) continue;
-            Seen s = SEEN.get(square(c));
+            if (!c.contains(p.getBlockX(), p.getBlockZ()) || ch.ok.contains(c) || ch.checking.contains(c) || !why(ow, c).isEmpty()) continue;
+            Area sq = square(ow, c);
+            Seen s = sq == null ? null : SEEN.get(sq);
             if (s != null) return s.brief;
         }
         return "";
@@ -160,7 +208,8 @@ final class LaunchLand {
         for (Claim c : all) {
             String why = why(ow, c);
             // one plot is read at a time, the nearest first
-            if (why.isEmpty()) why = checking.isEmpty() || SEEN.containsKey(square(c)) ? things(ow, c, false) : WAIT;
+            Area sq = why.isEmpty() ? square(ow, c) : null;
+            if (why.isEmpty()) why = checking.isEmpty() || (sq != null && SEEN.containsKey(sq)) ? things(ow, c, false) : WAIT;
             if (why.isEmpty()) ok.add(c);
             else if (why.equals(WAIT)) checking.add(c);
             else hidden.merge(why.startsWith("Something") ? BUILT : why, 1, Integer::sum);

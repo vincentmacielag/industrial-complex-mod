@@ -130,7 +130,7 @@ public final class Places {
                 q.claim = c;
                 q.claims.add(c);
                 q.key = "c:" + c.kind.name() + ":" + c.id;
-                q.account = accountOf(c.biz, c.owner);
+                q.account = accountOf(c.company() ? c.biz : "", c.owner);
                 q.x0 = c.x0; q.z0 = c.z0; q.x1 = c.x1; q.z1 = c.z1;
                 q.x = (c.x0 + c.x1) / 2; q.z = (c.z0 + c.z1) / 2;
                 if (!c.key.isEmpty()) q.tokens.add(c.key);
@@ -144,14 +144,15 @@ public final class Places {
             OilPlots.Plot plot = OilPlots.plot(s.plot);
             if (plot == null) continue;
             int x = (plot.box().x0() + plot.box().x1()) / 2, z = (plot.box().z0() + plot.box().z1()) / 2;
+            String rbiz = !s.biz.isEmpty() && BizData.get(p.server).biz.containsKey(s.biz) ? s.biz : "";
             Place q = at(out, x, z);
             if (q == null) {
-                q = point("r:" + s.plot, "Refinery", "", accountOf(s.biz, s.owner), x, z);
+                q = point("r:" + s.plot, "Refinery", "", accountOf(rbiz, s.owner), x, z);
                 q.x0 = plot.box().x0(); q.z0 = plot.box().z0(); q.x1 = plot.box().x1(); q.z1 = plot.box().z1();
                 out.add(q);
             }
             q.kind = "Refinery"; q.plot = s.plot; q.tokens.add(s.plot);
-            q.account = accountOf(s.biz, s.owner);
+            q.account = accountOf(rbiz, s.owner);
         }
         for (OreData.Plot m : OreData.get(p.server).plots.values()) {
             String account = null;
@@ -190,14 +191,16 @@ public final class Places {
         for (PlaceBook.Shop s : PlaceBook.get(p.server).shops.values()) {
             if (!shopMine(p, s)) continue;
             BlockPos at = BlockPos.of(s.pos);
-            Place q = point("s:" + s.pos, "Shop", s.name, accountOf(s.biz, s.owner), at.getX(), at.getZ());
+            String sbiz = !s.biz.isEmpty() && BizData.get(p.server).biz.containsKey(s.biz) ? s.biz : "";
+            Place q = point("s:" + s.pos, "Shop", s.name, accountOf(sbiz, s.owner), at.getX(), at.getZ());
             q.shop = s;
             out.add(q);
         }
         if (Floor.on()) {
             List<Place> expanded = new ArrayList<>(out.size());
             for (Place q : out) {
-                if (q.claim == null || !(q.kind.equals("Factory") || q.kind.equals("Land") || q.kind.equals("Business lot"))) {
+                boolean alsoDataCenter = q.kind.equals("Data center");
+                if (q.claim == null || !(q.kind.equals("Factory") || q.kind.equals("Land") || q.kind.equals("Business lot") || alsoDataCenter)) {
                     expanded.add(q);
                     continue;
                 }
@@ -208,8 +211,16 @@ public final class Places {
                         foundPlants.add(x);
                     }
                 }
-                if (!foundPlants.isEmpty()) q.kind = "Factory";
-                if (q.kind.equals("Factory")) buildings(p, q, cd);
+                if (alsoDataCenter && foundPlants.isEmpty()) {
+                    expanded.add(q);
+                    continue;
+                }
+                if (alsoDataCenter) {
+                    // Keep the Data center card visible AND also emit each factory on the same plot!
+                    expanded.add(q);
+                }
+                if (!alsoDataCenter && !foundPlants.isEmpty()) q.kind = "Factory";
+                if (q.kind.equals("Factory") || alsoDataCenter) buildings(p, q, cd);
                 // Also detect distinct factory buildings (even before machines are installed) or hired crews on the plot
                 for (String b : q.buildings) {
                     var bp = Floor.plantOfBuilding(b);
@@ -219,7 +230,7 @@ public final class Places {
                     if (!foundPlants.contains(x) && !Floor.team(p, q, x).isEmpty()) foundPlants.add(x);
                 }
                 long majorPlants = foundPlants.stream().filter(x -> !x.metal()).count();
-                if (majorPlants >= 2) {
+                if (majorPlants >= 2 || (alsoDataCenter && !foundPlants.isEmpty())) {
                     // Include Plate/Ingot Mills present on the plot so mills never vanish when splitting a multi-plant plot
                     for (var x : net.indcomplex.chips.FabRole.Plant.values()) {
                         if (x.metal() && !foundPlants.contains(x)
@@ -346,7 +357,10 @@ public final class Places {
 
     private static boolean together(ServerPlayer p, EstateData sites, ConstructData cons, ServerLevel ow, Place a, Place b) {
         Claim x = a.claim, y = b.claim;
-        if (x == null || y == null || !java.util.Objects.equals(x.owner, y.owner) || !x.biz.equals(y.biz)) return false;
+        if (x == null || y == null) return false;
+        String xb = x.company() ? x.biz : "", yb = y.company() ? y.biz : "";
+        if (!xb.equals(yb)) return false;
+        if (xb.isEmpty() && !java.util.Objects.equals(x.owner, y.owner)) return false;
         boolean oilA = false, oilB = false, near = false, site = false;
         for (Claim c : a.claims) { if (mine(c)) return false; oilA |= net.indcomplex.oil.site.OilLand.isOilPlot(c); }
         for (Claim d : b.claims) { if (mine(d)) return false; oilB |= net.indcomplex.oil.site.OilLand.isOilPlot(d); }
@@ -576,9 +590,10 @@ public final class Places {
             for (Claim c : q.claims) power += b.today("power:" + net.indcomplex.power.TownPower.key(c), day);
             if (power > 0 || q.kind.equals("Power station")) desk = Math.max(0, desk) + power;
         }
-        boolean one = q.kind.equals("Data center") && centres(p).getOrDefault(hostKey(q.account), List.of()).size() == 1;
-        if (!one && (q.tokens.isEmpty() || !(q.kind.equals("Refinery") || q.kind.equals("Mine") || q.kind.equals("Dock")))) return desk;
-        sum = Math.max(0, desk) + (one ? b.today("data:" + q.account, day) : 0);
+        boolean isDc = q.kind.equals("Data center");
+        int dcCount = isDc ? Math.max(1, centres(p).getOrDefault(hostKey(q.account), List.of()).size()) : 0;
+        if (!isDc && (q.tokens.isEmpty() || !(q.kind.equals("Refinery") || q.kind.equals("Mine") || q.kind.equals("Dock")))) return desk;
+        sum = Math.max(0, desk) + (isDc ? b.today("data:" + q.account, day) / dcCount : 0);
         for (String t : q.tokens) sum += b.today("oil:" + t, day) + b.today("mine:" + t, day) + b.today("dock:" + t, day);
         return sum;
     }
@@ -613,7 +628,7 @@ public final class Places {
     static String ownerName(ServerPlayer p, String account) {
         if (account.startsWith("b:")) {
             BizData.Biz b = BizData.get(p.server).biz.get(account.substring(2));
-            return b == null ? "A closed company" : b.name;
+            return b == null ? "Personal" : b.name;
         }
         return account.equals("p:" + p.getUUID()) ? "Your own" : "Shared with you";
     }
@@ -669,7 +684,7 @@ public final class Places {
                 }
                 if (net.indcomplex.minemgmt.MineMgmt.on()) for (String pad : q.tokens) if (OreData.get(p.server).plots.containsKey(pad))
                     here.add(row("minepage" + pad, "Mine page", "Crew, supplies, and the ore: keep, sell, deliver or mill it.", "", act("client:mine", "Open mine page", false, tag("pad", pad))));
-                for (Claim c : q.claims) if (c.kind == Claim.Kind.DEED && p.getUUID().equals(c.owner) && net.indcomplex.estate.Estate.on()) {
+                for (Claim c : q.claims) if (c.kind == Claim.Kind.DEED && c.isMember(p.getUUID()) && net.indcomplex.estate.Estate.on()) {
                     CompoundTag a = new CompoundTag();
                     a.putInt("claim", c.id);
                     here.add(row("plot", "Plot and shared storage", "The plot's buildings, sorters and shared storage.", "", act("client:site", "Open", false, a)));
@@ -822,8 +837,10 @@ public final class Places {
                 if (hasCrew) {
                     DeskData.Desk d = PlantDesk.peek(p.server, q);
                     boolean keepOn = d != null && !d.keep.isEmpty();
-                    boolean hasOpen = net.indcomplex.orders.OrderManager.get(p.server).orders(p.getUUID()).stream()
-                            .anyMatch(o -> !o.state.over() && pls.stream().anyMatch(x -> Floor.plantOrder(o, x)));
+                    boolean hasOpen = net.indcomplex.orders.OrderManager.get(p.server).openOrders().stream()
+                            .anyMatch(o -> !o.state.over() && o.owner != null
+                                    && (o.owner.equals(p.getUUID()) || (q.account.startsWith("b:") && Crew.role(p.server, q.account, o.owner) >= BizData.EMPLOYEE))
+                                    && pls.stream().anyMatch(x -> Floor.plantOrder(o, x)));
                     if (hasOpen || keepOn) return null;
                     return row("paid", "Making and getting paid", "Production tab: choose what the crew makes, or set Keep making. Keep a Shipping Crate within 32 blocks of the machines: "
                             + "finished goods go into it, won contracts ship from there, and you or your clerk can sell the rest.", "",
@@ -912,9 +929,16 @@ public final class Places {
     /** 040 parity2: machines without a factory crew: somebody must run them, and they work by orders. */
     private static Row workshop(ServerPlayer p, Place q) {
         net.indcomplex.orders.OrderManager om = net.indcomplex.orders.OrderManager.get(p.server);
-        if (!om.hasHands(p.getUUID())) return row("status", "Nobody runs the machines", "Hire a machinist for a machine, or use the machines yourself. Robots work too.", "",
+        Set<UUID> team = new LinkedHashSet<>();
+        team.add(p.getUUID());
+        if (q.account.startsWith("b:")) {
+            BizData.Biz b = BizData.get(p.server).biz.get(q.account.substring(2));
+            if (b != null) team.addAll(b.members.keySet());
+        }
+        boolean hasHands = team.stream().anyMatch(om::hasHands);
+        if (!hasHands) return row("status", "Nobody runs the machines", "Hire a machinist for a machine, or use the machines yourself. Robots work too.", "",
                 act("client:page", "Hire a machinist", false, tag("page", "STAFF")));
-        long open = om.orders(p.getUUID()).stream().filter(o -> !o.state.over()).count();
+        long open = om.openOrders().stream().filter(o -> !o.state.over() && o.owner != null && team.contains(o.owner)).count();
         CompoundTag to = tag("key", "");
         to.putString("account", q.account);
         Action see = act("client:place", "See orders", false, to);
@@ -1142,7 +1166,10 @@ public final class Places {
             CompoundTag fa = new CompoundTag();
             fa.putString("id", n.getStringUUID());
             fa.putString("ask", "Let " + n.npcName() + " (" + n.role().replace('_', ' ') + " at " + mname + ") go?");
-            if (p.getUUID().equals(n.owner()))
+            boolean canFireOp = p.getUUID().equals(n.owner())
+                    || (q.account.startsWith("b:") && Crew.role(p.server, q.account, p.getUUID()) >= BizData.PARTNER
+                    && n.owner() != null && Crew.role(p.server, q.account, n.owner()) >= BizData.EMPLOYEE);
+            if (canFireOp)
                 rows.add(row("opw" + n.getStringUUID(), n.npcName() + " - " + mname, "Working at " + mp.getX() + ", " + mp.getZ() + ". " + Money.fmt(nw) + " a game day.", "",
                         act("operator_fire", "Let go", true, fa)));
             else
@@ -1211,7 +1238,10 @@ public final class Places {
         try { id = UUID.fromString(a.getString("id")); } catch (IllegalArgumentException x) { return net.indcomplex.hq.Outcome.no("Worker not found."); }
         for (var n : net.indcomplex.orders.Triggers.hired(p.server)) {
             if (!n.getUUID().equals(id)) continue;
-            if (!p.getUUID().equals(n.owner())) return net.indcomplex.hq.Outcome.no("Only the player who hired them can let them go.");
+            boolean canFireOp = p.getUUID().equals(n.owner())
+                    || (q.account.startsWith("b:") && Crew.role(p.server, q.account, p.getUUID()) >= BizData.PARTNER
+                    && n.owner() != null && Crew.role(p.server, q.account, n.owner()) >= BizData.EMPLOYEE);
+            if (!canFireOp) return net.indcomplex.hq.Outcome.no("Only the player who hired them or a company partner can let them go.");
             String name = n.npcName();
             n.fire(p);
             return net.indcomplex.hq.Outcome.yes(name + " let go.");

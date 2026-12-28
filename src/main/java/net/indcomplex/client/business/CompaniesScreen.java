@@ -37,7 +37,12 @@ public class CompaniesScreen extends PanelScreen {
     private EditBox name, amount;
     private String sure = "";   // the button pressed once that needs a second press
     private String to = "";   // the company money or land is going to
+    private String tip = "";
     private final net.indcomplex.client.news.Scroll scroll = new net.indcomplex.client.news.Scroll();
+
+    private void tipIf(int mx, int my, int x, int y, int w, int h, boolean disabled, String reason) {
+        if (disabled && mx >= x && mx < x + w && my >= y && my < y + h) tip = reason;
+    }
 
     private CompaniesScreen(CompoundTag first) { super("Companies"); st = first; }
 
@@ -135,6 +140,7 @@ public class CompaniesScreen extends PanelScreen {
 
     @Override
     void draw(GuiGraphics g, int mx, int my) {
+        tip = "";
         name.visible = false; amount.visible = false;
         CompoundTag c = company();
         text(g, view.equals("list") ? "Companies" : view.equals("register") ? "Register a company" : view.equals("offers") ? "Companies offered to you" : c == null ? "" : c.getString("name"), px + 10, py + 8, TEXT);
@@ -153,6 +159,7 @@ public class CompaniesScreen extends PanelScreen {
             case "land" -> drawLand(g, mx, my);
             default -> drawList(g, mx, my);
         }
+        if (!tip.isEmpty()) g.renderTooltip(font, font.split(Component.literal(tip), 190), mx, my);
     }
 
     private void item(GuiGraphics g, String id, int x, int y) { g.renderItem(new ItemStack(BuiltInRegistries.ITEM.get(Reg.id(id))), x, y); }
@@ -162,10 +169,12 @@ public class CompaniesScreen extends PanelScreen {
         if (!st.contains("list")) { text(g, "Loading...", px + 10, py + 34, DIM); return; }
         boolean off = st.getBoolean("off"), room = !off && l.size() < st.getInt("max");
         go(g, mx, my, px + 8, py + 29, 100, 16, "Register new", room, () -> show("register", ""));
+        tipIf(mx, my, px + 8, py + 29, 100, 16, !room, off ? "Companies are switched off on this server." : "You already hold the maximum number of companies.");
         button(g, mx, my, px + 112, py + 29, 100, 16, "With partners", room, () -> {
             BizClient.openApp();
             CompoundTag a = new CompoundTag(); a.putBoolean("newco", true); BizClient.send("refresh", a);
         });
+        tipIf(mx, my, px + 112, py + 29, 100, 16, !room, off ? "Companies are switched off on this server." : "You already hold the maximum number of companies.");
         text(g, off ? "Switched off on this server" : l.size() + " of " + st.getInt("max") + " companies", px + 220, py + 33, off ? AMBER : DIM);
         int offered = st.getList("offers", Tag.TAG_COMPOUND).size();
         if (offered > 0) go(g, mx, my, px + W - 98, py + 29, 90, 16, "Offers (" + offered + ")", true, () -> show("offers", ""));
@@ -193,11 +202,15 @@ public class CompaniesScreen extends PanelScreen {
             CompoundTag a = new CompoundTag(); a.putString("id", id); send("select", a);
             BizClient.openApp();
         });
-        button(g, mx, my, x + 73, y + 1, 70, 16, "Orders", on && !CompanyTypes.byId(c.getString("type")).items().isEmpty(), () -> show("orders", id));
+        boolean hasOrders = on && !CompanyTypes.byId(c.getString("type")).items().isEmpty();
+        button(g, mx, my, x + 73, y + 1, 70, 16, "Orders", hasOrders, () -> show("orders", id));
+        tipIf(mx, my, x + 73, y + 1, 70, 16, !hasOrders, !on ? "Companies are switched off." : "No orders for this company kind yet. Pick a kind under Kind, logo.");
         button(g, mx, my, x + 146, y + 1, 70, 16, "Books", true, () -> show("books", id));
         button(g, mx, my, x, y + 18, 70, 16, "Kind, logo", boss, () -> show("look", id));
+        tipIf(mx, my, x, y + 18, 70, 16, !boss, "Only a company Owner can change kind and logo.");
         button(g, mx, my, x + 73, y + 18, 70, 16, "Move money", on, () -> show("money", id));
         button(g, mx, my, x + 146, y + 18, 70, 16, "Move land", boss && two, () -> show("land", id));
+        tipIf(mx, my, x + 146, y + 18, 70, 16, !(boss && two), !boss ? "Only a company Owner can move land." : "Requires at least 2 companies to move land between them.");
     }
 
     private void drawOrders(GuiGraphics g, int mx, int my) {
@@ -216,6 +229,7 @@ public class CompaniesScreen extends PanelScreen {
             text(g, font.plainSubstrByWidth(x.getString("text"), 320), px + 14, y + 2, TEXT);
             text(g, "You have " + x.getInt("have") + " of " + x.getInt("qty") + ". Open " + x.getLong("left") + " more day(s).", px + 14, y + 11, ready ? GREEN : DIM);
             go(g, mx, my, px + W - 80, y + 2, 62, 16, "Hand in", ready && st.getInt("fills") > 0, () -> act("fill", a -> { a.putLong("day", x.getLong("day")); a.putInt("n", x.getInt("n")); }));
+            tipIf(mx, my, px + W - 80, y + 2, 62, 16, !(ready && st.getInt("fills") > 0), !ready ? "Carry all required items in your inventory first." : "Daily hand-in limit reached.");
         }
         scroll.bar(g, px + W - 11, py + 58, 174);
     }
@@ -244,6 +258,7 @@ public class CompaniesScreen extends PanelScreen {
             sure = "";
             act("offer", a -> { a.putString("name", name.getValue()); a.putLong("n", n); });
         });
+        tipIf(mx, my, px + 10, py + 126, 220, 20, !ok, "Enter an online buyer's name and a price above $0.");
     }
 
     private void drawOffers(GuiGraphics g, int mx, int my) {
@@ -262,6 +277,7 @@ public class CompaniesScreen extends PanelScreen {
                 sure = "";
                 CompoundTag a = new CompoundTag(); a.putString("id", id); a.putLong("n", price); a.putLong("bal", bal); send("buy", a);
             });
+            tipIf(mx, my, px + W - 186, y + 6, 110, 17, st.getBoolean("off") || st.getLong("own") < price, "Not enough personal funds (" + money(price) + " needed).");
             button(g, mx, my, px + W - 72, y + 6, 58, 17, "No", true, () -> { CompoundTag a = new CompoundTag(); a.putString("id", id); send("unoffer", a); });
         }
     }
@@ -312,10 +328,12 @@ public class CompaniesScreen extends PanelScreen {
             act("putin", a -> a.putLong("n", n));
             amount.setValue("");
         });
+        tipIf(mx, my, px + 160, py + 49, 110, 18, !(on && n > 0 && n <= own), n <= 0 ? "Enter an amount first." : "Not enough personal money.");
         button(g, mx, my, px + 276, py + 49, 110, 18, "Take it out", on && role >= BizData.PARTNER && n > 0 && n <= bal, () -> {
             act("takeout", a -> a.putLong("n", n));
             amount.setValue("");
         });
+        tipIf(mx, my, px + 276, py + 49, 110, 18, !(on && role >= BizData.PARTNER && n > 0 && n <= bal), role < BizData.PARTNER ? "Only Partners and Owners can take money out." : n <= 0 ? "Enter an amount first." : "Company balance is lower than that amount.");
         String note = n <= 0 ? "Type an amount first." : n > own && n > bal ? "Neither you nor this company has that much."
                 : n > bal ? "This company has only " + money(bal) + ", so you can only put money in." : n > own ? "You have only " + money(own) + " of your own." : "";
         text(g, note, px + 10, py + 74, AMBER);
@@ -326,6 +344,7 @@ public class CompaniesScreen extends PanelScreen {
             act("move", a -> { a.putString("to", to); a.putLong("n", n); });
             amount.setValue("");
         });
+        tipIf(mx, my, px + 10, py + 150, 160, 18, !(on && !to.isEmpty() && n > 0 && n <= bal), to.isEmpty() ? "Pick a destination company above first." : n <= 0 ? "Enter an amount first." : "Company balance is lower than that amount.");
         text(g, bal <= 0 ? "Nothing to send: this company has no money yet." : to.isEmpty() ? "Pick the company first." : "Partners of the receiving company then share this money.", px + 10, py + 174, AMBER);
         text(g, "Nothing is charged and nothing is lost.", px + 10, py + 188, DIM);
     }
@@ -344,7 +363,10 @@ public class CompaniesScreen extends PanelScreen {
             g.fill(px + 8, y, px + W - 14, y + 19, ROW);
             text(g, font.plainSubstrByWidth(x.getString("title"), 260), px + 14, y + 6, TEXT);
             if (x.getBoolean("stuck")) textR(g, "From a closed company", px + W - 20, y + 6, DIM);
-            else go(g, mx, my, px + W - 90, y + 1, 70, 17, "Move", !to.isEmpty(), () -> act("land", a -> { a.putInt("kind", x.getInt("kind")); a.putInt("cid", x.getInt("cid")); a.putString("to", to); }));
+            else {
+                go(g, mx, my, px + W - 90, y + 1, 70, 17, "Move", !to.isEmpty(), () -> act("land", a -> { a.putInt("kind", x.getInt("kind")); a.putInt("cid", x.getInt("cid")); a.putString("to", to); }));
+                tipIf(mx, my, px + W - 90, y + 1, 70, 17, to.isEmpty(), "Pick a destination company above first.");
+            }
         }
         scroll.bar(g, px + W - 11, py + 68, 147);
         text(g, "Free. All members of the receiving company can use it then.", px + 10, py + 220, DIM);
@@ -376,8 +398,10 @@ public class CompaniesScreen extends PanelScreen {
         text(g, "Color", px + 10, py + 146, DIM);
         swatches(g, mx, my, px + 10, py + 157, color, v -> color = v);
         text(g, type.equals("security") ? "You own it alone. It takes security contracts for the guards at your bases." : "You own it alone. A kind never locks anything.", px + 10, py + 184, DIM);   // 042 milbase
-        go(g, mx, my, px + 10, py + 198, 200, 20, "Register for " + money(BizOps.FEE), name.getValue().trim().length() >= 3 && st.getLong("own") >= BizOps.FEE,
+        boolean canReg = name.getValue().trim().length() >= 3 && st.getLong("own") >= BizOps.FEE;
+        go(g, mx, my, px + 10, py + 198, 200, 20, "Register for " + money(BizOps.FEE), canReg,
                 () -> act("register", a -> { a.putString("name", name.getValue()); a.putInt("color", color); a.putString("type", type); }));
+        tipIf(mx, my, px + 10, py + 198, 200, 20, !canReg, name.getValue().trim().length() < 3 ? "Enter a company name (3-24 characters)." : "Need " + money(BizOps.FEE) + " in personal funds.");
     }
 
     private void drawLook(GuiGraphics g, int mx, int my) {
@@ -386,6 +410,7 @@ public class CompaniesScreen extends PanelScreen {
         text(g, "Kind of company" + (c.getBoolean("typeSet") ? " (a change costs " + money(CompanyOps.TYPE_CHANGE_FEE) + " of your own money)" : " (first choice is free)"), px + 10, py + 30, DIM);
         kinds(g, mx, my, py + 41);
         go(g, mx, my, px + 322, py + 79, 100, 17, "Save kind", !type.equals(c.getString("type")), () -> act("type", a -> a.putString("type", type)));
+        tipIf(mx, my, px + 322, py + 79, 100, 17, type.equals(c.getString("type")), "Pick a different company kind first.");
         text(g, "Main color", px + 10, py + 102, DIM);
         swatches(g, mx, my, px + 90, py + 99, color, v -> color = v);
         text(g, "Border color", px + 10, py + 124, DIM);
@@ -400,6 +425,7 @@ public class CompaniesScreen extends PanelScreen {
         }
         go(g, mx, my, px + 10, py + 172, 130, 18, "Save logo", true, () -> act("logo", a -> { a.putInt("color", color); a.putInt("color2", color2); a.putString("icon", icon); }));
         button(g, mx, my, px + 146, py + 172, 170, 18, "New certificate " + money(CompanyOps.CERTIFICATE_FEE), st.getLong("own") >= CompanyOps.CERTIFICATE_FEE, () -> act("cert", a -> { }));
+        tipIf(mx, my, px + 146, py + 172, 170, 18, st.getLong("own") < CompanyOps.CERTIFICATE_FEE, "Need " + money(CompanyOps.CERTIFICATE_FEE) + " in personal funds.");
         text(g, "The logo shows here and on certificates you hang from now on.", px + 10, py + 196, DIM);
         button(g, mx, my, px + 10, py + 214, 130, 18, "Sell this company", true, () -> show("sell", viewId));
     }

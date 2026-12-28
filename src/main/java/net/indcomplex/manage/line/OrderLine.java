@@ -188,7 +188,7 @@ public final class OrderLine extends StaffLine {
         for (Order o : ordersOf(p, account)) {
             making.add(o.contractId);
             ContractBoard.Contract c = o.contractId < 0 ? null : b.find(o.contractId);
-            String none = o.state == Order.State.BLOCKED ? cannot(p, o.owner, c) : "";
+            String none = o.state == Order.State.BLOCKED && !o.awaiting() ? cannot(p, o.owner, c) : "";
             if (!none.isEmpty()) { active.add(stuck(p, c, o, none)); continue; }
             String tag = statusTag(o);
             String pay = c == null ? "" : "Pays " + Money.fmt(c.kind == ContractBoard.QUICK ? c.budget : c.winBid) + ". ";
@@ -197,12 +197,12 @@ public final class OrderLine extends StaffLine {
             String note = conciseNote(o);
             String held = net.indcomplex.managerbuy.Supplies.heldReason(p.server, account, o.id);
             String heldText = held.length() > 2 && held.charAt(1) == '|' ? held.substring(2) : held;
-            String alert = !heldText.isEmpty() ? heldText : o.state == Order.State.BLOCKED && !o.paused ? note : "";
+            String alert = !heldText.isEmpty() ? heldText : o.state == Order.State.BLOCKED && !o.paused && !o.awaiting() ? note : "";
             active.add(row("o" + o.id,
                     "Order #" + o.id + ": " + o.done() + " / " + o.qty + " " + Prices.nice(o.item) + " " + tag,
                     pay + time + note,
                     alert,
-                    chain(p, o, account)).asGoing(!o.paused && o.state != Order.State.BLOCKED));
+                    chain(p, o, account)).asGoing(!o.paused && (o.state != Order.State.BLOCKED || o.awaiting())));
         }
         Set<UUID> people = people(p, account);
         for (ContractBoard.Contract c : b.contracts) {
@@ -247,12 +247,12 @@ public final class OrderLine extends StaffLine {
         Set<Integer> taken = new java.util.HashSet<>();
         for (Order o : ordersOf(p, account)) {
             taken.add(o.contractId);
-            String none = o.state != Order.State.BLOCKED || o.paused || o.contractId < 0 ? "" : cannot(p, o.owner, b.find(o.contractId));
+            String none = o.state != Order.State.BLOCKED || o.paused || o.awaiting() || o.contractId < 0 ? "" : cannot(p, o.owner, b.find(o.contractId));
             if (!none.isEmpty()) out.add(stuck(p, b.find(o.contractId), o, none));
-            else if (o.state == Order.State.BLOCKED && !o.paused) {
+            else if (o.state == Order.State.BLOCKED && !o.paused && !o.awaiting()) {
                 String note = conciseNote(o);
                 out.add(row("o" + o.id, "Order #" + o.id + " waits: " + o.done() + " / " + o.qty + " " + Prices.nice(o.item), note,
-                        "An order is waiting: " + (note.isEmpty() ? "open it at a computer to see why." : note), chain(p, o, account)));
+                        "An order is waiting: " + (note.isEmpty() ? "check Supply Chain or Stock tab." : note), chain(p, o, account)));
             }
         }
         ManageData d = ManageData.get(p.server);
@@ -286,7 +286,7 @@ public final class OrderLine extends StaffLine {
                     return Outcome.no("Could not ship: " + err + ".");
                 }
                 case "pause" -> { m.setPaused(o.id, true); return Outcome.yes("Order " + o.id + " paused."); }
-                case "resume" -> { m.setPaused(o.id, false); return Outcome.yes("Order " + o.id + " running again."); }
+                case "resume" -> { if (o.contractId >= 0) net.indcomplex.chain.ChainRun.releaseContract(p.server, o.contractId); m.setPaused(o.id, false); return Outcome.yes("Order " + o.id + " running again."); }
                 case "buy" -> { String none = o.contractId < 0 ? "" : m.cannotMake(o.owner, o.item); if (!none.isEmpty()) return Outcome.no(none + ". Nothing was bought."); if (net.indcomplex.managerbuy.PartsNow.on()) { var said = net.indcomplex.managerbuy.PartsNow.press(p, o); return said.ok() ? Outcome.yes(said.text()) : Outcome.no(said.text()); } m.setBuyMissing(o.id, true); return Outcome.yes("Missing parts will be bought."); }
                 case "nobuy" -> { m.setBuyMissing(o.id, false); return Outcome.yes("Missing parts will not be bought."); }
                 case "cancel" -> { m.cancel(o.id); return Outcome.yes("Order " + o.id + " cancelled."); }

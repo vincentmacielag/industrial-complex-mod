@@ -66,10 +66,12 @@ public final class PlantDesk {
     private static Claim claim(MinecraftServer s, Desk d) {
         BlockPos at = BlockPos.of(d.at);
         Claim c = PropertyData.get(s.overworld()).claimAt(at.getX(), at.getZ());
-        return c == null || c.owner == null || !c.owner.equals(d.owner) ? null : c;
+        if (c == null || c.owner == null) return null;
+        if (c.owner.equals(d.owner)) return c;
+        return c.company() && d.owner != null && Crew.role(s, account(c), d.owner) >= BizData.EMPLOYEE ? c : null;
     }
 
-    private static String account(Claim c) { return Places.accountOf(c.biz, c.owner); }
+    private static String account(Claim c) { return Places.accountOf(c.company() ? c.biz : "", c.owner); }
 
     static List<Plant> plants(ServerPlayer p, Places.Place q) {
         List<Plant> out = new ArrayList<>();
@@ -92,7 +94,9 @@ public final class PlantDesk {
         Desk legacy = null;
         for (Desk d : DeskData.get(s).desks) {
             BlockPos at = BlockPos.of(d.at);
-            if (!q.in(at.getX(), at.getZ()) || !q.claim.owner.equals(d.owner)) continue;
+            if (!q.in(at.getX(), at.getZ())) continue;
+            boolean ownerMatch = q.claim.owner.equals(d.owner) || (q.account.startsWith("b:") && d.owner != null && Crew.role(s, q.account, d.owner) >= BizData.EMPLOYEE);
+            if (!ownerMatch) continue;
             if (pk.equals(d.plant)) return d;
             if (pk.isEmpty() && legacy == null) legacy = d;
             if (!pk.isEmpty() && d.plant.isEmpty() && legacy == null) {
@@ -221,30 +225,41 @@ public final class PlantDesk {
         if (match != null) PlaceBook.take(s, "desk:" + match.at, pay);
     }
 
+    private static boolean hasTypedDesk(MinecraftServer s, List<Desk> desks, Claim c) {
+        for (Desk e : desks) if (!e.plant.isEmpty() && claim(s, e) == c) return true;
+        return false;
+    }
+
     /** 040 leadfix: where a facility's order goes: into its own Shipping Crate (manual AND contract orders!). null = where the planner found one. */
     public static BlockPos crateOf(MinecraftServer s, Order o, BlockPos found) {
         BlockPos chain = o.kind == Order.MANUAL ? net.indcomplex.chain.ChainData.crateOf(s, o.id) : null;   // 043 chain
         if (chain != null) return chain.equals(found) ? null : chain;
         if (!on() || o.kind == Order.EXPORT) return null;
         Plant pl = plantOfItem(o.item);
+        List<Desk> allDesks = DeskData.get(s).desks;
         if (o.kind == Order.MANUAL) {
-            for (Desk d : DeskData.get(s).desks) {
+            for (Desk d : allDesks) {
                 if (!d.orders.contains(o.id) || claim(s, d) == null) continue;
                 long bound = o.skip >= 0 && d.crates.containsKey(o.skipAt) ? o.skipAt : -1;   // a begun order stays with its crate
                 if (found != null && bound != -1 && found.asLong() == bound) return null;
-                BlockPos at = DeskCrate.near(s, d, o.owner, bound, pl);
+                Plant dpl = DeskCrate.plantOf(d);
+                BlockPos at = DeskCrate.near(s, d, o.owner, bound, pl != null ? pl : dpl);
                 return at == null || at.equals(found) ? null : at;
             }
             return null;
         }
         // Contract orders (BID / QUICK): route to the facility desk whose plant makes this item so multiple factories never collide on one crate!
-        for (Desk d : DeskData.get(s).desks) {
+        for (Desk d : allDesks) {
+            Claim c = claim(s, d);
             if (d.owner == null || !(o.owner.equals(d.owner) || net.indcomplex.business.Business.canUse(o.owner, d.owner))
-                    || d.box == null || d.box.length != 4 || d.crates.isEmpty() || claim(s, d) == null) continue;
+                    || d.box == null || d.box.length != 4 || d.crates.isEmpty() || c == null) continue;
+            if (d.plant.isEmpty() && hasTypedDesk(s, allDesks, c)) continue;
             if (!d.plant.isEmpty() && pl != null && !d.plant.equals(pl.name())) continue;
             boolean match = pl != null && !FabCrew.machines(s, pl, d.box[0], d.box[1], d.box[2], d.box[3]).isEmpty();
             if (!match) continue;
-            BlockPos at = DeskCrate.near(s, d, o.owner, -1, pl);
+            long bound = (o.skip >= 0 || o.skipAt != 0) && d.crates.containsKey(o.skipAt) ? o.skipAt : -1;
+            if (found != null && bound != -1 && found.asLong() == bound) return null;
+            BlockPos at = DeskCrate.near(s, d, o.owner, bound, pl);
             if (at != null) return at.equals(found) ? null : at;
         }
         return null;
@@ -279,12 +294,23 @@ public final class PlantDesk {
         ServerLevel ow = s.overworld();
         List<Claim> land = new ArrayList<>();
         PropertyData pd = PropertyData.get(ow);
+        String hb = home.company() ? home.biz : "";
         for (Collection<Claim> all : List.of(pd.lots.values(), pd.deeds, pd.exts))
-            for (Claim c : all) if (Objects.equals(c.owner, home.owner) && Objects.equals(c.biz, home.biz)
-                    && c.x0 <= d.box[2] && c.x1 >= d.box[0] && c.z0 <= d.box[3] && c.z1 >= d.box[1]) land.add(c);
+            for (Claim c : all) {
+                String cb = c.company() ? c.biz : "";
+                if ((hb.isEmpty() ? Objects.equals(c.owner, home.owner) && cb.isEmpty() : hb.equals(cb))
+                        && c.x0 <= d.box[2] && c.x1 >= d.box[0] && c.z0 <= d.box[3] && c.z1 >= d.box[1]) land.add(c);
+            }
         int cx0 = d.box[0] >> 4, cz0 = d.box[1] >> 4, cx1 = d.box[2] >> 4, cz1 = d.box[3] >> 4;
         boolean any = false, ingots = melts(s, d);
-        d.crates.keySet().removeIf(k -> land.stream().noneMatch(c -> c.contains(BlockPos.of(k).getX(), BlockPos.of(k).getZ())));   // land that was sold
+        Plant myPlant = DeskCrate.plantOf(d);
+        Map<Plant, List<BlockPos>> byPlant = myPlant != null ? DeskCrate.plantMachines(s, d.box) : Map.of();
+        boolean partitionCrates = myPlant != null && byPlant.size() >= 2;
+        d.crates.keySet().removeIf(k -> {
+            BlockPos bp = BlockPos.of(k);
+            return land.stream().noneMatch(c -> c.contains(bp.getX(), bp.getZ()))
+                    || partitionCrates && !DeskCrate.belongsToPlant(bp, myPlant, byPlant);
+        });   // land that was sold, or crates belonging to another plant on a multi-plant mega-deed
         for (int x = cx0; x <= cx1; x++) for (int z = cz0; z <= cz1; z++) {
             LevelChunk chunk = ow.getChunkSource().getChunkNow(x, z);
             if (chunk == null) continue;
@@ -297,8 +323,12 @@ public final class PlantDesk {
                 if (!(be instanceof Container k) || be instanceof ProductionMachineBlockEntity
                         || be instanceof RandomizableContainerBlockEntity loot && loot.getLootTable() != null
                         || land.stream().noneMatch(c -> c.contains(at.getX(), at.getZ()))) continue;
-                if (be instanceof ShipCrateBE crate) { if (ours(s, crate, home)) d.crates.put(at.asLong(), count(crate, true, ingots)); }
-                else if (stock.size() < 60) count(k, false).forEach((id, n) -> stock.merge(id, n, Integer::sum));
+                if (be instanceof ShipCrateBE crate) {
+                    if (ours(s, crate, home) && (!partitionCrates || DeskCrate.belongsToPlant(at, myPlant, byPlant)))
+                        d.crates.put(at.asLong(), count(crate, true, ingots));
+                } else {
+                    count(k, false).forEach((id, n) -> stock.merge(id, n, Integer::sum));
+                }
             }
             long key = ChunkPos.asLong(x, z);
             if (stock.isEmpty()) d.chunks.remove(key); else d.chunks.put(key, stock);
@@ -346,10 +376,15 @@ public final class PlantDesk {
         int sold = 0;
         boolean ingots = melts(s, d);
         boolean away = !press && Roster.api.boss(s, account) == null;
+        Plant myPlant = DeskCrate.plantOf(d);
+        Map<Plant, List<BlockPos>> byPlant = myPlant != null ? DeskCrate.plantMachines(s, d.box) : Map.of();
+        boolean partitionCrates = myPlant != null && byPlant.size() >= 2;
         for (long key : List.copyOf(d.crates.keySet())) {
             BlockPos at = BlockPos.of(key);
+            if (partitionCrates && !DeskCrate.belongsToPlant(at, myPlant, byPlant)) continue;
             Claim under = pd.claimAt(at.getX(), at.getZ());
-            if (under == null || !c.owner.equals(under.owner) || !Objects.equals(c.biz, under.biz)) continue;   // that piece of land was sold
+            String hb = c.company() ? c.biz : "", ub = under == null ? "" : (under.company() ? under.biz : "");
+            if (under == null || !(hb.isEmpty() ? c.owner.equals(under.owner) && ub.isEmpty() : hb.equals(ub))) continue;   // that piece of land was sold
             if (press) ow.getChunk(at); else if (!ow.isLoaded(at)) continue;
             if (!(ow.getBlockEntity(at) instanceof ShipCrateBE crate) || !ours(s, crate, c)) continue;
             for (var e : count(crate, true, ingots).entrySet()) {
@@ -493,6 +528,48 @@ public final class PlantDesk {
         }
     }
 
+    private static boolean hiredFor(MinecraftServer s, Desk d, Claim c, Plant x, UUID who) {
+        if (hired(s, d, r -> r.plant == x, who)) return true;
+        if (c != null && c.company()) {
+            String acc = account(c);
+            for (CompoundTag t : ShopRegistry.get(s).crews.values()) {
+                FabRole r = FabRole.of(t.getString("role"));
+                int[] b = t.getIntArray("site");
+                if (r != null && r.plant == x && !t.getBoolean("gone") && Crew.role(s, acc, t.getUUID("own")) >= BizData.EMPLOYEE
+                        && b.length == 4 && b[0] <= d.box[2] && b[2] >= d.box[0] && b[1] <= d.box[3] && b[3] >= d.box[1]) return true;
+            }
+        }
+        return false;
+    }
+
+    private static UUID crewOwner(MinecraftServer s, Desk d, Claim c, Plant x, UUID fallback) {
+        if (hired(s, d, r -> r.plant == x, fallback)) return fallback;
+        if (c != null && c.company()) {
+            String acc = account(c);
+            for (CompoundTag t : ShopRegistry.get(s).crews.values()) {
+                FabRole r = FabRole.of(t.getString("role"));
+                int[] b = t.getIntArray("site");
+                if (r != null && r.plant == x && !t.getBoolean("gone") && Crew.role(s, acc, t.getUUID("own")) >= BizData.EMPLOYEE
+                        && b.length == 4 && b[0] <= d.box[2] && b[2] >= d.box[0] && b[1] <= d.box[3] && b[3] >= d.box[1]) return t.getUUID("own");
+            }
+        }
+        return fallback;
+    }
+
+    private static boolean sameTeamOrder(ServerPlayer p, Places.Place q, Order o) {
+        if (o == null || o.owner == null) return false;
+        if (o.owner.equals(p.getUUID())) return true;
+        return q.account.startsWith("b:") && Crew.role(p.server, q.account, p.getUUID()) >= BizData.EMPLOYEE
+                && Crew.role(p.server, q.account, o.owner) >= BizData.EMPLOYEE;
+    }
+
+    private static boolean canOrder(ServerPlayer p, Places.Place q, Order o) {
+        if (o == null || o.owner == null) return false;
+        if (o.owner.equals(p.getUUID())) return true;
+        return q.account.startsWith("b:") && Crew.role(p.server, q.account, p.getUUID()) >= BizData.PARTNER
+                && Crew.role(p.server, q.account, o.owner) >= BizData.EMPLOYEE;
+    }
+
     /** The next lot of every product that is kept in stock. */
     static void again(MinecraftServer s, Desk d, OrderManager om) {
         d.stop = "";
@@ -509,17 +586,18 @@ public final class PlantDesk {
             Plant x = plantOf(k.item);
             if (x == Plant.INGOT) continue;   // 040 parity2: furnaces have no orders
             Claim c = claim(s, d);
-            if (x == null || c == null || Crew.role(s, account(c), k.who) < BizData.PARTNER || !hired(s, d, r -> r.plant == x, k.who)) continue;
+            if (x == null || c == null || Crew.role(s, account(c), k.who) < BizData.PARTNER || !hiredFor(s, d, c, x, k.who)) continue;
+            UUID actor = crewOwner(s, d, c, x, k.who);
             int have = d.goods().getOrDefault(k.item, 0);
             if (have >= k.limit) continue;
             // finished goods that go into a crate not counted here would be made without end
-            BlockPos to = om.crateOf(k.who);
-            if (to != null && !d.crates.containsKey(to.asLong()) && DeskCrate.near(s, d, k.who, -1) == null) {
+            BlockPos to = om.crateOf(actor);
+            if (to != null && !d.crates.containsKey(to.asLong()) && DeskCrate.near(s, d, actor, -1, DeskCrate.plantOf(d)) == null) {
                 d.stop = "Finished goods go into the crate at " + to.getX() + ", " + to.getZ() + " on other land, too far from here. A Shipping Crate beside these machines keeps them here.";
                 continue;
             }
             int lot = Jobs.producing(Prices.item(k.item)).map(Job::outCount).orElse(1) * x.batch;
-            Order made = om.create(k.who, Order.MANUAL, -1, k.item, Math.min(640, Math.min(lot, Math.max(1, k.limit - have))));
+            Order made = om.create(actor, Order.MANUAL, -1, k.item, Math.min(640, Math.min(lot, Math.max(1, k.limit - have))));
             if (made == null) { d.why = "The next order for " + Prices.nice(k.item) + " could not be made."; continue; }
             d.why = "";
             k.order = made.id;
@@ -595,8 +673,8 @@ public final class PlantDesk {
 
         if (!plants.isEmpty()) {
             List<Order> openOrders = new ArrayList<>();
-            for (Order o : OrderManager.get(s).orders(p.getUUID()))
-                if (!o.state.over() && orderBelongs(d, plants, o)) openOrders.add(o);
+            for (Order o : OrderManager.get(s).openOrders())
+                if (!o.state.over() && sameTeamOrder(p, q, o) && orderBelongs(d, plants, o)) openOrders.add(o);
             openOrders.sort(Comparator.<Order>comparingInt(PlantDesk::orderSortKey).thenComparingInt(o -> o.id));
             for (Order o : openOrders) active.add(order(p, q, o));
 
@@ -632,7 +710,7 @@ public final class PlantDesk {
         Set<String> allPlantItems = new LinkedHashSet<>();
         for (Plant x : plants) {
             var crew = Floor.team(p, q, x);
-            boolean mine = Floor.mine(p, crew);
+            boolean mine = Floor.mine(p, q, crew);
             if (x == Plant.INGOT && !d.melt.isEmpty() && !crew.isEmpty()) make.add(row("deskmelt", "The furnaces now", d.melt + "."));   // 040 parity2
             List<String> ids = new ArrayList<>(x == Plant.INGOT ? Ingots.products(Floor.machines(p, q, x)) : Floor.products(x).stream().map(j -> Prices.idOf(j.output().get())).toList());
             allPlantItems.addAll(ids);
@@ -758,7 +836,7 @@ public final class PlantDesk {
         for (Plant x : Plant.values()) if (Floor.plantOrder(o, x)) { cancel.putString("plant", x.name()); break; }
         String status = o.paused ? "PAUSED" : switch (o.state) {
             case MAKING -> "MAKING";
-            case BLOCKED -> "STUCK";
+            case BLOCKED -> o.awaiting() ? "IN TRANSIT" : "STUCK";
             case LOADING -> "READY TO SHIP";
             case SHIPPING -> "IN TRANSIT";
             default -> "PLANNING";
@@ -789,29 +867,30 @@ public final class PlantDesk {
         if (!skip.isEmpty() && !detail.toString().contains(skip)) detail.append(" Manager: ").append(skip);
 
         List<Action> a = new ArrayList<>();
-        if (o.paused) a.add(new Action("desk:resume", "Resume", t.copy(), false));
-        if (o.state == Order.State.LOADING && o.contractId >= 0) {
+        boolean mayAct = canOrder(p, q, o);
+        if (mayAct && o.paused) a.add(new Action("desk:resume", "Resume", t.copy(), false));
+        if (mayAct && o.state == Order.State.LOADING && o.contractId >= 0) {
             a.add(new Action("desk:ship", "Ship now", t.copy(), false));
             a.add(act("client:app", "Shipping", "app", "shipping"));
         }
-        if (held.startsWith("h|")) {
+        if (mayAct && held.startsWith("h|")) {
             CompoundTag okTag = new CompoundTag();
             okTag.putInt("id", o.id);
             okTag.putInt("order", o.id);
             a.add(new Action("sup_ok", "Buy anyway", okTag, false));
         }
-        if (PartsNow.on() && (o.state == Order.State.BLOCKED || o.note.contains(Order.THEN)))
+        if (mayAct && PartsNow.on() && (o.state == Order.State.BLOCKED && !o.awaiting() || o.note.contains(Order.THEN)))
             a.add(new Action("desk:parts", PartsNow.label(p, o.id), t.copy(), false));
         if (c != null && net.indcomplex.chain.ChainNet.canOpen(p, c)) {
             CompoundTag ch = new CompoundTag();
             ch.putInt("cid", c.id);
             a.add(new Action("chain", "Supply Chain", ch, false));
         }
-        if (!o.paused) a.add(new Action("desk:orderpause", "Pause", t.copy(), false));
-        a.add(new Action("desk:cancel", "Cancel", cancel, true));
+        if (mayAct && !o.paused) a.add(new Action("desk:orderpause", "Pause", t.copy(), false));
+        if (mayAct) a.add(new Action("desk:cancel", "Cancel", cancel, true));
 
-        boolean going = !o.paused && (o.state == Order.State.MAKING || o.state == Order.State.LOADING || o.state == Order.State.SHIPPING);
-        String alert = o.state == Order.State.BLOCKED && !o.paused ? (!o.shipProblem.isEmpty() ? o.shipProblem : noteText) : "";
+        boolean going = !o.paused && (o.state == Order.State.MAKING || o.state == Order.State.LOADING || o.state == Order.State.SHIPPING || o.awaiting());
+        String alert = o.state == Order.State.BLOCKED && !o.paused && !o.awaiting() ? (!o.shipProblem.isEmpty() ? o.shipProblem : noteText) : "";
         return new Row(Places.BUY, "deskorder" + o.id, title, detail.toString(), alert, a, going);
     }
 
@@ -870,13 +949,13 @@ public final class PlantDesk {
         OrderManager om = OrderManager.get(s);
         if (action.equals("desk:parts")) {
             Order o = om.order(a.getInt("order"));
-            if (o == null || o.state.over() || !o.owner.equals(p.getUUID())) return Outcome.no("That order is gone.");
+            if (o == null || o.state.over() || !canOrder(p, q, o)) return Outcome.no("That order is gone.");
             PartsNow.Said said = PartsNow.press(p, o);
             return new Outcome(said.ok(), said.text());
         }
         if (action.equals("desk:ship")) {
             Order o = om.order(a.getInt("order"));
-            if (o == null || o.state.over() || !o.owner.equals(p.getUUID())) return Outcome.no("That order is gone.");
+            if (o == null || o.state.over() || !canOrder(p, q, o)) return Outcome.no("That order is gone.");
             if (o.contractId < 0) return Outcome.no("This is a stock order, not a contract.");
             ShipCrateBE crate = net.indcomplex.ship.Ship.crateForOrder(p, o);
             if (crate == null) return Outcome.no("No loaded Shipping Crate found for order #" + o.id + ".");
@@ -887,7 +966,7 @@ public final class PlantDesk {
         }
         if (action.equals("desk:cancel")) {
             Order o = om.order(a.getInt("order"));
-            if (o == null || o.state.over() || !o.owner.equals(p.getUUID())) return Outcome.no("That order is gone.");
+            if (o == null || o.state.over() || !canOrder(p, q, o)) return Outcome.no("That order is gone.");
             om.cancel(o.id);
             for (Desk dk : DeskData.get(s).desks) { dk.orders.remove(o.id); dk.held.remove(o.id); }
             DeskData.get(s).setDirty();
@@ -895,7 +974,7 @@ public final class PlantDesk {
         }
         if (action.equals("desk:resume") || action.equals("desk:orderpause")) {
             Order o = om.order(a.getInt("order"));
-            if (o == null || o.state.over() || !o.owner.equals(p.getUUID())) return Outcome.no("That order is gone.");
+            if (o == null || o.state.over() || !canOrder(p, q, o)) return Outcome.no("That order is gone.");
             boolean resume = action.equals("desk:resume");
             om.setPaused(o.id, !resume);
             if (resume) {
@@ -948,28 +1027,30 @@ public final class PlantDesk {
                 if (!why.isEmpty()) return Outcome.no(why);
                 d.stop = "";
                 if (!d.paused) again(s, d, om);
-                BlockPos at = DeskCrate.near(s, d, p.getUUID(), -1);
+                BlockPos at = DeskCrate.near(s, d, p.getUUID(), -1, DeskCrate.plantOf(d));
                 return Outcome.yes("The Shipping Crate stands by the machines" + (at == null ? "." : " at " + at.getX() + ", " + at.getZ() + "."));
             }
             case "desk:keep", "desk:more", "desk:less", "desk:stop" -> {
                 Plant x = plantOf(item);
                 if (x == null || !plants(p, q).contains(x)) return Outcome.no("That is not made here.");
-                if (!Floor.mine(p, Floor.team(p, q, x))) return Outcome.no("Hire the crew first. A crew works only for the player who hired it.");
+                if (!Floor.mine(p, q, Floor.team(p, q, x))) return Outcome.no("Hire the crew first. A crew works only for the player who hired it.");
                 Keep k = d.keep.get(item);
                 if (action.equals("desk:stop")) {
                     if (d.keep.remove(item) == null) return Outcome.no("That is already off.");
                     return Outcome.yes("No more " + Prices.nice(item) + " after the open order.");
                 }
                 int lot = lot(x, item);
+                Claim home = claim(s, d);
                 if (k == null) {
                     if (!action.equals("desk:keep")) return Outcome.no("That is off. Press Keep making first.");
                     k = new Keep();
                     k.item = item; k.who = p.getUUID(); k.limit = lot * 2;
                     d.keep.put(item, k);
-                    for (Order o : om.orders(k.who)) if (!o.state.over() && o.item.equals(item) && d.orders.contains(o.id)) k.order = o.id;   // one is still being made
+                    UUID actor = crewOwner(s, d, home, x, k.who);
+                    for (Order o : om.orders(actor)) if (!o.state.over() && o.item.equals(item) && d.orders.contains(o.id)) k.order = o.id;   // one is still being made
                     if (!d.paused) again(s, d, om);
                 } else {
-                    if (!hired(s, d, r -> r.plant == x, k.who)) k.who = p.getUUID();   // the one who set it has no crew here any more
+                    if (!hiredFor(s, d, home, x, k.who)) k.who = p.getUUID();   // the one who set it has no crew here any more
                     int i = 0;
                     while (i < TIMES.length - 1 && lot * TIMES[i] < k.limit) i++;
                     i = Math.max(0, Math.min(TIMES.length - 1, i + (action.equals("desk:more") ? 1 : action.equals("desk:less") ? -1 : 0)));
@@ -1031,7 +1112,7 @@ public final class PlantDesk {
         MinecraftServer s = p.server;
         Desk d = peek(s, q);
         List<Order> open = new ArrayList<>();
-        for (Order o : OrderManager.get(s).orders(p.getUUID())) if (!o.state.over() && plants.stream().anyMatch(x -> Floor.plantOrder(o, x))) open.add(o);
+        for (Order o : OrderManager.get(s).openOrders()) if (!o.state.over() && sameTeamOrder(p, q, o) && plants.stream().anyMatch(x -> Floor.plantOrder(o, x))) open.add(o);
         int hired = 0, all = 0;
         boolean machine = false, mine = false;
         for (Plant x : plants) {
@@ -1040,18 +1121,18 @@ public final class PlantDesk {
             machine |= at;
             if (at && crew.isEmpty() && plants.size() > 1) continue;   // a second kind of machine nobody was hired for yet
             hired += crew.size(); all += x.roles().size();
-            mine |= Floor.mine(p, crew);
+            mine |= Floor.mine(p, q, crew);
         }
         if (!machine) return new Status(MyState.AMBER, "The crew has no machine here", "Without machines nobody works and nobody is paid.", List.of(page("MACHINES", "Buy machines")));
         if (d != null && d.paused && !heldUrgent(s, d).isEmpty()) return new Status(MyState.RED, "Paused: a contract stands still", "The pause also stops " + named(s, heldUrgent(s, d)) + ".",
                 boss(p, q) ? pauseButtons(p, q, d) : List.of());   // 040 parity2
         if (d != null && d.paused && d.contracts) return new Status(MyState.AMBER, "Paused, contracts go on", "Nothing else is made or sold.", boss(p, q) ? List.of(act("desk:pause", "Start again", "", "")) : List.of());
         if (d != null && d.paused) return new Status(MyState.AMBER, "Paused", "Nothing new is made or sold.", boss(p, q) ? List.of(act("desk:pause", "Start again", "", "")) : List.of());
-        boolean working = open.stream().anyMatch(o -> o.state == Order.State.MAKING && !o.paused);
+        boolean working = open.stream().anyMatch(o -> (o.state == Order.State.MAKING || o.awaiting()) && !o.paused);
         if (hired == 0) return working ? new Status(MyState.GREEN, "Making " + open.size() + " open orders", "Machinists or robots do the work.", List.of(page("MAKE", "Make and sell")))
                 : new Status(MyState.AMBER, "Nobody works here", "Hire the crew: they run the machines and carry the goods.", List.of(page("STAFF", "Hire the crew")));
         if (!mine) return new Status(MyState.GREY, "The crew works for the player who hired it", "", List.of());
-        Order stuck = open.stream().filter(o -> o.state == Order.State.BLOCKED && !o.paused).findFirst().orElse(null);
+        Order stuck = open.stream().filter(o -> o.state == Order.State.BLOCKED && !o.paused && !o.awaiting()).findFirst().orElse(null);
         if (stuck != null && !working) {
             List<Action> fix = new ArrayList<>();
             for (Action a : order(p, q, stuck).actions()) if (a.id().equals("desk:parts")) fix.add(a);
@@ -1071,8 +1152,11 @@ public final class PlantDesk {
         }
         if (open.isEmpty()) {
             ContractBoard.Contract won = null;
-            for (ContractBoard.Contract k : ContractBoard.get(s).contracts)
-                if (k.state == ContractBoard.S_AWARDED && p.getUUID().equals(k.winner) && plants.stream().anyMatch(x -> Floor.makesItem(k.item, x))) { won = k; break; }
+            for (ContractBoard.Contract k : ContractBoard.get(s).contracts) {
+                boolean ours = k.winner != null && (p.getUUID().equals(k.winner)
+                        || (q.account.startsWith("b:") && q.account.equals(ManageData.get(s).contracts.getOrDefault(k.id, "p:" + k.winner))));
+                if (k.state == ContractBoard.S_AWARDED && ours && plants.stream().anyMatch(x -> Floor.makesItem(k.item, x))) { won = k; break; }
+            }
             if (won != null) return new Status(MyState.AMBER, "Contract waiting: " + won.qty + "x " + Prices.nice(won.item), "Start its supply chain or order on Make and sell.", List.of(page("MAKE", "Make and sell")));
             return n > 0 && (d == null || !d.handler)
                 ? new Status(MyState.AMBER, n + " finished goods wait, about " + Money.fmt(worth), "Sell them, or let the clerk sell by himself.", List.of(page("MAKE", "Sell them")))

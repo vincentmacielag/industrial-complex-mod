@@ -10,6 +10,7 @@ package net.indcomplex.traffic;
 
 import net.indcomplex.core.ChunkGate;
 import net.indcomplex.core.Hooks;
+import net.indcomplex.vehicles.VehicleBase;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -18,6 +19,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
@@ -98,9 +100,10 @@ final class TrafficManager {
             for (int attempt = 0; attempt < 5; attempt++) {
                 double ang = rnd.nextDouble() * Math.PI * 2, dist = 66 + rnd.nextDouble() * 90;
                 double px = p.getX() + Math.cos(ang) * dist, pz = p.getZ() + Math.sin(ang) * dist;
-                RoadNet.Hit h = net.nearest(px, pz, 30);
+                RoadNet.Hit h = net.nearest(px, pz, 30, -1, true, true);
                 if (h == null) continue;
                 RoadNet.Road r = net.roads.get(h.road());
+                if (r.kind == RoadNet.TEST || r.isDriveway()) continue;
                 double[] pt = new double[3]; r.at(h.d(), pt);
                 double dd = Math.hypot(pt[0] - p.getX(), pt[2] - p.getZ());
                 if (dd < 64 || dd > 168) continue;
@@ -109,23 +112,45 @@ final class TrafficManager {
                     double dot = ((pt[0] - p.getX()) * look.x + (pt[2] - p.getZ()) * look.z) / dd;
                     if (dot > 0.45) continue;
                 }
-                BlockPos bp = BlockPos.containing(pt[0], pt[1], pt[2]);
-                if (!ow.isPositionEntityTicking(bp)) continue;
-                if (ow.getNearestPlayer(pt[0], pt[1], pt[2], 56, false) != null) continue;
-                BlockState below = ow.getBlockState(BlockPos.containing(pt[0], pt[1] - 0.6, pt[2]));
-                if (below.isAir() || below.getFluidState().isSource()) continue;
-                boolean crowded = false;
-                for (TrafficVehicle v : TrafficVehicle.ALL) if (v.distanceToSqr(pt[0], pt[1], pt[2]) < 20 * 20) { crowded = true; break; }
-                if (crowded) continue;
                 int dir = rnd.nextBoolean() ? 1 : -1;
                 Route rt = net.wander(r, h.d(), dir, 450, rnd);
                 if (rt.n < 2 || rt.len < 40) continue;
+                double lane = TrafficVehicle.laneForWidth(r.width);
+                double[] sp = new double[3]; rt.pos(0, sp);
+                float ry = rt.yaw(0);
+                double rx = -Math.cos(ry * Mth.DEG_TO_RAD), rz = -Math.sin(ry * Mth.DEG_TO_RAD);
+                double sx = sp[0] + rx * lane, sy = sp[1], sz = sp[2] + rz * lane;
+                BlockPos bp = BlockPos.containing(sx, sy, sz);
+                if (!ow.isPositionEntityTicking(bp)) continue;
+                if (ow.getNearestPlayer(sx, sy, sz, 56, false) != null) continue;
+                BlockState below = ow.getBlockState(BlockPos.containing(sx, sy - 0.6, sz));
+                if (below.isAir() || below.getFluidState().isSource()) continue;
+                if (!isSpawnClear(ow, rt, lane, sx, sy, sz, 24.0)) continue;
                 int kind = Kinds.pick(rnd, r.kind != RoadNet.STREET);
                 int col = kind == Kinds.BUS ? BUS_COLORS[rnd.nextInt(BUS_COLORS.length)] : kind == Kinds.SEMI || kind == Kinds.BOX ? COLORS[2 + rnd.nextInt(4)] : COLORS[rnd.nextInt(COLORS.length)];
                 TrafficVehicle.spawn(ow, kind, rt, 0, col, "", 0, 0);
                 break;
             }
         }
+    }
+
+    private static boolean isSpawnClear(ServerLevel ow, Route rt, double lane, double sx, double sy, double sz, double minTrafficDist) {
+        double minSq = minTrafficDist * minTrafficDist;
+        for (TrafficVehicle v : TrafficVehicle.ALL) {
+            if (v.distanceToSqr(sx, sy, sz) < minSq) return false;
+        }
+        AABB vbBox = new AABB(sx - 6.0, sy - 2.0, sz - 6.0, sx + 6.0, sy + 4.0, sz + 6.0);
+        if (!ow.getEntitiesOfClass(VehicleBase.class, vbBox, v -> !v.isRemoved()).isEmpty()) return false;
+        // Solid full-block clearance at spawn point and 3m ahead along the route
+        double[] pp = new double[3];
+        for (double sd : new double[]{0.0, Math.min(3.0, rt.len)}) {
+            rt.pos(sd, pp);
+            float py = rt.yaw(sd);
+            double prx = -Math.cos(py * Mth.DEG_TO_RAD), prz = -Math.sin(py * Mth.DEG_TO_RAD);
+            double cx = pp[0] + prx * lane, cz = pp[2] + prz * lane;
+            if (TrafficVehicle.hasFullBlockObstacle(ow, cx, pp[1] + 0.9, pp[1] + 1.8, cz, 0.6)) return false;
+        }
+        return true;
     }
 
     /** dev: spawn n vehicles on the road nearest to the player, spread along it, 20..120 blocks away */
@@ -135,17 +160,22 @@ final class TrafficManager {
         int made = 0;
         for (int i = 0; i < n * 6 && made < n; i++) {
             double ang = rnd.nextDouble() * Math.PI * 2, dist = 18 + rnd.nextDouble() * 110;
-            RoadNet.Hit h = net.nearest(p.getX() + Math.cos(ang) * dist, p.getZ() + Math.sin(ang) * dist, 20);
-            if (h == null) h = net.nearest(p.getX(), p.getZ(), 300);
+            RoadNet.Hit h = net.nearest(p.getX() + Math.cos(ang) * dist, p.getZ() + Math.sin(ang) * dist, 20, -1, true, true);
+            if (h == null) h = net.nearest(p.getX(), p.getZ(), 300, -1, true, true);
             if (h == null) return made;
             RoadNet.Road r = net.roads.get(h.road());
+            if (r.kind == RoadNet.TEST || r.isDriveway()) continue;
             double d = h.d() + (rnd.nextDouble() - 0.5) * 60; d = Mth.clamp(d, 2, r.len - 2);
             double[] pt = new double[3]; r.at(d, pt);
-            boolean crowded = false;
-            for (TrafficVehicle v : TrafficVehicle.ALL) if (v.distanceToSqr(pt[0], pt[1], pt[2]) < 14 * 14) { crowded = true; break; }
-            if (crowded || Math.hypot(pt[0] - p.getX(), pt[2] - p.getZ()) < 12) continue;
+            if (Math.hypot(pt[0] - p.getX(), pt[2] - p.getZ()) < 12) continue;
             Route rt = net.wander(r, d, rnd.nextBoolean() ? 1 : -1, 450, rnd);
             if (rt.n < 2) continue;
+            double lane = TrafficVehicle.laneForWidth(r.width);
+            double[] sp = new double[3]; rt.pos(0, sp);
+            float ry = rt.yaw(0);
+            double rx = -Math.cos(ry * Mth.DEG_TO_RAD), rz = -Math.sin(ry * Mth.DEG_TO_RAD);
+            double sx = sp[0] + rx * lane, sy = sp[1], sz = sp[2] + rz * lane;
+            if (!isSpawnClear(ow, rt, lane, sx, sy, sz, 16.0)) continue;
             int kind = forceKind >= 0 ? forceKind : Kinds.pick(rnd, r.kind != RoadNet.STREET);
             int col = kind == Kinds.BUS ? BUS_COLORS[rnd.nextInt(BUS_COLORS.length)] : COLORS[rnd.nextInt(COLORS.length)];
             TrafficVehicle.spawn(ow, kind, rt, 0, col, "", 0, 0);

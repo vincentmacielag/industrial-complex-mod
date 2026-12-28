@@ -89,6 +89,15 @@ public final class PropertyData extends SavedData {
         for (Claim c : exts) if (u.equals(c.owner)) out.add(c);
         return out;
     }
+    /** Every claim this player may access: owned personally, partner-shared, or held by an active company they belong to. */
+    public List<Claim> accessibleBy(UUID u) {
+        List<Claim> out = new ArrayList<>();
+        if (u == null) return out;
+        for (Claim c : lots.values()) if (c.owner != null && c.isMember(u)) out.add(c);
+        for (Claim c : deeds) if (c.owner != null && c.isMember(u)) out.add(c);
+        for (Claim c : exts) if (c.owner != null && c.isMember(u)) out.add(c);
+        return out;
+    }
     public Claim find(Claim.Kind k, int id) {
         if (k == Claim.Kind.LOT) return lots.get(id);
         if (k == Claim.Kind.EXT) { for (Claim c : exts) if (c.id == id) return c; return null; }

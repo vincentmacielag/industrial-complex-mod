@@ -30,10 +30,14 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.List;
@@ -70,22 +74,32 @@ public final class PatrolTick {
             if (payrollSweep && day > sv.lastPaidDay) {
                 runDailyWage(server, data, sv, day);
             }
-            if (!ChunkGate.hasBlock(lv, sv.homePos.getX(), sv.homePos.getZ())) continue;
-            if (!lv.areEntitiesLoaded(net.minecraft.world.level.ChunkPos.asLong(sv.homePos))) continue;
+            Entity existing = sv.entityUuid != null ? lv.getEntity(sv.entityUuid) : null;
+            if (existing == null || existing.isRemoved()) {
+                if (!ChunkGate.hasBlock(lv, sv.homePos.getX(), sv.homePos.getZ())) continue;
+                if (!lv.areEntitiesLoaded(net.minecraft.world.level.ChunkPos.asLong(sv.homePos))) continue;
+            }
 
             Entity ent = ensureEntity(lv, data, sv);
             if (ent == null || ent.isRemoved()) continue;
             BlockPos nowPos = ent.blockPosition();
+            if (!lv.isPositionEntityTicking(nowPos)) continue;
             if (sv.lastPos == null || sv.lastPos.distSqr(nowPos) > 16) {
                 sv.lastPos = nowPos;
             }
 
             // If a player is actively driving this vehicle, let the player drive undisturbed
-            if (ent.getControllingPassenger() instanceof Player) continue;
+            if (ent.getControllingPassenger() instanceof Player) {
+                sv.stuckTicks = 0;
+                sv.lastProgressX = ent.getX();
+                sv.lastProgressZ = ent.getZ();
+                continue;
+            }
 
             if (sv.paused) {
                 // Safely parked when crew wages are unpaid (never deleted!)
                 ent.setDeltaMovement(ent.getDeltaMovement().multiply(0.4, 1.0, 0.4));
+                sv.stuckTicks = 0;
                 continue;
             }
 
@@ -94,15 +108,15 @@ public final class PatrolTick {
 
             Entity target = sv.roe == PatrolData.Roe.HOLD_FIRE ? null : findTarget(lv, sv, ent, spec.range());
 
-            // Periodic roof/stuck rescue (catches vehicles previously spawned on building roofs or wedged in walls)
-            if (server.getTickCount() % 60 == 15) {
+            // Immediate water/stuck rescue or periodic roof/wedged rescue
+            if (ent.isInWater() || sv.stuckTicks > 120 || server.getTickCount() % 60 == 15) {
                 rescueIfOnRoofOrWedged(lv, data, sv, ent);
             }
 
             // 2. Movement by Posture (every tick so LandVehicle ground drag does not stall patrol driving)
             moveByPosture(lv, sv, ent, target, spec);
 
-            // 3. Engagement obeying ROE
+            // 3. Engagement obeying ROE + LOS
             if (target != null && sv.fireCd <= 0) {
                 engage(lv, sv, ent, target, spec);
             }
@@ -138,68 +152,161 @@ public final class PatrolTick {
     /** Finds a clean open ground spot right at or within maxR blocks of target (used for pinned "Post Here" spots). */
     public static BlockPos findNearSpot(ServerLevel lv, BlockPos target, int maxR) {
         int ty = lv.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, target.getX(), target.getZ());
-        BlockPos exact = new BlockPos(target.getX(), Math.min(target.getY(), ty), target.getZ());
-        if (isClearGroundPad(lv, exact)) return exact;
-        BlockPos surface = new BlockPos(target.getX(), ty, target.getZ());
-        if (isClearGroundPad(lv, surface)) return surface;
-        for (int r = 1; r <= maxR; r++) {
-            for (int dx = -r; dx <= r; dx++) {
-                for (int dz = -r; dz <= r; dz++) {
-                    if (Math.abs(dx) != r && Math.abs(dz) != r) continue;
-                    int x = target.getX() + dx, z = target.getZ() + dz;
-                    if (!ChunkGate.hasBlock(lv, x, z)) continue;
-                    int y = lv.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
-                    BlockPos p = new BlockPos(x, y, z);
-                    if (Math.abs(y - target.getY()) <= 3 && isClearGroundPad(lv, p)) return p;
+        for (int half : new int[]{2, 1}) {
+            BlockPos exact = new BlockPos(target.getX(), Math.min(target.getY(), ty), target.getZ());
+            if (isClearGroundPad(lv, exact, half)) return exact;
+            BlockPos surface = new BlockPos(target.getX(), ty, target.getZ());
+            if (isClearGroundPad(lv, surface, half)) return surface;
+            BlockPos best = null;
+            double bestScore = Double.MAX_VALUE;
+            for (int r = 1; r <= maxR; r++) {
+                for (int dx = -r; dx <= r; dx++) {
+                    for (int dz = -r; dz <= r; dz++) {
+                        if (Math.abs(dx) != r && Math.abs(dz) != r) continue;
+                        int x = target.getX() + dx, z = target.getZ() + dz;
+                        if (!ChunkGate.hasBlock(lv, x, z)) continue;
+                        int y = lv.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+                        BlockPos p = new BlockPos(x, y, z);
+                        if (Math.abs(y - target.getY()) <= 4 && isClearGroundPad(lv, p, half)) {
+                            double score = Math.abs(y - target.getY()) * 3.0 + Math.hypot(dx, dz);
+                            if (score < bestScore) { bestScore = score; best = p; }
+                        }
+                    }
                 }
+                if (best != null) return best;
             }
         }
         return findGroundPad(lv, target, Math.max(8, maxR));
     }
 
     /**
-     * Finds a clean ground-level perimeter pad outside any building roof around center.
-     * Samples rings around the perimeter and prefers the lowest open solid terrain (never a roof!).
+     * Finds a clean dry ground-level perimeter pad outside any building roof around center.
+     * Prefers dry ground closest to center.getY() (never blindly a low valley!), tries 5x5 clearance
+     * with 3x3 fallback, and never falls back onto a building roof.
      */
     public static BlockPos findGroundPad(ServerLevel lv, BlockPos center, int radius) {
-        int rMin = Math.max(8, radius - 2);
-        int rMax = Math.max(rMin + 6, radius + 8);
-        BlockPos best = null;
-        int bestY = Integer.MAX_VALUE;
-        for (int r = rMin; r <= rMax; r += 3) {
-            for (int i = 0; i < 16; i++) {
-                double ang = (Math.PI * 2.0 * i) / 16.0;
+        int rMin = Math.max(6, radius - 4);
+        int rMax = Math.max(rMin + 10, radius + 10);
+        for (int half : new int[]{2, 1}) {
+            int maxSearch = half == 2 ? rMax : rMax + 14;
+            BlockPos best = null;
+            double bestScore = Double.MAX_VALUE;
+            for (int r = rMin; r <= maxSearch; r += 3) {
+                int samples = r > 24 ? 24 : 16;
+                for (int i = 0; i < samples; i++) {
+                    double ang = (Math.PI * 2.0 * i) / samples;
+                    int x = center.getX() + (int) Math.round(Math.cos(ang) * r);
+                    int z = center.getZ() + (int) Math.round(Math.sin(ang) * r);
+                    if (!ChunkGate.hasBlock(lv, x, z)) continue;
+                    int y = lv.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+                    if (y <= lv.getMinBuildHeight() + 4) continue;
+                    BlockPos p = new BlockPos(x, y, z);
+                    if (!isClearGroundPad(lv, p, half)) continue;
+                    double score = Math.abs(y - center.getY()) * 4.0 + Math.abs(r - radius) * 0.35;
+                    if (score < bestScore) {
+                        bestScore = score;
+                        best = p;
+                    }
+                }
+            }
+            if (best != null) return best;
+        }
+        // Fallback: find the nearest dry non-roof solid ground spot (never fall back onto a building roof!)
+        BlockPos fallback = null;
+        double fbScore = Double.MAX_VALUE;
+        for (int r = 0; r <= Math.max(16, radius + 8); r += 2) {
+            int samples = r == 0 ? 1 : 16;
+            for (int i = 0; i < samples; i++) {
+                double ang = (Math.PI * 2.0 * i) / samples;
                 int x = center.getX() + (int) Math.round(Math.cos(ang) * r);
                 int z = center.getZ() + (int) Math.round(Math.sin(ang) * r);
                 if (!ChunkGate.hasBlock(lv, x, z)) continue;
                 int y = lv.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
                 if (y <= lv.getMinBuildHeight() + 4) continue;
                 BlockPos p = new BlockPos(x, y, z);
-                if (!isClearGroundPad(lv, p)) continue;
-                if (y < bestY) {
-                    bestY = y;
-                    best = p;
-                }
+                if (!lv.getFluidState(p).isEmpty() || !lv.getFluidState(p.below()).isEmpty()) continue;
+                if (!Block.isFaceFull(lv.getBlockState(p.below()).getCollisionShape(lv, p.below()), Direction.UP)) continue;
+                if (isRoofSurface(lv, p)) continue;
+                double score = Math.abs(y - center.getY()) * 4.0 + r * 0.5;
+                if (score < fbScore) { fbScore = score; fallback = p; }
             }
+            if (fallback != null && r >= radius) break;
         }
-        if (best != null) return best;
-        int cy = lv.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, center.getX(), center.getZ());
-        return new BlockPos(center.getX(), cy, center.getZ());
+        if (fallback != null) return fallback;
+        return center;
     }
 
     private static BlockPos anchorPad(ServerLevel lv, PatrolData.StationedVehicle sv) {
-        return sv.pinnedPost ? findNearSpot(lv, sv.homePos, 5) : findGroundPad(lv, sv.homePos, sv.radius);
+        long now = lv.getGameTime();
+        if (sv.cachedAnchorPad != null
+                && (now - sv.cachedAnchorTick) < 200
+                && sv.homePos.equals(sv.cachedAnchorHome)
+                && sv.pinnedPost == sv.cachedAnchorPinned
+                && sv.radius == sv.cachedAnchorRadius) {
+            return sv.cachedAnchorPad;
+        }
+        BlockPos pad = sv.pinnedPost ? findNearSpot(lv, sv.homePos, 5) : findGroundPad(lv, sv.homePos, sv.radius);
+        sv.cachedAnchorPad = pad;
+        sv.cachedAnchorHome = sv.homePos;
+        sv.cachedAnchorPinned = sv.pinnedPost;
+        sv.cachedAnchorRadius = sv.radius;
+        sv.cachedAnchorTick = now;
+        return pad;
     }
 
-    private static boolean isClearGroundPad(ServerLevel lv, BlockPos p) {
+    private static void invalidateAnchorCache(PatrolData.StationedVehicle sv) {
+        sv.cachedAnchorPad = null;
+        sv.cachedAnchorTick = Long.MIN_VALUE;
+    }
+
+    private static boolean isSoilBlock(BlockState st) {
+        return st.is(Blocks.GRASS_BLOCK) || st.is(Blocks.DIRT) || st.is(Blocks.COARSE_DIRT)
+                || st.is(Blocks.ROOTED_DIRT) || st.is(Blocks.PODZOL) || st.is(Blocks.MYCELIUM)
+                || st.is(Blocks.SAND) || st.is(Blocks.RED_SAND) || st.is(Blocks.GRAVEL)
+                || st.is(Blocks.SNOW_BLOCK) || st.is(Blocks.MUD) || st.is(Blocks.CLAY);
+    }
+
+    /** True if p rests on a thin 1-2 block non-soil building roof/deck above a >=2-block hollow interior room. */
+    private static boolean isRoofSurface(ServerLevel lv, BlockPos p) {
+        if (!ChunkGate.hasBlock(lv, p.getX(), p.getZ())) return false;
+        BlockState top = lv.getBlockState(p.below());
+        if (top.getCollisionShape(lv, p.below()).isEmpty() || isSoilBlock(top)) return false;
+        int airRun = 0;
+        for (int dy = 2; dy <= 6; dy++) {
+            BlockPos q = p.below(dy);
+            BlockState st = lv.getBlockState(q);
+            if (st.getCollisionShape(lv, q).isEmpty() && lv.getFluidState(q).isEmpty()) {
+                airRun++;
+                if (airRun >= 2) return true;
+            } else {
+                if (dy > 3 && airRun == 0) return false; // solid ground foundation >= 3 blocks deep
+                airRun = 0;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isClearGroundPad(ServerLevel lv, BlockPos p, int half) {
+        if (!ChunkGate.hasBlock(lv, p.getX(), p.getZ())) return false;
         if (!lv.getFluidState(p).isEmpty() || !lv.getFluidState(p.below()).isEmpty()) return false;
         BlockState below = lv.getBlockState(p.below());
         if (!Block.isFaceFull(below.getCollisionShape(lv, p.below()), Direction.UP)) return false;
-        // Require a 3x3 clear air footprint 2 blocks high so the armored vehicle does not clip walls/pillars
-        for (int dx = -1; dx <= 1; dx++) {
-            for (int dz = -1; dz <= 1; dz++) {
+        if (isRoofSurface(lv, p)) return false;
+        // Require clear dry footprint (5x5 preferred, 3x3 fallback) 3 blocks high, plus dry solid support under inner 3x3
+        for (int dx = -half; dx <= half; dx++) {
+            for (int dz = -half; dz <= half; dz++) {
+                if (Math.abs(dx) <= 1 && Math.abs(dz) <= 1) {
+                    BlockPos sup = p.offset(dx, -1, dz);
+                    if (!lv.getFluidState(sup).isEmpty()) return false;
+                    BlockPos sup2 = p.offset(dx, -2, dz);
+                    if (lv.getBlockState(sup).getCollisionShape(lv, sup).isEmpty()
+                            && lv.getBlockState(sup2).getCollisionShape(lv, sup2).isEmpty()) {
+                        return false; // overhanging a steep drop
+                    }
+                }
                 for (int dy = 0; dy <= 2; dy++) {
                     BlockPos q = p.offset(dx, dy, dz);
+                    if (!lv.getFluidState(q).isEmpty()) return false;
                     if (!lv.getBlockState(q).getCollisionShape(lv, q).isEmpty()) return false;
                 }
             }
@@ -210,6 +317,8 @@ public final class PatrolTick {
     private static void applyModel(Entity e, PatrolData.VehicleSpec spec) {
         if (e instanceof VehicleBase vb) {
             vb.setFaction("player", 0);
+            vb.owned = true;
+            vb.npcPatrol = false;
             if (!spec.id().equals(spec.fallbackEntity()) && !spec.id().equals(vb.modelId())) {
                 vb.setModelId(spec.id());
                 vb.addTag("indc_ground:" + spec.id());
@@ -218,14 +327,25 @@ public final class PatrolTick {
     }
 
     private static void rescueIfOnRoofOrWedged(ServerLevel lv, PatrolData data, PatrolData.StationedVehicle sv, Entity ent) {
-        BlockPos pad = anchorPad(lv, sv);
-        boolean onRoof = ent.getY() > pad.getY() + 3.5;
+        BlockPos entPos = ent.blockPosition();
+        boolean onRoof = isRoofSurface(lv, entPos);
         boolean wedged = !lv.noCollision(ent, ent.getBoundingBox().deflate(0.15));
-        if (onRoof || wedged) {
+        boolean inWater = ent.isInWater() || !lv.getFluidState(entPos).isEmpty();
+        boolean stuckTooLong = sv.stuckTicks > 120;
+        if (onRoof || wedged || inWater || stuckTooLong) {
+            if (inWater || stuckTooLong) invalidateAnchorCache(sv);
+            BlockPos pad = anchorPad(lv, sv);
             ent.teleportTo(pad.getX() + 0.5, pad.getY() + 0.1, pad.getZ() + 0.5);
             ent.setDeltaMovement(Vec3.ZERO);
-            if (sv.homePos.getY() > pad.getY() + 3) {
+            sv.stuckTicks = 0;
+            sv.lastProgressX = pad.getX() + 0.5;
+            sv.lastProgressZ = pad.getZ() + 0.5;
+            if (sv.posture == PatrolData.Posture.PERIMETER_PATROL) {
+                sv.waypointIdx = (sv.waypointIdx + 1) % 8;
+            }
+            if (isRoofSurface(lv, sv.homePos)) {
                 sv.homePos = new BlockPos(sv.homePos.getX(), pad.getY(), sv.homePos.getZ());
+                invalidateAnchorCache(sv);
                 data.setDirty();
             }
         }
@@ -251,6 +371,7 @@ public final class PatrolTick {
     /** Immediately relocates a stationed vehicle's live entity (or spawns it) to its updated post/building pad. */
     public static void relocateNow(ServerLevel lv, PatrolData data, PatrolData.StationedVehicle sv) {
         if (!ChunkGate.hasBlock(lv, sv.homePos.getX(), sv.homePos.getZ())) return;
+        invalidateAnchorCache(sv);
         // If the previous entity lives in another chunk, try to locate & discard/teleport it instead of leaving a ghost clone!
         if (sv.entityUuid != null && lv.getEntity(sv.entityUuid) == null && sv.lastPos != null) {
             lv.getChunk(sv.lastPos.getX() >> 4, sv.lastPos.getZ() >> 4);
@@ -261,6 +382,9 @@ public final class PatrolTick {
             ent.teleportTo(pad.getX() + 0.5, pad.getY() + 0.1, pad.getZ() + 0.5);
             ent.setDeltaMovement(Vec3.ZERO);
             sv.lastPos = pad;
+            sv.stuckTicks = 0;
+            sv.lastProgressX = pad.getX() + 0.5;
+            sv.lastProgressZ = pad.getZ() + 0.5;
             data.setDirty();
         }
     }
@@ -321,8 +445,12 @@ public final class PatrolTick {
         lv.addFreshEntity(e);
         sv.entityUuid = e.getUUID();
         sv.lastPos = pad;
-        if (sv.homePos.getY() > pad.getY() + 3) {
+        sv.stuckTicks = 0;
+        sv.lastProgressX = pad.getX() + 0.5;
+        sv.lastProgressZ = pad.getZ() + 0.5;
+        if (isRoofSurface(lv, sv.homePos)) {
             sv.homePos = new BlockPos(sv.homePos.getX(), pad.getY(), sv.homePos.getZ());
+            invalidateAnchorCache(sv);
         }
         data.setDirty();
         return e;
@@ -363,15 +491,65 @@ public final class PatrolTick {
         return false;
     }
 
+    private static boolean hasLineOfSight(ServerLevel lv, Entity self, Entity target) {
+        Vec3 from = self.position().add(0, 1.8, 0);
+        Vec3 to = target.getBoundingBox().getCenter();
+        BlockHitResult hit = lv.clip(new ClipContext(from, to, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, self));
+        return hit.getType() == HitResult.Type.MISS;
+    }
+
     private static Entity findTarget(ServerLevel lv, PatrolData.StationedVehicle sv, Entity self, int range) {
         AABB box = self.getBoundingBox().inflate(range, 36.0, range);
         Entity best = null;
         double bestDist = Double.MAX_VALUE;
         for (Entity e : lv.getEntities(self, box, c -> isValidHostileTarget(lv, sv, c))) {
             double d = self.distanceToSqr(e);
-            if (d < bestDist) { bestDist = d; best = e; }
+            if (d >= bestDist) continue;
+            if (!hasLineOfSight(lv, self, e)) continue;
+            bestDist = d;
+            best = e;
         }
         return best;
+    }
+
+    private static boolean isHazardAt(ServerLevel lv, double x, double z, double refY) {
+        int bx = Mth.floor(x), bz = Mth.floor(z);
+        if (!ChunkGate.hasBlock(lv, bx, bz)) return true;
+        int gy = lv.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, bx, bz);
+        BlockPos surface = new BlockPos(bx, gy, bz);
+        BlockPos ground = new BlockPos(bx, gy - 1, bz);
+        // Water / fluid guard at surface, ground, or current height
+        if (!lv.getFluidState(surface).isEmpty() || !lv.getFluidState(ground).isEmpty()) return true;
+        int ry = Mth.floor(refY);
+        if (!lv.getFluidState(new BlockPos(bx, ry, bz)).isEmpty()
+                || !lv.getFluidState(new BlockPos(bx, ry - 1, bz)).isEmpty()) return true;
+        // >2-block cliff drop or sheer rise
+        if (Math.abs(gy - refY) > 2.2) return true;
+        // Solid wall / tall fence check at hull height (above 1-block step-up)
+        BlockPos hull = new BlockPos(bx, Mth.floor(refY + 1.1), bz);
+        if (!lv.getBlockState(hull).getCollisionShape(lv, hull).isEmpty()) return true;
+        BlockPos step = new BlockPos(bx, ry, bz);
+        var stepShape = lv.getBlockState(step).getCollisionShape(lv, step);
+        if (!stepShape.isEmpty() && stepShape.max(Direction.Axis.Y) > 1.05) return true;
+        return false;
+    }
+
+    private static boolean isHazardAhead(ServerLevel lv, Entity ent, double ux, double uz) {
+        double y = ent.getY();
+        return isHazardAt(lv, ent.getX() + ux * 2.0, ent.getZ() + uz * 2.0, y)
+                || isHazardAt(lv, ent.getX() + ux * 3.8, ent.getZ() + uz * 3.8, y);
+    }
+
+    private static boolean isWaypointBlocked(ServerLevel lv, double wx, double wz, double refY) {
+        int bx = Mth.floor(wx), bz = Mth.floor(wz);
+        if (!ChunkGate.hasBlock(lv, bx, bz)) return true;
+        int gy = lv.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, bx, bz);
+        BlockPos p = new BlockPos(bx, gy, bz);
+        if (!lv.getFluidState(p).isEmpty() || !lv.getFluidState(p.below()).isEmpty()) return true;
+        if (isRoofSurface(lv, p)) return true;
+        if (Math.abs(gy - refY) > 6.0) return true;
+        if (!lv.getBlockState(p.above()).getCollisionShape(lv, p.above()).isEmpty()) return true;
+        return false;
     }
 
     private static void moveByPosture(ServerLevel lv, PatrolData.StationedVehicle sv, Entity ent, Entity target, PatrolData.VehicleSpec spec) {
@@ -390,6 +568,9 @@ public final class PatrolTick {
             }
             if (Math.hypot(destX - ent.getX(), destZ - ent.getZ()) <= (sv.pinnedPost ? 2.5 : 4.0)) {
                 ent.setDeltaMovement(ent.getDeltaMovement().multiply(0.3, 1.0, 0.3));
+                sv.stuckTicks = 0;
+                sv.lastProgressX = ent.getX();
+                sv.lastProgressZ = ent.getZ();
                 return;
             }
         } else if (sv.posture == PatrolData.Posture.PERIMETER_PATROL) {
@@ -398,14 +579,40 @@ public final class PatrolTick {
             int d = (int) Math.round(r * 0.707);
             int[][] pts = {{r, 0}, {d, d}, {0, r}, {-d, d}, {-r, 0}, {-d, -d}, {0, -r}, {d, -d}};
             int idx = Math.floorMod(sv.waypointIdx, pts.length);
-            destX = sv.homePos.getX() + pts[idx][0] + 0.5;
-            destZ = sv.homePos.getZ() + pts[idx][1] + 0.5;
-            double dWp = Math.hypot(destX - ent.getX(), destZ - ent.getZ());
-            if (dWp < 5.0 || (ent.horizontalCollision && lv.getServer().getTickCount() % 30 == 0)) {
-                sv.waypointIdx = (idx + 1) % pts.length;
-                idx = sv.waypointIdx;
-                destX = sv.homePos.getX() + pts[idx][0] + 0.5;
-                destZ = sv.homePos.getZ() + pts[idx][1] + 0.5;
+            // Skip water/roof/blocked perimeter waypoints
+            boolean foundGood = false;
+            for (int tries = 0; tries < pts.length; tries++) {
+                int candIdx = (idx + tries) % pts.length;
+                double cx = sv.homePos.getX() + pts[candIdx][0] + 0.5;
+                double cz = sv.homePos.getZ() + pts[candIdx][1] + 0.5;
+                if (!isWaypointBlocked(lv, cx, cz, sv.homePos.getY())) {
+                    sv.waypointIdx = candIdx;
+                    idx = candIdx;
+                    destX = cx;
+                    destZ = cz;
+                    foundGood = true;
+                    break;
+                }
+            }
+            if (!foundGood) {
+                BlockPos pad = anchorPad(lv, sv);
+                destX = pad.getX() + 0.5;
+                destZ = pad.getZ() + 0.5;
+            } else {
+                double dWp = Math.hypot(destX - ent.getX(), destZ - ent.getZ());
+                if (dWp < 5.0 || (ent.horizontalCollision && lv.getServer().getTickCount() % 30 == 0)) {
+                    for (int step = 1; step <= pts.length; step++) {
+                        int nextIdx = (idx + step) % pts.length;
+                        double nx = sv.homePos.getX() + pts[nextIdx][0] + 0.5;
+                        double nz = sv.homePos.getZ() + pts[nextIdx][1] + 0.5;
+                        if (!isWaypointBlocked(lv, nx, nz, sv.homePos.getY())) {
+                            sv.waypointIdx = nextIdx;
+                            destX = nx;
+                            destZ = nz;
+                            break;
+                        }
+                    }
+                }
             }
         } else if (sv.posture == PatrolData.Posture.QRF_ESCORT) {
             if (target != null) {
@@ -429,11 +636,55 @@ public final class PatrolTick {
         double dx = destX - ent.getX();
         double dz = destZ - ent.getZ();
         double dist = Math.hypot(dx, dz);
-        if (dist < 2.5) return;
+        if (dist < 2.5) {
+            ent.setDeltaMovement(ent.getDeltaMovement().multiply(0.3, 1.0, 0.3));
+            sv.stuckTicks = 0;
+            sv.lastProgressX = ent.getX();
+            sv.lastProgressZ = ent.getZ();
+            return;
+        }
+
+        // Progress tracking for stuck rescue (< 0.1 block progress for > 120 ticks)
+        if (Double.isNaN(sv.lastProgressX)) {
+            sv.lastProgressX = ent.getX();
+            sv.lastProgressZ = ent.getZ();
+            sv.stuckTicks = 0;
+        } else if (Math.hypot(ent.getX() - sv.lastProgressX, ent.getZ() - sv.lastProgressZ) >= 0.1) {
+            sv.lastProgressX = ent.getX();
+            sv.lastProgressZ = ent.getZ();
+            sv.stuckTicks = 0;
+        } else {
+            sv.stuckTicks++;
+        }
+
+        // Probe ahead for water, >2-block cliffs, and solid walls; steer around if blocked
+        double ux = dx / dist;
+        double uz = dz / dist;
+        if (isHazardAhead(lv, ent, ux, uz)) {
+            boolean steered = false;
+            double baseAng = Math.atan2(uz, ux);
+            for (double deg : new double[]{35, -35, 70, -70, 105, -105}) {
+                double a = baseAng + Math.toRadians(deg);
+                double cx = Math.cos(a), cz = Math.sin(a);
+                if (!isHazardAhead(lv, ent, cx, cz)) {
+                    ux = cx;
+                    uz = cz;
+                    steered = true;
+                    break;
+                }
+            }
+            if (!steered) {
+                ent.setDeltaMovement(ent.getDeltaMovement().multiply(0.3, 1.0, 0.3));
+                if (sv.posture == PatrolData.Posture.PERIMETER_PATROL && lv.getServer().getTickCount() % 20 == 0) {
+                    sv.waypointIdx = (sv.waypointIdx + 1) % 8;
+                }
+                return;
+            }
+        }
 
         double spd = spec.patrolSpeed() * (sv.posture == PatrolData.Posture.QRF_ESCORT && target != null ? 1.35 : 1.0);
-        double vx = dx / dist * spd;
-        double vz = dz / dist * spd;
+        double vx = ux * spd;
+        double vz = uz * spd;
         float yaw = (float) (Mth.atan2(vz, vx) * Mth.RAD_TO_DEG) - 90f;
         ent.setYRot(yaw);
         ent.setYHeadRot(yaw);
@@ -441,6 +692,7 @@ public final class PatrolTick {
     }
 
     private static void engage(ServerLevel lv, PatrolData.StationedVehicle sv, Entity self, Entity target, PatrolData.VehicleSpec spec) {
+        if (!hasLineOfSight(lv, self, target)) return;
         sv.fireCd = spec.fireCdTicks();
         Vec3 from = self.position().add(0, 1.8, 0);
         Vec3 to = target.getBoundingBox().getCenter();

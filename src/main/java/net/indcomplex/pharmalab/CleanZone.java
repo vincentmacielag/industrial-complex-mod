@@ -73,12 +73,21 @@ public final class CleanZone {
     /** Forget the kept answer (checks, and after a player changes the room). */
     static void forget() { SEEN.clear(); }
 
-    /** null = clean; else what is missing, in plain words. Checks air units within RANGE of the full multiblock footprint. */
+    /** null = clean; else what is missing, in plain words. Checks roof and air units across the full multiblock footprint. */
     static String problem(ProductionMachineBlockEntity be) {
         Level level = be.getLevel();
         if (level == null) return null;
         BlockPos pos = be.getBlockPos();
-        boolean roof = level.getHeight(Heightmap.Types.MOTION_BLOCKING, pos.getX(), pos.getZ()) > pos.getY() + be.machineType().h;
+        int topY = pos.getY() + be.machineType().h;
+        boolean roof = level.getHeight(Heightmap.Types.MOTION_BLOCKING, pos.getX(), pos.getZ()) > topY;
+        if (!roof) {
+            for (BlockPos p : Multiblock.cells(pos, be.facing(), be.machineType())) {
+                if (p.getY() == pos.getY() && level.getHeight(Heightmap.Types.MOTION_BLOCKING, p.getX(), p.getZ()) > topY) {
+                    roof = true;
+                    break;
+                }
+            }
+        }
         boolean air = airUnitNear(be);
         return formatProblem(roof, air);
     }

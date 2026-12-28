@@ -78,8 +78,11 @@ public final class ChainNet {
     static String refusal(ServerPlayer p, ContractBoard.Contract c) {
         if (!on()) return OFF;
         if (c == null || c.state != ContractBoard.S_AWARDED) return "That contract is not open any more.";
-        if (!p.getUUID().equals(c.winner)) return "Only the one who took the contract runs its supply chain.";
-        if (Crew.role(p.server, root(p.server, c), p.getUUID()) != BizData.OWNER) return "Only an owner of the company runs its supply chain.";
+        String acc = root(p.server, c);
+        int role = Crew.role(p.server, acc, p.getUUID());
+        boolean coOp = acc.startsWith("b:") && role >= BizData.PARTNER;
+        if (!p.getUUID().equals(c.winner) && !coOp) return "Only the one who took the contract or a company partner runs its supply chain.";
+        if (role < BizData.PARTNER) return "Only an owner or partner of the company runs its supply chain.";
         if (!YardChain.ship(c) && (c.launchOnly || OrderManager.jobs(Prices.item(c.item)).isEmpty())) return "Its product is not built from parts.";
         return null;
     }
@@ -166,6 +169,7 @@ public final class ChainNet {
         }
         ManageData md = ManageData.get(s);
         ChainData cd = ChainData.get(s);
+        if (cd.released.contains(c.id)) return false;
         Plan existing = cd.plans.get(c.id);
         if (existing != null && existing.begun) return false;
         // Single-company non-ship, non-defense factory contracts run directly inside OrderManager with buyMissing enabled.
@@ -213,6 +217,7 @@ public final class ChainNet {
         ChainData cd = ChainData.get(s);
         for (ContractBoard.Contract c : ContractBoard.get(s).contracts) {
             if (c.state != ContractBoard.S_AWARDED || !boss.getUUID().equals(c.winner)) continue;
+            if (cd.released.contains(c.id)) continue;
             Plan existing = cd.plans.get(c.id);
             if (existing != null && existing.begun) continue;
             String bound = md.contracts.get(c.id);
@@ -271,7 +276,7 @@ public final class ChainNet {
         java.util.Map<String, java.util.Set<String>> recv = new java.util.LinkedHashMap<>();
         java.util.Map<String, String> work = new java.util.LinkedHashMap<>();
         for (Plan pl : cd.plans.values()) {
-            if (!owner.equals(pl.owner) || !pl.on || pl.over) continue;
+            if (!owner.equals(pl.owner) && !(pl.root != null && pl.root.startsWith("b:") && Crew.role(s, pl.root, owner) >= BizData.EMPLOYEE) || !pl.on || pl.over) continue;
             ContractBoard.Contract c = board.find(pl.cid);
             if (c == null || c.state != ContractBoard.S_AWARDED) continue;
             String rootName = ChainRun.nameOf(s, pl.root);
@@ -314,7 +319,11 @@ public final class ChainNet {
         t.putBoolean("on", x != null && x.on);
         t.putBoolean("begun", x != null && x.begun);
         int stuck = 0;
-        if (x != null) for (Line l : x.lines.values()) if (!l.why.isEmpty() || l.stopped) stuck++;
+        if (x != null) for (var e : x.lines.entrySet()) {
+            Line l = e.getValue();
+            boolean inFlight = x.loads.stream().anyMatch(ld -> ld.path.equals(e.getKey()));
+            if ((!l.why.isEmpty() && !inFlight) || l.stopped) stuck++;
+        }
         t.putInt("stuck", stuck);
         t.putString("account", root(p.server, c));
         if (ship) t.putInt("pct", YardChain.progressPct(p.server.overworld(), c, p.getUUID()));
@@ -339,7 +348,7 @@ public final class ChainNet {
     static Plan plan(ServerPlayer p, ContractBoard.Contract c) {
         ChainData d = ChainData.get(p.server);
         Plan x = d.plans.get(c.id);
-        if (x == null) { x = new Plan(); x.cid = c.id; x.owner = p.getUUID(); x.root = root(p.server, c); d.plans.put(c.id, x); d.setDirty(); }
+        if (x == null) { x = new Plan(); x.cid = c.id; x.owner = c.winner != null ? c.winner : p.getUUID(); x.root = root(p.server, c); d.plans.put(c.id, x); d.setDirty(); }
         return x;
     }
     private static long round(long n) { long k = n < 100_000 ? 1_000 : n < 1_000_000 ? 10_000 : 100_000; return Math.max(1_000, (n + k - 1) / k * k); }
@@ -418,6 +427,7 @@ public final class ChainNet {
         switch (action) {
             case "start" -> {
                 if (x.on) return Outcome.yes("It is running.");
+                ChainData.get(s).released.remove(c.id);
                 if (x.limit <= 0) x.limit = Math.max(1_000, d.getLong("limit"));
                 x.on = true; x.begun = true; x.manual = true; x.wake = 0;
                 for (Line l : x.lines.values()) { l.retry = 0; if (l.order >= 0) om.setPaused(l.order, false); }

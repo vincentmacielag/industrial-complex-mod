@@ -326,107 +326,19 @@ public class MirvEntity extends Entity {
 
     // ------------------------------------------------------------------ Strategic Thermonuclear MIRV
     private void detonateNuclear(ServerLevel sl, BlockPos center) {
-        ensureChunks(sl, center, NUKE_SCORCH_RADIUS + 4);
-
         String nationId = StrategicDiplomacy.resolveNationAt(sl, center);
         Nation struckNat = nationId == null ? null : Nation.get(nationId);
         String nationLabel = struckNat != null ? struckNat.name() : "";
 
-        // FIRST AND MANDATORY: Snapshot every block & BlockEntity inside 54-block radius BEFORE modifying any block!
-        NukeRebuildData.snapshotAndRegister(sl, center, NUKE_SCORCH_RADIUS, nationLabel, launcherName);
+        // Launches the full airport-wiping progressive blast wave (r=165 obliteration / r=190 scorch),
+        // snapshots every block, BlockEntity & display airliner for 1-hour auto-rebuild, and
+        // broadcasts the War Thunder white-out flash + 65s volumetric 3D mushroom cloud to clients!
+        NukeRebuildData.startNuclearBlast(sl, center, nationLabel, launcherName, launcherUuid);
 
-        int rCrater = NUKE_CRATER_RADIUS;
-        int rScorch = NUKE_SCORCH_RADIUS;
-        int rCraterSq = rCrater * rCrater;
-        int rScorchSq = rScorch * rScorch;
-
-        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
-        int minY = Math.max(sl.getMinBuildHeight() + 2, center.getY() - rScorch);
-        int maxY = Math.min(sl.getMaxBuildHeight() - 2, center.getY() + rScorch);
-
-        // Vaporize 38-block sphere & scorch/char 38..54 block outer ring
-        for (int y = maxY; y >= minY; y--) {
-            int dy = y - center.getY();
-            int dySq = dy * dy;
-            int maxHorizSq = rScorchSq - dySq;
-            if (maxHorizSq < 0) continue;
-            int maxHoriz = (int) Math.floor(Math.sqrt(maxHorizSq));
-
-            for (int dx = -maxHoriz; dx <= maxHoriz; dx++) {
-                int remSq = maxHorizSq - dx * dx;
-                int maxDz = (int) Math.floor(Math.sqrt(remSq));
-                for (int dz = -maxDz; dz <= maxDz; dz++) {
-                    int dSq = dx * dx + dySq + dz * dz;
-                    mp.set(center.getX() + dx, y, center.getZ() + dz);
-                    BlockState st = sl.getBlockState(mp);
-                    if (st.isAir()) continue;
-                    // Never break bedrock or unbreakable blocks
-                    if (st.getDestroySpeed(sl, mp) < 0f) continue;
-
-                    if (dSq <= rCraterSq) {
-                        // Glassed/molten floor at the very bottom shell of the vaporized crater
-                        if (dSq >= (rCrater - 2) * (rCrater - 2) && dy < -6 && !st.liquid()) {
-                            float roll = sl.random.nextFloat();
-                            BlockState floor = roll < 0.45f ? Blocks.BLACKSTONE.defaultBlockState()
-                                    : roll < 0.72f ? Blocks.BASALT.defaultBlockState()
-                                    : roll < 0.88f ? Blocks.MAGMA_BLOCK.defaultBlockState()
-                                    : Blocks.OBSIDIAN.defaultBlockState();
-                            sl.setBlock(mp, floor, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
-                        } else {
-                            sl.setBlock(mp, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
-                        }
-                    } else {
-                        // Outer scorched ring (38..54 blocks): clear foliage/wood/glass/snow and char terrain
-                        if (st.is(BlockTags.LEAVES) || st.is(BlockTags.LOGS) || st.is(BlockTags.FLOWERS)
-                                || st.is(BlockTags.SAPLINGS) || st.is(BlockTags.CROPS) || st.is(BlockTags.SNOW)
-                                || st.is(Blocks.TALL_GRASS) || st.is(Blocks.SHORT_GRASS) || st.is(Blocks.FERN)
-                                || st.is(Blocks.VINE) || st.is(Blocks.GLASS) || st.is(Blocks.GLASS_PANE)
-                                || st.is(Blocks.ICE) || st.is(Blocks.PACKED_ICE)) {
-                            sl.setBlock(mp, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
-                        } else if (!st.liquid()) {
-                            float scorchProb = 1.0f - (float) (Math.sqrt(dSq) - rCrater) / (rScorch - rCrater);
-                            if (sl.random.nextFloat() < scorchProb * 0.85f) {
-                                BlockState charred;
-                                if (st.is(Blocks.GRASS_BLOCK) || st.is(Blocks.DIRT) || st.is(Blocks.PODZOL) || st.is(Blocks.MYCELIUM)) {
-                                    charred = sl.random.nextFloat() < 0.55f ? Blocks.COARSE_DIRT.defaultBlockState() : Blocks.BASALT.defaultBlockState();
-                                } else if (st.is(Blocks.SAND) || st.is(Blocks.RED_SAND)) {
-                                    charred = Blocks.BLACKSTONE.defaultBlockState();
-                                } else {
-                                    charred = sl.random.nextFloat() < 0.6f ? Blocks.DEEPSLATE.defaultBlockState() : Blocks.BLACKSTONE.defaultBlockState();
-                                }
-                                sl.setBlock(mp, charred, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Ignite scattered firestorms across the scorched rim
-        for (int i = 0; i < 90; i++) {
-            double ang = sl.random.nextDouble() * Math.PI * 2.0;
-            double dist = 12.0 + sl.random.nextDouble() * (rScorch - 14.0);
-            int fx = center.getX() + (int) Math.round(Math.cos(ang) * dist);
-            int fz = center.getZ() + (int) Math.round(Math.sin(ang) * dist);
-            int fy = sl.getHeight(Heightmap.Types.MOTION_BLOCKING, fx, fz);
-            BlockPos fp = new BlockPos(fx, fy, fz);
-            if (sl.getBlockState(fp).isAir() && sl.getBlockState(fp.below()).isSolid()) {
-                sl.setBlock(fp, Blocks.FIRE.defaultBlockState(), Block.UPDATE_CLIENTS);
-            }
-        }
-
-        // Lethal blast damage across 65 blocks
-        dealBlastDamage(sl, center, NUKE_DAMAGE_RADIUS, NUKE_MAX_DAMAGE, true);
-
-        // Spawn persistent 30-second towering animated Mushroom Cloud
-        NukeRebuildData.spawnCloud(sl, center);
-
-        // Immediate detonation flash & roar
+        // Immediate detonation roar (client also layers distance-delayed Mach-stem boom + camera shake)
         double cx = center.getX() + 0.5, cy = center.getY() + 2.0, cz = center.getZ() + 0.5;
-        sendFar(sl, ParticleTypes.FLASH, cx, cy + 16.0, cz, 4, 8.0, 8.0, 8.0, 0.0);
-        sendFar(sl, ParticleTypes.EXPLOSION_EMITTER, cx, cy + 10.0, cz, 12, 16.0, 12.0, 16.0, 0.0);
-        sl.playSound(null, cx, cy, cz, ModSounds.EXPLOSION_BIG.get(), SoundSource.WEATHER, 16.0f, 0.45f);
-        sl.playSound(null, cx, cy, cz, SoundEvents.LIGHTNING_BOLT_THUNDER, SoundSource.WEATHER, 16.0f, 0.5f);
+        sl.playSound(null, cx, cy, cz, ModSounds.EXPLOSION_BIG.get(), SoundSource.WEATHER, 28.0f, 0.38f);
+        sl.playSound(null, cx, cy, cz, SoundEvents.LIGHTNING_BOLT_THUNDER, SoundSource.WEATHER, 28.0f, 0.42f);
 
         if (retaliatory) {
             Component msg = Component.literal("[RETALIATORY STRIKE IMPACT] " + retaliatingNation

@@ -49,6 +49,8 @@ final class RobotJob {
     private int pcOrder = -1, pcSkip = -1;
     private long pcSince;
 
+    boolean isBookingComputer() { return pcOrder >= 0; }
+
     RobotJob(AutomatonEntity e) { this.e = e; }
 
     private final java.util.List<CompoundTag> aside = new java.util.ArrayList<>();
@@ -103,10 +105,21 @@ final class RobotJob {
         if (cur != null && cur.getInt("order") == order) drop0();
     }
 
-    /** The owner has an order to work on. Without one the robot keeps the chosen parts running as before. */
+    /** Open orders this robot may serve: its owner's first, then co-op business teammates'. */
+    private List<Order> orders() {
+        List<Order> own = new ArrayList<>(), mates = new ArrayList<>();
+        for (Order o : om().openOrders()) {
+            if (o.owner.equals(e.owner)) own.add(o);
+            else if (net.indcomplex.business.Business.canUse(e.owner, o.owner)) mates.add(o);
+        }
+        own.addAll(mates);
+        return own;
+    }
+
+    /** The owner (or a co-op company teammate) has an order to work on. Without one the robot keeps the chosen parts running as before. */
     boolean hasOrders() {
         if (e.owner == null || e.getServer() == null) return false;
-        for (Order o : om().orders(e.owner)) if (!o.state.over() && !o.paused) return true;
+        for (Order o : orders()) if (!o.state.over() && !o.paused) return true;
         return false;
     }
 
@@ -173,7 +186,7 @@ final class RobotJob {
         if (at == null) return;
         noWay.put(at.immutable(), now() + SKIP_TICKS);
         int id = cur != null ? cur.getInt("order") : -1;
-        for (Order o : om().orders(e.owner)) if (!o.state.over() && (id < 0 || o.id == id)) {
+        for (Order o : orders()) if (!o.state.over() && (id < 0 || o.id == id)) {
             om().note(o, why != null ? why : "Can't walk to the " + e.level().getBlockState(at).getBlock().getName().getString() + " at " + at.getX() + " " + at.getY() + " " + at.getZ() + ": clear a path to it.");
             break;
         }
@@ -198,7 +211,7 @@ final class RobotJob {
         action = null; status = "";
         if (e.owner == null || e.getServer() == null) return false;
         if (e.carryCount() > 0) return deliver();
-        List<Order> orders = om().orders(e.owner);
+        List<Order> orders = orders();
         if (now() >= shipAfter && planShip(orders)) return true;
         if (cur == null && !aside.isEmpty()) comeBack();
         Task t = om().claim(e, linked(), x -> !skipped(x.machine()));
@@ -349,10 +362,10 @@ final class RobotJob {
         return errand(pm.getBlockPos(), () -> true);
     }
 
-    /** At least one set of everything is in the machine. */
+    /** At least one set of everything is in the machine and its cutting insert is strong enough. */
     private boolean loaded(ProductionMachineBlockEntity pm, Job job) {
         for (Job.Input in : job.inputs()) if (pm.count(in) < in.count()) return false;
-        return job.insertLevel() == 0 || !pm.inv.getStackInSlot(ProductionMachineBlockEntity.INSERT).isEmpty();
+        return pm.cuts(job);
     }
 
     /** The first container that holds something the machine is still short of, or null. */
@@ -364,7 +377,7 @@ final class RobotJob {
             for (ItemStack s : task.inputs()) if (in.ingredient().test(s)) items.add(s.getItem());
             for (ItemStack s : in.ingredient().getItems()) items.add(s.getItem());
         }
-        if (job.insertLevel() > 0 && pm.inv.getStackInSlot(ProductionMachineBlockEntity.INSERT).isEmpty())
+        if (!pm.cuts(job) && (!pm.inProcess() || pm.inv.getStackInSlot(ProductionMachineBlockEntity.INSERT).isEmpty()))
             for (Item ins : new Item[]{Machines.CARBIDE_INSERT.get(), Machines.CERAMIC_INSERT.get(), Machines.CBN_INSERT.get()}) items.add(ins);
         for (Item item : items) for (BlockPos p : om().sources(o, item)) {
             if (p.equals(pm.getBlockPos()) || !here(pm.getBlockPos(), p)) continue;
@@ -374,11 +387,11 @@ final class RobotJob {
         return null;
     }
 
-    /** Takes from h only what the run is still short of (a few cycles per trip) and an insert if there is none. */
+    /** Takes from h only what the run is still short of (a few cycles per trip) and a strong enough insert if needed. */
     private boolean fetch(IItemHandler h, ProductionMachineBlockEntity pm, Job job, int left, boolean sim) {
         IItemHandler mh = pm.automationHandler();
         int sets = Math.min(left, TRIP_CYCLES * pm.setsPerCycle());
-        boolean insert = job.insertLevel() > 0 && pm.inv.getStackInSlot(ProductionMachineBlockEntity.INSERT).isEmpty();
+        boolean insert = !pm.cuts(job) && (!pm.inProcess() || pm.inv.getStackInSlot(ProductionMachineBlockEntity.INSERT).isEmpty());
         for (ItemStack c : e.carry) if (c.getItem() instanceof MachineItems.InsertItem) insert = false;
         boolean any = false;
         for (int sl = 0; sl < h.getSlots(); sl++) {
@@ -394,7 +407,8 @@ final class RobotJob {
             }
             n = Math.min(Math.min(n, have.getCount()), Math.min(e.room(have), have.getMaxStackSize()));
             if (n <= 0) continue;
-            n -= ItemHandlerHelper.insertItem(mh, have.copyWithCount(n), true).getCount();
+            if (!(have.getItem() instanceof MachineItems.InsertItem))
+                n -= ItemHandlerHelper.insertItem(mh, have.copyWithCount(n), true).getCount();
             if (n <= 0 || h.extractItem(sl, n, true).isEmpty()) continue;
             if (sim) return true;
             ItemStack got = h.extractItem(sl, n, false);
@@ -436,7 +450,7 @@ final class RobotJob {
     private List<BlockPos> spares() {
         if (!(e.level() instanceof net.minecraft.server.level.ServerLevel lv)) return List.of();
         Set<BlockPos> targets = new HashSet<>();   // an order's crate or dock only takes what it ordered
-        for (Order o : om().orders(e.owner)) { BlockPos t = om().target(o); if (t != null) targets.add(t); }
+        for (Order o : orders()) { BlockPos t = om().target(o); if (t != null) targets.add(t); }
         List<BlockPos> out = new ArrayList<>();
         for (BlockPos p : om().spare(e.owner, lv, e.blockPosition())) {
             if (targets.contains(p) || !net.indcomplex.core.ChunkGate.has(lv, p) || !here(e.blockPosition(), p)) continue;
@@ -465,7 +479,7 @@ final class RobotJob {
         if (h == null) return 0;
         int n = AutomatonEntity.fits(h, s);
         if (n <= 0 && e.level() instanceof net.minecraft.server.level.ServerLevel sl && sl.getBlockEntity(target) instanceof ShipCrateBE) {
-            OrderManager.clearCrateSpace(sl, e.owner, target, s.getItem(), om().orders(e.owner), new java.util.LinkedHashSet<>(spares()));
+            OrderManager.clearCrateSpace(sl, e.owner, target, s.getItem(), orders(), new java.util.LinkedHashSet<>(spares()));
             n = AutomatonEntity.fits(h, s);
         }
         if (e.level().getBlockEntity(target) instanceof ShipCrateBE crate) n = Math.min(n, o.qty + Math.max(0, o.skip) - inCrate(crate, o) - om().inbound(o, null));   // the planner does not count what was there before
@@ -474,9 +488,10 @@ final class RobotJob {
 
     /** Where this carried or collected stack goes now: an order's crate or dock, else a chest with room. Null = nowhere. */
     private BlockPos destination(ItemStack s) {
-        if (!e.carryStock) for (Order o : om().orders(e.owner)) {
+        List<Order> allOrders = orders();
+        if (!e.carryStock) for (Order o : allOrders) {
             BlockPos t = om().target(o);
-            if (t != null && wanted(o, t, s) > 0) return t;
+            if (t != null && !skipped(t) && here(e.blockPosition(), t) && wanted(o, t, s) > 0) return t;
         }
         BlockPos[] chests = {e.carryStock || e.posB == null ? e.posA : e.posB, e.posA, e.posB};
         for (BlockPos p : chests) {
@@ -493,9 +508,9 @@ final class RobotJob {
         }
         if (spare != null) return spare;
         // nothing else: only overflow non-order parts into a shipping crate if it still has plenty of empty slots (never clog it)
-        for (Order o : om().orders(e.owner)) {
+        for (Order o : allOrders) {
             BlockPos t = o.state.over() ? null : om().target(o);
-            IItemHandler h = t == null ? null : Links.handler(e.level(), t);
+            IItemHandler h = t == null || skipped(t) || !here(e.blockPosition(), t) ? null : Links.handler(e.level(), t);
             if (h == null || AutomatonEntity.fits(h, s) <= 0) continue;
             if (e.level().getBlockEntity(t) instanceof ShipCrateBE) {
                 int empty = 0;
@@ -516,9 +531,30 @@ final class RobotJob {
             if (pm != null && job != null && o != null && !o.state.over() && !o.paused && pm.running() && pm.jobId().equals(job.id())) {
                 status = tag(o, "loading the machine");
                 IItemHandler mh = pm.automationHandler();
-                for (ItemStack c : e.carry) if (!c.isEmpty() && ItemHandlerHelper.insertItem(mh, c.copy(), true).getCount() < c.getCount())
+                ItemStack weak = pm.inv.getStackInSlot(ProductionMachineBlockEntity.INSERT);
+                boolean canSwap = !pm.cuts(job) && !pm.inProcess() && !weak.isEmpty();
+                boolean fitsMachine = false;
+                for (ItemStack c : e.carry) {
+                    if (c.isEmpty()) continue;
+                    if (canSwap && c.getItem() instanceof MachineItems.InsertItem ins && ins.level >= job.insertLevel()) { fitsMachine = true; break; }
+                    if (ItemHandlerHelper.insertItem(mh, c.copy(), true).getCount() < c.getCount()) { fitsMachine = true; break; }
+                }
+                if (fitsMachine)
                     return errand(pm.getBlockPos(), () -> {
-                        for (int i = 0; i < e.carry.size(); i++) if (!e.carry.get(i).isEmpty()) e.carry.set(i, ItemHandlerHelper.insertItem(mh, e.carry.get(i), false));
+                        for (int i = 0; i < e.carry.size(); i++) {
+                            ItemStack c = e.carry.get(i);
+                            if (c.isEmpty()) continue;
+                            ItemStack curIns = pm.inv.getStackInSlot(ProductionMachineBlockEntity.INSERT);
+                            if (!pm.cuts(job) && !pm.inProcess() && !curIns.isEmpty() && c.getItem() instanceof MachineItems.InsertItem ins && ins.level >= job.insertLevel()) {
+                                ItemStack old = curIns.copy();
+                                pm.inv.setStackInSlot(ProductionMachineBlockEntity.INSERT, c.copyWithCount(1));
+                                c.shrink(1);
+                                if (c.isEmpty()) e.carry.set(i, old);
+                                else e.addCarry(old);
+                                continue;
+                            }
+                            e.carry.set(i, ItemHandlerHelper.insertItem(mh, c, false));
+                        }
                         return true;
                     });
             }
@@ -540,7 +576,7 @@ final class RobotJob {
             ItemStack c = e.carry.get(i);
             if (c.isEmpty() || !to.equals(destination(c))) continue;
             if (AutomatonEntity.fits(h, c) <= 0 && e.level() instanceof net.minecraft.server.level.ServerLevel sl && sl.getBlockEntity(to) instanceof ShipCrateBE)
-                OrderManager.clearCrateSpace(sl, e.owner, to, c.getItem(), om().orders(e.owner), new java.util.LinkedHashSet<>(spares()));
+                OrderManager.clearCrateSpace(sl, e.owner, to, c.getItem(), orders(), new java.util.LinkedHashSet<>(spares()));
             ItemStack rest = ItemHandlerHelper.insertItemStacked(h, c, false);
             any |= rest.getCount() < c.getCount();
             e.carry.set(i, rest);
@@ -611,7 +647,7 @@ final class RobotJob {
         for (Order o : orders) {
             if (o.contractId < 0 || o.state.over() || o.state == Order.State.SHIPPING || o.paused || !o.noWay.isEmpty() || bankNow < o.shipWait || !om().mayWork(e, o)) continue;
             BlockPos target = om().target(o);
-            if (target == null || !net.indcomplex.core.ChunkGate.has(e.level(), target) || !(e.level().getBlockEntity(target) instanceof ShipCrateBE crate) || inCrate(crate, o) < o.qty) continue;
+            if (target == null || skipped(target) || !here(e.blockPosition(), target) || !net.indcomplex.core.ChunkGate.has(e.level(), target) || !(e.level().getBlockEntity(target) instanceof ShipCrateBE crate) || inCrate(crate, o) < o.qty) continue;
             BlockPos pc = computer(o, target);
             if (pc != null && pcOrder != o.id) { pcOrder = o.id; pcSince = now(); }
             status = pc != null ? "Booking the pickup" : tag(o, "shipping");

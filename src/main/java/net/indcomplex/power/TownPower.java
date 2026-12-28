@@ -79,6 +79,38 @@ public final class TownPower {
         return live(l, acct(l, d, c));
     }
 
+    /** Any online member who can keep town power ticking on this claim (owner first, else any active company member). */
+    private static ServerPlayer onlineMember(MinecraftServer s, Claim c) {
+        ServerPlayer p = s.getPlayerList().getPlayer(c.owner);
+        if (p != null) return p;
+        if (!c.company()) return null;
+        var b = net.indcomplex.business.BizData.get(s).biz.get(c.biz);
+        if (b == null) return null;
+        ServerPlayer best = null;
+        int bestRole = -1;
+        for (var m : b.members.entrySet()) {
+            ServerPlayer sp = s.getPlayerList().getPlayer(m.getKey());
+            if (sp != null && m.getValue() > bestRole) { best = sp; bestRole = m.getValue(); }
+        }
+        return best;
+    }
+
+    /** Bills the claim's company bank directly when company-held, otherwise the personal player account. */
+    private static boolean charge(MinecraftServer s, Claim c, ServerPlayer p, long fee, String reason) {
+        if (c.company()) {
+            var bd = net.indcomplex.business.BizData.get(s);
+            var b = bd.biz.get(c.biz);
+            if (b == null || b.balance < fee) return false;
+            b.balance -= fee;
+            long day = net.indcomplex.economy.Bank.day(s);
+            b.book(day, "spending", fee);
+            b.note("D" + day + "  -" + net.indcomplex.economy.Money.fmt(fee) + "  " + reason);
+            bd.setDirty();
+            return true;
+        }
+        return Hooks.charge.charge(p, fee, reason);
+    }
+
     /** Every 5 seconds: charge subscribed accounts that ran out. Offline owners keep their power until they come back. */
     public static void tick(MinecraftServer s) {
         ServerLevel ow = s.overworld();
@@ -88,7 +120,7 @@ public final class TownPower {
         for (Claim c : owned(pd)) {
             TownData.Acct a = acct(ow, d, c);
             if (day < Math.max(a.freeUntil, a.paidUntil)) continue;
-            ServerPlayer p = s.getPlayerList().getPlayer(c.owner);
+            ServerPlayer p = onlineMember(s, c);
             if (p == null) continue;
             long due = net.indcomplex.turnkey.power.SitePower.bill(ow, c, fee(c));
             if (due == 0) {   // own generators carry the site: nothing to pay and no grid bought
@@ -104,12 +136,12 @@ public final class TownPower {
                 continue;
             }
             long fee = due;
-            if (Hooks.charge.charge(p, fee, "Town power: " + label(c))) {
+            if (charge(s, c, p, fee, "Town power: " + label(c))) {
                 a.paidUntil = day + 1; d.setDirty();
                 if (a.notified) { a.notified = false; p.sendSystemMessage(Component.literal("Town power is back on at " + label(c) + ".")); relight(ow, c); }
             } else if (!a.notified) {
                 a.notified = true; d.setDirty();
-                p.sendSystemMessage(Component.literal("Town power is OFF at " + label(c) + ": your bank could not pay " + net.indcomplex.economy.Money.fmt(fee) + ". Lights and machines there lose power. Nothing is damaged. Add money and it comes back by itself."));
+                p.sendSystemMessage(Component.literal("Town power is OFF at " + label(c) + ": " + (c.company() ? c.ownerLabel() + "'s bank" : "your bank") + " could not pay " + net.indcomplex.economy.Money.fmt(fee) + ". Lights and machines there lose power. Nothing is damaged. Add money and it comes back by itself."));
                 relight(ow, c);
             }
         }
@@ -141,7 +173,7 @@ public final class TownPower {
         TownData d = TownData.get(ow);
         ListTag list = new ListTag();
         long day = day(ow);
-        for (Claim c : pd.ownedBy(p.getUUID())) {
+        for (Claim c : pd.accessibleBy(p.getUUID())) {
             TownData.Acct a = acct(ow, d, c);
             CompoundTag t = new CompoundTag();
             t.putString("key", key(c)); t.putString("name", label(c));
@@ -168,7 +200,7 @@ public final class TownPower {
     public static void setSubscribed(ServerPlayer p, String key, boolean sub) {
         ServerLevel ow = p.server.overworld();
         PropertyData pd = PropertyData.get(ow); TownData d = TownData.get(ow);
-        for (Claim c : pd.ownedBy(p.getUUID())) {
+        for (Claim c : pd.accessibleBy(p.getUUID())) {
             if (!key(c).equals(key)) continue;
             TownData.Acct a = acct(ow, d, c);
             a.subscribed = sub; a.notified = false; d.setDirty();

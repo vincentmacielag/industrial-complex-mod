@@ -62,15 +62,20 @@ public final class Triggers {
         return false;
     }
 
-    /** Hired workers who work on open orders: only the owner's own, never a business mate's. */
+    /** Hired workers who work on open orders: the owner's own first, then co-op business mates'. */
     static List<IndustrialNpc> workersOf(MinecraftServer s, UUID owner) {
-        List<IndustrialNpc> own = new ArrayList<>();
-        for (IndustrialNpc n : WORKERS) if (n.getServer() == s && n.takesOrders() && n.owner().equals(owner)) own.add(n);
+        List<IndustrialNpc> own = new ArrayList<>(), mates = new ArrayList<>();
+        for (IndustrialNpc n : WORKERS) {
+            if (n.getServer() != s || !n.takesOrders() || n.owner() == null) continue;
+            if (n.owner().equals(owner)) own.add(n);
+            else if (Business.canUse(n.owner(), owner)) mates.add(n);
+        }
+        own.addAll(mates);
         return own;
     }
     static java.util.Set<BlockPos> pausedMachines(MinecraftServer s, UUID owner) {
         java.util.Set<BlockPos> out = new java.util.HashSet<>();
-        for (IndustrialNpc n : WORKERS) if (n.getServer() == s && !n.isRemoved() && n.isPaused() && owner.equals(n.owner())) out.addAll(n.stations());
+        for (IndustrialNpc n : WORKERS) if (n.getServer() == s && !n.isRemoved() && n.isPaused() && n.owner() != null && Business.canUse(n.owner(), owner)) out.addAll(n.stations());
         return out;
     }
     /** A hired operator stands at this machine. */
@@ -251,7 +256,7 @@ public final class Triggers {
         if (o == null || !Business.canUse(p.getUUID(), o.owner)) return fail(src, "You have no order #" + n + ".");
         switch (what) {
             case "cancel" -> { m.cancel(n); say(src, "Order #" + n + " cancelled."); }
-            case "pause" -> { m.setPaused(n, !o.paused); say(src, "Order #" + n + (o.paused ? " paused." : " goes on.")); }
+            case "pause" -> { boolean next = !o.paused; if (!next && o.contractId >= 0) net.indcomplex.chain.ChainRun.releaseContract(src.getServer(), o.contractId); m.setPaused(n, next); say(src, "Order #" + n + (o.paused ? " paused." : " goes on.")); }
             default -> {
                 if (!SHIP.contains(arg)) return fail(src, "Ship by: " + String.join(", ", SHIP) + ".");
                 m.setShip(n, arg.equals("auto") ? "" : arg);

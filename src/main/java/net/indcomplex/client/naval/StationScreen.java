@@ -43,6 +43,8 @@ public final class StationScreen extends Screen {
     private static final int GOLD = 0xFFE8B84A, WHITE = 0xFFFFFFFF, GREY = 0xFF8FA3BC, SOFT = 0xFFB8C4D4, RED = 0xFFE0604A, GREEN = 0xFF6BD68A, PANEL = 0xFF111A2A;
     private static final int[] SIDE = {0xFF5AA8FF, 0xFFE8D060, 0xFFFF5A48};
     private static final String[] SIDES = {"Friend", "Neutral", "Hostile"}, KIND = {"ship", "aircraft", "missile", "ground"};
+    private static final String[] SHORT_TAB = {"Helm", "Cbt", "Gun", "Def", "Crew", "Sup", "Pat", "DC", "Hgr", "Flt", "Son"};
+    private static final String[] FULL_TAB = {"Helm & Navigation", "Combat & Radar", "Main Gun", "Air Defense", "Crew Roster", "Supplies & Ammo", "Patrol Orders", "Damage Control", "Aircraft Hangar", "Fleet Command", "Sonar & ASW"};
     private record Hit(String label, int x, int y, int w, int h, Runnable r) {}
     private final List<Hit> hits = new ArrayList<>();
     private int tab, scroll, age, lx, ly, lw, lh;   // l* = the scrolling list
@@ -75,7 +77,12 @@ public final class StationScreen extends Screen {
     }
     private void go(int t) { tab = t; scroll = 0; sure = ""; steer = 0; st.putString("note", ""); send(ShipOpsNet.OPEN, t); }
     /** Test runs: presses the first button whose words start with this. */
-    public boolean press(String s) { for (Hit h : List.copyOf(hits)) if (h.label.toLowerCase(java.util.Locale.ROOT).startsWith(s.toLowerCase(java.util.Locale.ROOT))) { h.r.run(); return true; } return false; }
+    public boolean press(String s) {
+        String low = s.toLowerCase(java.util.Locale.ROOT);
+        for (Hit h : List.copyOf(hits)) if (h.label.toLowerCase(java.util.Locale.ROOT).startsWith(low)) { h.r.run(); return true; }
+        for (int i = 0; i < ShipOps.TABS; i++) if (ShipOps.TAB[i].toLowerCase(java.util.Locale.ROOT).startsWith(low)) { go(i); return true; }
+        return false;
+    }
 
     @Override public boolean mouseClicked(double mx, double my, int b) {
         for (int i = hits.size() - 1; i >= 0; i--) { Hit h = hits.get(i); if (mx >= h.x && mx < h.x + h.w && my >= h.y && my < h.y + h.h) { h.r.run(); return true; } }
@@ -149,11 +156,14 @@ public final class StationScreen extends Screen {
         bar(g, hx, y + 4, 76, 6, st.getFloat("hull") / Math.max(1, st.getFloat("max")));
         button(g, "Close", x + pw - 36, y + 1, 34, 12, true, false, this::onClose);
         boolean isSub = st.getBoolean("sub"), isSsbn = st.getBoolean("ssbn");
+        String tabTip = null;
         for (int i = 0; i < ShipOps.TABS; i++) {
             int t = i;
             int tx0 = x + i * pw / ShipOps.TABS, tx1 = x + (i + 1) * pw / ShipOps.TABS;
-            String lbl = (i == ShipOps.GUN && isSub) ? (isSsbn ? "SLBM" : "Strike") : ShipOps.TAB[i];
+            String lbl = (i == ShipOps.GUN && isSub) ? (isSsbn ? "SLBM" : "Strike") : SHORT_TAB[i];
+            String full = (i == ShipOps.GUN && isSub) ? (isSsbn ? "SLBM Strategic Launch" : "Cruise Missile Strike") : FULL_TAB[i];
             button(g, lbl, tx0 + 1, y + 16, tx1 - tx0 - 2, 13, true, i == tab, () -> go(t));
+            if (mx >= tx0 + 1 && mx < tx1 - 1 && my >= y + 16 && my < y + 29) tabTip = full;
         }
         int top = y + 32;
         FleetShip s = ship();
@@ -186,6 +196,7 @@ public final class StationScreen extends Screen {
         String note = st.getString("note");
         if (!who.isEmpty() && !who.equals(me)) note = who + " is at this station. You can look, not steer or aim. " + note;
         g.drawString(font, cut(note, pw - 12), x + 6, end + 2, GOLD, false);
+        if (tabTip != null) g.renderTooltip(font, Component.literal(tabTip), mx, my);
     }
 
     private void helm(GuiGraphics g, FleetShip s, int x, int y, int w, int end) {

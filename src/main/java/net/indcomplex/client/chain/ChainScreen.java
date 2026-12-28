@@ -75,6 +75,16 @@ public final class ChainScreen extends FitScreen {
     @Override public void tick() { if (++age % 60 == 0) send("refresh", new CompoundTag()); }
     @Override public boolean isPauseScreen() { return false; }
 
+    private void back() {
+        String root = data.getString("root");
+        MyClient.openPlace(root, "", root.isEmpty() ? "" : "JOBS");
+    }
+
+    @Override public boolean keyPressed(int key, int sc, int mod) {
+        if (key == 256) { back(); return true; }
+        return super.keyPressed(key, sc, mod);
+    }
+
     @Override protected void draw(GuiGraphics g, int mx, int my, float pt) {
         hits.clear();
         tip = null;
@@ -89,7 +99,7 @@ public final class ChainScreen extends FitScreen {
         int rx = x + W - 4;
         rx = topBtn(g, rx, y + 3, "Close", BTN, BTN_HI, EDGE, mx, my, this::onClose);
         String root = data.getString("root");
-        if (!root.isEmpty()) rx = topBtn(g, rx, y + 3, "Back", BTN, BTN_HI, EDGE, mx, my, () -> MyClient.openPlace(root, "", "JOBS"));
+        rx = topBtn(g, rx, y + 3, "Back", BTN, BTN_HI, EDGE, mx, my, this::back);
 
         if (data.contains("gone")) {
             g.drawString(font, "SUPPLY CHAIN", x + 8, y + 6, GOLD, false);
@@ -105,7 +115,7 @@ public final class ChainScreen extends FitScreen {
         String statusLabel;
         int statusFg, statusBg;
         if (complete) { statusLabel = "COMPLETE"; statusFg = GREEN; statusBg = GREEN_BG; }
-        else if (stuck > 0) { statusLabel = "STALLED - " + stuck + " ACTION"; statusFg = RED; statusBg = RED_BG; }
+        else if (stuck > 0) { statusLabel = "STALLED - " + stuck + (stuck == 1 ? " ACTION" : " ACTIONS"); statusFg = RED; statusBg = RED_BG; }
         else if (on) { statusLabel = "RUNNING"; statusFg = GREEN; statusBg = GREEN_BG; }
         else if (begun) { statusLabel = "PAUSED"; statusFg = AMBER; statusBg = AMBER_BG; }
         else { statusLabel = "READY TO START"; statusFg = GOLD; statusBg = AMBER_BG; }
@@ -145,13 +155,18 @@ public final class ChainScreen extends FitScreen {
         kpi(g, x + 11 + colW, fy, "SPENT SO FAR", Money.fmt(spent), spent > 0 ? TXT : DIM);
         kpi(g, x + 11 + colW * 2, fy, "EST. BUY LEFT", Money.fmt(todo), todo > 0 ? AMBER : GREEN);
         String prof = (keep >= 0 ? "+" : "-") + Money.fmt(Math.abs(keep)) + (pay > 0 ? " (" + (100 * keep / pay) + "%)" : "");
-        kpi(g, x + 11 + colW * 3, fy, "EST. PROFIT (PRE-WAGE)", prof, keep < 0 ? RED : GREEN);
+        kpi(g, x + 11 + colW * 3, fy, "EST. NET PROFIT", prof, keep < 0 ? RED : GREEN);
+        if (inBox(mx, my, x + 11 + colW * 3, fy, colW, 20)) {
+            tip = List.of(
+                    Component.literal("Estimated Net Profit (Pre-Wage)"),
+                    Component.literal("Contract Pay minus Spent So Far and Est. Buy Left."));
+        }
 
         // Action Control Row
         int ay = ky + 44;
-        String primaryLabel = on ? "Pause Chain" : begun ? "Resume Auto-Run" : "Auto-Run Through My Companies";
+        String primaryLabel = on ? "Pause Chain" : begun ? "Resume Chain" : "Auto-Run Chain";
         int pFill = on ? AMBER_BTN : GREEN_BTN, pHov = on ? AMBER_BTN_HI : GREEN_BTN_HI, pEdge = on ? AMBER : GREEN;
-        int primW = on ? 96 : begun ? 112 : 178;
+        int primW = on ? 84 : begun ? 92 : 96;
         filledBtn(g, x + 11, ay, primW, 15, primaryLabel, pFill, pHov, pEdge, TXT, mx, my, () -> {
             CompoundTag t = new CompoundTag();
             t.putLong("limit", limit);
@@ -163,15 +178,15 @@ public final class ChainScreen extends FitScreen {
         if (choiceCount > 0) {
             boolean allMake = makeChoice >= choiceCount;
             boolean allBuy = makeChoice == 0;
-            filledBtn(g, qx, ay, 72, 15, "Make All I Can", allMake ? CYAN_BG : BTN, CYAN_BTN_HI, allMake ? CYAN : EDGE, allMake ? CYAN : TXT, mx, my, () -> send("all_mode", tag("to", "make")));
-            if (inBox(mx, my, qx, ay, 72, 15)) {
+            filledBtn(g, qx, ay, 82, 15, "Make All I Can", allMake ? CYAN_BG : BTN, CYAN_BTN_HI, allMake ? CYAN : EDGE, allMake ? CYAN : TXT, mx, my, () -> send("all_mode", tag("to", "make")));
+            if (inBox(mx, my, qx, ay, 82, 15)) {
                 tip = List.of(
                         Component.literal("Make All I Can"),
                         Component.literal("Uses own stock first, manufactures every craftable part across all your companies, and buys only what you cannot make."));
             }
-            qx += 76;
-            filledBtn(g, qx, ay, 64, 15, "Buy Missing", allBuy ? AMBER_BG : BTN, AMBER_BTN_HI, allBuy ? AMBER : EDGE, allBuy ? AMBER : TXT, mx, my, () -> send("all_mode", tag("to", "buy")));
-            if (inBox(mx, my, qx, ay, 64, 15)) {
+            qx += 86;
+            filledBtn(g, qx, ay, 68, 15, "Buy Missing", allBuy ? AMBER_BG : BTN, AMBER_BTN_HI, allBuy ? AMBER : EDGE, allBuy ? AMBER : TXT, mx, my, () -> send("all_mode", tag("to", "buy")));
+            if (inBox(mx, my, qx, ay, 68, 15)) {
                 tip = List.of(
                         Component.literal("Buy Missing"),
                         Component.literal("Switches craftable items to market purchase for fastest delivery."));

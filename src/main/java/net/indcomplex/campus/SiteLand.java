@@ -30,7 +30,7 @@ public final class SiteLand {
     public static List<Claim> group(ServerLevel lv, Claim c) {
         if (c.kind != Claim.Kind.DEED || c.owner == null) return List.of(c);
         List<Claim> pool = new ArrayList<>(PropertyData.get(lv).deeds);
-        pool.removeIf(o -> !c.owner.equals(o.owner) || !c.biz.equals(o.biz));
+        pool.removeIf(o -> !net.indcomplex.estate.Estate.sameHolder(c, o));
         for (List<Claim> g : net.indcomplex.war.Facilities.merge(pool)) if (g.contains(c)) return g;
         return List.of(c);
     }
@@ -85,9 +85,10 @@ public final class SiteLand {
         List<Claim> same = new ArrayList<>();
         Claim other = null, corner = null;
         for (Claim c : PropertyData.get(lv).deeds) {
-            if (!who.equals(c.owner) || !touches(Area.of(c), a)) continue;
-            if (!net.indcomplex.estate.Estate.attached(Area.of(c), a)) { if (biz.equals(c.biz)) corner = c; continue; }
-            if (biz.equals(c.biz)) same.add(c); else other = c;
+            boolean sameSide = !biz.isEmpty() ? c.company() && biz.equals(c.biz) : who.equals(c.owner) && !c.company();
+            if (!(sameSide || who.equals(c.owner) || c.isMember(who)) || !touches(Area.of(c), a)) continue;
+            if (!net.indcomplex.estate.Estate.attached(Area.of(c), a)) { if (sameSide) corner = c; continue; }
+            if (sameSide) same.add(c); else other = c;
         }
         if (same.isEmpty() && corner != null) return "Touches your land at " + (corner.x0 + corner.x1) / 2 + ", " + (corner.z0 + corner.z1) / 2
                 + " only at a corner: guards see both plots, but no building or wall can cross. Pick a square along a side to join them.";

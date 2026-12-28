@@ -530,8 +530,6 @@ public final class Install {
         Block block = BuiltInRegistries.BLOCK.get(ResourceLocation.parse(l.item));
         ServerPlayer buyer = lv.getServer().getPlayerList().getPlayer(l.account.player());
         if (buyer == null && standIn != null && standIn.getUUID().equals(l.account.player())) buyer = standIn;
-        // the shipping blocks register to the player who places them
-        if (buyer == null && (l.item.equals("indcomplex:loading_bay") || l.item.equals("indcomplex:dispatch_desk"))) return "Waits until the buyer is online.";
         MachineType type = block instanceof MultiblockControllerBlock ? Rooms.type(l.item) : null;
         Direction f = at.facing();
         BlockPos origin = at.min();
@@ -563,29 +561,47 @@ public final class Install {
             if (blocked) return "Somebody is standing in the spot.";
         }
         if (!lamps.isEmpty()) unhang(lv, l.site, block, lamps);
+        boolean placedGen = false;
         for (Gen g : Gen.values()) if (g.type == type) {
             Power.place(lv, origin, f, g);
-            ShopRegistry.owner(lv, origin, l.account.player());
-            return "";
+            placedGen = true;
+            break;
         }
-        BlockState st = block.defaultBlockState();
-        if (st.getBlock().getStateDefinition().getProperty("facing") instanceof DirectionProperty dp && dp.getPossibleValues().contains(f)) st = st.setValue(dp, f);
-        else if (st.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) st = st.setValue(BlockStateProperties.HORIZONTAL_FACING, f);
-        lv.setBlock(origin, st, 3);
-        block.setPlacedBy(lv, origin, st, buyer, new ItemStack(block));
-        if (l.account != null && l.account.player() != null && lv.dimension() == net.minecraft.world.level.Level.OVERWORLD
-                && lv.getBlockEntity(origin) instanceof net.minecraft.world.level.block.entity.BaseContainerBlockEntity) {
-            if (!(block instanceof net.indcomplex.storage.StorageBlock sb) || sb.partOf(st) == 0)
-                net.indcomplex.orders.Sites.put(lv, origin, l.account.player());
-        }
-        // Ensure shipping crates installed while the buyer is away still belong to the buyer
-        if (lv.getBlockEntity(origin) instanceof net.indcomplex.ship.ShipCrateBE cr && cr.owner == null) {
-            cr.owner = l.account.player();
-            cr.setChanged();
+        if (!placedGen) {
+            BlockState st = block.defaultBlockState();
+            if (st.getBlock().getStateDefinition().getProperty("facing") instanceof DirectionProperty dp && dp.getPossibleValues().contains(f)) st = st.setValue(dp, f);
+            else if (st.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) st = st.setValue(BlockStateProperties.HORIZONTAL_FACING, f);
+            lv.setBlock(origin, st, 3);
+            block.setPlacedBy(lv, origin, st, buyer, new ItemStack(block));
+            if (block == net.indcomplex.cargo.CargoBlocks.BAY.get() && lv == lv.getServer().overworld()) {
+                net.indcomplex.cargo.CargoBlocks.registerBay(lv, origin, l.account != null ? l.account.player() : null, l.account != null ? l.account.bizId() : "");
+            }
+            if (l.account != null && l.account.player() != null && lv.dimension() == net.minecraft.world.level.Level.OVERWORLD
+                    && lv.getBlockEntity(origin) instanceof net.minecraft.world.level.block.entity.BaseContainerBlockEntity) {
+                if (!(block instanceof net.indcomplex.storage.StorageBlock sb) || sb.partOf(st) == 0)
+                    net.indcomplex.orders.Sites.put(lv, origin, l.account.player());
+            }
+            // Ensure shipping crates installed while the buyer is away still belong to the buyer
+            if (l.account != null && l.account.player() != null && lv.getBlockEntity(origin) instanceof net.indcomplex.ship.ShipCrateBE cr && cr.owner == null) {
+                cr.owner = l.account.player();
+                if (cr.ownerName == null || cr.ownerName.isEmpty()) {
+                    if (buyer != null) cr.ownerName = buyer.getGameProfile().getName();
+                    else {
+                        Claim cl = claimAt(lv.getServer(), origin.getX(), origin.getZ());
+                        if (cl != null && l.account.player().equals(cl.owner) && cl.ownerName != null) cr.ownerName = cl.ownerName;
+                        else if (lv.getServer().getProfileCache() != null)
+                            lv.getServer().getProfileCache().get(l.account.player()).ifPresent(gp -> cr.ownerName = gp.getName());
+                    }
+                }
+                cr.setChanged();
+            }
         }
         if (net.indcomplex.machine.ListPaid.covers(new ItemStack(block)) && lv.getBlockEntity(origin) instanceof net.indcomplex.machine.MultiblockBlockEntity pm)
             pm.setListPaid(l.paid * 10 / 11);
-        if (type != null) ShopRegistry.owner(lv, origin, l.account.player());
+        if (!placedGen && type != null && lv.getBlockEntity(origin) instanceof net.indcomplex.machine.ProductionMachineBlockEntity pm) {
+            if (l.account != null && l.account.player() != null) ShopRegistry.owner(lv, origin, l.account.player());
+            ShopRegistry.touchNow(pm);
+        }
         return "";
     }
 

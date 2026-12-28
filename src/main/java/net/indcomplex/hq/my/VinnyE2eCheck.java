@@ -77,6 +77,10 @@ public final class VinnyE2eCheck {
         this.p = FakePlayerFactory.get(lv, new GameProfile(ID, "VinnyE2e"));
     }
 
+    public static void init() {
+        AllBusinessesE2eCheck.init();
+    }
+
     public static void run(Checks.Report r) {
         VinnyE2eCheck k = new VinnyE2eCheck(r);
         try {

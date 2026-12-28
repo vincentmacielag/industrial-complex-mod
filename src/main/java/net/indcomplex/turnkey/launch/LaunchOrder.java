@@ -408,7 +408,7 @@ public final class LaunchOrder {
         t.put("here", h);
         if (land.startsWith("own:")) {
             Claim c = LaunchLand.byId(p, number(land));
-            if (c != null && ch.ok().contains(c)) { at = LaunchLand.square(c); t.putString("landName", LaunchLand.name(c)); }
+            if (c != null && ch.ok().contains(c)) { at = LaunchLand.square(ow, c); t.putString("landName", LaunchLand.name(c)); }
             else { if (c != null && !ch.checking().contains(c)) t.putString("landNo", LaunchLand.name(c) + " can no longer take a launch site. Pick other land."); land = ""; }
         } else if (!chose) land = "";
         t.putString("land", land);
@@ -519,7 +519,12 @@ public final class LaunchOrder {
         if (o.state != Order.State.REVIEW) return t;
         List<String> gone = new ArrayList<>();
         o.removals.entrySet().stream().sorted((a, b) -> b.getValue() - a.getValue())
-                .forEach(e -> gone.add(String.format("%,d", e.getValue()) + " " + BuiltInRegistries.BLOCK.get(ResourceLocation.parse(e.getKey())).getName().getString()));
+                .forEach(e -> {
+                    String k = e.getKey().startsWith("tall:") ? e.getKey().substring(5) : e.getKey();
+                    ResourceLocation rl = ResourceLocation.tryParse(k);
+                    String name = rl != null ? BuiltInRegistries.BLOCK.get(rl).getName().getString() : k;
+                    gone.add(String.format("%,d", e.getValue()) + " " + name);
+                });
         t.put("gone", strings(gone));
         t.putBoolean("tall", !o.tall.isEmpty());
         if (!o.seen) { o.seen = true; CampusData.get(p.server).setDirty(); }

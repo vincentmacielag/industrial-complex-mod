@@ -79,8 +79,11 @@ public final class OilLand {
         LandData land = LandData.get(p.server);
         String payer = Business.payerOf(p);
         int held = 0;
-        for (Claim c : d.deeds) if (land.isParcel(c.id) && (payer.isEmpty() ? p.getUUID().equals(c.owner) && !c.company() : payer.equals(c.biz))) held++;
-        if (held >= LandNumbers.MAX_PARCELS) return "You already hold " + held + " parcels, the most there can be; sell one first.";
+        for (Claim c : d.deeds) {
+            if (!land.isParcel(c.id) || net.indcomplex.estate.Estate.extraPiece(c.id) || c.key.startsWith("park_")) continue;
+            if (payer.isEmpty() ? p.getUUID().equals(c.owner) && !c.company() : c.company() && payer.equals(c.biz)) held++;
+        }
+        if (held >= LandNumbers.MAX_PARCELS) return (payer.isEmpty() ? "You already hold " : "The company already holds ") + held + " parcels, the most there can be; sell one first.";
         List<Area> mine = new ArrayList<>();
         for (Claim c : d.deeds) if (c.isMember(p.getUUID())) mine.add(Area.of(c));
         java.util.function.Predicate<BlockPos> own = q -> mine.stream().anyMatch(m -> q.getX() >= m.x0() && q.getX() <= m.x1() && q.getZ() >= m.z0() && q.getZ() <= m.z1());

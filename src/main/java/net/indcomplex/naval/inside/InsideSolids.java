@@ -68,7 +68,10 @@ public final class InsideSolids {
         List<float[]> holes = new ArrayList<>();
         for (InsidePlan.Room r : p.rooms) holes.addAll(r.cells);
         for (InsidePlan.Door d : p.doors) if (!d.type().equals("hatch")) holes.add(d.b() < 0 ? out(p, d) : inner(p, d));
-        for (InsidePlan.Ladder l : p.ladders) if (l.well().length == 4) holes.add(new float[]{l.well()[0], p.rooms.get(l.a()).box[4] - 0.01f, l.well()[1], l.well()[2], l.y1() + (l.hatch() ? 0.35f : 0.01f), l.well()[3]});
+        for (InsidePlan.Ladder l : p.ladders) if (l.well().length == 4) {
+            holes.add(new float[]{l.well()[0], p.rooms.get(l.a()).box[4] - 0.01f, l.well()[1], l.well()[2], l.y1() + (l.hatch() ? 1.85f : 0.01f), l.well()[3]});
+            if (l.hatch()) holes.add(new float[]{l.well()[0] - 0.30f, l.y1() - 0.01f, l.well()[1] - 0.30f, l.well()[2] + 0.30f, l.y1() + 1.85f, l.well()[3] + 0.30f});
+        }
         List<float[]> outer = new ArrayList<>();
         for (float[] b : shellSolids) cut(b, holes, outer);
         fixed.addAll(outer);
@@ -132,12 +135,12 @@ public final class InsideSolids {
     private static boolean stands(InsidePlan.Fit t) { return !t.name().equals("helicopter") && !t.name().equals("boat"); }
     private static float[] flag(float[] b) { return new float[]{b[0], b[1], b[2], b[3], b[4], b[5], 0}; }
     private static boolean holds(float[] o, float[] b) { return o[0] <= b[0] && o[1] <= b[1] && o[2] <= b[2] && o[3] >= b[3] && o[4] >= b[4] && o[5] >= b[5]; }
-    /** A door to the open deck is cut half a block outward, 0.20m inward into its room (clearing any wall gap), and up to the room ceiling so raised weather decks never block a 1.8m player. */
+    /** A door to the open deck is cut 0.85m outward (clearing sloped stealth alcoves), 0.20m inward into its room, and up to the room ceiling so raised weather decks never block a 1.8m player. */
     private static float[] out(InsidePlan p, InsidePlan.Door d) {
         float[] h = d.hole().clone();
         int outIdx = (d.alongX() ? 0 : 2) + (d.side() > 0 ? 3 : 0);
         int inIdx = (d.alongX() ? 0 : 2) + (d.side() > 0 ? 0 : 3);
-        h[outIdx] += d.side() * 0.5f;
+        h[outIdx] += d.side() * 0.85f;
         h[inIdx] -= d.side() * 0.20f;
         if (!d.type().equals("big")) {
             float[] room = p.rooms.get(d.a()).box;
@@ -145,11 +148,17 @@ public final class InsideSolids {
         }
         return h;
     }
-    /** Interior doors keep their exact width and sill (so closed leaves seal cleanly); only lift ceiling if below 1.88m. */
+    /** Interior doors keep their exact width and sill (so closed leaves seal cleanly); tapered rooms get a small 0.08m slice-seam clearance, and ceilings below 1.88m are lifted. */
     private static float[] inner(InsidePlan p, InsidePlan.Door d) {
         float[] h = d.hole().clone();
+        InsidePlan.Room ra = p.rooms.get(d.a()), rb = p.rooms.get(d.b());
+        if (ra.cells.size() > 1 || rb.cells.size() > 1) {
+            int axis = d.alongX() ? 0 : 2;
+            h[axis] -= 0.08f;
+            h[axis + 3] += 0.08f;
+        }
         if (h[4] - h[1] < 1.88f) {
-            float[] a = p.rooms.get(d.a()).box, b = p.rooms.get(d.b()).box;
+            float[] a = ra.box, b = rb.box;
             float ceil = Math.min(a[4], b[4]);
             if (ceil > h[1] + 1.85f) h[4] = Math.max(h[4], Math.min(ceil, h[1] + 2.0f));
         }
@@ -252,7 +261,7 @@ public final class InsideSolids {
                 if (f > best + 1e-6) { a = s; best = f; out |= STAND; }
             }
         }
-        for (InsidePlan.Ladder l : plan.ladders) if (!l.hatch() && l.over(a[0], a[2])) {
+        for (InsidePlan.Ladder l : plan.ladders) if (!l.hatch() && l.over(a[0], a[1], a[2])) {
             double ry = l.at(a[2]), d = ry - a[1];
             if (d > 0.76 || d < -0.65 || d < 0 && (!(ground || (out & STAND) != 0) || vy > 0.1)) continue;
             double m = go(boxes, a, hw, h, 1, d);

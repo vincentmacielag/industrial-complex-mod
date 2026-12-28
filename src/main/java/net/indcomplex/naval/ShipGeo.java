@@ -153,8 +153,8 @@ public final class ShipGeo {
         g.block(6.2f, deck + 2.8f, -44.8f, deck + 5.6f, -30.5f);
         g.block(5.8f, deck + 5.6f, -44.2f, deck + 8.4f, -31.5f);
         g.block(5.4f, deck + 8.4f, -43.6f, deck + 11.2f, -32.2f);
-        g.block(8.85f, deck + 11.2f, -38.8f, deck + 14.2f, -33.6f);
-        g.block(5.4f, deck + 11.2f, -43.0f, deck + 14.2f, -38.8f);
+        g.block(8.85f, deck + 11.2f, -37.2f, deck + 14.2f, -32.25f);
+        g.block(6.4f, deck + 11.2f, -40.5f, deck + 14.2f, -37.2f);
         g.ladderZ = new float[]{-26.5f, 27.5f};
         g.gangZ = -26.5f;
         return net.indcomplex.naval.inside.InsideSolids.applyToShell("ship_box", g);

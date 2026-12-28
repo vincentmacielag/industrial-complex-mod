@@ -85,12 +85,29 @@ public final class DoorControl {
         return m != null ? m.to == 4 : d.lift(lv) == 4;
     }
 
-    /** Opens a shut door for a robot or worker going through; it shuts again after 8 s. A door already moving is left alone. */
+    /** Opens a shut or closing door for a robot or worker going through, or extends an open passage timer; shuts again after 8 s. */
     public static void passage(ServerLevel lv, Door d) {
-        if (DoorData.get(lv).moving.containsKey(d.origin().asLong())) return;
+        DoorData data = DoorData.get(lv);
+        long key = d.origin().asLong();
+        DoorData.Move cur = data.moving.get(key);
+        if (cur != null) {
+            if (cur.to == 0) {
+                move(lv, d, true);
+                DoorData.Move m = data.moving.get(key);
+                if (m != null) { m.closeAt = lv.getGameTime() + 24 + 160; data.setDirty(); }
+            } else if (cur.from == cur.to && cur.to == 4) {
+                cur.closeAt = Math.max(cur.closeAt, lv.getGameTime() + 160);
+                data.setDirty();
+            } else if (cur.to == 4 && cur.closeAt > 0) {
+                cur.closeAt = Math.max(cur.closeAt, lv.getGameTime() + 24 + 160);
+                data.setDirty();
+            }
+            return;
+        }
+        if (d.lift(lv) == 4) return;
         move(lv, d, true);
-        DoorData.Move m = DoorData.get(lv).moving.get(d.origin().asLong());
-        if (m != null) m.closeAt = lv.getGameTime() + 24 + 160;
+        DoorData.Move m = data.moving.get(key);
+        if (m != null) { m.closeAt = lv.getGameTime() + 24 + 160; data.setDirty(); }
     }
 
     public static Component toggle(ServerLevel lv, Door d) { return move(lv, d, !isOpenOrOpening(lv, d)); }

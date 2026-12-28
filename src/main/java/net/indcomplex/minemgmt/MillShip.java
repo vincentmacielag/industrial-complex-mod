@@ -71,7 +71,10 @@ final class MillShip {
     static Mill.Dest dest(ServerLevel ow, MineBook.MillRoute r) { return r.toMe ? Mill.Dest.me() : Mill.Dest.chest(ow, BlockPos.of(r.pos)); }
 
     private static UUID sender(Env env, MineBook.Cfg c, String account, UUID actor) {
-        return c.millBy != null && Mill.role(env.server, account, c.millBy) >= net.indcomplex.business.BizData.PARTNER ? c.millBy : actor;
+        if (c.millBy != null && env.role(account, c.millBy) >= net.indcomplex.business.BizData.PARTNER) return c.millBy;
+        if (actor != null && env.role(account, actor) >= net.indcomplex.business.BizData.PARTNER) return actor;
+        UUID who = env.person(account, actor);
+        return who != null ? who : actor;
     }
 
     static Mill.Quote quote(Env env, ServerLevel ow, MineBook.Cfg c, String account, UUID actor, MineSites.Site site, Map<String, Integer> want) {

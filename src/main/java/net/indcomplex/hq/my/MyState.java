@@ -110,24 +110,24 @@ public final class MyState {
         return light(jobs, staff);
     }
 
-    private record Entry(String account, String name, Light light, boolean parent, String under) {}
+    private record Entry(String account, String name, Light light, boolean parent, String under, boolean inherited) {}
 
     private static List<Entry> entries(ServerPlayer p) {
         BizData bd = BizData.get(p.server);
         CompanyData cd = CompanyData.get(p.server);
         List<Entry> out = new ArrayList<>();
-        out.add(new Entry("p:" + p.getUUID(), "Myself", lightOf(p, "p:" + p.getUUID()), false, ""));
+        out.add(new Entry("p:" + p.getUUID(), "Personal (No Company)", lightOf(p, "p:" + p.getUUID()), false, "", false));
         for (BizData.Biz b : bd.biz.values()) {
             if (b.role(p.getUUID()) < BizData.EMPLOYEE) continue;
             BizData.Biz parent = GroupOps.parentOf(bd, cd, b.id);
-            out.add(new Entry("b:" + b.id, b.name, lightOf(p, "b:" + b.id), b.holding, parent == null ? "" : parent.name));
+            out.add(new Entry("b:" + b.id, b.name, lightOf(p, "b:" + b.id), b.holding, parent == null ? "" : parent.name, false));
         }
         // a parent company is as red as the worst company under it
         for (int i = 0; i < out.size(); i++) {
             Entry e = out.get(i);
             if (!e.parent()) continue;
             for (Entry o : out) if (o.under().equals(e.name()) && o.light().light() < e.light().light())
-                e = new Entry(e.account(), e.name(), new Light(o.light().light(), o.name() + ": " + o.light().text()), true, "");
+                e = new Entry(e.account(), e.name(), new Light(o.light().light(), o.name() + ": " + o.light().text()), true, "", true);
             out.set(i, e);
         }
         out.sort(Comparator.<Entry>comparingInt(e -> e.parent() ? 0 : 1).thenComparingInt(e -> e.light().light()));
@@ -138,8 +138,11 @@ public final class MyState {
         net.indcomplex.manage.ManageData md = net.indcomplex.manage.ManageData.get(p.server);
         int n = 0;
         for (var c : net.indcomplex.economy.ContractBoard.get(p.server).contracts) {
-            if (c.state != net.indcomplex.economy.ContractBoard.S_AWARDED || !p.getUUID().equals(c.winner)) continue;
+            if (c.state != net.indcomplex.economy.ContractBoard.S_AWARDED || c.winner == null) continue;
             String ownerAcc = md.contracts.getOrDefault(c.id, "p:" + c.winner);
+            boolean visible = p.getUUID().equals(c.winner)
+                    || (ownerAcc.startsWith("b:") && net.indcomplex.manage.Crew.role(p.server, ownerAcc, p.getUUID()) >= BizData.EMPLOYEE);
+            if (!visible) continue;
             if (!account.isEmpty() && !ownerAcc.equals(account)) continue;
             n++;
             if (chainsOut != null && chainsOut.size() < 6) {
@@ -260,6 +263,17 @@ public final class MyState {
             long myBal = Bank.balance(p), totalBal = myBal;
             int alerts = 0, waiting = 0;
             ListTag places = Places.cards(p);
+            String personalAcc = "p:" + p.getUUID();
+            java.util.Map<String, Integer> placeRed = new java.util.HashMap<>(), placeWait = new java.util.HashMap<>();
+            for (net.minecraft.nbt.Tag pt : places) {
+                CompoundTag pc = (CompoundTag) pt;
+                String pa = pc.getString("account");
+                String bucket = pa.startsWith("p:") || (pa.startsWith("b:") && !bd.biz.containsKey(pa.substring(2))) ? personalAcc : pa;
+                int lt = pc.getInt("light");
+                if (lt == RED) placeRed.merge(bucket, 1, Integer::sum);
+                else if (lt == AMBER) placeWait.merge(bucket, 1, Integer::sum);
+            }
+            Set<String> countedAccounts = new HashSet<>();
             ListTag list = new ListTag();
             for (Entry e : entries(p)) {
                 CompoundTag c = new CompoundTag();
@@ -272,14 +286,20 @@ public final class MyState {
                 c.putLong("bal", eb);
                 putOpsMeta(p, e.account(), c, flows, places);
                 if (e.account().startsWith("b:")) totalBal += eb;
-                if (e.light().light() == RED) alerts++;
-                else if (e.light().light() == AMBER) waiting++;
+                int pRed = placeRed.getOrDefault(e.account(), 0);
+                int pWait = placeWait.getOrDefault(e.account(), 0);
+                countedAccounts.add(e.account());
+                if (!e.inherited()) {
+                    alerts += Math.max(pRed, e.light().light() == RED ? 1 : 0);
+                    waiting += Math.max(pWait, e.light().light() == AMBER ? 1 : 0);
+                } else {
+                    alerts += pRed;
+                    waiting += pWait;
+                }
                 list.add(c);
             }
-            for (net.minecraft.nbt.Tag pt : places) {
-                int lt = ((CompoundTag) pt).getInt("light");
-                if (lt == RED) alerts++; else if (lt == AMBER) waiting++;
-            }
+            for (var e : placeRed.entrySet()) if (!countedAccounts.contains(e.getKey())) alerts += e.getValue();
+            for (var e : placeWait.entrySet()) if (!countedAccounts.contains(e.getKey())) waiting += e.getValue();
             ListTag chains = new ListTag();
             t.putInt("contracts", activeContracts(p, "", chains));
             t.put("chains", chains);
@@ -293,7 +313,7 @@ public final class MyState {
         }
         BizData bd = BizData.get(p.server);
         BizData.Biz b = account.startsWith("b:") ? bd.biz.get(account.substring(2)) : null;
-        t.putString("name", b == null ? "Myself" : b.name);
+        t.putString("name", b == null ? "Personal (No Company)" : b.name);
         t.putLong("bal", b == null ? Bank.balance(p) : b.balance);
         t.putBoolean("facilities", Places.on());
         t.putBoolean("owner", b == null || b.role(p.getUUID()) >= BizData.OWNER);
@@ -307,7 +327,7 @@ public final class MyState {
         if (Places.on()) {
             for (net.minecraft.nbt.Tag c : Places.cards(p)) {
                 String a = ((CompoundTag) c).getString("account");
-                if (b == null ? a.startsWith("p:") : a.equals(account)) minePlaces.add(c);
+                if (b == null ? (a.startsWith("p:") || a.startsWith("b:") && !bd.biz.containsKey(a.substring(2))) : a.equals(account)) minePlaces.add(c);
             }
         }
         putOpsMeta(p, account, t, flows, minePlaces);
@@ -327,7 +347,7 @@ public final class MyState {
         Line.Page page = Line.Page.JOBS;
         for (Line.Page x : Line.Page.values()) if (x.name().equals(pageName)) page = x;
         t.putString("page", page.name());
-        t.putBoolean("order", b == null && page == Line.Page.JOBS);
+        t.putBoolean("order", page == Line.Page.JOBS);
         ListTag rows = new ListTag();
         int more = 0;
         for (var group : CompanyPage.groups(p, account, page.name()).entrySet())

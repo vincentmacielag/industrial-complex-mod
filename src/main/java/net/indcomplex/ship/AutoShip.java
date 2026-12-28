@@ -105,14 +105,22 @@ public final class AutoShip {
             if (x.key().equals(chosen)) picked = x;
             if (x.ok() && !x.key().equals("self") && !x.key().equals("truck_u")) opts.add(x);
         }
-        if (picked != null && picked.ok()) return Ship.bookContract(p, c.id, chosen, crate, lv, at);
-        opts.sort(Comparator.<Ship.Opt>comparingLong(Ship.Opt::fee).thenComparingInt(Ship.Opt::secs));   // all of these arrive in time
         String err = null;
+        if (picked != null && picked.ok()) {
+            String e = Ship.bookContract(p, c.id, chosen, crate, lv, at);
+            if (e == null) return null;
+            err = e;
+        }
+        opts.sort(Comparator.<Ship.Opt>comparingLong(Ship.Opt::fee).thenComparingInt(Ship.Opt::secs));   // all of these arrive in time
         for (Ship.Opt x : opts) {
+            if (x.key().equals(chosen)) continue;
             String e = Ship.bookContract(p, c.id, x.key(), crate, lv, at);
             if (e == null) {
-                if (!chosen.isEmpty()) p.sendSystemMessage(net.minecraft.network.chat.Component.literal("[Shipping] " + ShipNet.label(chosen) + " can't do contract #" + c.id
-                        + (picked == null || picked.why().isEmpty() ? "" : " (" + picked.why() + ")") + ": sent by " + x.label() + " instead."));
+                if (!chosen.isEmpty()) {
+                    String reason = picked != null && !picked.why().isEmpty() ? picked.why() : err != null ? err : "";
+                    p.sendSystemMessage(net.minecraft.network.chat.Component.literal("[Shipping] " + ShipNet.label(chosen) + " can't do contract #" + c.id
+                            + (reason.isEmpty() ? "" : " (" + reason + ")") + ": sent by " + x.label() + " instead."));
+                }
                 return null;
             }
             if (err == null) err = e;

@@ -181,7 +181,8 @@ public final class Mill {
         UUID by = Sites.placedBy(lv, p);
         if (c == null) return actor.equals(by);
         if (!c.isMember(actor) && !(c.company() && role(lv.getServer(), "biz:" + c.biz, actor) >= 0)) return false;
-        return !ChunkGate.has(lv, p) || Sites.mayUse(lv, actor, p);
+        if (!ChunkGate.has(lv, p) || Sites.mayUse(lv, actor, p)) return true;
+        return c.company() && by == null;
     }
 
     public static String sourceAccount(ServerLevel lv, UUID actor, BlockPos p) {

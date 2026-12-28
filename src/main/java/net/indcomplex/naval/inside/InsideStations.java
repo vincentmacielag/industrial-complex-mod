@@ -53,6 +53,42 @@ public final class InsideStations {
 
     static void say(Player p, String key, Object... with) { p.displayClientMessage(Component.translatable("msg.indcomplex.inside." + key, with), true); }
 
+    /** Clean HUD label for a station prompt (handles submarine torpedo rooms and civilian ships). */
+    public static String label(ShipBase s, String use) {
+        if ("gunammo".equals(use) && s instanceof FleetShip fs && fs.cls().isSub()) return "Torpedoes: load";
+        if (s instanceof NpcShip) {
+            return switch (use) {
+                case "helm" -> "Wheelhouse Helm (Bluewater Shipping)";
+                case "map" -> "Navigation Chart";
+                case "radar" -> "Marine Radar";
+                case "radio" -> "Ship Radio";
+                case "crew" -> "Cargo Manifest";
+                case "engine" -> "Main Engine Panel";
+                case "storage" -> "Force Cargo Hold";
+                default -> Component.translatable("screen.indcomplex.inside." + use).getString();
+            };
+        }
+        if (s instanceof CargoFreighter) {
+            return switch (use) {
+                case "helm" -> "Take Helm";
+                case "map" -> "Navigation Chart";
+                case "radar" -> "Marine Radar";
+                case "engine" -> "Engine & Hold Status";
+                case "storage" -> "Open Cargo Hold";
+                default -> Component.translatable("screen.indcomplex.inside." + use).getString();
+            };
+        }
+        if (s instanceof PatrolBoat) {
+            return switch (use) {
+                case "helm" -> "Take Helm";
+                case "map" -> "Navigation Chart";
+                case "radar" -> "Marine Radar";
+                default -> Component.translatable("screen.indcomplex.inside." + use).getString();
+            };
+        }
+        return Component.translatable("screen.indcomplex.inside." + use).getString();
+    }
+
     // ---------------------------------------------------------------- the ship's storage: one chest, many doors to it
     private final class Store extends SimpleContainer {
         private final Map<UUID, int[]> ok = new HashMap<>();
@@ -96,14 +132,34 @@ public final class InsideStations {
     void use(ServerPlayer p, InsidePlan.Station s) {
         ItemStack held = p.getMainHandItem();
         switch (s.use()) {
-            case "helm", "map" -> {
+            case "helm" -> {
                 if (fleetShip() != null) page(p, ShipOps.HELM);
                 else if (ship() instanceof CargoFreighter || ship() instanceof PatrolBoat) p.startRiding(ship());
+                else if (ship() instanceof NpcShip ns) {
+                    sound(p, SoundEvents.UI_BUTTON_CLICK.value(), 1.0f);
+                    p.displayClientMessage(Component.literal("Bluewater Shipping automated helm — status: " + NpcShip.PHASE_NAME[Math.max(0, Math.min(NpcShip.PHASE_NAME.length - 1, ns.phase))] + "."), true);
+                }
             }
-            case "combat", "radar" -> { if (fleetShip() != null) page(p, ShipOps.COMBAT); }
-            case "radio" -> { if (fleetShip() != null) page(p, ShipOps.PATROL); }
-            case "crew" -> { if (fleetShip() != null) page(p, ShipOps.CREW); }
-            case "engine" -> { if (fleetShip() != null) page(p, ShipOps.SUPPLY); }
+            case "map" -> {
+                if (fleetShip() != null) page(p, ShipOps.HELM);
+                else showNavChart(p);
+            }
+            case "combat", "radar" -> {
+                if (fleetShip() != null) page(p, ShipOps.COMBAT);
+                else showCivilianRadar(p);
+            }
+            case "radio" -> {
+                if (fleetShip() != null) page(p, ShipOps.PATROL);
+                else showCivilianRadio(p);
+            }
+            case "crew" -> {
+                if (fleetShip() != null) page(p, ShipOps.CREW);
+                else showCivilianManifest(p);
+            }
+            case "engine" -> {
+                if (fleetShip() != null) page(p, ShipOps.SUPPLY);
+                else showCivilianEngine(p);
+            }
             case "cells", "gunammo" -> {
                 FleetShip f = fleetShip();
                 if (f == null) break;
@@ -152,6 +208,82 @@ public final class InsideStations {
         InsideHook.open(f, p, tab);
     }
     private void sound(Player p, net.minecraft.sounds.SoundEvent e, float pitch) { p.level().playSound(null, p.getX(), p.getY(), p.getZ(), e, SoundSource.PLAYERS, 0.7f, pitch); }
+
+    private void showNavChart(ServerPlayer p) {
+        ShipBase sh = ship();
+        int hdg = Math.floorMod(Math.round(sh.getYRot()), 360);
+        String msg = String.format(java.util.Locale.ROOT, "Chart: Pos (%d, %d) | Heading %03d°", (int) Math.round(sh.getX()), (int) Math.round(sh.getZ()), hdg);
+        if (sh.level() instanceof net.minecraft.server.level.ServerLevel sl) {
+            var port = net.indcomplex.naval.NavalData.get(sl).nearest(sh.blockPosition(), 4000);
+            if (port != null) {
+                int dist = (int) Math.round(Math.hypot(port.pos.getX() - sh.getX(), port.pos.getZ() - sh.getZ()));
+                msg += " | Nearest port: " + port.name + " (" + dist + "m)";
+            }
+        }
+        sound(p, SoundEvents.BOOK_PAGE_TURN, 1.0f);
+        p.displayClientMessage(Component.literal(msg), true);
+    }
+
+    private void showCivilianRadar(ServerPlayer p) {
+        ShipBase sh = ship();
+        double range = sh instanceof PatrolBoat ? 400.0 : 500.0;
+        var nearby = sh.level().getEntitiesOfClass(ShipBase.class, sh.getBoundingBox().inflate(range), o -> o != sh && o.isAlive());
+        sound(p, SoundEvents.UI_BUTTON_CLICK.value(), 1.3f);
+        if (nearby.isEmpty()) {
+            p.displayClientMessage(Component.literal("Marine Radar (" + (int) range + "m): Clear waters — no vessels detected."), true);
+            return;
+        }
+        ShipBase nearest = null;
+        double best = Double.MAX_VALUE;
+        for (ShipBase o : nearby) {
+            double d = o.distanceToSqr(sh);
+            if (d < best) { best = d; nearest = o; }
+        }
+        int dist = (int) Math.round(Math.sqrt(best));
+        int brg = Math.floorMod((int) Math.round(Math.toDegrees(Math.atan2(-(nearest.getX() - sh.getX()), nearest.getZ() - sh.getZ()))), 360);
+        p.displayClientMessage(Component.literal("Marine Radar: " + nearby.size() + " vessel(s) — nearest " + nearest.getName().getString() + " at " + dist + "m, brg " + String.format(java.util.Locale.ROOT, "%03d°", brg)), true);
+    }
+
+    private void showCivilianRadio(ServerPlayer p) {
+        sound(p, SoundEvents.UI_BUTTON_CLICK.value(), 1.15f);
+        if (ship() instanceof NpcShip ns) {
+            String phase = NpcShip.PHASE_NAME[Math.max(0, Math.min(NpcShip.PHASE_NAME.length - 1, ns.phase))];
+            String cargo = ns.looted() ? "Hold emptied" : "Cargo sealed";
+            p.displayClientMessage(Component.literal("VHF Ch 16 — Bluewater Shipping: " + phase + " | " + cargo + "."), true);
+        } else {
+            p.displayClientMessage(Component.literal("VHF Ch 16: Maritime guard channel active — all stations clear."), true);
+        }
+    }
+
+    private void showCivilianManifest(ServerPlayer p) {
+        sound(p, SoundEvents.BOOK_PAGE_TURN, 1.0f);
+        if (ship() instanceof NpcShip ns) {
+            String status = ns.looted() ? "Cargo hold already raided." : "36 container stacks aboard — cargo hold sealed on main deck.";
+            p.displayClientMessage(Component.literal("Bluewater Manifest: " + status), true);
+        } else if (ship() instanceof CargoFreighter cf) {
+            int used = 0;
+            for (int i = 0; i < cf.hold.getContainerSize(); i++) if (!cf.hold.getItem(i).isEmpty()) used++;
+            p.displayClientMessage(Component.literal("Freighter Manifest: " + used + "/54 hold slots loaded (" + cf.stacks() + " deck container stacks)."), true);
+        } else {
+            p.displayClientMessage(Component.literal("Vessel status: Hull " + Math.round(ship().healthFrac() * 100) + "%."), true);
+        }
+    }
+
+    private void showCivilianEngine(ServerPlayer p) {
+        ShipBase sh = ship();
+        sound(p, SoundEvents.UI_BUTTON_CLICK.value(), 0.9f);
+        int hp = Math.round(sh.healthFrac() * 100);
+        if (sh instanceof CargoFreighter cf) {
+            int used = 0;
+            for (int i = 0; i < cf.hold.getContainerSize(); i++) if (!cf.hold.getItem(i).isEmpty()) used++;
+            p.displayClientMessage(Component.literal("Main Diesel: Hull " + hp + "% | Cargo Hold " + used + "/54 slots (" + cf.stacks() + " stacks)."), true);
+        } else if (sh instanceof NpcShip ns) {
+            String phase = NpcShip.PHASE_NAME[Math.max(0, Math.min(NpcShip.PHASE_NAME.length - 1, ns.phase))];
+            p.displayClientMessage(Component.literal("Main Propulsion: " + phase + " | Hull " + hp + "% | Automated marine diesel nominal."), true);
+        } else {
+            p.displayClientMessage(Component.literal("Engine Status: Hull " + hp + "% | Propulsion nominal."), true);
+        }
+    }
 
     private void repair(ServerPlayer p, ItemStack held) {
         if (ship().health() >= ship().maxHealth()) { say(p, "repair_none"); return; }

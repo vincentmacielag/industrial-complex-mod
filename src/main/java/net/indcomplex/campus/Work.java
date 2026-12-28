@@ -440,6 +440,9 @@ final class Work {
             if (!(c.want.getBlock() instanceof net.indcomplex.storage.StorageBlock sb) || sb.partOf(c.want) == 0)
                 net.indcomplex.orders.Sites.put(lv, c.pos, o.account.player());
         }
+        if (lv == lv.getServer().overworld() && c.want.is(net.indcomplex.cargo.CargoBlocks.BAY.get())) {
+            net.indcomplex.cargo.CargoBlocks.registerBay(lv, c.pos, o.account != null ? o.account.player() : null, o.account != null ? o.account.bizId() : "");
+        }
         return true;
     }
 

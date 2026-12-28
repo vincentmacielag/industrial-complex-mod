@@ -98,6 +98,14 @@ public final class PatrolData extends SavedData {
         public UUID entityUuid;
         public int waypointIdx = 0;
         public int fireCd = 0;
+        // transient runtime cache & stuck-detection state (not saved)
+        public BlockPos cachedAnchorPad;
+        public BlockPos cachedAnchorHome;
+        public boolean cachedAnchorPinned;
+        public int cachedAnchorRadius;
+        public long cachedAnchorTick = Long.MIN_VALUE;
+        public int stuckTicks = 0;
+        public double lastProgressX = Double.NaN, lastProgressZ = Double.NaN;
 
         public CompoundTag save() {
             CompoundTag t = new CompoundTag();

@@ -62,7 +62,7 @@ public final class Hangars {
         String biz = Env.bizId(account);
         for (Claim c : PropertyData.get(s.overworld()).exts) {
             if (c.owner == null || !"hangar".equals(c.lotKind)) continue;
-            if (biz.isEmpty() ? !c.biz.isEmpty() || !c.owner.toString().equals(account) : !c.biz.equals(biz)) continue;
+            if (biz.isEmpty() ? c.company() || !c.owner.toString().equals(account) : !c.company() || !c.biz.equals(biz)) continue;
             Ap a = Airports.ofLot(c);
             if (a != null && a.intl()) l.add(HangarData.lot(c.id, a.id));
         }
@@ -205,7 +205,7 @@ public final class Hangars {
                 // the company of the building it stands in comes first, then the land's
                 EstateData.Site here = EstateData.get(p.server).holding(c.id);
                 String own = here == null ? "" : Estate.companyAt(lv, here, b.getX(), b.getZ());
-                if (own.isEmpty()) own = c.biz;
+                if (own.isEmpty() && c.company()) own = c.biz;
                 String account = own.isEmpty() ? p.getUUID().toString() : "biz:" + own;
                 String why = refusal(p.server, account, t);
                 if (why != null) return Outcome.no(why);

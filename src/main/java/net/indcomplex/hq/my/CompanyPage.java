@@ -40,7 +40,10 @@ final class CompanyPage {
     static Map<String, List<Row>> groups(ServerPlayer p, String account, String page) {
         Map<String, List<Row>> out = new LinkedHashMap<>();
         if (!Places.on()) return out;
-        List<Places.Place> mine = Places.list(p).stream().filter(q -> account.startsWith("p:") ? q.account.startsWith("p:") : q.account.equals(account)).toList();
+        BizData bd = BizData.get(p.server);
+        List<Places.Place> mine = Places.list(p).stream().filter(q -> account.startsWith("p:")
+                ? (q.account.startsWith("p:") || q.account.startsWith("b:") && !bd.biz.containsKey(q.account.substring(2)))
+                : q.account.equals(account)).toList();
         switch (page) {
             case "JOBS" -> {
                 List<Row> rows = new ArrayList<>();
@@ -78,9 +81,12 @@ final class CompanyPage {
                         for (var r : team.keySet()) day += r.wage;
                     }
                     int hands = 0;
-                    for (var n : net.indcomplex.orders.Triggers.hired(p.server))
-                        if (net.indcomplex.chips.FabRole.of(n.role()) == null && p.getUUID().equals(n.owner()) && n.machinePos() != null
+                    for (var n : net.indcomplex.orders.Triggers.hired(p.server)) {
+                        boolean hiredByUs = n.owner() != null && (p.getUUID().equals(n.owner())
+                                || (q.account.startsWith("b:") && net.indcomplex.manage.Crew.role(p.server, q.account, n.owner()) >= BizData.EMPLOYEE));
+                        if (net.indcomplex.chips.FabRole.of(n.role()) == null && hiredByUs && n.machinePos() != null
                                 && q.in(n.machinePos().getX(), n.machinePos().getZ())) hands++;
+                    }
                     if (hands > 0) crews.add(hands + (hands == 1 ? " machine operator" : " machine operators"));
                     rows.add(row("crew" + q.key, q.name, crews.isEmpty() ? "No factory crew or machine operator seen here."
                             : String.join(", ", crews) + (day > 0 ? ". Crew wages " + Money.fmt(day) + " a game day." : "."), open(q)));

@@ -64,9 +64,10 @@ public final class FabCrew {
         return s.length == 4 && s[0] <= x1 && s[2] >= x0 && s[1] <= z1 && s[3] >= z0;
     }
 
-    /** Do both places lie in the factory one hired crew member of this owner works in? */
+    /** Do both places lie in the factory one hired crew member of this owner (or their company) works in? */
     public static boolean together(MinecraftServer server, UUID owner, BlockPos a, BlockPos b) {
-        return on() && Triggers.hired(server).stream().anyMatch(n -> FabRole.of(n.role()) != null && owner.equals(n.owner())
+        return on() && Triggers.hired(server).stream().anyMatch(n -> FabRole.of(n.role()) != null && n.owner() != null
+                && (owner.equals(n.owner()) || net.indcomplex.business.Business.canUse(owner, n.owner()))
                 && worksAt(n, a.getX(), a.getZ(), a.getX(), a.getZ()) && worksAt(n, b.getX(), b.getZ(), b.getX(), b.getZ()));
     }
 
@@ -171,10 +172,47 @@ public final class FabCrew {
         return null;
     }
 
+    private static final int YARD_GAP = 8;   // matches Share.ROAD
+
+    /** Periodically expands FabSite to cover newly bought/connected claims in the owner's yard. */
+    private static int[] refreshSite(IndustrialNpc n, ServerLevel sl, int[] s) {
+        if (n.owner() == null || sl.dimension() != net.minecraft.world.level.Level.OVERWORLD) return s;
+        net.indcomplex.property.PropertyData pd = net.indcomplex.property.PropertyData.get(sl);
+        BlockPos anchor = n.homePos() != null ? n.homePos() : n.blockPosition();
+        net.indcomplex.property.Claim seed = pd.claimAt(anchor.getX(), anchor.getZ());
+        if (seed == null || seed.owner == null || !(seed.isMember(n.owner()) || net.indcomplex.business.Business.canUse(n.owner(), seed.owner))) {
+            seed = pd.claimAt(n.blockPosition().getX(), n.blockPosition().getZ());
+        }
+        if (seed == null || seed.owner == null || !(seed.isMember(n.owner()) || net.indcomplex.business.Business.canUse(n.owner(), seed.owner))) return s;
+        List<net.indcomplex.property.Claim> rest = new ArrayList<>();
+        for (Collection<net.indcomplex.property.Claim> all : List.of(pd.lots.values(), pd.deeds, pd.exts))
+            for (net.indcomplex.property.Claim c : all)
+                if (c != seed && c.owner != null && (seed.company() && c.company() && seed.biz.equals(c.biz)
+                        || Objects.equals(c.owner, seed.owner) && Objects.equals(c.biz, seed.biz))) rest.add(c);
+        List<net.indcomplex.property.Claim> found = new ArrayList<>(List.of(seed));
+        int x0 = Math.min(s[0], seed.x0), z0 = Math.min(s[1], seed.z0), x1 = Math.max(s[2], seed.x1), z1 = Math.max(s[3], seed.z1);
+        for (int i = 0; i < found.size(); i++) {
+            net.indcomplex.property.Claim a = found.get(i);
+            for (var it = rest.iterator(); it.hasNext(); ) {
+                net.indcomplex.property.Claim b = it.next();
+                if (a.x0 - YARD_GAP <= b.x1 && b.x0 - YARD_GAP <= a.x1 && a.z0 - YARD_GAP <= b.z1 && b.z0 - YARD_GAP <= a.z1) {
+                    found.add(b); it.remove();
+                    x0 = Math.min(x0, b.x0); z0 = Math.min(z0, b.z0); x1 = Math.max(x1, b.x1); z1 = Math.max(z1, b.z1);
+                }
+            }
+        }
+        if (x0 < s[0] || z0 < s[1] || x1 > s[2] || z1 > s[3]) {
+            grow(n, x0, z0, x1, z1);
+            return n.getPersistentData().getIntArray(SITE);
+        }
+        return s;
+    }
+
     public static void work(IndustrialNpc n, ServerLevel sl) {
         FabRole role = FabRole.of(n.role());
         int[] s = n.getPersistentData().getIntArray(SITE);
         if (role == null || s.length != 4 || !on()) { gone(n); n.fabSeen = true; return; }
+        if (n.tickCount % 400 < 40) s = refreshSite(n, sl, s);
         boolean far = false;
         OrderManager om = OrderManager.get(sl.getServer());
         List<IndustrialNpc> others = Triggers.hired(sl.getServer());
@@ -207,7 +245,7 @@ public final class FabCrew {
                     || robots.stream().anyMatch(a -> own ? a.machines.contains(at) : a.machines.contains(at) || a.covers(at))) continue;
             if (others.stream().anyMatch(o -> o != n && o.fab.containsKey(at))) continue;
             if (!own && others.stream().anyMatch(o -> {
-                if (o == n || !n.owner().equals(o.owner()) || !worksAt(o, at.getX(), at.getZ(), at.getX(), at.getZ())) return false;
+                if (o == n || o.owner() == null || !(n.owner().equals(o.owner()) || net.indcomplex.business.Business.canUse(n.owner(), o.owner())) || !worksAt(o, at.getX(), at.getZ(), at.getX(), at.getZ())) return false;
                 FabRole or = FabRole.of(o.role());
                 return or != null && !or.porter && ownMachine(or, pm);
             })) continue;
@@ -236,7 +274,7 @@ public final class FabCrew {
         }
         n.getPersistentData().put(JOBS, keep);
         if (role == FabRole.CRYSTAL && n.tickCount % 200 < 40) silicon(n, sl, s);
-        if (visit != null && n.order.walk() == null && n.getMainHandItem().isEmpty()) walk(n, visit);
+        if (visit != null && n.order.walk() == null && !n.order.busy() && !n.order.fetches(sl) && n.getMainHandItem().isEmpty()) walk(n, sl, visit, s);
     }
 
     private static FabRole.Plant plantOf(IndustrialNpc n) {
@@ -245,10 +283,21 @@ public final class FabCrew {
     }
 
     private static final String SILICON = "IcSiliconWhy";
+    private static final SmeltRecipe.In COAL_FUEL = new SmeltRecipe.In(() -> List.of(net.minecraft.world.item.Items.COAL, net.minecraft.world.item.Items.CHARCOAL), 1);
+
+    private static boolean isSiliconInput(ItemStack st, List<SmeltRecipe> mgRecipes) {
+        if (st.isEmpty()) return false;
+        for (SmeltRecipe r : mgRecipes)
+            for (SmeltRecipe.In in : r.inputs())
+                if (in.matches(st)) return true;
+        return false;
+    }
 
     static void silicon(IndustrialNpc n, ServerLevel sl, int[] s) {
         List<SmelterBlockEntity> furnaces = arcs(sl, n.owner(), s);
         Item mg = ChipJobs.lookup("metallurgical_silicon");
+        List<SmeltRecipe> arcRecipes = Smelters.forKind(Smelters.Kind.ARC);
+        List<SmeltRecipe> mgRecipes = arcRecipes.stream().filter(r -> r.icon().is(mg)).toList();
         var short_ = OrderManager.get(sl.getServer()).shortage(n.owner(), Map.of(), i -> false);
         int need = 0;
         BlockPos to = null;
@@ -263,8 +312,10 @@ public final class FabCrew {
         for (BlockPos m : near)
             for (BlockPos b : BlockPos.betweenClosed(m.offset(-4, -1, -4), m.offset(4, 1, 4)))
                 if (ChunkGate.has(sl, b) && OrderManager.keepsSupplies(sl.getBlockEntity(b)) && net.indcomplex.orders.Sites.mayUse(sl, n.owner(), b)) chests.add(b.immutable());
-        for (BlockPos b : OrderManager.get(sl.getServer()).spare(n.owner(), sl, n.blockPosition()))   // 043 crew: any box or rack in the building
-            if (b.getX() >= s[0] && b.getX() <= s[2] && b.getZ() >= s[1] && b.getZ() <= s[3] && ChunkGate.has(sl, b) && OrderManager.keepsSupplies(sl.getBlockEntity(b))) chests.add(b);
+        for (BlockPos b : OrderManager.get(sl.getServer()).spare(n.owner(), sl, n.blockPosition()))   // 043 crew: any box or rack on the connected yard
+            if (ChunkGate.has(sl, b) && OrderManager.keepsSupplies(sl.getBlockEntity(b))
+                    && (b.getX() >= s[0] && b.getX() <= s[2] && b.getZ() >= s[1] && b.getZ() <= s[3]
+                        || net.indcomplex.orders.Share.walk(sl, n.owner(), n.blockPosition(), b))) chests.add(b);
         for (SmelterBlockEntity f : furnaces) {
             // out first
             ItemStack out = f.items.getStackInSlot(SmelterBlockEntity.OUT);
@@ -282,20 +333,50 @@ public final class FabCrew {
         String why = furnaces.isEmpty() && need > 0 ? "no Electric Arc Furnace on this land" : "";
         for (SmelterBlockEntity f : furnaces) if (need > 0 && f.items.getStackInSlot(SmelterBlockEntity.OUT).is(mg)) why = "no chest has room for the silicon";
         for (SmelterBlockEntity f : furnaces) {
-            // 043 share: what is left of an uneven load goes back to a chest, or it stops the furnace for ever
-            if (f.units == 0 && Smelters.forKind(Smelters.Kind.ARC).stream().noneMatch(r -> r.inputs().stream().allMatch(in -> java.util.stream.IntStream.range(0, 3).anyMatch(i -> in.matches(f.items.getStackInSlot(SmelterBlockEntity.IN0 + i)) && f.items.getStackInSlot(SmelterBlockEntity.IN0 + i).getCount() >= in.count))))
-                for (int i = SmelterBlockEntity.IN0; i < SmelterBlockEntity.IN0 + 3; i++) for (BlockPos c : chests) {
-                    IItemHandler h = Links.handler(sl, c);
-                    if (h != null && !f.items.getStackInSlot(i).isEmpty()) f.items.setStackInSlot(i, ItemHandlerHelper.insertItemStacked(h, f.items.getStackInSlot(i).copy(), false));
+            // Skip furnaces holding non-silicon output or actively smelting a non-silicon metal
+            ItemStack outSlot = f.items.getStackInSlot(SmelterBlockEntity.OUT);
+            if (!outSlot.isEmpty() && !outSlot.is(mg)) continue;
+            boolean smeltingSilicon = f.units > 0 && f.active >= 0 && f.active < arcRecipes.size() && arcRecipes.get(f.active).icon().is(mg);
+            if (f.units > 0 && !smeltingSilicon) continue;
+            boolean hasNonSiliconIn = false, hasAnyIn = false;
+            for (int i = SmelterBlockEntity.IN0; i < SmelterBlockEntity.IN0 + 3; i++) {
+                ItemStack st = f.items.getStackInSlot(i);
+                if (st.isEmpty()) continue;
+                hasAnyIn = true;
+                if (!isSiliconInput(st, mgRecipes)) { hasNonSiliconIn = true; break; }
+            }
+            if (hasNonSiliconIn) continue;
+            // 043 share: what is left of an uneven silicon load goes back to a chest, or it stops the furnace for ever (never disrupt non-silicon metal smelts)
+            if (f.units == 0 && hasAnyIn && mgRecipes.stream().noneMatch(r -> r.inputs().stream().allMatch(in -> {
+                int have = 0;
+                for (int i = SmelterBlockEntity.IN0; i < SmelterBlockEntity.IN0 + 3; i++)
+                    if (in.matches(f.items.getStackInSlot(i))) have += f.items.getStackInSlot(i).getCount();
+                return have >= in.count;
+            }))) {
+                for (int i = SmelterBlockEntity.IN0; i < SmelterBlockEntity.IN0 + 3; i++) {
+                    if (f.items.getStackInSlot(i).isEmpty()) continue;
+                    for (BlockPos c : chests) {
+                        IItemHandler h = Links.handler(sl, c);
+                        if (h != null && !f.items.getStackInSlot(i).isEmpty()) f.items.setStackInSlot(i, ItemHandlerHelper.insertItemStacked(h, f.items.getStackInSlot(i).copy(), false));
+                    }
                 }
-            boolean busy = f.units > 0;
-            for (int i = SmelterBlockEntity.IN0; i < SmelterBlockEntity.IN0 + 3; i++) busy |= !f.items.getStackInSlot(i).isEmpty();
-            boolean cold = !f.grid() && f.items.getStackInSlot(SmelterBlockEntity.FUEL).isEmpty();
+                hasAnyIn = false;
+                for (int i = SmelterBlockEntity.IN0; i < SmelterBlockEntity.IN0 + 3; i++)
+                    if (!f.items.getStackInSlot(i).isEmpty()) { hasAnyIn = true; break; }
+            }
+            if (!f.grid() && f.heat < f.kind().heatPerUnit && f.items.getStackInSlot(SmelterBlockEntity.FUEL).isEmpty() && (need > 0 || hasAnyIn)) {
+                int coalWant = Math.max(1, (Math.min(f.kind().batch, Math.max(1, need)) * f.kind().heatPerUnit + 1599) / 1600);
+                load(sl, chests, COAL_FUEL, f, SmelterBlockEntity.FUEL, coalWant);
+            }
+            boolean cold = !f.grid() && f.heat < f.kind().heatPerUnit && f.items.getStackInSlot(SmelterBlockEntity.FUEL).isEmpty();
             if (need > 0 && f.units == 0 && cold) why = "the arc furnace has no power or fuel";
-            if (busy) { need -= f.kind().batch; continue; }
+            boolean busy = smeltingSilicon || hasAnyIn;
+            if (busy) {
+                if (smeltingSilicon || !cold) need -= f.kind().batch;
+                continue;
+            }
             if (need <= 0 || cold) continue;
-            for (SmeltRecipe r : Smelters.forKind(Smelters.Kind.ARC)) {
-                if (!r.icon().is(mg)) continue;
+            for (SmeltRecipe r : mgRecipes) {
                 int units = Math.min(f.kind().batch, (need + r.outCount() - 1) / r.outCount());
                 for (SmeltRecipe.In in : r.inputs()) units = Math.min(units, Math.min(64, held(sl, chests, in)) / in.count);   // 043 share: one slot holds 64
                 if (units <= 0) { why = "put quartz and coal in a chest by the arc furnace"; continue; }
@@ -305,6 +386,12 @@ public final class FabCrew {
             }
         }
         n.getPersistentData().putString(SILICON, need > 0 ? why : "");
+    }
+
+    private static boolean mayUseArc(ServerLevel sl, UUID owner, BlockPos pos) {
+        if (owner == null) return false;
+        net.indcomplex.property.Claim c = net.indcomplex.property.PropertyData.get(sl).claimAt(pos.getX(), pos.getZ());
+        return c != null && c.owner != null && (c.isMember(owner) || net.indcomplex.business.Business.canUse(owner, c.owner));
     }
 
     /** The loaded arc furnaces of this owner inside the box. */
@@ -318,7 +405,7 @@ public final class FabCrew {
                 for (var be : chunk.getBlockEntities().values())
                     if (be instanceof SmelterBlockEntity f && f.kind() == Smelters.Kind.ARC && f.handler() != null
                             && f.getBlockPos().getX() >= s[0] && f.getBlockPos().getX() <= s[2] && f.getBlockPos().getZ() >= s[1] && f.getBlockPos().getZ() <= s[3]
-                            && net.indcomplex.orders.Sites.mayUse(sl, owner, f.getBlockPos())) furnaces.add(f);
+                            && mayUseArc(sl, owner, f.getBlockPos())) furnaces.add(f);
             }
         return furnaces;
     }
@@ -330,7 +417,7 @@ public final class FabCrew {
         Map<BlockPos, SmelterBlockEntity> all = new HashMap<>();
         boolean grower = false, warm = false;
         for (IndustrialNpc n : Triggers.hired(server)) {
-            if (FabRole.of(n.role()) != FabRole.CRYSTAL || !owner.equals(n.owner()) || !(n.level() instanceof ServerLevel sl)) continue;
+            if (FabRole.of(n.role()) != FabRole.CRYSTAL || n.owner() == null || !(owner.equals(n.owner()) || net.indcomplex.business.Business.canUse(owner, n.owner())) || !(n.level() instanceof ServerLevel sl)) continue;
             grower = true;
             for (SmelterBlockEntity f : arcs(sl, owner, n.getPersistentData().getIntArray(SITE))) all.put(f.getBlockPos(), f);
         }
@@ -356,24 +443,42 @@ public final class FabCrew {
                 : !warm ? "give the Electric Arc Furnace power, or coal in its fuel slot" : "", warm ? 0 : made - done);
     }
 
-    private static int held(ServerLevel sl, Set<BlockPos> chests, SmeltRecipe.In in) {
-        int n = 0;
+    /** Most abundant single-item variant matching {@code in} across {@code chests} (matches load()'s single-slot stacking rule). */
+    private static Map.Entry<Item, Integer> bestHeld(ServerLevel sl, Set<BlockPos> chests, SmeltRecipe.In in) {
+        Map<Item, Integer> byItem = new LinkedHashMap<>();
         for (BlockPos c : chests) {
             IItemHandler h = Links.handler(sl, c);
-            if (h != null) for (int i = 0; i < h.getSlots(); i++) if (in.matches(h.getStackInSlot(i))) n += h.getStackInSlot(i).getCount();
+            if (h == null) continue;
+            for (int i = 0; i < h.getSlots(); i++) {
+                ItemStack st = h.getStackInSlot(i);
+                if (in.matches(st)) byItem.merge(st.getItem(), st.getCount(), Integer::sum);
+            }
         }
-        return n;
+        Map.Entry<Item, Integer> best = null;
+        for (var e : byItem.entrySet()) if (best == null || e.getValue() > best.getValue()) best = e;
+        return best;
+    }
+
+    private static int held(ServerLevel sl, Set<BlockPos> chests, SmeltRecipe.In in) {
+        var best = bestHeld(sl, chests, in);
+        return best == null ? 0 : best.getValue();
     }
 
     /** Up to {@code want} of the input, one item type, into one empty furnace slot. */
     private static void load(ServerLevel sl, Set<BlockPos> chests, SmeltRecipe.In in, SmelterBlockEntity f, int slot, int want) {
         want = Math.min(want, 64);
+        Item pick = f.items.getStackInSlot(slot).isEmpty() ? null : f.items.getStackInSlot(slot).getItem();
+        if (pick == null) {
+            var best = bestHeld(sl, chests, in);
+            if (best == null) return;
+            pick = best.getKey();
+        }
         for (BlockPos c : chests) {
             IItemHandler h = Links.handler(sl, c);
             if (h == null) continue;
             for (int i = 0; i < h.getSlots() && want > 0; i++) {
                 ItemStack in_ = h.getStackInSlot(i), now = f.items.getStackInSlot(slot);
-                if (!in.matches(in_) || !now.isEmpty() && !ItemStack.isSameItemSameComponents(now, in_)) continue;
+                if (!in.matches(in_) || !in_.is(pick) || !now.isEmpty() && !ItemStack.isSameItemSameComponents(now, in_)) continue;
                 ItemStack got = h.extractItem(i, want, false);
                 if (got.isEmpty()) continue;
                 want -= got.getCount();
@@ -428,19 +533,35 @@ public final class FabCrew {
         List<BlockPos> out = new ArrayList<>();
         if (!on()) return out;
         for (CompoundTag t : ShopRegistry.get(server).crews.values()) {
-            if (t.getBoolean("gone") || !owner.equals(t.getUUID("own"))) continue;
+            if (t.getBoolean("gone") || !t.hasUUID("own") || !(owner.equals(t.getUUID("own")) || net.indcomplex.business.Business.canUse(owner, t.getUUID("own")))) continue;
             for (long at : t.getLongArray("at")) out.add(BlockPos.of(at));
             out.add(BlockPos.of(t.getLong("pos")));
         }
         return out;
     }
 
-    private static void walk(IndustrialNpc n, ProductionMachineBlockEntity pm) {
+    private static void walk(IndustrialNpc n, ServerLevel sl, ProductionMachineBlockEntity pm, int[] s) {
+        var range = n.getAttribute(net.minecraft.world.entity.ai.attributes.Attributes.FOLLOW_RANGE);
+        if (range != null && range.getBaseValue() < 96) range.setBaseValue(96);
         BlockPos to = n.standNear(pm.getBlockPos());
         BlockPos front = Multiblock.cell(pm.getBlockPos(), pm.facing(), pm.machineType().w / 2, 0, -1);
-        if (n.level().getBlockState(front).getCollisionShape(n.level(), front).isEmpty()) to = front;
+        if (ChunkGate.has(sl, front)) {
+            var f0 = sl.getBlockState(front);
+            var f1 = sl.getBlockState(front.above());
+            var fBelow = sl.getBlockState(front.below());
+            if (f0.getCollisionShape(sl, front).isEmpty() && f0.getFluidState().isEmpty()
+                    && f1.getCollisionShape(sl, front.above()).isEmpty() && f1.getFluidState().isEmpty()
+                    && !fBelow.getCollisionShape(sl, front.below()).isEmpty()) {
+                to = front;
+            }
+        }
         if (n.distanceToSqr(to.getX() + 0.5, to.getY(), to.getZ() + 0.5) <= 4) { if (pm.running()) n.swing(InteractionHand.MAIN_HAND); return; }
-        if (!n.getNavigation().moveTo(to.getX() + 0.5, to.getY(), to.getZ() + 0.5, 0.9)) n.teleportTo(to.getX() + 0.5, to.getY(), to.getZ() + 0.5);
+        if (!n.getNavigation().moveTo(to.getX() + 0.5, to.getY(), to.getZ() + 0.5, 0.9)) {
+            if (s.length == 4 && to.getX() >= s[0] && to.getX() <= s[2] && to.getZ() >= s[1] && to.getZ() <= s[3] && ChunkGate.has(sl, to)) {
+                var box = n.getBoundingBox().move(to.getX() + 0.5 - n.getX(), to.getY() - n.getY(), to.getZ() + 0.5 - n.getZ());
+                if (sl.noCollision(n, box.deflate(0.05))) n.teleportTo(to.getX() + 0.5, to.getY(), to.getZ() + 0.5);
+            }
+        }
     }
 
     /** Fired, unpaid, paused or switched off: every task goes back and every machine gets its own part again. */

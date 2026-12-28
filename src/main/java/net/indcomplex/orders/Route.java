@@ -32,7 +32,7 @@ import java.util.UUID;
  */
 final class Route {
     private static final int CELLS = 30_000, FAR = 160, LEG = 4;
-    private static final long BUDGET = 500_000;   // nanoseconds a tick, for everybody
+    private static final long BUDGET = 500_000, SLICE = 150_000;   // nanoseconds a tick, for everybody; per-route round-robin slice
     private static final Deque<Route> QUEUE = new ArrayDeque<>();
 
     private final ServerLevel lv;
@@ -69,14 +69,17 @@ final class Route {
     int looked() { return came.size(); }
 
     static void forget() { QUEUE.clear(); }
-    /** Every server tick. */
+    /** Every server tick: round-robin so one unreachable search never starves other workers. */
     static void tick() {
         if (QUEUE.isEmpty()) return;
         long end = System.nanoTime() + BUDGET;
-        while (!QUEUE.isEmpty() && System.nanoTime() < end) {
-            Route r = QUEUE.peek();
-            if (!r.done) r.look(end);
-            if (r.done) QUEUE.poll();
+        while (!QUEUE.isEmpty()) {
+            long now = System.nanoTime();
+            if (now >= end) break;
+            Route r = QUEUE.poll();
+            if (r.done) continue;
+            r.look(Math.min(end, now + SLICE));
+            if (!r.done) QUEUE.addLast(r);
         }
     }
 
@@ -99,6 +102,11 @@ final class Route {
         }
     }
 
+    private boolean isDoor(BlockPos w) {
+        BlockState ws = lv.getBlockState(w);
+        return RobotPathing.opens(lv, w, ws, owner) || ws.getBlock() instanceof net.indcomplex.doors.DoorPanelBlock;
+    }
+
     private void found(long at) {
         List<BlockPos> way = new ArrayList<>();
         for (long k = at; ; k = came.get(k)) { way.add(BlockPos.of(k)); if (k == from.asLong()) break; }
@@ -107,14 +115,24 @@ final class Route {
         int since = 0;
         for (int i = 1; i < way.size() - 1; i++) {
             BlockPos w = way.get(i);
-            BlockState ws = lv.getBlockState(w);
-            boolean isDoor = RobotPathing.opens(lv, w, ws, owner);
-            if (isDoor || ++since >= LEG) {
-                legs.add(w);
+            if (isDoor(w)) {
+                int next = i + 1;
+                while (next < way.size() - 1 && isDoor(way.get(next))) next++;
+                if (next < way.size() - 1) {
+                    BlockPos past = way.get(next);
+                    if (!past.equals(legs.peekLast())) legs.add(past);
+                    i = next;
+                    since = 0;
+                } else {
+                    break;
+                }
+            } else if (++since >= LEG) {
+                if (!w.equals(legs.peekLast())) legs.add(w);
                 since = 0;
             }
         }
-        legs.add(way.get(way.size() - 1));
+        BlockPos last = way.get(way.size() - 1);
+        if (!last.equals(legs.peekLast())) legs.add(last);
         done = true;
     }
 

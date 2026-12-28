@@ -122,11 +122,11 @@ public final class Ship {
         if (account.startsWith("biz:")) {
             var mineBiz = bd.biz.get(account.substring(4));
             if (mineBiz == null) return false;
-            if (!c.company()) return mineBiz.role(c.owner) >= net.indcomplex.business.BizData.OWNER;
+            if (!c.company()) return mineBiz.role(c.owner) >= net.indcomplex.business.BizData.PARTNER;
             var targetBiz = bd.biz.get(c.biz);
             if (targetBiz == null) return false;
             for (var e : mineBiz.members.entrySet()) {
-                if (e.getValue() >= net.indcomplex.business.BizData.OWNER && targetBiz.role(e.getKey()) >= net.indcomplex.business.BizData.PARTNER) return true;
+                if (e.getValue() >= net.indcomplex.business.BizData.PARTNER && targetBiz.role(e.getKey()) >= net.indcomplex.business.BizData.PARTNER) return true;
             }
             return false;
         }

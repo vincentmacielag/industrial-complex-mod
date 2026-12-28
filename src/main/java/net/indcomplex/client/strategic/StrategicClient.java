@@ -33,6 +33,7 @@ public final class StrategicClient {
         e.enqueueWork(() -> {
             StrategicBridge.openSlbmScreen = SlbmLaunchScreen::openForShip;
             SlbmNet.clientHandler = SlbmLaunchScreen::onSync;
+            SlbmNet.nukeDetonationHandler = NukeVfxClient::onDetonation;
         });
     }
 

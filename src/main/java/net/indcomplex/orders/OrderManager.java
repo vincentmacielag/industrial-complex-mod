@@ -287,7 +287,7 @@ public final class OrderManager {
     private boolean hasUnloadedCrew(UUID owner) {
         if (!net.indcomplex.chips.FabCrew.on()) return false;
         for (var t : ShopRegistry.get(server).crews.values()) {
-            if (t.getBoolean("gone") || !t.hasUUID("own") || !owner.equals(t.getUUID("own"))) continue;
+            if (t.getBoolean("gone") || !t.hasUUID("own") || !Business.canUse(owner, t.getUUID("own"))) continue;
             var r = net.indcomplex.chips.FabRole.of(t.getString("role"));
             if (r != null && r.plant != net.indcomplex.chips.FabRole.Plant.INGOT) return true;
         }
@@ -300,14 +300,14 @@ public final class OrderManager {
     int base(UUID who) { OrderData.Held h = data().held.get(who); return h == null ? 0 : h.base(); }
     /** The part count the task is counted from: the moment the worker really starts it. */
     void rebase(UUID who, int base) { OrderData.Held h = data().held.get(who); if (h != null) { data().held.put(who, new OrderData.Held(h.task(), base)); data().setDirty(); } }
-    /** Tasks hired operators hold for this owner's orders. */
+    /** Tasks hired operators hold for this owner's (or co-op company mates') orders. */
     List<Map.Entry<UUID, OrderData.Held>> crewTasks(UUID owner) {
         List<Map.Entry<UUID, OrderData.Held>> out = new ArrayList<>();
         Set<UUID> crew = new HashSet<>();
         for (IndustrialNpc n : Triggers.workersOf(server, owner)) crew.addAll(n.stationIds());
         for (var e : data().held.entrySet()) {
             Order o = data().orders.get(e.getValue().task().order());
-            if (crew.contains(e.getKey()) && o != null && o.owner.equals(owner) && !o.state.over() && !o.paused) out.add(e);
+            if (crew.contains(e.getKey()) && o != null && Business.canUse(owner, o.owner) && !o.state.over() && !o.paused) out.add(e);
         }
         // 0421: the smallest delivery first: one stack of coal starts a machine, a long epoxy run (200 pieces) kept three others waiting before
         if (out.size() > 1) out.sort(java.util.Comparator.comparingInt(e -> pieces(e.getValue().task())));
@@ -325,6 +325,7 @@ public final class OrderManager {
         return true;
     }
     void unreserve(UUID who) { reserved.values().removeIf(r -> r.who().equals(who)); }
+    void unreserveKey(String key, UUID who) { Res r = reserved.get(key); if (r != null && r.who().equals(who)) reserved.remove(key); }
     /** Matching goods hired carriers have in their hands, on the way. */
     public int inbound(Order o, UUID except) {
         int n = 0;
@@ -352,18 +353,45 @@ public final class OrderManager {
     }
     /** Every container the orders of this owner use. */
     Set<BlockPos> outputs(UUID owner) { View v = views.get(owner); return v == null ? Set.of() : Set.copyOf(v.outputs); }
-    /** The owner's containers a robot may put things down in, also when no order is open any more. */
+    /** The owner's containers a robot, worker, or delivery may put things down in, always including loaded storage around {@code at} and on the same claim. */
     public List<BlockPos> spare(UUID owner, ServerLevel lv, BlockPos at) {
+        LinkedHashSet<BlockPos> out = new LinkedHashSet<>();
         View v = views.get(owner);
-        if (v != null && v.level == lv && !v.containers.isEmpty()) return List.copyOf(v.containers);
+        boolean hasView = v != null && v.level == lv && !v.containers.isEmpty();
+        if (hasView) out.addAll(v.containers);
+        if (at != null) {
+            int cx0 = (at.getX() - RANGE) >> 4, cx1 = (at.getX() + RANGE) >> 4;
+            int cz0 = (at.getZ() - RANGE) >> 4, cz1 = (at.getZ() + RANGE) >> 4;
+            for (int cx = cx0; cx <= cx1; cx++) for (int cz = cz0; cz <= cz1; cz++) {
+                if (!ChunkGate.hasChunk(lv, cx, cz)) continue;
+                for (BlockEntity be : lv.getChunk(cx, cz).getBlockEntities().values()) {
+                    BlockPos bp = be.getBlockPos();
+                    if (bp.closerThan(at, RANGE) && storage(be) && Sites.mayUse(lv, owner, bp)) out.add(unit(lv, bp));
+                }
+            }
+            if (!hasView && lv.dimension() == Level.OVERWORLD) {
+                Claim c = PropertyData.get(lv).claimAt(at.getX(), at.getZ());
+                if (c != null && c.owner != null && c.isMember(owner)) {
+                    for (int cx = c.x0 >> 4; cx <= c.x1 >> 4; cx++) for (int cz = c.z0 >> 4; cz <= c.z1 >> 4; cz++) {
+                        if (!ChunkGate.hasChunk(lv, cx, cz)) continue;
+                        for (BlockEntity be : lv.getChunk(cx, cz).getBlockEntities().values()) {
+                            BlockPos bp = be.getBlockPos();
+                            if (c.contains(bp.getX(), bp.getZ()) && storage(be) && Sites.mayUse(lv, owner, bp)) out.add(unit(lv, bp));
+                        }
+                    }
+                }
+            }
+        }
+        if (hasView && !out.isEmpty()) return List.copyOf(out);
         ShopRegistry reg = ShopRegistry.get(server);
         String dim = lv.dimension().location().toString();
         List<ProductionMachineBlockEntity> near = new ArrayList<>();
         for (ShopRegistry.Rec r : List.copyOf(reg.recs.values())) {   // a copy: loaded() drops records of machines that are gone
-            ProductionMachineBlockEntity be = r.dim.equals(dim) && r.pos.closerThan(at, RANGE) && mayUse(owner, r) ? reg.loaded(server, r) : null;
+            ProductionMachineBlockEntity be = r.dim.equals(dim) && (at == null || r.pos.closerThan(at, RANGE)) && mayUse(owner, r) ? reg.loaded(server, r) : null;
             if (be != null) near.add(be);
         }
-        return List.copyOf(store(lv, owner, new View(), near).boxes());
+        if (!near.isEmpty()) out.addAll(store(lv, owner, new View(), near).boxes());
+        return List.copyOf(out);
     }
     List<BlockPos> containers(UUID owner) { View v = views.get(owner); return v == null ? List.of() : List.copyOf(v.containers); }
     List<Task> openTasks(UUID owner) { return tasks(owner); }
@@ -429,7 +457,7 @@ public final class OrderManager {
         Store store = store(lv, owner, v, machines);
         LinkedHashSet<BlockPos> all = new LinkedHashSet<>();
         BlockPos crate = settings(owner).crate;
-        if (crate == null || !ChunkGate.has(lv, crate) || !(lv.getBlockEntity(crate) instanceof ShipCrateBE c && c.owner != null && Business.canUse(owner, c.owner))) crate = store.crate();
+        if (crate == null || !ChunkGate.has(lv, crate) || !(lv.getBlockEntity(crate) instanceof ShipCrateBE c && mayUseCrate(lv, owner, c))) crate = store.crate();
         if (crate != null) all.add(crate);
         for (BlockPos p : store.boxes()) if (ChunkGate.has(lv, p)) all.add(unit(lv, p));   // a double chest or rack counts once
         for (ProductionMachineBlockEntity be : machines) all.add(be.getBlockPos());
@@ -506,7 +534,7 @@ public final class OrderManager {
             }
         }
         for (var e : ShopRegistry.get(server).crews.values()) {
-            if (e.getBoolean("gone") || !e.hasUUID("own") || !owner.equals(e.getUUID("own"))) continue;
+            if (e.getBoolean("gone") || !e.hasUUID("own") || !Business.canUse(owner, e.getUUID("own"))) continue;
             int[] site = e.getIntArray("site");
             if (site.length == 4 && site[2] >= site[0] && site[3] >= site[1]) {
                 out.add(new BlockPos((site[0] + site[2]) / 2, 64, (site[1] + site[3]) / 2));
@@ -555,7 +583,7 @@ public final class OrderManager {
         for (var r : reg.mine(server, p)) {
             var be = reg.loaded(server, r);
             if (be == null) continue;
-            BlockPos c0 = near((ServerLevel) be.getLevel(), be.getBlockPos(), ShipCrateBE.class, c -> c.owner != null && Business.canUse(p.getUUID(), c.owner));
+            BlockPos c0 = near((ServerLevel) be.getLevel(), be.getBlockPos(), ShipCrateBE.class, c -> mayUseCrate((ServerLevel) be.getLevel(), p.getUUID(), c));
             if (c0 != null) return c0;
         }
         BlockPos sc = settings(p.getUUID()).crate;
@@ -584,7 +612,7 @@ public final class OrderManager {
         if (findCrate(p) != null || crateOf(owner) != null || settings(owner).crate != null) return true;
         for (IndustrialNpc w : Triggers.workersOf(server, owner)) {
             if (w.level() instanceof ServerLevel sl
-                    && near(sl, w.blockPosition(), ShipCrateBE.class, c -> c.owner != null && Business.canUse(owner, c.owner)) != null)
+                    && near(sl, w.blockPosition(), ShipCrateBE.class, c -> mayUseCrate(sl, owner, c)) != null)
                 return true;
         }
         ShopRegistry reg = ShopRegistry.get(server);
@@ -637,8 +665,8 @@ public final class OrderManager {
             var who = server.getPlayerList().getPlayer(owner);
             if (who != null && !net.indcomplex.economy.OrderSlots.need(server, who, c).isEmpty()) return null;   // locked: robots skip it too
             boolean fits = switch (kind) {
-                case Order.BID -> c.kind == ContractBoard.BID && c.state == ContractBoard.S_AWARDED && owner.equals(c.winner);
-                case Order.EXPORT -> c.kind == ContractBoard.EXPORT && c.state == ContractBoard.S_AWARDED && owner.equals(c.winner);
+                case Order.BID -> c.kind == ContractBoard.BID && c.state == ContractBoard.S_AWARDED && (owner.equals(c.winner) || Business.canUse(owner, c.winner));
+                case Order.EXPORT -> c.kind == ContractBoard.EXPORT && c.state == ContractBoard.S_AWARDED && (owner.equals(c.winner) || Business.canUse(owner, c.winner));
                 case Order.QUICK -> c.kind == ContractBoard.QUICK && c.state == ContractBoard.S_BIDDING;
                 default -> false;
             };
@@ -710,7 +738,7 @@ public final class OrderManager {
         Predicate<Task> asked = ok;   // 043 share: a step whose material still lies in another yard waits for the truck
         ok = t -> { Order o = d.orders.get(t.order()); return (o == null || near(o.owner, lv, t)) && asked.test(t); };
         List<Map.Entry<UUID, View>> mates = new ArrayList<>();
-        for (var e : views.entrySet()) if (operator ? e.getKey().equals(owner) : Business.canUse(owner, e.getKey())) mates.add(e);   // a worker: their boss's orders only
+        for (var e : views.entrySet()) if (Business.canUse(owner, e.getKey())) mates.add(e);   // own orders first, then co-op business mates' orders
         mates.sort(Comparator.comparing((Map.Entry<UUID, View> e) -> !e.getKey().equals(owner)));
         if (auto == null) {
             Task t = pick(who, lv, at, mine, operator, ok, mates, mine.isEmpty());
@@ -1054,6 +1082,13 @@ public final class OrderManager {
         return chat(owner) != CHAT_ALL;
     }
 
+    /** A robot reached a spot that previously had walk trouble: clear it right away. */
+    public void clearWalkTrouble(UUID owner, BlockPos at) {
+        if (owner == null || at == null) return;
+        Map<String, Walk> m = walks.get(owner);
+        if (m != null) m.remove("w:" + at.asLong());
+    }
+
     public List<String> walkLines(UUID owner) {
         Map<String, Walk> m = walks.getOrDefault(owner, Map.of());
         return m.values().stream().filter(w -> w.until() > System.currentTimeMillis()).map(Walk::text).distinct().toList();
@@ -1105,7 +1140,8 @@ public final class OrderManager {
             if (!n.partsSaid(o.item, ids)) {
                 String parts = out.size() < PARTS_LINES ? whereParts(o) : "";
                 if (parts.isEmpty()) continue;
-                out.add("Order #" + o.id + " is stuck. " + parts);
+                String why = o.note == null || o.note.isEmpty() ? "" : " (" + o.note + ")";
+                out.add("Order #" + o.id + " is stuck. " + parts + why);
             }
             n.partsTold(o.item, o.id);
         }
@@ -1145,7 +1181,7 @@ public final class OrderManager {
             ContractBoard.Contract c = b.find(o.contractId);
             if (c == null) { if (!o.state.over()) keep(o); release(o.id); d.orders.remove(o.id); d.setDirty(); continue; }
             if (o.state.over()) continue;
-            boolean ours = o.owner.equals(c.winner);
+            boolean ours = o.owner.equals(c.winner) || Business.canUse(o.owner, c.winner);
             if (ours && (c.state == ContractBoard.S_DONE || c.state == ContractBoard.S_LOADED)) finish(o, "Order #" + o.id + " is done: " + what(o));
             else if (!(o.kind == Order.QUICK && c.state == ContractBoard.S_BIDDING || ours && c.state == ContractBoard.S_AWARDED)) {
                 String parts = whereParts(o);
@@ -1337,7 +1373,11 @@ public final class OrderManager {
         List<BlockPos> porters = new ArrayList<>();
         for (IndustrialNpc n : crew) {
             if (n.level() != lv) continue;
-            if (n.machinePos() == null && net.indcomplex.chips.FabCrew.unread(n)) { v.unread = true; v.fabUnread = true; }
+            if (n.machinePos() == null && net.indcomplex.chips.FabCrew.unread(n)) {
+                v.unread = true;
+                if (!n.fabSeen) v.fabUnread = true;
+                else v.unreadYards.add(Share.yard(lv, owner, n.blockPosition()));
+            }
             if (net.indcomplex.chips.FabCrew.station(n)) stock.add(n.getMainHandItem());   // 043 crew: they carry too
             if (n.machinePos() != null) v.operated.put(n.machinePos(), n.getUUID());
             else if (net.indcomplex.chips.FabCrew.station(n)) n.fab.forEach((at, w) -> {
@@ -1403,6 +1443,14 @@ public final class OrderManager {
                 ItemStack st = be.inv.getStackInSlot(i);
                 if (!st.isEmpty()) { mine.add(Map.entry(r.pos, st)); s.stock.merge(st.getItem(), st.getCount(), Integer::sum); s.stockStacks.add(st.copy()); stock.add(st); }
             }
+            if (h == null && be.inProcess() && !be.playersRun(attended)) {
+                Job cur = be.job();
+                if (cur != null && !cur.result().isEmpty() && be.batchNow() > 0) {
+                    int cnt = be.batchNow() * cur.outCount();
+                    ledger.coming.merge(cur.output().get(), cnt, Integer::sum);
+                    print.append("ip:").append(r.pos.asLong()).append(':').append(cur.id()).append(':').append(cnt).append('|');
+                }
+            }
             spots.add(s);
             if (v.share.split) print.append(s.soon);   // 043 share
             boolean noPow = h != null && (be.status() == ProductionMachineBlockEntity.Status.NO_POWER
@@ -1413,8 +1461,8 @@ public final class OrderManager {
         // crate, dock and the containers next to the machines
         BlockPos crate = null, dock = null;
         for (ProductionMachineBlockEntity be : machines) {
-            if (crate == null) crate = near(lv, be.getBlockPos(), ShipCrateBE.class, c -> c.owner != null && Business.canUse(owner, c.owner));
-            if (dock == null) dock = near(lv, be.getBlockPos(), ExportDockBE.class, x -> owner.equals(x.placer()));
+            if (crate == null) crate = near(lv, be.getBlockPos(), ShipCrateBE.class, c -> mayUseCrate(lv, owner, c));
+            if (dock == null) dock = near(lv, be.getBlockPos(), ExportDockBE.class, x -> mayUseDock(lv, owner, x));
             for (BlockPos n : Multiblock.neighbors(be.getBlockPos(), be.facing(), be.machineType())) {
                 if (!ChunkGate.has(lv, n)) continue;
                 BlockEntity x = lv.getBlockEntity(n);
@@ -1435,8 +1483,8 @@ public final class OrderManager {
                 if (one != null) chests.add(one);
             }
         BlockPos sc = mySettings.crate, sd = mySettings.dock;
-        if (sc != null && ChunkGate.has(lv, sc) && lv.getBlockEntity(sc) instanceof ShipCrateBE c && c.owner != null && Business.canUse(owner, c.owner)) crate = sc;
-        if (sd != null && ChunkGate.has(lv, sd) && lv.getBlockEntity(sd) instanceof ExportDockBE x && owner.equals(x.placer())) dock = sd;
+        if (sc != null && ChunkGate.has(lv, sc) && lv.getBlockEntity(sc) instanceof ShipCrateBE c && mayUseCrate(lv, owner, c)) crate = sc;
+        if (sd != null && ChunkGate.has(lv, sd) && lv.getBlockEntity(sd) instanceof ExportDockBE x && mayUseDock(lv, owner, x)) dock = sd;
         // If the primary shipping crate is full and holds no active order's items, switch to another crate with room
         boolean staffedNow = !robots.isEmpty() || !crew.isEmpty() || !porters.isEmpty() || hasStaff(owner);
         if (crate != null && ChunkGate.has(lv, crate) && !hasFreeSlot(lv, crate) && !crateHoldsActiveOrder(lv, crate, list)) {
@@ -1514,10 +1562,28 @@ public final class OrderManager {
                 ownCrates.put(ov, in);
             }
         }
+        // Extra loaded usable sibling Shipping Crates on the owner's facilities (not already in inCrate/ownCrates/v.containers)
+        Map<BlockPos, Count> extraCrates = new LinkedHashMap<>();
+        for (BlockPos cp : store.crates()) {
+            if (cp.equals(crate) || ownCrates.containsKey(cp) || v.containers.contains(cp) || !ChunkGate.has(lv, cp)) continue;
+            if (!(lv.getBlockEntity(cp) instanceof ShipCrateBE sib) || !mayUseCrate(lv, owner, sib)) continue;
+            IItemHandler h = Links.handler(lv, cp);
+            if (h == null) continue;
+            Count in = new Count();
+            for (int i = 0; i < h.getSlots(); i++) if (!h.getStackInSlot(i).isEmpty()) in.add(h.getStackInSlot(i));
+            extraCrates.put(cp, in);
+        }
         reach(lv, list);
 
         Share.spots(v.share, spots);
         print.append(Share.coming(server, owner, ledger.coming));
+        for (Share.Haul sh : Share.Hauls.get(server).list) {
+            if (!owner.equals(sh.owner)) continue;
+            for (ItemStack s : sh.goods) {
+                if (!s.isEmpty() && s.getItem() instanceof MachineItems.InsertItem ins)
+                    ledger.inserts[Math.max(0, Math.min(3, ins.level))] += s.getCount();
+            }
+        }
         if (v.share.split) print.append(v.share.yards.hashCode());
         // what claimed tasks are still going to make
         for (OrderData.Held h : d.held.values()) {
@@ -1525,17 +1591,23 @@ public final class OrderManager {
             Order o = d.orders.get(t.order());
             if (o == null || !o.owner.equals(owner) || t.output().isEmpty()) continue;
             int sets = t.sets();
-            if (ChunkGate.has(lv, t.machine()) && lv.getBlockEntity(t.machine()) instanceof ProductionMachineBlockEntity be)
+            int unfetchedSum = 0;
+            if (ChunkGate.has(lv, t.machine()) && lv.getBlockEntity(t.machine()) instanceof ProductionMachineBlockEntity be) {
                 sets = Math.max(0, sets - Math.max(0, be.partsMade - h.base()) / t.output().getCount());
+                Job hj = Jobs.get(t.jobId());
+                int remSets = Math.max(0, sets - be.batchNow());
+                if (hj != null && remSets > 0) for (Job.Input in : hj.inputs()) unfetchedSum += Math.max(0, remSets * in.count() - be.count(in));
+            }
             ledger.coming.merge(t.output().getItem(), sets * t.output().getCount(), Integer::sum);
-            print.append(t.key()).append(sets).append('|');
+            print.append(t.key()).append(sets).append(':').append(unfetchedSum).append('|');
         }
 
         boolean canBookNow = server.getPlayerList().getPlayer(owner) != null || net.indcomplex.manage.Away.standInFor(server, owner) != null;
-        Map<Item, Integer> coming = net.indcomplex.managerbuy.Supplies.coming(server, owner);   // 042 parts: paid for, not here yet; each order takes its part
+        Map<Item, Integer> coming = net.indcomplex.managerbuy.Supplies.comingForDisplay(server, owner);   // 042 parts: paid for, not here yet; each order takes its part
         long bankNow = Bank.now(server);
         print.append(stock).append(stock.checked).append('#').append(inCrate).append('#').append(Arrays.toString(ledger.inserts)).append(crate).append(dock).append(linked).append(v.operated.keySet()).append(mySettings.pauseAll).append(v.own).append(canBookNow).append(coming);
         ownCrates.values().forEach(x -> print.append('+').append(x));
+        extraCrates.values().forEach(x -> print.append('*').append(x));
         ContractBoard board = ContractBoard.get(server);
         for (Order o : list) {
             ContractBoard.Contract c = o.contractId < 0 ? null : board.find(o.contractId);
@@ -1545,9 +1617,22 @@ public final class OrderManager {
                     .append(c == null ? 0 : c.delivered).append(o.state == Order.State.SHIPPING);
         }
         v.linked = linked;
-        // robotsany: remembered, so the site can be loaded again from anywhere
-        if (!v.unread && lv == server.overworld() && !machines.isEmpty()) RobotList.get(server).site(owner,
-                java.util.stream.Stream.concat(machines.stream().map(ProductionMachineBlockEntity::getBlockPos), v.containers.stream()).limit(96).mapToLong(BlockPos::asLong).sorted().toArray());
+        // robotsany: remembered, so the site can be loaded again from anywhere (deduplicated by chunk, machines & crates first)
+        if (!v.unread && lv == server.overworld() && !machines.isEmpty()) {
+            Set<Long> seenChunks = new HashSet<>();
+            List<Long> anchors = new ArrayList<>();
+            java.util.function.Consumer<BlockPos> addAnchor = p -> {
+                if (p != null && anchors.size() < 96 && seenChunks.add(net.minecraft.world.level.ChunkPos.asLong(p.getX() >> 4, p.getZ() >> 4)))
+                    anchors.add(p.asLong());
+            };
+            for (ProductionMachineBlockEntity m : machines) addAnchor.accept(m.getBlockPos());
+            addAnchor.accept(v.crate);
+            addAnchor.accept(v.dock);
+            for (BlockPos cp : store.crates()) addAnchor.accept(cp);
+            for (BlockPos cp : v.own.values()) addAnchor.accept(cp);
+            for (BlockPos bp : v.containers) addAnchor.accept(bp);
+            RobotList.get(server).site(owner, anchors.stream().mapToLong(Long::longValue).sorted().toArray());
+        }
         if (v.lacking) print.append('~').append(server.getTickCount() / 600);
         String now = print.toString();
         if (now.equals(v.print)) return;          // nothing changed: the last plan stands
@@ -1573,6 +1658,8 @@ public final class OrderManager {
         stock.byGrade.keySet().forEach(i -> ledger.stock.put(i, stock.total(i)));
         stock.imports.forEach((i, n) -> ledger.stock.merge(i, n, Integer::sum));
         stock.checked.forEach((i, n) -> ledger.checked.put(i, Math.min(n, stock.total(i))));
+        // Deduct unfetched chest inputs of already-held tasks so they aren't double-counted alongside h's future outputs in coming
+        deductUnfetched(lv, owner, ledger, null);
         v.base = ledger.copy();
         v.spots = spots;
         Yards.Look goods = goods(owner, v, spots, false);   // 043 crew
@@ -1617,6 +1704,19 @@ public final class OrderManager {
                 skipped = oIn.take(item, Math.max(0, o.skip - freed.getOrDefault(item, 0)), -1);
             }
             int loaded = o.kind == Order.EXPORT ? 0 : oIn.take(item, want, o.minGrade);
+            if (o.contractId >= 0 && o.kind != Order.EXPORT && oCrate != null && oRead && loaded < want) {
+                Set<BlockPos> sibs = new LinkedHashSet<>();
+                if (crate != null && crateRead) sibs.add(crate);
+                sibs.addAll(ownCrates.keySet());
+                sibs.addAll(extraCrates.keySet());
+                for (BlockPos cp : sibs) {
+                    if (loaded >= want) break;
+                    if (cp.equals(oCrate)) continue;
+                    if (!(cp.closerThan(oCrate, 96) || Sites.same(lv, oCrate, cp) || Share.walk(lv, owner, oCrate, cp))) continue;
+                    Count sib = cp.equals(crate) ? inCrate : ownCrates.containsKey(cp) ? ownCrates.get(cp) : extraCrates.get(cp);
+                    if (sib != null) loaded += sib.take(item, want - loaded, o.minGrade);
+                }
+            }
             if (oRead && o.held != skipped + loaded) { o.held = skipped + loaded; data().setDirty(); }
             goods.begin(o, item, oCrate, spots);   // 043 crew: finished parts at another place are not here
             int loose = stock.take(item, Math.min(want - loaded, goods.loose(item, o.minGrade)), o.minGrade);
@@ -1636,17 +1736,23 @@ public final class OrderManager {
                     continue;
                 }
                 if (!o.told) { o.told = true; data().setDirty(); Bank.tell(server, owner, "Order ready: " + what(o) + " is in the shipping crate.", true); }
-                // Hired factory crews & auto-managers automatically book shipping from the crate when owner is online (or away-managed) and no nearby robot will
+                // Hired factory crews & auto-managers automatically book shipping from the crate when owner is online (or away-managed);
+                // if a robot is nearby, give it a brief window to book first, then fall back to staff/manager booking if it stays stuck
                 boolean robotNearCrate = oCrate != null && robots.stream().anyMatch(r -> r.level() == lv && r.blockPosition().closerThan(oCrate, RANGE) && !r.charging() && mayWork(r, o));
-                if (canBookNow && !robotNearCrate && o.contractId >= 0 && o.kind != Order.EXPORT && oCrate != null
-                        && ChunkGate.has(lv, oCrate) && lv.getBlockEntity(oCrate) instanceof ShipCrateBE box
-                        && bankNow >= o.shipWait && (!crew.isEmpty() || !porters.isEmpty() || hasStaff(owner))) {
-                    String why = AutoShip.book(server, o, box);
-                    if (why == null) { booked(o); continue; }
-                    shipProblem(o, why);
-                    o.shipWait = Bank.now(server) + 200;
-                    v.lacking = true;
-                    continue;
+                boolean staffCanBook = !crew.isEmpty() || !porters.isEmpty() || hasStaff(owner);
+                if (canBookNow && o.contractId >= 0 && o.kind != Order.EXPORT && oCrate != null
+                        && ChunkGate.has(lv, oCrate) && lv.getBlockEntity(oCrate) instanceof ShipCrateBE box && staffCanBook) {
+                    if (robotNearCrate && o.shipWait == 0) {
+                        o.shipWait = bankNow + 400;
+                        v.lacking = true;
+                    } else if (bankNow >= o.shipWait) {
+                        String why = AutoShip.book(server, o, box);
+                        if (why == null) { booked(o); continue; }
+                        shipProblem(o, why);
+                        o.shipWait = Bank.now(server) + 200;
+                        v.lacking = true;
+                        continue;
+                    }
                 }
                 v.lacking = true;
                 if (o.shipProblem.isEmpty()) set(o, Order.State.LOADING, robots.isEmpty() && o.contractId >= 0 && o.kind != Order.EXPORT && oCrate != null
@@ -1713,7 +1819,9 @@ public final class OrderManager {
             Whole w = p.noMachine.isEmpty() ? new Whole(Map.of(), before, p) : whole(o.id, item, need, o.minGrade, local.start(), local.near(), used, i -> coming.getOrDefault(i, 0) > 0 || sold.test(i));
             Map<Item, Integer> miss = w.missing(), lacks = new LinkedHashMap<>(miss);
             Set<String> faults = new java.util.LinkedHashSet<>(w.p.problems);
-            String way = p.clean() ? "" : net.indcomplex.managerbuy.Supplies.onTheWay(server, owner, lacks, faults, coming, ledger.stock, pot);
+            boolean blockedOrder = !w.p.noMachine.isEmpty() || !noTarget.isEmpty();
+            String way = p.clean() ? "" : net.indcomplex.managerbuy.Supplies.onTheWay(server, owner, lacks, faults,
+                    blockedOrder ? new HashMap<>(coming) : coming, ledger.stock, blockedOrder ? null : pot);
             boolean allComes = !way.isEmpty() && lacks.isEmpty() && faults.isEmpty();
             String words = p.clean() ? p.note() : allComes ? way : words(owner, v, lv, o, p, w, robots, supply, here, miss, lacks, faults, way, sold);
             words = Yards.words(o, words);   // 043 crew
@@ -1741,13 +1849,62 @@ public final class OrderManager {
     // ------------------------------------------------------------------ 043 crew: places, machines in use, orders nobody can make
     private Yards.Look goods(UUID owner, View v, List<Planner.Spot> spots, boolean dry) {
         Yards.Look g = new Yards.Look(this, v.level, owner, spots, v.crate, v.reserved, dry);
+        Set<BlockPos> heldMachines = new HashSet<>();
         for (OrderData.Held h : data().held.values()) {
             Task t = h.task();
+            heldMachines.add(t.machine());
             Order o = data().orders.get(t.order());
             if (o == null || !o.owner.equals(owner) || t.output().isEmpty()) continue;
             g.coming(t.machine(), t.output().getItem(), setsLeft(v.level, h) * t.output().getCount());
         }
+        for (Share.Haul sh : Share.Hauls.get(server).list) {
+            if (!owner.equals(sh.owner)) continue;
+            for (ItemStack s : sh.goods) if (!s.isEmpty()) g.coming(sh.to, s.getItem(), s.getCount());
+        }
+        for (Planner.Spot s : spots) {
+            if (heldMachines.contains(s.pos) || !ChunkGate.has(v.level, s.pos)) continue;
+            if (v.level.getBlockEntity(s.pos) instanceof ProductionMachineBlockEntity be && be.inProcess() && !be.playersRun(v.operated.containsKey(s.pos))) {
+                Job cur = be.job();
+                if (cur != null && !cur.result().isEmpty() && be.batchNow() > 0)
+                    g.coming(s.pos, cur.output().get(), be.batchNow() * cur.outCount());
+            }
+        }
+        deductUnfetched(v.level, owner, null, g);
         return g;
+    }
+
+    /** Deducts unfetched chest inputs for active OrderData.Held tasks from ledger.stock (or reserves them in Yards.Look) so they aren't double-counted alongside h's future outputs. */
+    private void deductUnfetched(ServerLevel lv, UUID owner, Planner.Ledger ledger, Yards.Look goods) {
+        if (lv == null) return;
+        for (OrderData.Held h : data().held.values()) {
+            Task t = h.task();
+            Order o = data().orders.get(t.order());
+            if (o == null || !o.owner.equals(owner) || t.output().isEmpty()) continue;
+            Job job = Jobs.get(t.jobId());
+            if (job == null || !ChunkGate.has(lv, t.machine()) || !(lv.getBlockEntity(t.machine()) instanceof ProductionMachineBlockEntity be)) continue;
+            int sets = setsLeft(lv, h);
+            int remSets = Math.max(0, sets - be.batchNow());
+            if (remSets <= 0) continue;
+            for (Job.Input in : job.inputs()) {
+                int unfetched = Math.max(0, remSets * in.count() - be.count(in));
+                if (unfetched <= 0) continue;
+                for (ItemStack tis : t.inputs()) {
+                    if (unfetched <= 0) break;
+                    if (in.ingredient().test(tis)) {
+                        unfetched -= ledger != null ? Planner.Ledger.take(ledger.stock, tis.getItem(), unfetched)
+                                : goods.reserve(t.machine(), tis.getItem(), unfetched);
+                    }
+                }
+                if (unfetched > 0) {
+                    for (ItemStack opt : in.ingredient().getItems()) {
+                        if (unfetched <= 0) break;
+                        unfetched -= ledger != null ? Planner.Ledger.take(ledger.stock, opt.getItem(), unfetched)
+                                : goods.reserve(t.machine(), opt.getItem(), unfetched);
+                    }
+                }
+            }
+        }
+        if (ledger != null) ledger.checked.replaceAll((it, cnt) -> Math.min(cnt, ledger.stock.getOrDefault(it, 0)));
     }
     private static int setsLeft(ServerLevel lv, OrderData.Held h) {
         Task t = h.task();
@@ -2165,6 +2322,10 @@ public final class OrderManager {
      * machines or chests cannot be seen now, so nothing may be bought on a guess.
      */
     public Shortage shortage(UUID owner, Map<Item, Integer> onTheWay, Predicate<Item> sold) {
+        return shortage(owner, onTheWay, sold, o -> true);
+    }
+
+    public Shortage shortage(UUID owner, Map<Item, Integer> onTheWay, Predicate<Item> sold, Predicate<Order> buyable) {
         List<Order> list = new ArrayList<>();
         for (Order o : data().orders.values()) if (o.owner.equals(owner) && !o.state.over()) list.add(o);
         if (list.isEmpty()) return null;
@@ -2191,9 +2352,12 @@ public final class OrderManager {
         BlockPos chest = chests.isEmpty() ? null : chests.get(0);
 
         Planner.Ledger run = v.base.copy();
+        Map<Item, Integer> wayStock = new HashMap<>();
+        int[] wayInserts = new int[4];
         onTheWay.forEach((i, n) -> {
-            if (i instanceof MachineItems.InsertItem ins) run.inserts[Math.max(0, Math.min(3, ins.level))] += n;
-            else run.stock.merge(i, n, Integer::sum);
+            if (n <= 0) return;
+            if (i instanceof MachineItems.InsertItem ins) wayInserts[Math.max(0, Math.min(3, ins.level))] += n;
+            else wayStock.merge(i, n, Integer::sum);
         });
         Set<BlockPos> used = new HashSet<>();
         Yards.Look goods = goods(owner, v, v.spots, true);   // 043 crew: each order with what lies at its own place
@@ -2205,19 +2369,25 @@ public final class OrderManager {
             if (item == null) continue;
             int[] q = e.getValue();
             BlockPos oTarget = target(o);
+            goods.begin(o, item, oTarget, v.spots);
             if (anyUnread) {
-                if (Share.drives(server, o)) continue;
-                int oy = oTarget != null ? Share.yard(v.level, owner, oTarget) : -1;
+                BlockPos ref = goods.homePos() != null ? goods.homePos() : oTarget;
+                int oy = ref != null ? Share.yard(v.level, owner, ref) : -1;
                 if (unreadYards.contains(oy) || oy < 0 && !unreadYards.isEmpty()) continue;
             }
-            goods.begin(o, item, oTarget, v.spots);
             Planner.Ledger.take(run.stock, item, q[1]); goods.take(item, q[1], o.minGrade, false);
             Planner.Ledger.take(run.coming, item, q[2]); goods.take(item, q[2], -1, true);
             if (q[0] <= 0) continue;
             if (o.contractId >= 0 && !cannotMake(owner, o.item).isEmpty()) continue;   // 043 crew: parts do not help it, and it is no trouble of the plant that buys
             Yards.Local own = goods.local(run, v.spots);
-            if (anyUnread && own.near().stream().anyMatch(s -> unreadYards.contains(Share.yard(v.level, owner, s.pos)))) continue;
-            Whole w = whole(o.id, item, q[0], o.minGrade, own.start(), own.near(), used, sold);
+            if (anyUnread && own.near().stream().anyMatch(s -> s.onHome && unreadYards.contains(Share.yard(v.level, owner, s.pos)))) continue;
+            boolean eligible = buyable == null || buyable.test(o);
+            Planner.Ledger planIn = own.start().copy();
+            if (eligible) {
+                wayStock.forEach((i, n) -> { if (n > 0) planIn.stock.merge(i, n, Integer::sum); });
+                for (int l = 0; l < 4; l++) planIn.inserts[l] += wayInserts[l];
+            }
+            Whole w = whole(o.id, item, q[0], o.minGrade, planIn, own.near(), used, sold);
             Planner.Ledger trial = w.trial;
             Planner.Result p = w.p;
             int insert = 0;
@@ -2229,19 +2399,60 @@ public final class OrderManager {
             if (o.note.startsWith("Parts keep coming out")) blockers.add(o.note);
             Map<Item, Integer> missing = w.missing();
             if (blockers.isEmpty()) {   // an order nothing can go on with holds no stock back from the ones after it
+                if (eligible) {
+                    for (var we : wayStock.entrySet()) {
+                        int wAmt = we.getValue();
+                        if (wAmt <= 0) continue;
+                        int aAmt = trial.stock.getOrDefault(we.getKey(), 0);
+                        int wLeft = Math.min(wAmt, aAmt);
+                        int rLeft = Math.max(0, aAmt - wAmt);
+                        we.setValue(wLeft);
+                        if (rLeft > 0) trial.stock.put(we.getKey(), rLeft);
+                        else trial.stock.remove(we.getKey());
+                    }
+                }
                 goods.settle(own, trial, run);   // a plan uses up no inserts, so theirs stay as they are
             }
-            // a robot only takes material from the machine's own site, so the chest has to be on one that can make the part
-            List<Planner.Spot> can = own.near().stream().filter(s -> Planner.jobsFor(item).stream().anyMatch(j -> s.jobs.contains(j.id()))).toList();
+            // Pick a supply chest in the yard of the machine that actually makes/consumes the missing input (deepest step first, not strictly o.item's yard)
+            List<Planner.Spot> can = List.of();
+            if (!missing.isEmpty()) {
+                Set<Item> missItems = missing.keySet();
+                for (Item made : p.makes.keySet()) {
+                    Set<String> stepJobs = new HashSet<>();
+                    for (Job j : Planner.jobsFor(made)) {
+                        for (Job.Input in : j.inputs()) {
+                            for (ItemStack st : in.ingredient().getItems()) {
+                                if (missItems.contains(st.getItem())) { stepJobs.add(j.id()); break; }
+                            }
+                        }
+                    }
+                    if (!stepJobs.isEmpty()) {
+                        List<Planner.Spot> hit = own.near().stream().filter(s -> stepJobs.stream().anyMatch(s.jobs::contains)).toList();
+                        if (!hit.isEmpty()) { can = hit; break; }
+                    }
+                }
+            } else if (insert > 0) {
+                for (Item made : p.makes.keySet()) {
+                    Set<String> stepJobs = new HashSet<>();
+                    for (Job j : Planner.jobsFor(made)) if (j.insertLevel() >= insert) stepJobs.add(j.id());
+                    if (!stepJobs.isEmpty()) {
+                        List<Planner.Spot> hit = own.near().stream().filter(s -> stepJobs.stream().anyMatch(s.jobs::contains)).toList();
+                        if (!hit.isEmpty()) { can = hit; break; }
+                    }
+                }
+            }
+            if (can.isEmpty()) can = own.near().stream().filter(s -> Planner.jobsFor(item).stream().anyMatch(j -> s.jobs.contains(j.id()))).toList();
+            List<Planner.Spot> targetSpots = can;
             Comparator<BlockPos> bestChest = (crateRoom ? Comparator.comparing((BlockPos c) -> !keepsSupplies(v.level.getBlockEntity(c))) : Comparator.<BlockPos>comparingInt(c -> 0))
-                    .thenComparingDouble(c -> can.stream().mapToDouble(s -> s.pos.distSqr(c)).min().orElse(Double.MAX_VALUE));
-            BlockPos near = can.isEmpty() ? chest : chests.stream().filter(c -> can.stream().anyMatch(s -> Sites.same(v.level, s.pos, c))).min(bestChest)
-                    .orElseGet(() -> chests.stream().filter(c -> can.stream().anyMatch(s -> Share.walk(v.level, owner, s.pos, c))).min(bestChest)
-                            .orElseGet(() -> chests.stream().filter(c -> can.stream().anyMatch(s -> net.indcomplex.chips.FabCrew.together(server, owner, s.pos, c))).min(bestChest).orElse(null)));   // a factory over two plots of land: its crew carries over both
+                    .thenComparingDouble(c -> targetSpots.stream().mapToDouble(s -> s.pos.distSqr(c)).min().orElse(Double.MAX_VALUE));
+            BlockPos near = targetSpots.isEmpty() ? chest : chests.stream().filter(c -> targetSpots.stream().anyMatch(s -> Sites.same(v.level, s.pos, c))).min(bestChest)
+                    .orElseGet(() -> chests.stream().filter(c -> targetSpots.stream().anyMatch(s -> Share.walk(v.level, owner, s.pos, c))).min(bestChest)
+                            .orElseGet(() -> chests.stream().filter(c -> targetSpots.stream().anyMatch(s -> net.indcomplex.chips.FabCrew.together(server, owner, s.pos, c))).min(bestChest).orElse(null)));   // a factory over two plots of land: its crew carries over both
             String far = "No free robot near the ";
             out.add(new Lack(o.id, missing, insert, blockers, near, p.waiting.startsWith(far) ? p.waiting.substring(far.length()) : ""));
         }
         if (anyUnread && out.isEmpty()) return null;
+        wayStock.forEach((i, n) -> { if (n > 0) run.stock.merge(i, n, Integer::sum); });
         return new Shortage(out, v.level, chest, run.stock);
     }
 
@@ -2294,13 +2505,16 @@ public final class OrderManager {
             PropertyData land = PropertyData.get(lv);
             Set<Claim> same = new LinkedHashSet<>();
             Set<Long> chunks = new LinkedHashSet<>();
+            // Pass 1: machine-local RANGE chunks FIRST so machine-local boxes always take priority
             for (BlockPos m : at) {
                 Claim c = land.claimAt(m.getX(), m.getZ());
-                if (c != null && c.owner != null && c.isMember(owner) && same.add(c))
-                    for (int cx = c.x0 >> 4; cx <= c.x1 >> 4; cx++) for (int cz = c.z0 >> 4; cz <= c.z1 >> 4; cz++) chunks.add(net.minecraft.world.level.ChunkPos.asLong(cx, cz));
+                if (c != null && c.owner != null && c.isMember(owner)) same.add(c);
                 for (int cx = (m.getX() - RANGE) >> 4; cx <= (m.getX() + RANGE) >> 4; cx++)
                     for (int cz = (m.getZ() - RANGE) >> 4; cz <= (m.getZ() + RANGE) >> 4; cz++) chunks.add(net.minecraft.world.level.ChunkPos.asLong(cx, cz));
             }
+            // Pass 2: remaining chunks of the same claims, then Share.more claims
+            for (Claim c : same)
+                for (int cx = c.x0 >> 4; cx <= c.x1 >> 4; cx++) for (int cz = c.z0 >> 4; cz <= c.z1 >> 4; cz++) chunks.add(net.minecraft.world.level.ChunkPos.asLong(cx, cz));
             Map<Claim, Boolean> more = Share.more(lv, owner, same);
             for (Claim c : more.keySet()) for (int cx = c.x0 >> 4; cx <= c.x1 >> 4; cx++) for (int cz = c.z0 >> 4; cz <= c.z1 >> 4; cz++) chunks.add(net.minecraft.world.level.ChunkPos.asLong(cx, cz));
             for (long ch : chunks) {
@@ -2320,9 +2534,9 @@ public final class OrderManager {
                             else { old.add(p); continue; }
                         } else continue;
                     }
-                    if (be instanceof ShipCrateBE sc) { if (sc.owner != null && Business.canUse(owner, sc.owner)) { crates.add(p); if (crate == null) crate = p; } }
-                    else if (be instanceof ExportDockBE x) { if (dock == null && owner.equals(x.placer())) dock = p; }
-                    else if (boxes.size() < 400 && net.indcomplex.storage.StorageBlock.floorCell(lv, p).equals(p)) boxes.add(p);
+                    if (be instanceof ShipCrateBE sc) { if (mayUseCrate(lv, owner, sc)) { crates.add(p); if (crate == null) crate = p; } }
+                    else if (be instanceof ExportDockBE x) { if (dock == null && mayUseDock(lv, owner, x)) dock = p; }
+                    else if (boxes.size() < 2000 && net.indcomplex.storage.StorageBlock.floorCell(lv, p).equals(p)) boxes.add(p);
                 }
             }
         }
@@ -2348,10 +2562,10 @@ public final class OrderManager {
                 + ": it's from before the update. If it's yours, look at it and type /robots mine (or /robots mine all for every old chest here).";
     }
 
-    /** True when this container sits inside a building that the Construction Crew built for this owner. */
+    /** True when this container sits inside a building that the Construction Crew built for this owner (or their co-op company). */
     private static boolean builtBy(ServerLevel lv, UUID owner, BlockPos p) {
         for (var s : net.indcomplex.construct.ConstructData.get(lv).sites.values())
-            if (owner.equals(s.owner) && !s.wall && p.getX() >= s.x0b && p.getX() <= s.x1b && p.getZ() >= s.z0b && p.getZ() <= s.z1b) return true;
+            if ((owner.equals(s.owner) || Business.canUse(owner, s.owner)) && !s.wall && p.getX() >= s.x0b && p.getX() <= s.x1b && p.getZ() >= s.z0b && p.getZ() <= s.z1b) return true;
         return false;
     }
 
@@ -2365,7 +2579,7 @@ public final class OrderManager {
             var ba = md.accounts.get("b:" + b.id);
             if (ba != null && !ba.staff.isEmpty()) return true;
         }
-        for (IndustrialNpc n : Triggers.hired(server)) if (owner.equals(n.owner())) return true;
+        for (IndustrialNpc n : Triggers.hired(server)) if (n.owner() != null && Business.canUse(owner, n.owner())) return true;
         return false;
     }
 
@@ -2518,6 +2732,22 @@ public final class OrderManager {
         }
         if (movedAny) cbe.setChanged();
         return movedAny;
+    }
+
+    /** True when owner may use this Shipping Crate (owned/shared directly, or unowned on a claim owner belongs to). */
+    private static boolean mayUseCrate(ServerLevel lv, UUID owner, ShipCrateBE sc) {
+        if (sc == null) return false;
+        if (sc.owner != null) return Business.canUse(owner, sc.owner);
+        Claim c = PropertyData.get(lv).claimAt(sc.getBlockPos().getX(), sc.getBlockPos().getZ());
+        return c != null && c.owner != null && (c.isMember(owner) || Business.canUse(owner, c.owner));
+    }
+
+    /** True when owner may use this Export Dock (placed by owner/co-op partner, or on a claim owner belongs to). */
+    private static boolean mayUseDock(ServerLevel lv, UUID owner, ExportDockBE x) {
+        if (x == null) return false;
+        if (x.placer() != null) return Business.canUse(owner, x.placer());
+        Claim c = PropertyData.get(lv).claimAt(x.getBlockPos().getX(), x.getBlockPos().getZ());
+        return c != null && c.owner != null && (c.isMember(owner) || Business.canUse(owner, c.owner));
     }
 
     /** Chests, barrels, shelving, crates: not furnaces, hoppers, droppers or anything that works by itself. */

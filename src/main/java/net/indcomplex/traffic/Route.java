@@ -57,10 +57,17 @@ public final class Route {
 
     /** MC yaw (degrees) of the travel direction at s, smoothed over about 6 blocks so corners are not instant turns */
     public float yaw(double s) {
+        if (n < 2) return 0f;
         double[] a = new double[3], b = new double[3];
         pos(s - 3.2, a); pos(s + 3.2, b);
         double dx = b[0] - a[0], dz = b[2] - a[2];
         if (dx * dx + dz * dz < 1e-6) { pos(s - 8, a); pos(s + 8, b); dx = b[0] - a[0]; dz = b[2] - a[2]; }
+        if (dx * dx + dz * dz < 1e-6) {
+            int i = seg(Mth.clamp(s, 0, len));
+            dx = x[i + 1] - x[i];
+            dz = z[i + 1] - z[i];
+        }
+        if (dx * dx + dz * dz < 1e-6) return 0f;
         return (float) (Mth.atan2(-dx, dz) * Mth.RAD_TO_DEG);
     }
     /** how sharp the road bends over the next 14 blocks, degrees of heading change */
@@ -86,7 +93,7 @@ public final class Route {
     public IntArrayTag toTag() {
         int[] a = new int[n * 3 + 1];
         a[0] = n;
-        for (int i = 0; i < n; i++) { a[1 + i * 3] = (int) Math.round(x[i] * 2); a[2 + i * 3] = (int) Math.round((y[i] + 64) * 4) | ((fl[i] & 1) << 20); a[3 + i * 3] = (int) Math.round(z[i] * 2); }
+        for (int i = 0; i < n; i++) { a[1 + i * 3] = (int) Math.round(x[i] * 2); a[2 + i * 3] = ((int) Math.round((y[i] + 64) * 4) & 0xFFFFF) | ((fl[i] & 3) << 20); a[3 + i * 3] = (int) Math.round(z[i] * 2); }
         return new IntArrayTag(a);
     }
     public static Route fromTag(int[] a) {
@@ -95,7 +102,7 @@ public final class Route {
         int cnt = a[0];
         for (int i = 0; i < cnt && 3 + i * 3 < a.length; i++) {
             int yy = a[2 + i * 3];
-            r.add(a[1 + i * 3] / 2.0, (yy & 0xFFFFF) / 4.0 - 64, a[3 + i * 3] / 2.0, (byte) ((yy >> 20) & 1));
+            r.add(a[1 + i * 3] / 2.0, (yy & 0xFFFFF) / 4.0 - 64, a[3 + i * 3] / 2.0, (byte) ((yy >> 20) & 3));
         }
         return r;
     }

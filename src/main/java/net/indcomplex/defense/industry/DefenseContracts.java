@@ -160,6 +160,7 @@ public final class DefenseContracts {
 
         if (advance > 0) {
             Crew.credit(s, account, advance, "Defense contract #" + c.id + " advance: " + q + "x " + Bloc.shortName(itemPath) + " for " + Nation.shortName(nation));
+            net.indcomplex.hq.my.PlantDesk.recordContractIncome(s, p.getUUID(), null, full, advance);
         }
         String warn = Sides.warning(p, nation, total);
         if (!warn.isEmpty()) p.sendSystemMessage(Component.literal("[Defense Contract] " + warn));
@@ -177,7 +178,11 @@ public final class DefenseContracts {
         if (p == null || c == null || !ours(c) || c.state != ContractBoard.S_AWARDED) {
             return new Delivery(false, "Contract is not open.", 0);
         }
-        if (!p.getUUID().equals(c.winner)) {
+        String acc = accountOf(p.server, c);
+        boolean canDeliver = p.getUUID().equals(c.winner)
+                || net.indcomplex.business.Business.canUse(p.getUUID(), c.winner)
+                || Crew.role(p.server, acc, p.getUUID()) >= 0;
+        if (!canDeliver) {
             return new Delivery(false, "Only the contract holder can deliver it.", 0);
         }
         String nation = nation(c);
@@ -219,23 +224,53 @@ public final class DefenseContracts {
             st.shrink(take);
             left -= take;
         }
+        long paid = completeShipped(p, c, 0, null);
+        return new Delivery(true, "Delivered " + c.qty + "x " + Bloc.shortName(expectedPath) + " to " + Nation.shortName(nation) + "! Paid " + Money.fmt(paid) + " (" + Money.fmt(c.winBid) + " total).", paid);
+    }
+
+    /**
+     * Completes a country defense contract after goods have been collected (either via direct hand-in or Shipping Crate).
+     * Credits the remaining balance (minus advance already paid at signing, plus any shipping adjustment) to the contract's
+     * account, records facility income on PlantDesk so Today +$X updates, and grants reputation, standing, and bloc arms event.
+     */
+    public static long completeShipped(ServerPlayer p, ContractBoard.Contract c, long adjust, net.minecraft.core.BlockPos originPos) {
+        MinecraftServer s = p.server;
+        String nation = nation(c);
+        String expectedPath = Prices.path(c.item);
         c.delivered = c.qty;
         c.state = ContractBoard.S_DONE;
-        c.endedAt = Bank.now(p.server);
+        c.endedAt = Bank.now(s);
         long balance = Math.max(0, c.winBid - c.advanced);
-        String account = accountOf(p.server, c);
-        if (balance > 0) {
-            Crew.credit(p.server, account, balance, "Defense contract #" + c.id + " complete: " + c.qty + "x " + Bloc.shortName(expectedPath) + " for " + Nation.shortName(nation));
+        long pay = Math.max(0, balance + adjust);
+        String account = accountOf(s, c);
+        String biz = Crew.bizId(account);
+        if (!biz.isEmpty() && net.indcomplex.business.BizData.get(s).biz.get(biz) == null) account = "p:" + c.winner;
+        if (pay > 0) {
+            Crew.credit(s, account, pay, "Defense contract #" + c.id + " complete: " + c.qty + "x " + Bloc.shortName(expectedPath) + " for " + Nation.shortName(nation));
         }
-        ContractBoard.get(p.server).setDirty();
+        ContractBoard.get(s).setDirty();
 
-        EconData ed = EconData.get(p.server);
+        if (pay > 0 && c.winner != null) {
+            net.minecraft.core.BlockPos pos = originPos;
+            if (pos == null) {
+                var om = net.indcomplex.orders.OrderManager.get(s);
+                for (var o : om.orders(c.winner)) {
+                    if (o.contractId == c.id) { pos = om.target(o); if (pos != null) break; }
+                }
+                if (pos == null) pos = om.crateOf(c.winner);
+            }
+            net.indcomplex.hq.my.PlantDesk.recordContractIncome(s, c.winner, pos, c.item, pay);
+        }
+
+        EconData ed = EconData.get(s);
         int rep = Contracts.repGain(c);
         ed.rep.merge(p.getUUID(), rep, Integer::sum);
         ed.setDirty();
         Hooks.addStanding.add(p, nation, Math.min(8, Math.max(2, c.qty)), "Defense contract delivered");
         Sides.arms(p, nation, c.winBid, "Defense contract: " + c.qty + "x " + Bloc.shortName(expectedPath) + " for " + Nation.shortName(nation));
-        return new Delivery(true, "Delivered " + c.qty + "x " + Bloc.shortName(expectedPath) + " to " + Nation.shortName(nation) + "! Paid " + Money.fmt(balance) + " (" + Money.fmt(c.winBid) + " total).", balance);
+        Bank.sound(p, net.indcomplex.core.ModSounds.CONTRACT_WIN.get());
+        net.indcomplex.progress.Feed.done(s, c, pay);
+        return pay;
     }
 
     /** Called when a country defense contract expires late: refunds advance from contract account. */

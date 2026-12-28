@@ -50,7 +50,9 @@ public final class RobotPathing {
                 nodeEvaluator = new WalkNodeEvaluator() {
                     @Override public PathType getPathType(PathfindingContext context, int x, int y, int z) {
                         BlockPos p = new BlockPos(x, y, z);
-                        if (on() && level instanceof ServerLevel lv && shut(context.getBlockState(p)) && fits(mob, context.getBlockState(p)) && passable(lv, p, context.getBlockState(p), owner.get()))
+                        BlockState s = context.getBlockState(p);
+                        if (on() && s.getBlock() instanceof DoorBlock && !fits(mob, s)) return PathType.BLOCKED;
+                        if (on() && level instanceof ServerLevel lv && shut(s) && fits(mob, s) && passable(lv, p, s, owner.get()))
                             return PathType.WALKABLE_DOOR;
                         return super.getPathType(context, x, y, z);
                     }
@@ -69,7 +71,7 @@ public final class RobotPathing {
     private static boolean shut(BlockState s) {
         if (s.getBlock() instanceof DoorBlock) return DoorBlock.isWoodenDoor(s) && !s.getValue(DoorBlock.OPEN);
         if (s.getBlock() instanceof FenceGateBlock) return !s.getValue(FenceGateBlock.OPEN);
-        return s.getBlock() instanceof DoorPanelBlock && s.getValue(DoorPanelBlock.LIFT) == 0;
+        return s.getBlock() instanceof DoorPanelBlock && s.getValue(DoorPanelBlock.LIFT) < 4;
     }
 
     /** An open door leaves 13/16 of a block: the cart is wider than that and goes round, or says it cannot get there. */
@@ -143,6 +145,11 @@ public final class RobotPathing {
     private void open(ServerLevel lv, BlockPos p) {
         if (!ChunkGate.has(lv, p)) return;
         BlockState s = lv.getBlockState(p);
+        if (s.getBlock() instanceof DoorPanelBlock && s.getValue(DoorPanelBlock.LIFT) == 4 && passable(lv, p, s, owner.get())) {
+            Door d = Door.find(lv, p);
+            if (d != null) DoorControl.passage(lv, d);
+            return;
+        }
         if (!shut(s) || !fits(mob, s) || !passable(lv, p, s, owner.get())) return;
         if (s.getBlock() instanceof DoorBlock d) {
             BlockPos low = s.getValue(DoorBlock.HALF) == DoubleBlockHalf.UPPER ? p.below() : p;

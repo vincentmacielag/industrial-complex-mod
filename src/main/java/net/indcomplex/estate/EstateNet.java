@@ -64,6 +64,15 @@ public final class EstateNet {
         });
     }
 
+    /** True when p owns c personally, or is an owner/partner of the active company holding c. */
+    private static boolean mayManage(ServerPlayer p, Claim c) {
+        if (c == null || c.owner == null) return false;
+        if (p.getUUID().equals(c.owner)) return true;
+        if (!c.company()) return false;
+        BizData.Biz b = BizData.get(p.server).biz.get(c.biz);
+        return b != null && b.role(p.getUUID()) >= BizData.PARTNER;
+    }
+
     static void handle(ServerPlayer p, String action, CompoundTag d) {
         if (!Estate.on()) {
             CompoundTag t = new CompoundTag();
@@ -81,7 +90,7 @@ public final class EstateNet {
             return;
         }
         Claim first = Estate.claims(ow, site).get(0);
-        boolean owner = p.getUUID().equals(first.owner);
+        boolean owner = mayManage(p, first);
         Outcome o = null;
         LandGrow.Offer offer = null;
         switch (action) {
@@ -150,7 +159,7 @@ public final class EstateNet {
         ConstructData.Site b = Estate.buildings(ow, site).stream().filter(x -> x.id == building).findFirst().orElse(null);
         if (b == null) return Outcome.no("That building is not on this site.");
         Claim land = PropertyData.get(ow).claimAt((b.x0b + b.x1b) / 2, (b.z0b + b.z1b) / 2);
-        if (land == null || !p.getUUID().equals(land.owner)) return Outcome.no("Only the land owner may choose who uses a building.");
+        if (land == null || !mayManage(p, land)) return Outcome.no("Only the land owner or a company partner may choose who uses a building.");
         if (biz.isEmpty()) {
             site.company.remove(building);
             EstateData.get(p.server).setDirty();
@@ -177,7 +186,7 @@ public final class EstateNet {
     private static Outcome flat(ServerPlayer p, EstateData.Site site, int on) {
         ServerLevel ow = p.server.overworld();
         for (Claim c : Estate.claims(ow, site)) if (c.id == on) {
-            if (!p.getUUID().equals(c.owner)) return Outcome.no("Only the plot's owner can do this.");
+            if (!mayManage(p, c)) return Outcome.no("Only the plot's owner or a company partner can do this.");
             String no = net.indcomplex.campus.Flat.order(ow, c, p.getUUID());
             return no.isEmpty() ? Outcome.yes("The builders make this plot flat now, free. It takes about " + net.indcomplex.campus.Flat.minutes(c) + " minutes; Sites shows how far they are.") : Outcome.no(no);
         }
@@ -253,7 +262,7 @@ public final class EstateNet {
         Claim first = claims.get(0);
         t.putInt("claim", first.id);
         t.putString("name", site.name);
-        t.putBoolean("owner", p.getUUID().equals(first.owner));
+        t.putBoolean("owner", mayManage(p, first));
         t.putInt("px", p.getBlockX()); t.putInt("pz", p.getBlockZ());
         ListTag l = new ListTag();
         long blocks = 0;

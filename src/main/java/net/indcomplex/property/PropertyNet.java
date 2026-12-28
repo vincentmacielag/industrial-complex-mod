@@ -82,7 +82,7 @@ public final class PropertyNet {
             case "partnerDel" -> msg = partner(p, d, d.find(kind, id), arg, false);
             case "rename" -> {
                 Claim c = d.find(kind, id);
-                if (c == null || !p.getUUID().equals(c.owner)) msg = "Only the owner can rename.";
+                if (!mayManage(p, c)) msg = "Only the owner or a company partner can rename.";
                 else {
                     c.business = arg.length() > 28 ? arg.substring(0, 28) : arg;
                     d.setDirty();
@@ -161,7 +161,7 @@ public final class PropertyNet {
     }
 
     public static String sell(ServerPlayer p, ServerLevel ow, PropertyData d, Claim c) {
-        if (c == null || !p.getUUID().equals(c.owner)) return "You don't own that.";
+        if (!mayManage(p, c)) return "You don't own that.";
         String both = net.indcomplex.campus.SiteSale.sell(p, ow, d, c); if (both != null) return both;   // 042 milsite: a building across the border
         String racks = net.indcomplex.datacenter.DataCenter.handover(p.server, c);
         if (racks != null) return racks;
@@ -201,7 +201,7 @@ public final class PropertyNet {
     private static final net.minecraft.server.level.TicketType<ChunkPos> PEEK = net.minecraft.server.level.TicketType.create("indc_sale_check", Comparator.comparingLong(ChunkPos::toLong), 200);
 
     private static void peek(ServerPlayer p, ServerLevel ow, PropertyData d, Claim c) {
-        if (c == null || !p.getUUID().equals(c.owner)) return;
+        if (!mayManage(p, c)) return;
         CompoundTag q = new CompoundTag();
         q.putInt("kind", c.kind == Claim.Kind.DEED ? 1 : c.kind == Claim.Kind.EXT ? 2 : 0); q.putInt("id", c.id);
         var joint = net.indcomplex.campus.SiteSale.look(p, ow, d, c);   // 042 milsite: every plot that goes with it
@@ -243,7 +243,7 @@ public final class PropertyNet {
     }
 
     static String partner(ServerPlayer p, PropertyData d, Claim c, String name, boolean add) {
-        if (c == null || !p.getUUID().equals(c.owner)) return "Only the owner can manage partners.";
+        if (!mayManage(p, c)) return "Only the owner or a company partner can manage partners.";
         if (name.isBlank()) return "Type a player name first.";
         if (add) {
             UUID u = null; String real = name;
@@ -282,18 +282,38 @@ public final class PropertyNet {
         return "Sold back. " + String.format("$%,d", back) + " split between " + n + " of " + co + ": you got " + String.format("$%,d", mine) + ".";
     }
 
-    /** Called while the company still exists: remember who was in it, for the split above. */
+    /** Called while the company still exists: return solo founder's land cleanly to personal, or record heirs and clear dead biz id. */
     public static void companyClosed(net.minecraft.server.MinecraftServer s, net.indcomplex.business.BizData.Biz b) {
         for (var m : b.members.keySet()) if (b.role(m) == net.indcomplex.business.BizData.OWNER) { net.indcomplex.mining.OreWork.companyClosed(s, b.id, m); break; }
         PropertyData d = PropertyData.get(s.overworld());
         java.util.List<Claim> all = new java.util.ArrayList<>(d.lots.values());
         all.addAll(d.deeds); all.addAll(d.exts);
+        boolean solo = b.members.size() == 1;
+        UUID soleHeir = solo ? b.members.keySet().iterator().next() : null;
+        String soleName = solo ? b.nameOf(soleHeir) : "";
         for (Claim c : all) {
-            if (c.owner == null || !b.id.equals(c.biz) || !c.heirs.isEmpty()) continue;   // a first list stays
-            c.heirsOf = b.name;
-            for (var m : b.members.keySet()) c.heirs.put(m, b.nameOf(m));
+            if (c.owner == null || !b.id.equals(c.biz)) continue;
+            c.biz = "";
+            if (solo) {
+                c.owner = soleHeir;
+                if (soleName != null && !soleName.isEmpty()) c.ownerName = soleName;
+                c.heirs.clear();
+                c.heirsOf = "";
+            } else if (c.heirs.isEmpty()) {   // a first list stays
+                c.heirsOf = b.name;
+                for (var m : b.members.keySet()) c.heirs.put(m, b.nameOf(m));
+            }
             d.setDirty();
         }
+    }
+
+    /** True when p owns c personally, or is an owner/partner of the active company holding c. */
+    private static boolean mayManage(ServerPlayer p, Claim c) {
+        if (c == null || c.owner == null) return false;
+        if (p.getUUID().equals(c.owner)) return true;
+        if (!c.company()) return false;
+        var co = net.indcomplex.business.BizData.get(p.server).biz.get(c.biz);
+        return co != null && co.role(p.getUUID()) >= net.indcomplex.business.BizData.PARTNER;
     }
 
     // ---------------------------------------------------------------- person <-> company
@@ -457,7 +477,7 @@ public final class PropertyNet {
         m.putString("biz", c.business == null ? "" : c.business);
         m.putString("owner", c.ownerLabel()); m.putBoolean("company", c.company()); m.putInt("split", c.heirs.size()); m.putString("splitOf", c.heirsOf); m.putBoolean("canMove", canMove(p, c)); m.putBoolean("canBack", canTakeBack(p, c));
         var co = companyOf(p); m.putString("myCompany", co == null ? "" : co.name);
-        m.putBoolean("isOwner", p.getUUID().equals(c.owner));
+        m.putBoolean("isOwner", mayManage(p, c));
         m.putBoolean("built", c.built || ext);
         ListTag pl = new ListTag();
         for (String n : c.partners.values()) pl.add(StringTag.valueOf(n));

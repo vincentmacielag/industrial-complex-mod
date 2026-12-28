@@ -188,7 +188,11 @@ public final class PartsDesk {
         if (c == null || !DefenseContracts.ours(c) || c.state != ContractBoard.S_AWARDED) {
             return new Purchase(false, "Parts Desk requires an active signed country defense contract.", 0, List.of());
         }
-        if (!p.getUUID().equals(c.winner)) {
+        String acc = DefenseContracts.accountOf(s, c);
+        boolean canBuy = p.getUUID().equals(c.winner)
+                || net.indcomplex.business.Business.canUse(p.getUUID(), c.winner)
+                || Crew.role(s, acc, p.getUUID()) >= 0;
+        if (!canBuy) {
             return new Purchase(false, "Only the holder of contract #" + contractId + " may use its Parts Desk.", 0, List.of());
         }
         if (!isDeskItem(id)) {

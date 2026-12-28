@@ -96,6 +96,19 @@ public final class Gate {
                 + " Ministry of Trade on your Tablet (Licenses app) while inside " + nationName(nation) + ".";
     }
 
+    /** Returns a UUID (owner or a co-op company member) holding the required license, or null. */
+    private static UUID licensedFor(net.minecraft.server.MinecraftServer server, LicData d, UUID owner, String kind, String nation) {
+        if (owner == null) return null;
+        if (d.has(owner, kind, nation)) return owner;
+        for (var b : net.indcomplex.business.BizData.get(server).biz.values()) {
+            if (b.role(owner) < 0) continue;
+            for (UUID m : b.members.keySet()) {
+                if (d.has(m, kind, nation)) return m;
+            }
+        }
+        return null;
+    }
+
     /** Player picks a job on a machine: true if allowed (records them as the license holder). Else tells them why. */
     public static boolean selectOk(ServerPlayer p, ProductionMachineBlockEntity be, Job job) {
         String kind = kindOf(job);
@@ -103,7 +116,8 @@ public final class Gate {
         String nation = nationAt(lv, be.getBlockPos());
         if (nation == null) return true;
         LicData d = LicData.get(p.server);
-        if (d.has(p.getUUID(), kind, nation)) { d.holders.put(key(lv, be.getBlockPos()), p.getUUID()); d.setDirty(); return true; }
+        UUID ok = licensedFor(p.server, d, p.getUUID(), kind, nation);
+        if (ok != null) { d.holders.put(key(lv, be.getBlockPos()), ok); d.setDirty(); return true; }
         p.displayClientMessage(Component.literal(denyText(kind, nation)).withStyle(ChatFormatting.RED), false);
         return false;
     }
@@ -118,10 +132,42 @@ public final class Gate {
         LicData d = LicData.get(server);
         String k = key(lv, be.getBlockPos());
         UUID h = d.holders.get(k);
-        if (h != null && d.has(h, kind, nation)) return true;
+        if (h != null) {
+            if (d.has(h, kind, nation)) return true;
+            UUID ok = licensedFor(server, d, h, kind, nation);
+            if (ok != null) { d.holders.put(k, ok); d.setDirty(); return true; }
+        }
+        String rKey = lv.dimension().location() + "|" + be.getBlockPos().asLong();
+        net.indcomplex.shop.ShopRegistry.Rec rec = net.indcomplex.shop.ShopRegistry.get(server).recs.get(rKey);
+        if (rec != null && rec.owner != null) {
+            UUID ok = licensedFor(server, d, rec.owner, kind, nation);
+            if (ok != null) { d.holders.put(k, ok); d.setDirty(); return true; }
+        }
+        if (lv.dimension() == net.minecraft.world.level.Level.OVERWORLD) {
+            net.indcomplex.property.Claim c = net.indcomplex.property.PropertyData.get(lv).claimAt(be.getBlockPos().getX(), be.getBlockPos().getZ());
+            if (c != null) {
+                UUID ok = licensedFor(server, d, c.owner, kind, nation);
+                if (ok == null) {
+                    for (UUID partner : c.partners.keySet()) {
+                        ok = licensedFor(server, d, partner, kind, nation);
+                        if (ok != null) break;
+                    }
+                }
+                if (ok == null && c.company()) {
+                    var b = net.indcomplex.business.BizData.get(server).biz.get(c.biz);
+                    if (b != null) {
+                        for (UUID m : b.members.keySet()) {
+                            if (d.has(m, kind, nation)) { ok = m; break; }
+                        }
+                    }
+                }
+                if (ok != null) { d.holders.put(k, ok); d.setDirty(); return true; }
+            }
+        }
         for (ServerPlayer sp : lv.players()) {
             if (sp.distanceToSqr(be.getBlockPos().getX(), be.getBlockPos().getY(), be.getBlockPos().getZ()) > 48 * 48) continue;
-            if (d.has(sp.getUUID(), kind, nation)) { d.holders.put(k, sp.getUUID()); d.setDirty(); return true; }
+            UUID ok = licensedFor(server, d, sp.getUUID(), kind, nation);
+            if (ok != null) { d.holders.put(k, ok); d.setDirty(); return true; }
         }
         return false;
     }

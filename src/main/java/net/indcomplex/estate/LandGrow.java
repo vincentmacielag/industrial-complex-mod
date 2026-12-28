@@ -116,14 +116,23 @@ public final class LandGrow {
 
     // ------------------------------------------------------------------ offers
 
-    /** null = this player may buy land for this site, else why not. One site = one owner and one payer. */
+    /** True when p owns c personally, or is an owner/partner of the active company holding c. */
+    private static boolean mayManage(ServerPlayer p, Claim c) {
+        if (c == null || c.owner == null) return false;
+        if (p.getUUID().equals(c.owner)) return true;
+        if (!c.company()) return false;
+        var b = net.indcomplex.business.BizData.get(p.server).biz.get(c.biz);
+        return b != null && b.role(p.getUUID()) >= net.indcomplex.business.BizData.PARTNER;
+    }
+
+    /** null = this player may buy land for this site, else why not. One site = one owner or company and one payer. */
     private static String mayGrow(ServerPlayer p, EstateData.Site site) {
         if (!Estate.on() || !Land.on()) return "Growing land is switched off on this server.";
         if (site == null) return "That site is gone.";
         List<Claim> c = Estate.claims(p.server.overworld(), site);
         if (c.isEmpty()) return "That site has no land.";
         Claim first = c.get(0);
-        if (!p.getUUID().equals(first.owner)) return "Only " + first.ownerName + ", who owns this land, may add to it.";
+        if (!mayManage(p, first)) return "Only " + (first.company() ? "an owner or partner of " + first.ownerLabel() : first.ownerName + ", who owns this land,") + " may add to it.";
         String biz = first.company() ? first.biz : "";
         if (!biz.equals(Business.payerOf(p))) return biz.isEmpty() ? "This is your own land. Switch paying to your own money in the Tablet, then try again."
                 : "This land belongs to " + Business.nameOf(biz) + ". Switch paying to it in the Tablet, then try again.";
@@ -248,8 +257,8 @@ public final class LandGrow {
         EstateData.Site site = data.sites.get(siteId);
         ServerLevel ow = p.server.overworld();
         List<Claim> mine = site == null ? List.of() : Estate.claims(ow, site);
-        if (mine.isEmpty() || !p.getUUID().equals(mine.get(0).owner)) return Outcome.no("Only the land owner may join plots.");
-        String biz = mine.get(0).biz;
+        if (mine.isEmpty() || !mayManage(p, mine.get(0))) return Outcome.no("Only the land owner or a company partner may join plots.");
+        Claim first = mine.get(0);
         List<Area> land = new ArrayList<>(Estate.areas(ow, site));
         int joined = 0;
         boolean again = true;
@@ -257,7 +266,7 @@ public final class LandGrow {
             again = false;
             for (Claim c : PropertyData.get(ow).deeds) {
                 Area a = Area.of(c);
-                if (site.claims.contains(c.id) || !p.getUUID().equals(c.owner) || !c.biz.equals(biz)) continue;
+                if (site.claims.contains(c.id) || !Estate.sameHolder(c, first)) continue;
                 if (land.stream().anyMatch(a::intersects) || land.stream().noneMatch(l -> Estate.attached(l, a))) continue;
                 EstateData.Site other = data.holding(c.id);
                 if (other == null) { site.claims.add(c.id); land.add(a); }

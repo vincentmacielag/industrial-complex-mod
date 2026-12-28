@@ -732,7 +732,9 @@ public abstract class AutomatonEntity extends PathfinderMob {
         switch (walker.walk(this, s.pos, speedMod())) {
             case WALKING -> { return S_MOVE; }
             case GAVE_UP -> { giveUp(sl, s.pos, tend); return S_STUCK; }
-            case ARRIVED -> { }
+            case ARRIVED -> {
+                if (owner != null) net.indcomplex.orders.OrderManager.get(sl.getServer()).clearWalkTrouble(owner, s.pos);
+            }
         }
         if (workCd > 0) return S_WORK;
         getLookControl().setLookAt(s.pos.getX() + .5, s.pos.getY() + .5, s.pos.getZ() + .5);
@@ -752,21 +754,23 @@ public abstract class AutomatonEntity extends PathfinderMob {
      *  given free, and the owner hears which block it is. */
     private void giveUp(ServerLevel sl, BlockPos target, boolean tend) {
         BlockPos d = findDock(sl), back = d != null ? d : home;
+        boolean bookingPc = tend && job.isBookingComputer();
         waitReason = "Can't walk to the " + describe(target) + " at " + target.toShortString() + ": clear a path to it.";
         BlockPos door = pathing.tooNarrowDoor(Walker.stands(sl, target));
         if (door != null) waitReason = "The cart is too wide for the door at " + door.getX() + " " + door.getY() + " " + door.getZ()
                 + ". Use a gate, a garage door or an open doorway 1 block wide, or a shop robot.";
         Player o = owner == null ? null : sl.getPlayerByUUID(owner);
-        boolean quiet = net.indcomplex.shop.Crew.on() && getServer() != null && owner != null
+        boolean quiet = bookingPc || net.indcomplex.shop.Crew.on() && getServer() != null && owner != null
                 && net.indcomplex.orders.OrderManager.get(getServer()).walkTrouble(owner, target, label() + ": " + waitReason);
         if (!quiet && o != null && msgCd == 0) { msgCd = 1200; o.displayClientMessage(Component.literal("[Robots] " + waitReason), false); }
-        if (back != null && net.indcomplex.core.ChunkGate.has(sl, back)) {
+        if (!bookingPc && back != null && net.indcomplex.core.ChunkGate.has(sl, back)) {
             double y = back.getY() + (d != null ? 0.125 : 0);
             if (sl.noCollision(this, getBoundingBox().move(back.getX() + .5 - getX(), y - getY(), back.getZ() + .5 - getZ()))) teleportTo(back.getX() + .5, y, back.getZ() + .5);
         }
         boolean fell = getY() < target.getY() - 16;   // still far under its work: "clear a path" would send the owner looking in the wrong place
         if (fell) waitReason = "The robot fell down to " + blockPosition().toShortString() + ": pick it up.";
-        workCd = 0; restCd = 200;
+        workCd = 0; restCd = bookingPc ? 20 : 200;
+        if (bookingPc) waitReason = "";
         if (tend) { steps.clear(); job.cannotReach(target, door == null && !fell ? null : waitReason); }
     }
 
