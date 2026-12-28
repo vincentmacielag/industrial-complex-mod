@@ -1,0 +1,215 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The gun in front of the camera: held at the hip or up to the eye, kicking, and taken apart for a reload.
+// Places on a gun are model pixels, places in front of the camera are blocks: right, up, backwards.
+
+const VIEW_MUL: f32 = 0.4
+const EYE_RELIEF: f32 = 0.3
+// Drawn this much nearer and smaller, which looks the same and keeps the barrel out of walls.
+const NEARER: f32 = 0.35
+const RAISE_TICKS: f32 = 5.0
+
+@derive(Copy, Eq)
+enum ReloadKind { Mag, Revolver, Tube, Rocket }
+
+@derive(Copy)
+pub struct GunShape {
+    scale: f32, grip: [f32; 3], muzzle: [f32; 3], eject: [f32; 3], optic: [f32; 3], barrel: [f32; 3], under: [f32; 3]
+    optic_ok: bool, under_ok: bool, bolt_action: bool, has_mag: bool
+    zoom: f32, aim_zoom: f32, sight_y: f32, travel: f32, pub flash: f32
+    mag: [f32; 3], reload: ReloadKind
+}
+
+@derive(Copy, Eq)
+enum PartKind { Body, Bolt, Mag, Fitted }
+
+/// One model of the gun: `meta` makes the item look like that part.
+@derive(Copy)
+struct GunPart { kind: PartKind, item: u64, meta: u32, off: [f32; 3] }
+
+@derive(Copy)
+struct ReloadPose { pitch: f32 = 0.0, roll: f32 = 0.0, yaw: f32 = 0.0, lower: f32 = 0.0, bolt: f32 = 0.0, mag: [f32; 3] = [0.0, 0.0, 0.0], no_mag: bool = false }
+
+/// Where a gun is: a pixel `p` of it lands on `at + turn * ((p - pivot) * scale)`, in blocks from the eye.
+@derive(Copy)
+pub struct GunPose { at: [f32; 3], turn: anim.Quat, scale: [f32; 3], pivot: [f32; 3] }
+
+/// What moves a gun this frame, all from 0 to 1 except `kick`.
+@derive(Copy)
+pub struct GunMotion { pub aim: f32, pub kick: f32, pub raise: f32, pub bolt: f32, pub reload: f32 = -1.0, pub time: f32 = 0.0 }
+
+pub fn gun_shapes() -> Vec<GunShape> {
+    let t = ic_core.Table.parse(fight_table("gun_view"))
+    let out: Vec<GunShape> = []
+    for i in 0..t.len() {
+        out.push(GunShape { scale: bits(t, i, "scale_bits"), grip: pixels(t, i, "grip_r"), muzzle: pixels(t, i, "muzzle"), eject: pixels(t, i, "eject"), optic: pixels(t, i, "optic"),
+            barrel: pixels(t, i, "muzzle_mount"), under: pixels(t, i, "under"), optic_ok: yes(t, i, "optic_ok"), under_ok: yes(t, i, "under_ok"), bolt_action: yes(t, i, "bolt"), has_mag: yes(t, i, "has_mag"),
+            zoom: bits(t, i, "zoom_bits"), aim_zoom: 1.0 / bits(t, i, "ads_fov_bits"), sight_y: bits(t, i, "sight_y_bits"), travel: bits(t, i, "bolt_travel_bits"), flash: bits(t, i, "flash_bits"),
+            mag: pixels(t, i, "mag_pt"), reload: match t.text(i, t.col("reload")) { "revolver" => .Revolver, "tube" => .Tube, "rocket" => .Rocket, _ => .Mag } })
+    }
+    out
+}
+
+fn bits(t: ic_core.Table, i: u64, name: str) -> f32 { f32.from_bits(t.int(i, t.col(name)).to_u32()) }
+fn yes(t: ic_core.Table, i: u64, name: str) -> bool { t.int(i, t.col(name)) == 1 }
+fn pixels(t: ic_core.Table, i: u64, name: str) -> [f32; 3] { three_bits(t.text(i, t.col(name))) }
+fn three_bits(s: str) -> [f32; 3] {
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    let k = 0u64
+    for w in s.split(",") {
+        if k < 3 { out[k] = f32.from_bits((std.num.parse_i64(w) ?? 0).to_u32()) }
+        k += 1
+    }
+    out
+}
+
+fn part_meta(model: str) -> u32 needs { marrow.Ui } { text_meta("minecraft:item_model", model) }
+
+/// A short text value as the game's own tag: type 8, big endian length, bytes.
+fn text_meta(key: str, text: str) -> u32 needs { marrow.Ui } {
+    let raw: Vec<u8> = [8, 0, text.len().to_u8()]
+    for i in 0..text.len() { raw.push(text.byte(i)) }
+    ic_host.look_meta(key, raw)
+}
+
+const CAMO_NAMES: [str; 7] = ["", "__black", "__tan", "__woodland", "__desert", "__arctic", "__carbon"]
+
+/// The models a held gun is put together from, and how far each is moved.
+fn gun_part_names(g: GunShape, name: str, h: ic_fight.HeldGun) -> Vec<(PartKind, str, [f32; 3])> {
+    let none: [f32; 3] = [0.0, 0.0, 0.0]
+    let camo = CAMO_NAMES[std.num.min(h.camo.to_u64(), 6)]
+    let out: Vec<(PartKind, str, [f32; 3])> = [(.Body, "gun/${name}_body${camo}", none), (.Bolt, "gun/${name}_bolt${camo}", none)]
+    if g.has_mag { out.push((.Mag, if h.ext_mag { "gun/${name}_magx" } else { "gun/${name}_mag" }, none)) }
+    for m in [(ic_fight.Mount.Optic, h.optic, g.optic_ok, g.optic), (ic_fight.Mount.Muzzle, h.muzzle, true, g.barrel), (ic_fight.Mount.Under, h.under, g.under_ok, g.under)] {
+        let what = ic_fight.mount_item(m.0, m.1)
+        if m.2 && what.len() > 0 { out.push((.Fitted, "att/${what}", [m.3[0] - 8.0, m.3[1] - 8.0, m.3[2] - 8.0])) }
+    }
+    out
+}
+
+pub fn gun_model(g: GunShape, name: str, h: ic_fight.HeldGun, mut out: Vec<GunPart>) needs { marrow.Ui } {
+    out.clear()
+    let item = content.id_hash("indcomplex", name)
+    for (kind, part, off) in gun_part_names(g, name, h) { out.push(GunPart { kind: kind, item: item, meta: part_meta("indcomplex:${part}"), off: off }) }
+}
+
+/// How much nearer things look when aiming.
+pub fn gun_zoom(g: GunShape, h: ic_fight.HeldGun) -> f32 {
+    if g.zoom > 1.01 { return g.zoom }
+    if !g.optic_ok { return g.aim_zoom }
+    match h.optic { 1 => 1.25, 2 => 1.35, 3 => 4.0, 4 => 8.0, _ => g.aim_zoom }
+}
+
+fn smooth(t: f32) -> f32 {
+    let c = std.f32.clamp(t, 0.0, 1.0)
+    c * c * (3.0 - 2.0 * c)
+}
+fn ease(r: f32, a: f32, b: f32) -> f32 { smooth((r - a) / (b - a)) }
+fn mix(t: f32, a: f32, b: f32) -> f32 { a + (b - a) * t }
+fn hump(t: f32) -> f32 { std.f32.sin(3.1415927 * std.f32.clamp(t, 0.0, 1.0)) }
+
+/// The gun during a reload that is `r` of the way through.
+fn reload_pose(g: GunShape, r: f32) -> ReloadPose {
+    let o = ReloadPose {}
+    if r < 0.0 { return o }
+    match g.reload {
+        .Revolver => {
+            let a = ease(r, 0.0, 0.15) * (1.0 - ease(r, 0.88, 1.0))
+            o.roll = -38.0 * a
+            o.pitch = 10.0 * a
+            o.yaw = 8.0 * a
+        },
+        .Tube => {
+            let a = ease(r, 0.0, 0.12) * (1.0 - ease(r, 0.92, 1.0))
+            o.pitch = 24.0 * a
+            o.roll = -28.0 * a
+            if r > 0.8 && r < 0.92 { o.bolt = hump(ease(r, 0.8, 0.92)) }
+        },
+        .Rocket => {
+            let a = ease(r, 0.0, 0.2) * (1.0 - ease(r, 0.85, 1.0))
+            o.pitch = -10.0 * a
+            o.lower = 0.1 * a
+            o.roll = 10.0 * a
+        },
+        .Mag => {
+            let a = ease(r, 0.0, 0.14) * (1.0 - ease(r, 0.9, 1.0))
+            o.pitch = 12.0 * a
+            o.roll = -20.0 * a
+            o.yaw = -5.0 * a
+            if r >= 0.14 && r < 0.32 {
+                // The old magazine drops out and swings away.
+                let d = std.num.max((ease(r, 0.14, 0.32) - 0.45) / 0.55, 0.0f32)
+                o.mag = [-d * 3.0, -d * d * 26.0, d * 2.0]
+                o.no_mag = d > 0.95
+            } else if r >= 0.32 && r < 0.5 { o.no_mag = true }
+            else if r >= 0.5 && r < 0.68 {
+                let u = 1.0 - ease(r, 0.5, 0.68)
+                o.mag = [-13.0 * u, -26.0 * u, 5.0 * u]
+            } else if r >= 0.68 && r < 0.78 { o.mag = [0.0, -1.2 * (1.0 - ease(r, 0.68, 0.78)), 0.0] }
+            else if r >= 0.829 && r < 0.92 { o.bolt = hump(((r - 0.78) / 0.14 - 0.35) / 0.65) }
+        },
+    }
+    o
+}
+
+fn turned(axis: u64, degrees: f32) -> anim.Quat {
+    let a: [f32; 3] = [0.0, 0.0, 0.0]
+    a[axis] = 1.0
+    anim.quat_from_axis_angle(math.V3 { x: a[0], y: a[1], z: a[2] }, degrees * 0.017453292)
+}
+
+/// `flat` is how much smaller the lens makes things than the one guns are posed for; it undoes the zoom of the world.
+pub fn gun_pose(g: GunShape, h: ic_fight.HeldGun, m: GunMotion, flat: f32) -> GunPose {
+    let a = m.aim
+    let rl = reload_pose(g, m.reload)
+    let short = g.scale >= 0.049
+    let rocket = g.reload == .Rocket
+    let hip: [f32; 4] = if short { [0.15, -0.27, -0.55, 15.0] } else if rocket { [0.2, -0.25, -0.52, 6.0] } else { [0.12, -0.25, -0.52, 11.0] }
+    let eye: [f32; 4] = if rocket { [0.3, -0.24, -0.55, 7.0] } else { [0.0, 0.0, -EYE_RELIEF, 0.0] }
+    // The rear of the sight goes in front of the eye.
+    let sight: [f32; 3] = if rocket { g.grip }
+        else if h.optic != 0 && g.optic_ok { [8.0, g.optic[1] + (match h.optic { 1 => 2.55f32, 2 => 3.0, 3 => 3.4, _ => 3.9 }), g.optic[2]] }
+        else { [8.0, g.sight_y - 0.6 + (if h.gun == ASSAULT_RIFLE { 2.0f32 } else { 0.0f32 }), g.grip[2] - 1.0] }
+    let calm = 1.0 - a * 0.85
+    let down = 1.0 - smooth(m.raise)
+    let at: [f32; 3] = [mix(a, hip[0], eye[0]) + std.f32.sin(m.time * 0.07) * 0.0025 * calm,
+        mix(a, hip[1], eye[1]) + std.f32.cos(m.time * 0.09) * 0.002 * calm - down * 0.75 - rl.lower,
+        mix(a, hip[2], eye[2]) + m.kick * 0.045 * g.flash * (1.0 - 0.45 * a) + down * 0.15]
+    let up = m.kick * (if g.scale > 0.045 { 9.0f32 } else { 5.5f32 }) * (1.0 - 0.4 * a) - down * 35.0 + rl.pitch
+    let turn = anim.quat_mul(anim.quat_mul(turned(1, mix(a, hip[3], eye[3]) + rl.yaw), turned(0, up)), turned(2, rl.roll + down * 10.0))
+    let k = g.scale * VIEW_MUL
+    GunPose { at: [at[0] * flat, at[1] * flat, at[2]], turn: turn, scale: [k * flat, k * flat, k],
+        pivot: [mix(a, g.grip[0], sight[0]), mix(a, g.grip[1], sight[1]), mix(a, g.grip[2], sight[2])] }
+}
+
+// Its place in data/fight/gun_view.tsv; the test checks the name.
+const ASSAULT_RIFLE: i32 = 4
+
+/// Where a pixel of the gun is, in front of the camera.
+pub fn GunPose.point(p: GunPose, px: [f32; 3]) -> [f32; 3] {
+    let v = anim.quat_rotate_vec(p.turn, math.V3 { x: (px[0] - p.pivot[0]) * p.scale[0], y: (px[1] - p.pivot[1]) * p.scale[1], z: (px[2] - p.pivot[2]) * p.scale[2] })
+    [p.at[0] + v.x, p.at[1] + v.y, p.at[2] + v.z]
+}
+
+/// Turns what is in front of the camera into the world's directions.
+pub fn camera_turn(yaw: f32, pitch: f32) -> anim.Quat { anim.quat_mul(turned(1, 180.0 - yaw), turned(0, -pitch)) }
+pub fn in_world(cam: anim.Quat, p: [f32; 3]) -> [f32; 3] {
+    let v = anim.quat_rotate_vec(cam, math.V3 { x: p[0], y: p[1], z: p[2] })
+    [v.x, v.y, v.z]
+}
+
+/// The parts of a gun as item models around the camera at `eye`.
+pub fn gun_draws(g: GunShape, parts: [GunPart], p: GunPose, m: GunMotion, eye: [f64; 3], cam: anim.Quat, mut out: Vec<marrow.WorldItemInstance>) {
+    let rl = reload_pose(g, m.reload)
+    let bolt = std.num.max(std.num.min(m.bolt * (if g.bolt_action { 1.6f32 } else { 1.0f32 }), 1.0f32), rl.bolt) * g.travel
+    let turn = anim.quat_mul(cam, p.turn)
+    for part in parts {
+        if part.kind == .Mag && rl.no_mag { continue }
+        let off: [f32; 3] = match part.kind { .Bolt => [0.0, 0.0, bolt], .Mag => rl.mag, _ => part.off }
+        let at = in_world(cam, p.point([8.0 + off[0], 8.0 + off[1], 8.0 + off[2]]))
+        // An item model is a block of 16 pixels around its middle.
+        let k = 16.0 * NEARER
+        out.push(ic_host.item_at(part.item, part.meta, [eye[0] + (at[0] * NEARER).to_f64(), eye[1] + (at[1] * NEARER).to_f64(), eye[2] + (at[2] * NEARER).to_f64()],
+            [turn.x, turn.y, turn.z, turn.w], [p.scale[0] * k, p.scale[1] * k, p.scale[2] * k]))
+    }
+}

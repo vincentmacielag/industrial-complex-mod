@@ -1,0 +1,470 @@
+namespace ic_people
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(Copy, bind.Pack)
+pub struct Place {
+    pub x: i64
+    pub y: i64
+    pub z: i64
+}
+
+pub fn place(x: i64, y: i64, z: i64) -> Place {
+    Place { x: x, y: y, z: z }
+}
+
+pub fn place_long(p: Place) -> i64 {
+    block_pos_long(p.x, p.y, p.z)
+}
+
+pub fn dist_sqr(first: Place, second: Place) -> i64 {
+    let dx = first.x - second.x
+    let dy = first.y - second.y
+    let dz = first.z - second.z
+    dx * dx + dy * dy + dz * dz
+}
+
+pub struct NearbyNpc {
+    pub id: i64
+    pub role: str
+    pub group: str
+    pub home: Place
+}
+
+pub struct RoutineNpc {
+    pub id: i64
+    pub role: str
+    pub group: str
+    pub pos: Place
+    pub home: Place
+    pub passenger: bool
+    pub has_target: bool
+    pub nav_done: bool
+}
+
+pub struct RoutineWorld {
+    pub day_time: i64
+    /// From `Days`, not the clock.
+    pub day: i64
+    pub has_town_center: bool
+    pub town_center: Place
+    pub bars: Vec<Place>
+    pub nearby: Vec<NearbyNpc>
+}
+
+@derive(Copy)
+pub struct RoutineCache {
+    pub has_work: bool
+    pub work_day: i64
+    pub work: Place
+    pub has_lunch: bool
+    pub lunch_day: i64
+    pub lunch: Place
+    pub has_bed: bool
+    pub bed_day: i64
+    pub bed: Place
+    pub rt_goal: i64
+}
+
+pub fn routine_cache() -> RoutineCache {
+    RoutineCache {
+        has_work: false, work_day: 0, work: place(0, 0, 0),
+        has_lunch: false, lunch_day: 0, lunch: place(0, 0, 0),
+        has_bed: false, bed_day: 0, bed: place(0, 0, 0),
+        rt_goal: 0,
+    }
+}
+
+@derive(Copy)
+pub struct RoutineOutcome {
+    pub handled: bool
+    pub moved: bool
+    pub target_x: f64
+    pub target_y: f64
+    pub target_z: f64
+    pub speed: f64
+    pub walker: bool
+}
+
+priv fn no_outcome() -> RoutineOutcome {
+    RoutineOutcome { handled: false, moved: false, target_x: 0.0, target_y: 0.0, target_z: 0.0, speed: 0.0, walker: false }
+}
+
+pub fn nearest_bar(bars: Vec<Place>, from: Place, limit_sq: i64) -> Option<Place> {
+    let best = place(0, 0, 0)
+    let best_distance: i64 = 9223372036854775807
+    let found = false
+    for index in 0..bars.len() {
+        let d = dist_sqr(bars[index], from)
+        if !found || d < best_distance {
+            if d.to_f64() < limit_sq.to_f64() {
+                best_distance = d
+                best = bars[index]
+                found = true
+            }
+        }
+    }
+    if found { Option.Some(best) } else { Option.None }
+}
+
+pub fn routine_around(npc_id: i64, p: Place, r: i64) -> Place {
+    let h = ic_site.glow_hash(npc_id, 1, 7)
+    let width = 2 * r + 1
+    place(p.x + h % width - r, p.y, p.z + ((h >> 8) % width) - r)
+}
+
+priv fn nearby_in_box_vert(nearby_item: Place, around: Place, vertical: i64) -> bool {
+    let entity_x = nearby_item.x.to_f64() + 0.5
+    let entity_y = nearby_item.y.to_f64()
+    let entity_z = nearby_item.z.to_f64() + 0.5
+    let around_x = around.x.to_f64()
+    let around_y = around.y.to_f64()
+    let around_z = around.z.to_f64()
+    let vertical_f = vertical.to_f64()
+    entity_x + 0.3 > around_x - 90.0 && entity_x - 0.3 < around_x + 91.0
+        && entity_y + 1.8 > around_y - vertical_f && entity_y < around_y + vertical_f + 1.0
+        && entity_z + 0.3 > around_z - 90.0 && entity_z - 0.3 < around_z + 91.0
+}
+
+priv fn nearby_in_box(nearby_item: Place, around: Place) -> bool {
+    nearby_in_box_vert(nearby_item, around, 40)
+}
+
+fn is_post(npc: NearbyNpc, self_id: i64, around: Place, want_group: str) -> bool {
+    npc.id != self_id && npc.group == want_group && nearby_in_box(npc.home, around)
+}
+
+/// One of the places people of `want_group` live at round here, the same one for the same `pick`: they count in the
+/// order of their block numbers.
+pub fn routine_post(self_id: i64, around: Place, nearby: Vec<NearbyNpc>, want_group: str, pick: i64) -> Option<Place> {
+    let count = 0i64
+    for npc in nearby { if is_post(npc, self_id, around, want_group) { count += 1 } }
+    if count == 0 { return .None }
+    let want = jmod(pick, count)
+    for npc in nearby {
+        if !is_post(npc, self_id, around, want_group) { continue }
+        let key = place_long(npc.home)
+        let below = 0i64
+        let same = 0i64
+        for other in nearby {
+            if !is_post(other, self_id, around, want_group) { continue }
+            let k = place_long(other.home)
+            if k < key { below += 1 } else if k == key { same += 1 }
+        }
+        if want >= below && want < below + same { return .Some(npc.home) }
+    }
+    .None
+}
+
+pub fn routine_work(npc: RoutineNpc, world: RoutineWorld, mut cache: RoutineCache) -> Place {
+    let day = world.day
+    if cache.has_work && cache.work_day == day { return cache.work }
+    let shop: Option<Place> = if npc.id % 5 != 0 { routine_post(npc.id, npc.home, world.nearby, "shop", npc.id * 31) } else { .None }
+    let pick = place(0, 0, 0)
+    let has_pick = false
+    if shop is .Some(base) {
+        pick = place(base.x + npc.id % 3 - 1, base.y, base.z + 2)
+        has_pick = true
+    } else if world.has_town_center {
+        let center = world.town_center
+        let anchor = place(npc.home.x, center.y, npc.home.z)
+        if dist_sqr(center, anchor).to_f64() < 19600.0 {
+            pick = routine_around(npc.id, place(center.x, npc.home.y, center.z), 9)
+            has_pick = true
+        }
+    }
+    let result = if has_pick { pick } else { npc.home }
+    cache.has_work = true
+    cache.work_day = day
+    cache.work = result
+    result
+}
+
+pub fn routine_lunch(npc: RoutineNpc, world: RoutineWorld, mut cache: RoutineCache) -> Place {
+    let day = world.day
+    if cache.has_lunch && cache.lunch_day == day { return cache.lunch }
+    let pick = place(npc.home.x, npc.home.y, npc.home.z)
+    let has_pick = false
+    if nearest_bar(world.bars, npc.home, 25600) is .Some(bar) {
+        pick = bar
+        has_pick = true
+    }
+    if !has_pick {
+        if routine_post(npc.id, npc.home, world.nearby, "park", npc.id) is .Some(park) {
+            pick = park
+            has_pick = true
+        }
+    }
+    let result = if has_pick {
+        routine_around(npc.id, pick, 3)
+    } else {
+        routine_work(npc, world, mut cache)
+    }
+    cache.has_lunch = true
+    cache.lunch_day = day
+    cache.lunch = result
+    result
+}
+
+pub fn routine_evening(npc: RoutineNpc, world: RoutineWorld, mut cache: RoutineCache) -> Place {
+    let k = npc.id % 4
+    if k >= 2 { return npc.home }
+    if k == 0 {
+        if nearest_bar(world.bars, npc.home, 25600) is .Some(bar) {
+            return routine_around(npc.id, bar, 2)
+        }
+    }
+    routine_lunch(npc, world, mut cache)
+}
+
+pub fn routine_bed(npc: RoutineNpc, world: RoutineWorld, mut cache: RoutineCache) -> Place {
+    let day = world.day
+    if cache.has_bed && cache.bed_day == day { return cache.bed }
+    let best = npc.home
+    let best_distance: f64 = 1.0e18
+    for index in 0..world.nearby.len() {
+        if world.nearby[index].id != npc.id && world.nearby[index].group == ""
+            && world.nearby[index].role != "bartender" {
+            let d = dist_sqr(world.nearby[index].home, npc.home).to_f64()
+            if d < best_distance && d > 25.0 {
+                best_distance = d
+                best = world.nearby[index].home
+            }
+        }
+    }
+    cache.has_bed = true
+    cache.bed_day = day
+    cache.bed = best
+    best
+}
+
+priv fn npc_move(npc: RoutineNpc, goal: Place, speed: f64, moved: bool, walker: bool) -> RoutineOutcome {
+    RoutineOutcome {
+        handled: true,
+        moved: moved,
+        target_x: goal.x.to_f64() + 0.5,
+        target_y: goal.y.to_f64(),
+        target_z: goal.z.to_f64() + 0.5,
+        speed: speed,
+        walker: walker,
+    }
+}
+
+pub fn routine_town_npc(tables: Tables, npc: RoutineNpc, world: RoutineWorld, mut cache: RoutineCache,
+    mut rng: ic_core.Rng) -> RoutineOutcome {
+    if role_routine_out_id(tables, role_id(tables, npc.role)) || npc.group == "bar" ||
+        role_armed_id(tables, role_id(tables, npc.role)) {
+        return no_outcome()
+    }
+    let tod = ic_core.tod(world.day_time)
+    let post = npc.group == "shop" || npc.group == "park"
+    let speed: f64 = 0.7
+    let wander = false
+    let goal = place(0, 0, 0)
+    let has_goal = false
+    if post {
+        let away = tod >= 14000 + npc.id * 37 % 700 && tod < 23300
+        if away {
+            goal = routine_bed(npc, world, mut cache)
+            has_goal = true
+        } else {
+            goal = npc.home
+            has_goal = true
+            wander = false
+        }
+    } else {
+        let stag = npc.id * 41 % 1300
+        if tod < 1500 {
+            if tod >= stag {
+                goal = routine_work(npc, world, mut cache)
+                wander = true
+            } else {
+                goal = npc.home
+            }
+            speed = 0.75
+            has_goal = true
+        } else if tod < 5500 {
+            goal = routine_work(npc, world, mut cache)
+            wander = true
+            has_goal = true
+        } else if tod < 7000 {
+            if tod >= 5500 + npc.id * 17 % 600 {
+                goal = routine_lunch(npc, world, mut cache)
+            } else {
+                goal = routine_work(npc, world, mut cache)
+            }
+            wander = true
+            has_goal = true
+        } else if tod < 10800 {
+            goal = routine_work(npc, world, mut cache)
+            wander = true
+            has_goal = true
+        } else if tod < 13800 {
+            goal = routine_evening(npc, world, mut cache)
+            wander = true
+            has_goal = true
+        } else {
+            let owl = npc.id % 9 == 0
+            let leave = 13800 + npc.id * 53 % 1500 + (if owl { 2200 } else { 0 })
+            if tod < 23000 && tod >= leave {
+                goal = npc.home
+                has_goal = true
+            } else if tod >= 23000 {
+                goal = npc.home
+                has_goal = true
+            } else {
+                goal = routine_evening(npc, world, mut cache)
+                wander = true
+                has_goal = true
+            }
+        }
+    }
+    if !has_goal { return no_outcome() }
+    let goal_distance = dist_sqr(npc.pos, goal)
+    if goal_distance.to_f64() > 5.0 {
+        let key = place_long(goal)
+        if npc.nav_done || cache.rt_goal != key {
+            cache.rt_goal = key
+            return npc_move(npc, goal, speed, true, true)
+        }
+        return npc_move(npc, goal, speed, false, false)
+    } else if wander {
+        if rng.next_int(3) == 0 && npc.nav_done {
+            let wander_x = rng.next_int(7).to_i64() - 3
+            let wander_z = rng.next_int(7).to_i64() - 3
+            let target = place(goal.x + wander_x, goal.y, goal.z + wander_z)
+            return npc_move(npc, target, 0.5, true, false)
+        }
+    }
+    npc_move(npc, goal, speed, false, false)
+}
+
+pub struct IndustrialNpc {
+    pub id: i64
+    pub role: str
+    pub pos: Place
+    pub home: Place
+    pub has_home: bool
+    pub hired: bool
+    pub shift_end: i64
+    pub gate: Place
+    pub nav_done: bool
+}
+
+pub struct IndustrialWorld {
+    pub game_time: i64
+    pub day_time: i64
+    pub day: i64
+    pub nearby: Vec<NearbyNpc>
+}
+
+pub fn routine_industrial(npc: IndustrialNpc, world: IndustrialWorld, mut cache: RoutineCache) -> RoutineOutcome {
+    if npc.hired || !npc.has_home { return no_outcome() }
+    let tod = ic_core.tod(world.day_time)
+    if world.game_time < npc.shift_end && npc.role != "clerk" && npc.role != "guard"
+        && npc.role != "salesperson" {
+        let dist = dist_sqr(npc.pos, npc.gate)
+        if dist.to_f64() > 4.0 && npc.nav_done {
+            return RoutineOutcome { handled: true, moved: true,
+                target_x: npc.gate.x.to_f64() + 0.5, target_y: npc.gate.y.to_f64(),
+                target_z: npc.gate.z.to_f64() + 0.5, speed: 0.8, walker: false }
+        }
+        return RoutineOutcome { handled: true, moved: false, target_x: 0.0, target_y: 0.0,
+            target_z: 0.0, speed: 0.0, walker: false }
+    }
+    if npc.role != "clerk" && npc.role != "salesperson" {
+        return no_outcome()
+    }
+    let away = tod >= 14000 + npc.id * 29 % 600 && tod < 23300
+    let goal = npc.home
+    if away {
+        let day = world.day
+        if cache.has_bed && cache.bed_day == day {
+            goal = cache.bed
+        } else {
+            let best = npc.home
+            let best_distance: f64 = 1.0e18
+            for index in 0..world.nearby.len() {
+                if world.nearby[index].group == "" && world.nearby[index].role != "bartender"
+                    && nearby_in_box_vert(world.nearby[index].home, npc.home, 30) {
+                    let d = dist_sqr(world.nearby[index].home, npc.home).to_f64()
+                    if d < best_distance {
+                        best_distance = d
+                        best = world.nearby[index].home
+                    }
+                }
+            }
+            cache.has_bed = true
+            cache.bed_day = day
+            cache.bed = best
+            goal = best
+        }
+    }
+    if dist_sqr(npc.pos, goal).to_f64() > 9.0 {
+        return RoutineOutcome { handled: true, moved: true, target_x: goal.x.to_f64() + 0.5,
+            target_y: goal.y.to_f64(), target_z: goal.z.to_f64() + 0.5, speed: 0.7, walker: false }
+    }
+    RoutineOutcome { handled: away, moved: false, target_x: 0.0, target_y: 0.0, target_z: 0.0,
+        speed: 0.0, walker: false }
+}
+
+priv fn home_center_dist_sqr(pos: Place, home: Place) -> f64 {
+    let dx = (pos.x - home.x).to_f64()
+    let dy = pos.y.to_f64() - (home.y.to_f64() + 0.5)
+    let dz = (pos.z - home.z).to_f64()
+    dx * dx + dy * dy + dz * dz
+}
+
+pub fn resident_schedule(tables: Tables, npc: RoutineNpc, world: RoutineWorld, mut cache: RoutineCache,
+    mut rng: ic_core.Rng) -> RoutineOutcome {
+    if npc.passenger || npc.has_target { return no_outcome() }
+    let routine = routine_town_npc(tables, npc, world, mut cache, mut rng)
+    if routine.handled { return routine }
+    let t = world.day_time % 24000
+    let night = t >= 12800 && t < 23000
+    let evening = t >= 10800 && t < 12800
+    let goal = place(0, 0, 0)
+    let has_goal = false
+    let speed: f64 = 0.6
+    if role_routine_out_id(tables, role_id(tables, npc.role)) {
+        if home_center_dist_sqr(npc.pos, npc.home) > 9.0 {
+            goal = npc.home
+            has_goal = true
+        }
+    } else if night {
+        if home_center_dist_sqr(npc.pos, npc.home) > 6.0 {
+            goal = npc.home
+            has_goal = true
+            speed = 0.8
+        }
+    } else if !evening || !(npc.role == "gossip" || npc.group == "bar") {
+        if npc.group != "shop" && npc.role != "trader" {
+            if rng.next_int(3) == 0 {
+                let dx = rng.next_int(13).to_i64() - 6
+                let dz = rng.next_int(13).to_i64() - 6
+                goal = place(npc.home.x + dx, npc.home.y, npc.home.z + dz)
+                has_goal = true
+                if npc.group == "park" {
+                    let park_x = rng.next_int(9).to_i64() - 4
+                    let park_z = rng.next_int(9).to_i64() - 4
+                    goal = place(npc.home.x + park_x, npc.home.y, npc.home.z + park_z)
+                }
+            }
+        } else if home_center_dist_sqr(npc.pos, npc.home) > 9.0 {
+            goal = npc.home
+            has_goal = true
+        }
+    } else {
+        if nearest_bar(world.bars, npc.pos, 40000) is .Some(bar) {
+            if dist_sqr(bar, npc.pos).to_f64() > 9.0 {
+                goal = bar
+                has_goal = true
+                speed = 0.8
+            }
+        }
+    }
+    if has_goal {
+        let out = npc_move(npc, goal, speed, true, false)
+        out
+    } else {
+        no_outcome()
+    }
+}

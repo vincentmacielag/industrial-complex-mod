@@ -1,0 +1,220 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// `/indc naval`, `/indc drydock` and `/indc ferry`: what the original had for operators as /naval, /indcnaval,
+// /indc drydock and /indcship.
+
+const NAVAL_USAGE: str = "/indc naval ship [docked], docktime TICKS, battle NATION NATION [SHIPS], spawn CLASS NATION, clear"
+const DRYDOCK_USAGE: str = "/indc drydock list, tp ID, start SHIP, finish [STAGES], welders COUNT, launch keep|sell, pumpout"
+const FERRY_USAGE: str = "/indc ferry stops, tp NUMBER"
+/// The ships of a battle that was asked for, one after the other.
+const DRILL: [str; 8] = ["frigate", "corvette", "destroyer", "patrol", "corvette", "frigate", "patrol", "corvette"]
+/// A ship that is sent as moored lies there this long.
+const MOORED_TICKS: i64 = 900
+const CLEAR_REACH: f64 = 400.0
+
+fn sea_command(mut g: Game, player: u32, words: Vec<str>) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(r) = ic_host.rider(player) else { return "Only a player has a sea around them." }
+    if r.dim != SEA_DIM { return "That works in the overworld only." }
+    match words[1] {
+        "naval" => naval_command(mut g, r, words),
+        "drydock" => drydock_command(mut g, r, words),
+        _ => ferry_command(g, r, words),
+    }
+}
+
+// ---- ships ----
+
+fn naval_command(mut g: Game, r: ic_host.Rider, words: Vec<str>) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if words.len() < 3 { return NAVAL_USAGE }
+    if words[2] == "ship" { return call_ship(mut g, r, words.len() > 3 && words[3] == "docked") }
+    if words[2] == "docktime" {
+        let .Some(ticks) = number_in(words, 3, 20.0, 72000.0) else { return NAVAL_USAGE }
+        let n: u64 = 0
+        for v in mut g.waters.sea.visits {
+            if v.phase != .Docked { continue }
+            v.timer = ticks.to_i64()
+            n += 1
+        }
+        return "$n moored ships leave in ${nearest(ticks)} ticks."
+    }
+    if words[2] == "clear" {
+        let gone: Vec<u64> = []
+        for s in g.waters.navy.fleet.ships { if ic_core.hypot(s.x - r.x, s.z - r.z) <= CLEAR_REACH { gone.push(s.id) } }
+        for id in gone { hide_warship(mut g, id) }
+        g.waters.navy.fleet.ships.retain { s => !gone.contains(s.id) }
+        if g.waters.navy.fleet.ships.is_empty() { g.waters.navy.drills = [] }
+        return "${gone.len()} warships are gone."
+    }
+    if !g.realty.open { return "Warships sail on the nations map only." }
+    let (sin, cos) = ic_core.sin_cos(r.yaw.to_f64() * 0.017453292519943295)
+    if words[2] == "spawn" && words.len() > 4 {
+        let class = g.waters.navy.fleet.names.find_index({ n => n == words[3] }) ?? return "Classes: ${words_of(g.waters.navy.fleet.names)}"
+        if !g.waters.navy.fleet.nations.contains(words[4]) { return "Nations: ${words_of(g.waters.navy.fleet.nations)}" }
+        g.waters.navy.drills.push((words[4].clone(), words[4].clone()))
+        return if drill_ship(mut g, class, words[4], r.x, r.z, r.yaw) { "A ${words[3]} of ${words[4]} sails." } else { "There is no water here." }
+    }
+    if words[2] != "battle" || words.len() < 5 { return NAVAL_USAGE }
+    for side in 3..5u64 { if !g.waters.navy.fleet.nations.contains(words[side]) { return "Nations: ${words_of(g.waters.navy.fleet.nations)}" } }
+    let count = (number_in(words, 5, 1.0, 8.0) ?? 3.0).to_u64()
+    g.waters.navy.drills.push((words[3].clone(), words[4].clone()))
+    let made: u64 = 0
+    // Ahead of the player, a fleet to each hand, the two facing each other.
+    for side in 0..2u64 {
+        let out = if side == 0 { 75.0 } else { -75.0 }
+        for i in 0..count {
+            let along = 40.0 + (i.to_f64() - (count - 1).to_f64() / 2.0) * 60.0
+            let (x, z) = (r.x - sin * along + cos * out, r.z + cos * along + sin * out)
+            let yaw = r.yaw + (if side == 0 { 90.0f32 } else { -90.0f32 })
+            let class = g.waters.navy.fleet.names.find_index({ n => n == DRILL[i] }) ?? continue
+            if drill_ship(mut g, class, words[3 + side], x, z, yaw) { made += 1 }
+        }
+    }
+    "Battle: ${words[3]} against ${words[4]}, $made ships."
+}
+
+fn words_of(list: Vec<str>) -> str {
+    let out = ""
+    for w in list { out.push(if out == "" { "$w" } else { " $w" }) }
+    out
+}
+
+fn drill_ship(mut g: Game, class: u64, nation: str, x: f64, z: f64, yaw: f32) -> bool {
+    if on_land(mut g.realty.map, x, z) { return false }
+    let _ = g.waters.navy.fleet.launch(class, nation, x, SEA_TOP, z, yaw)
+    true
+}
+
+/// Sends a container ship to the nearest port that stands, or has it lie there already.
+fn call_ship(mut g: Game, r: ic_host.Rider, moored: bool) -> str needs { marrow.WorldRead } {
+    let best: Option<u64> = .None
+    let near = std.f64.INFINITY
+    for i in 0..g.waters.sea.ports.len() {
+        let .Some(l) = g.waters.sea.ports[i].layout else { continue }
+        let d = ic_core.hypot(l.origin.x.to_f64() - r.x, l.origin.z.to_f64() - r.z)
+        if d < near {
+            near = d
+            best = .Some(i)
+        }
+    }
+    let .Some(i) = best else { return "No port was seen yet." }
+    let .Some(port) = g.waters.sea.ports[i].layout else { return "" }
+    let (x, z) = port.berth()
+    if near >= SHIP_SEEN.to_f64() || !ic_host.is_loaded(SEA_DIM, cell(x).to_i32(), cell(z).to_i32()) { return "${g.waters.sea.ports[i].name} is ${nearest(near)} blocks away. Go there first." }
+    let top = g.garage.terrain.surface(SEA_DIM, x, port.origin.y.to_f64(), z)
+    if !g.waters.sea.send(i, (if top == top { top } else { port.origin.y.to_f64() - 0.11 }) - ic_sea.CONTAINER_SHIP.draft) { return "A ship is there already." }
+    if moored {
+        let last = g.waters.sea.visits.len() - 1
+        g.waters.sea.visits[last].moor(MOORED_TICKS)
+    }
+    "Container ship sent to ${g.waters.sea.ports[i].name}."
+}
+
+// ---- shipyards ----
+
+fn drydock_command(mut g: Game, r: ic_host.Rider, words: Vec<str>) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if words.len() < 3 { return DRYDOCK_USAGE }
+    if !g.realty.open { return "Shipyards stand on the nations map only." }
+    if words[2] == "list" {
+        let out = ""
+        for i in 0..g.waters.sea.docks.len() {
+            let d = g.waters.sea.docks[i]
+            let s = g.waters.sea.slips[i]
+            if out != "" { out.push("\n") }
+            out.push("${d.id}  ${ic_sea.size_name(d.size)}  ${ic_core.money(d.price)}  (${d.x}, ${d.z})")
+            if s.ship is .Some(k) { out.push("  ${g.waters.sea.hulls[k].id}, stage ${s.stage}, welders ${s.welders}") }
+        }
+        return out
+    }
+    let near = std.f64.INFINITY
+    let dock: u64 = 0
+    for i in 0..g.waters.sea.docks.len() {
+        let (x, z) = g.waters.sea.docks[i].middle()
+        let d = ic_core.hypot(x.to_f64() - r.x, z.to_f64() - r.z)
+        if d < near {
+            near = d
+            dock = i
+        }
+    }
+    let name = g.waters.sea.docks[dock].name.clone()
+    match words[2] {
+        "tp" => {
+            if words.len() < 4 { return DRYDOCK_USAGE }
+            if words[3] != "nearest" { dock = g.waters.sea.docks.find_index({ d => d.id == words[3] }) ?? return "There is no such dock." }
+            let d = g.waters.sea.docks[dock]
+            let (x, z) = d.at(-6, -(d.basin.half + 4))
+            let _ = ic_host.teleport(r.id, SEA_DIM, x.to_f64() + 0.5, (ic_sea.YARD_DECK + 1).to_f64(), z.to_f64() + 0.5)
+            "At ${d.name}."
+        },
+        "start" => {
+            if words.len() < 4 { return DRYDOCK_USAGE }
+            let ship = g.waters.sea.hulls.find_index({ h => h.id == words[3] }) ?? return "Ships: ${words_of(g.waters.sea.hulls.map { h => h.id.clone() })}"
+            let why = g.waters.sea.slips[dock].start(g.waters.sea.docks[dock], g.waters.sea.hulls, ship, r.key)
+            if why == "" { "Project started at $name." } else { why }
+        },
+        "finish" => finish_hull(mut g, dock, (number_in(words, 3, 1.0, ic_sea.STAGES.to_f64()) ?? ic_sea.STAGES.to_f64()).to_u64()),
+        "welders" => {
+            let .Some(n) = number_in(words, 3, 0.0, 16.0) else { return DRYDOCK_USAGE }
+            g.waters.sea.slips[dock].welders = std.num.min(n.to_i64(), g.waters.sea.docks[dock].basin.welders)
+            g.waters.sea.slips[dock].wage_day = g.trade.market.now / DAY
+            g.waters.sea.slips[dock].owner = r.key
+            "$name has ${g.waters.sea.slips[dock].welders} welders."
+        },
+        "launch" => {
+            if words.len() < 4 || (words[3] != "keep" && words[3] != "sell") { return DRYDOCK_USAGE }
+            if g.waters.sea.slips[dock].ship is .None { return "There is no project at $name." }
+            let why = yard_launch(mut g, dock, if words[3] == "keep" { .Kept } else { .Sold })
+            if why == "" { "Launching." } else { why }
+        },
+        "pumpout" => {
+            let why = g.waters.sea.slips[dock].pump_out()
+            if why == "" { "Pumping out." } else { why }
+        },
+        _ => DRYDOCK_USAGE,
+    }
+}
+
+/// Every block of the next stages at once, without parts or work.
+fn finish_hull(mut g: Game, dock: u64, stages: u64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ship) = g.waters.sea.slips[dock].ship else { return "There is no project at ${g.waters.sea.docks[dock].name}." }
+    let d = g.waters.sea.docks[dock]
+    if !basin_here(d) { return "Go nearer to ${d.name} first." }
+    if !g.waters.sea.slips[dock].open() { return "The dock is not dry." }
+    learn_cells(mut g, dock, ship)
+    let h = g.waters.sea.hulls[ship]
+    let from = g.waters.sea.slips[dock].stage
+    let to = std.num.min(ic_sea.STAGES, from + stages)
+    let n: u64 = 0
+    for stage in from..to {
+        for c in h.cells(stage) {
+            let p = d.cell(h, c)
+            ic_host.set_block(SEA_DIM, p.x.to_i32(), p.y.to_i32(), p.z.to_i32(), g.waters.cells[dock].1[c.kind.to_u64()])
+            n += 1
+        }
+    }
+    g.waters.sea.slips[dock].skip_to(to)
+    "The ${h.label} at ${d.name} is at stage $to of ${ic_sea.STAGES}, $n blocks."
+}
+
+// ---- ferries ----
+
+fn ferry_command(g: Game, r: ic_host.Rider, words: Vec<str>) -> str needs { marrow.WorldWrite } {
+    if words.len() < 3 { return FERRY_USAGE }
+    let stops = g.waters.sea.ferry_stops(g.realty.open)
+    if words[2] == "stops" {
+        let out = ""
+        for i in 0..stops.len() {
+            if out != "" { out.push("\n") }
+            out.push("$i ${stops[i].name} (${stops[i].at.x}, ${stops[i].at.y}, ${stops[i].at.z})")
+            if counter_of(g, stops[i]) is .Some(c) { out.push(" counter (${c.x}, ${c.y}, ${c.z})") }
+        }
+        return if out == "" { "No ferry sails here." } else { out }
+    }
+    let .Some(n) = number_in(words, 3, 0.0, 99.0) else { return FERRY_USAGE }
+    if words[2] != "tp" { return FERRY_USAGE }
+    if n.to_u64() >= stops.len() { return "There are only ${stops.len()} stops." }
+    let s = stops[n.to_u64()]
+    // Before its counter, or at the harbour while it has none; at an airport where passengers land.
+    let to = if s.flies() { s.at } else if g.waters.company.booth_of(s.at) is .Some(c) { ic_sea.Pos { x: c.x, y: c.y, z: c.z + 2 } } else { s.at }
+    let _ = ic_host.teleport(r.id, SEA_DIM, to.x.to_f64() + 0.5, to.y.to_f64(), to.z.to_f64() + 0.5)
+    "At ${s.name}."
+}

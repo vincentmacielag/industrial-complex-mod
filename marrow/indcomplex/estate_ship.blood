@@ -1,0 +1,147 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The warehouses of a site and the shipping company: sorters put what lies in "ship out" chests into the store of the
+// Loading Bay that stands in the warehouse, and what a trip unloads at that bay into the warehouse's other chests.
+
+/// The first Loading Bay inside a building, with the account it serves.
+fn bay_inside(g: Game, job: u64) -> Option<(str, u32)> {
+    for b in g.waters.company.bays {
+        let at = g.waters.company.atlas.places[b.1.to_u64()]
+        if is_indoors(g.build.firms.jobs[job], at.x, at.y, at.z) { return .Some((b.0.clone(), b.1)) }
+    }
+    .None
+}
+
+/// How far below and above the floor of a warehouse its own Loading Bay is looked for, in layers.
+const BAY_BELOW: i64 = 1
+const BAY_LAYERS: u32 = 6
+
+/// A Loading Bay the builders put into a warehouse, which nobody has set up yet.
+fn standing_bay(g: Game, job: u64) -> Option<ic_sea.Pos> needs { marrow.WorldRead } {
+    let kinds: Vec<u32> = []
+    for face in ["north", "south", "east", "west"] { if ic_host.state_like("$NS:$LOADING_BAY[facing=$face]") is .Some(s) && s != 0 { kinds.push(s) } }
+    if kinds.is_empty() { return .None }
+    let (a, low) = (g.build.firms.jobs[job].area, g.build.firms.jobs[job].floor - BAY_BELOW)
+    let seen: [u32; 1536] = [0; 1536]
+    for cx in (a.x0 >> 4)..(a.x1 >> 4) + 1 { for cz in (a.z0 >> 4)..(a.z1 >> 4) + 1 {
+        let (x0, z0) = (cx * 16, cz * 16)
+        if !ic_host.is_loaded(SEA_DIM, x0.to_i32(), z0.to_i32()) || !ic_host.get_blocks(SEA_DIM, x0.to_i32(), low.to_i32(), z0.to_i32(), 16, BAY_LAYERS, mut seen) { continue }
+        for i in 0..1536u64 {
+            if seen[i] == 0 || !kinds.contains(seen[i]) { continue }
+            let p = ic_sea.Pos { x: x0 + (i & 15).to_i64(), y: low + (i >> 8).to_i64(), z: z0 + (i >> 4 & 15).to_i64() }
+            if a.has(p.x, p.z) { return .Some(p) }
+        }
+    } }
+    .None
+}
+
+/// The Loading Bay of a warehouse with its account. One that nobody has set up yet is set up for the company that runs the
+/// building, else for the owner of the land. Otherwise why nothing is shipped.
+fn warehouse_bay(mut g: Game, i: u64, job: u64, boss: u64) -> Result<(str, u32), str> needs { marrow.WorldRead } {
+    if bay_inside(g, job) is .Some((account, bay)) {
+        if ic_sea.role_in(g.trade.market, account, boss) < 0 { return .Err("No shipping: the warehouse's Loading Bay serves a company you are not in.") }
+        return .Ok((account, bay))
+    }
+    let .Some(p) = standing_bay(g, job) else { return .Err("No shipping: the warehouse has no Loading Bay. Put one inside it.") }
+    let firm = g.estate.book.sites[i].runner(g.build.firms.jobs[job].id)
+    let account = if firm == "" { ic_sea.player_account(boss) } else { "b:$firm" }
+    if ic_sea.role_in(g.trade.market, account, boss) < 0 { return .Err("No shipping: you are not a member of the warehouse's company.") }
+    g.waters.company.place_bay(account, p.x, p.y, p.z)
+    let .Some((whose, bay)) = g.waters.company.bay_at(p.x, p.y, p.z) else { return .Err("") }
+    .Ok((whose, bay))
+}
+
+/// Goods of a store as a pile for a chest; .None for marks that cannot be written on a stack.
+fn pile_from(g: Game, x: ic_sea.Goods) -> Option<ic_work.Pile> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let meta = goods_meta(g, x)?
+    let h = known(g, ic_host.StackInfo { bits: x.item, count: x.count, meta: meta })
+    .Some(ic_work.Pile { bits: h.bits, meta: h.meta, count: h.count, stack: stack_of(g, h), slot: ic_work.NO_SLOT })
+}
+
+/// The part of a sorters' round that is between their second and their third task.
+fn ship_round(mut g: Game, i: u64, jobs: Vec<u64>, mut chests: Vec<ic_work.SortChest>, mut run: ic_work.SortRun) needs { marrow.WorldRead, marrow.WorldWrite, ic_work.Shelves } {
+    if run.left == 0 { return }
+    let boss = g.realty.land.deeds[g.estate.book.sites[i].deeds(g.realty.land)[0]].owner.key
+    for h in 0..jobs.len() {
+        if !g.build.firms.jobs[jobs[h]].what.contains("warehouse") { continue }
+        match warehouse_bay(mut g, i, jobs[h], boss) {
+            .Err(why) => run.stuck = why,
+            .Ok((account, bay)) => { for x in 0..chests.len() { if chests[x].hall == h && chests[x].ship { send_chest(mut g, i, account, bay, mut chests, x, mut run) } } },
+        }
+    }
+    let n: u64 = 0
+    while n < g.waters.company.landed.len() && run.left > 0 {
+        let d = g.waters.company.landed[n].clone()
+        let at = g.waters.company.atlas.places[d.bay.to_u64()]
+        let (bx, by, bz) = (at.x, at.y, at.z)
+        n += 1
+        let .Some(h) = ic_build.index_by(jobs, { k => g.build.firms.jobs[k].what.contains("warehouse") && is_indoors(g.build.firms.jobs[k], bx, by, bz) }) else { continue }
+        if ic_sea.role_in(g.trade.market, d.account, boss) < 0 {
+            run.stuck = "No unloading: the warehouse's Loading Bay serves a company you are not in."
+            continue
+        }
+        let left = take_in(mut g, d, h, mut chests, mut run)
+        g.waters.company.landed[n - 1].goods.count = left
+    }
+    g.waters.company.landed.retain { d => d.goods.count > 0 }
+}
+
+/// One "ship out" chest into the shipping company's store.
+fn send_chest(mut g: Game, i: u64, account: str, bay: u32, mut chests: Vec<ic_work.SortChest>, x: u64, mut run: ic_work.SortRun) needs { marrow.WorldRead, marrow.WorldWrite, ic_work.Shelves } {
+    for k in 0..chests[x].piles.len() {
+        let p = chests[x].piles[k]
+        if run.left == 0 { return }
+        if p.count == 0 || p.slot == ic_work.NO_SLOT { continue }
+        let .Some(goods) = chest_goods(mut g, pile_info(p)) else { continue }
+        let room = g.waters.company.room_for(account, bay, goods)
+        if room == 0 {
+            run.stuck = "Waiting: the shipping company's stock is full (${g.waters.company.capacity(account, bay)} stacks). Send a truck."
+            continue
+        }
+        let got = g.work.lift(mut chests, x, k, room)
+        if got == 0 { continue }
+        let _ = g.waters.company.fill(account, bay, ic_sea.Goods { count: got, ..goods })
+        let at = ic_build.Place { x: chests[x].at.x, y: chests[x].at.y, z: chests[x].at.z }
+        g.estate.book.sites[i].sent = g.estate.book.sites[i].sent.filter { s => s.item != p.bits }
+        g.estate.book.sites[i].sent.push(ic_build.Sent { item: p.bits, at: at })
+        run.left -= 1
+        run.did = "Put $got ${g.work.pile_name(p)} out for shipping."
+    }
+}
+
+/// A delivery into the ordinary chests of the warehouse its bay stands in. How much of it is still to come.
+fn take_in(mut g: Game, d: ic_sea.Landed, h: u64, mut chests: Vec<ic_work.SortChest>, mut run: ic_work.SortRun) -> u32 needs { marrow.WorldRead, marrow.WorldWrite, ic_work.Shelves } {
+    let left = g.waters.company.still_there(d)
+    for s in 0..g.waters.company.slots(d.account, d.bay) {
+        if left == 0 || run.left == 0 { break }
+        let x = g.waters.company.look(d.account, d.bay, s)
+        if x.count == 0 || !x.like(d.goods) { continue }
+        let want = std.num.min(x.count, left)
+        let .Some(pile) = pile_from(g, ic_sea.Goods { count: want, ..x }) else { return left }
+        let got: u32 = 0
+        for c in 0..chests.len() {
+            if got < want && chests[c].hall == h && !chests[c].ship { got += g.work.bring(mut chests, c, pile.of(want - got)) }
+        }
+        if got == 0 {
+            run.stuck = "Waiting: the warehouse chests are full, deliveries stay at the Loading Bay."
+            break
+        }
+        let _ = g.waters.company.take_some(d.account, d.bay, s, got)
+        left -= got
+        run.left -= 1
+        run.did = "Unloaded $got ${g.work.pile_name(pile)} into the warehouse."
+    }
+    left
+}
+
+/// Deliveries to a Loading Bay that stands in no warehouse of a site are nobody's to take in.
+fn forget_landed(mut g: Game) {
+    if g.waters.company.landed.is_empty() { return }
+    let all = std.mem.take(mut g.waters.company.landed)
+    for d in all {
+        let at = g.waters.company.atlas.places[d.bay.to_u64()]
+        let (x, y, z) = (at.x, at.y, at.z)
+        if !g.estate.book.is_site(g.realty.land, x, z) || !g.build.firms.jobs.any({ j => j.done && !j.is_wall() && j.what.contains("warehouse") && is_indoors(j, x, y, z) }) { continue }
+        g.waters.company.landed.push(d.clone())
+    }
+}

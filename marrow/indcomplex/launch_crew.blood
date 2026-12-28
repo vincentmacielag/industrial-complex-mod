@@ -1,0 +1,266 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The hired launch crew in the game: their chests are real chests near the mount and their money is the account's, within
+// what its staff may spend a day. What they do next is ic_space's (crew.blood).
+
+/// How far from the mount a chest counts; all the land there has to be loaded.
+const CHEST_REACH: i64 = 48
+/// Each owner's crew does something every ten seconds, not all in the same tick.
+const CREW_TURNS: i64 = 20
+
+/// One slot of a chest that a crew may use.
+@derive(Copy)
+struct Shelf { at: ic_space.Pos, slot: u16 }
+
+/// Everything in the chests by one mount: `stock` and `shelves` run together.
+struct Stores { mount: ic_space.Pos, stock: Vec<ic_space.Part>, shelves: Vec<Shelf> }
+
+fn by_mount(a: ic_space.Pos, b: ic_space.Pos) -> bool { (a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z) <= CHEST_REACH * CHEST_REACH }
+
+/// Whose ground this is: "b:" and a company, "p:" and a player, or "" when nobody holds it.
+fn land_holder(g: Game, at: ic_space.Pos) -> str {
+    let .Owned { deed } = g.realty.land.at(at.x, at.z) else { return "" }
+    let d = g.realty.land.deeds[deed]
+    if d.company != "" { "b:${d.company}" } else { "p:${d.owner.key}" }
+}
+
+/// What lies in the chests by a mount, `.None` while part of the land around it is not loaded. Only chests on ground of the
+/// same holder as the mount's: the neighbours' are not theirs to empty.
+fn stores_at(g: Game, mount: ic_space.Pos) -> Option<Stores> needs { marrow.WorldRead } {
+    let (x0, z0, x1, z1) = ((mount.x - CHEST_REACH).to_i32(), (mount.z - CHEST_REACH).to_i32(), (mount.x + CHEST_REACH).to_i32(), (mount.z + CHEST_REACH).to_i32())
+    if !marrow.is_area_loaded(0, x0, z0, x1, z1) { return .None }
+    let out = Stores { mount: mount, stock: [], shelves: [] }
+    let done: Vec<ic_space.Pos> = []
+    let holder = land_holder(g, mount)
+    for c in ic_host.containers_in(0, x0, -64, z0, x1, 319, z1) {
+        let here = spot(c.x, c.y, c.z)
+        if !by_mount(here, mount) || land_holder(g, here) != holder { continue }
+        // `.None` for a loot chest that nobody has opened: it stays closed.
+        let .Some((x, y, z, slots)) = ic_host.storage_whole(0, c.x, c.y, c.z) else { continue }
+        // Both halves of a double chest are one.
+        let at = spot(x, y, z)
+        if done.contains(at) { continue }
+        done.push(at)
+        for slot in 0..slots {
+            let h = ic_host.storage_get(0, x, y, z, slot)
+            let grade = if h.count == 0 { -1 } else { ic_host.marks_read(h.meta).0.grade.to_i64() }
+            out.stock.push(ic_space.Part { item: if h.count == 0 { "" } else { g.trade.name_of(h.bits) }, count: h.count.to_i64(), grade: if grade < 0 { .None } else { .Some(grade) }, bought: false })
+            out.shelves.push(Shelf { at: at, slot: slot })
+        }
+    }
+    .Some(out)
+}
+
+/// Stops the crews' countdowns that should not go on, and gives every crew its turn.
+fn launch_crews(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.clock % 10 != 3 { return }
+    let ready: Vec<str> = []
+    for flight in g.cosmos.space.flights {
+        if flight.crewed && flight.active() && g.trade.boss(flight.owner) != 0 && g.work.staff_count(flight.owner, ic_work.FLIGHT_CONTROLLER) > 0 { ready.push(flight.owner.clone()) }
+    }
+    g.cosmos.space.crew_watch(g.cosmos.catalog, ic_space.Conditions { now: g.cosmos.now, seed: 0, thunder: g.cosmos.thunder }, { owner => ready.contains(owner) })
+    for i in 0..g.work.office.crews.len() {
+        if (i.to_i64() + g.clock.to_i64() / 10) % CREW_TURNS == 0 {
+            let owner = g.work.office.crews[i].account.clone()
+            launch_turn(mut g, owner)
+        }
+    }
+}
+
+fn hired_for(g: Game, owner: str) -> ic_space.Hired {
+    ic_space.Hired {
+        directors: g.work.staff_count(owner, ic_work.LAUNCH_DIRECTOR), pad: g.work.staff_count(owner, ic_work.PAD_CREW),
+        controllers: g.work.staff_count(owner, ic_work.FLIGHT_CONTROLLER), manager: g.work.staff_count(owner, ic_work.RUNS_IT) > 0, automatic: g.work.staff_works(owner),
+    }
+}
+
+fn launch_turn(mut g: Game, owner: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let hired = hired_for(g, owner)
+    let boss = g.trade.boss(owner)
+    if boss == 0 || !hired.any() && !g.cosmos.space.crews.staffed.contains(owner) { return }
+    let mounts = g.cosmos.space.mounts(owner)
+    if mounts.is_empty() { return }
+    let stores: Vec<Stores> = []
+    for mount in mounts { if stores_at(g, mount) is .Some(found) { stores.push(found) } }
+    let shunned = shunned_by(g, boss)
+    list_offers(mut g, owner, shunned)
+    g.work.balances.insert(owner.clone(), g.trade.purse(owner, 0))
+    let room = g.work.staff_room(owner)
+    let world = conditions(g, owner, boss)
+    let who = ic_space.Visitor { player: boss, person: person_of(g.trade.market, owner), day: g.cosmos.now / DAY }
+    let next = g.cosmos.space.crew_round(g.cosmos.catalog, owner, hired, room, who, world, {
+        mount => for found in stores { if found.mount == mount { return .Some(found.stock.clone()) } }
+        .None
+    }, { nation => if shunned.contains(nation) { ic_space.MIN_STANDING - 1 } else { 0 } })
+    let .Some((mount, step)) = next else { return }
+    for found in stores { if found.mount == mount { let _ = crew_works(mut g, owner, boss, found, step, world, room, false) } }
+}
+
+/// Something a mount waits for, and the crew's step that buys it. `price` is 0 when somebody has to make it.
+struct MountLack { title: str, price: i64, step: ic_space.Step }
+
+/// What the mount lacks for the job in hand, whoever flies it, and what else is wrong there.
+fn launch_lacks(g: Game, key: u64, owner: str, mount: ic_space.Pos) -> (Vec<MountLack>, str) needs { marrow.WorldRead } {
+    let out: Vec<MountLack> = []
+    let space = g.cosmos.space
+    let catalog = g.cosmos.catalog
+    let job: Option<ic_space.Offer> = match space.jobs.accepted(owner) { .Some(at) => .Some(space.jobs.boards[at.0].offers[at.1].clone()), .None => .None }
+    if job is .None && !space.rockets.any({ r => r.mount == mount && r.owner == owner }) { return (out, "") }
+    let .Some(found) = stores_at(g, mount) else { return (out, catalog.say("crew_far", [])) }
+    // With the goods in the chests counted the crew would first carry those over, and nothing else would be on the list.
+    let step = space.crew_step(catalog, mount, owner, job, [], conditions(g, owner, key))
+    let lying = found.stock.clone()
+    let wants: Vec<ic_space.Want> = []
+    for want in step.wants {
+        let left = want.count
+        for part in mut lying {
+            if part.item != want.item || step.task is .Fuel { continue }
+            let n = std.num.min(left, part.count)
+            part.count -= n
+            left -= n
+        }
+        // Atlas and the fuel truck bring all that is missing at once.
+        if left > 0 { wants.push(ic_space.Want { item: want.item.clone(), count: if want.price > 0 { want.count } else { left }, price: want.price, kind: want.kind, part: want.part }) }
+    }
+    let suppliers = g.work.staff_count(owner, ic_work.PAD_CREW) >= ic_space.PAD_NEEDED
+    for want in wants {
+        let name = "${want.count} ${catalog.item_name(want.item)}"
+        // Both tanks are filled in one go.
+        if step.task is .Fuel && out.len() > 0 {
+            out[0].title = "${out[0].title}, $name"
+            out[0].price += want.price
+            continue
+        }
+        let price = if want.price > 0 { want.price } else if suppliers { std.num.max(catalog.supply_price(want.item), 0) * want.count } else { 0 }
+        let bought: Vec<ic_space.Want> = if step.task is .Fuel { wants.clone() } else { [want.clone()] }
+        out.push(MountLack { title: name.clone(), price: price, step: ic_space.Step { task: if want.price == 0 { .Supply } else { step.task }, words: name, wants: bought } })
+    }
+    (out, if step.wrong { step.words.clone() } else { "" })
+}
+
+/// Buys one of those by hand: the account pays, whatever the staff may still spend today.
+fn launch_buy(mut g: Game, key: u64, b: MountBuy) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.trade.rank(b.account, key) < ic_market.PARTNER { return "Only the owner or a partner can do that." }
+    if !g.cosmos.space.mounts(b.account).contains(b.mount) { return "That mount is gone." }
+    let lacks = launch_lacks(g, key, b.account, b.mount).0
+    let .Some(i) = lacks.find_index({ l => l.price > 0 && l.price == b.price && l.title == b.title }) else { return "That is no longer needed at this price." }
+    if g.trade.purse(b.account, 0) < b.price { return "You can't afford it." }
+    let .Some(found) = stores_at(g, b.mount) else { return "" }
+    let world = conditions(g, b.account, key)
+    let said = crew_works(mut g, b.account, key, found, lacks[i].step, world, b.price, true)
+    if said != "" { return said }
+    match lacks[i].step.task {
+        .Fuel => "Bought and loaded ${b.title}.",
+        .Supply => "Bought into the chests: ${b.title}.",
+        _ => "Atlas Aerospace fitted ${b.title}.",
+    }
+}
+
+/// Does one step with real items and money, `by_hand` when a player pays and not the staff. When it cannot be paid or stored,
+/// nothing at all happened.
+fn crew_works(mut g: Game, owner: str, boss: u64, found: Stores, step: ic_space.Step, world: ic_space.Conditions, room: i64, by_hand: bool) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let before = g.cosmos.space.clone()
+    let deal = ic_space.Deal { now: g.cosmos.now, stock: found.stock.clone(), money: room, person: .None, free_service: knows(g, owner, "r4a"), quick_service: knows(g, owner, "r4b") }
+    let said = g.cosmos.space.crew_do(g.cosmos.catalog, found.mount, owner, boss, step, world, mut deal)
+    if !deal.back.is_empty() && !crew_fits(found, deal.back) {
+        g.cosmos.space = before.clone()
+        said = g.cosmos.catalog.say("crew_no_room", [step.words.clone()])
+    } else if deal.cost > 0 && !by_hand && !g.work.staff_pays(owner, deal.cost, deal.reason) {
+        g.cosmos.space = before.clone()
+        said = g.cosmos.catalog.say("crew_no_money", [])
+    } else {
+        for i in 0..found.stock.len() {
+            let taken = found.stock[i].count - deal.stock[i].count
+            if taken <= 0 { continue }
+            let at = found.shelves[i].at
+            let h = ic_host.storage_get(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), found.shelves[i].slot)
+            let _ = ic_host.storage_take(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), some_of(h, taken.to_u32()))
+        }
+        for part in deal.back { crew_stores(found, part) }
+        if by_hand && deal.cost > 0 { g.trade.post(owner, boss, -deal.cost, deal.reason, false) }
+    }
+    if by_hand { return said }
+    work_books(mut g, boss)
+    g.cosmos.space.crews.notes.insert(owner.clone(), said.clone())
+    said
+}
+
+fn chests_of(found: Stores) -> Vec<ic_space.Pos> {
+    let out: Vec<ic_space.Pos> = []
+    for shelf in found.shelves { if !out.contains(shelf.at) { out.push(shelf.at) } }
+    out
+}
+
+/// Room for all of it, a slot for every started pile.
+fn crew_fits(found: Stores, parts: Vec<ic_space.Part>) -> bool needs { marrow.WorldWrite } {
+    let free: i64 = 0
+    for part in found.stock { if part.count == 0 { free += 1 } }
+    for part in parts {
+        let left = part.count.to_u32()
+        for at in chests_of(found) {
+            if left > 0 { left -= std.num.min(left, ic_host.storage_put(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), ic_host.StackInfo { bits: item_bits(part.item)[0], count: left }, true)) }
+        }
+        free -= (part.count + 63) / 64
+        if left > 0 { return false }
+    }
+    free >= 0
+}
+
+fn crew_stores(found: Stores, part: ic_space.Part) needs { marrow.WorldWrite } {
+    let h = ic_host.StackInfo { bits: item_bits(part.item)[0], count: part.count.to_u32() }
+    for at in chests_of(found) { if h.count > 0 { h.count -= std.num.min(h.count, ic_host.storage_put(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), h, false)) } }
+    if h.count > 0 && found.shelves.len() > 0 {
+        let at = found.shelves[0].at
+        drop_held(0, at.x.to_i32(), at.y.to_i32() + 1, at.z.to_i32(), h)
+    }
+}
+
+// ---- where they are seen
+
+/// How near somebody has to be for the crews to be there.
+const CREW_SEEN: i64 = 96
+
+/// The hired launch crews by their mounts, and the technicians of the Moon bases. They are only to be seen: what they do
+/// goes on without them.
+fn show_space_people(mut g: Game) needs { marrow.WorldRead } {
+    if g.clock % 40 != 19 { return }
+    let parts: Vec<ic_people.Part> = []
+    for i in 0..g.work.office.crews.len() {
+        let hired: Vec<(u64, str)> = []
+        for who in g.work.office.crews[i].staff {
+            let role: u64 = if who.role == ic_work.LAUNCH_DIRECTOR { 0 } else if who.role == ic_work.PAD_CREW { 1 } else if who.role == ic_work.FLIGHT_CONTROLLER { 2 } else { continue }
+            hired.push((role, who.name.clone()))
+        }
+        if hired.is_empty() { continue }
+        let owner = g.work.office.crews[i].account.clone()
+        let seen = [mount for mount in g.cosmos.space.mounts(owner) if somebody_near(g, 0, mount, CREW_SEEN)]
+        if seen.is_empty() { continue }
+        // Where a rocket flies from there is nothing to do.
+        let mount = seen[0]
+        for m in seen {
+            if !g.cosmos.space.flying_from(m) {
+                mount = m
+                break
+            }
+        }
+        let working = !g.cosmos.space.flying_from(mount) && g.cosmos.space.crew_job(owner).is_some() && (g.cosmos.space.crews.notes.lookup(owner) ?? "") == ""
+        // The ground from three blocks west to six east of the mount, by the pad and in the row behind.
+        let floors: Vec<i32> = []
+        for z in [6i64, 12i64] { for x in 0..10i64 { floors.push(match ic_host.ground_top(0, (mount.x + x - 3).to_i32(), (mount.z + z).to_i32()) { .Some(y) => y + 1, .None => mount.y.to_i32() }) } }
+        let (mx, mz) = (mount.x.to_i32(), mount.z.to_i32())
+        for part in ic_people.launch_parts(i, hired, ic_people.block(0, mx, mount.y.to_i32(), mz), working, g.clock.to_i64(), { x, z => floors[((x - mx + 3) + (if z - mz == 6 { 0 } else { 10 })).to_u64()] }) { parts.push(part.clone()) }
+    }
+    if g.cosmos.moon != 0 {
+        for i in 0..g.cosmos.space.bases.len() {
+            let base = g.cosmos.space.bases[i]
+            let catalog = g.cosmos.catalog
+            if base.crew <= 0 || base.ground is .None || !somebody_near(g, g.cosmos.moon, base.site(), BASE_NEAR) { continue }
+            let site = base.site()
+            for part in ic_people.moon_parts(MOON_CREWS + i, base.crew.to_u32(), base.powered(catalog), base.count(0).to_u32(), ic_people.block(g.cosmos.moon, site.x.to_i32(), site.y.to_i32() + 1, site.z.to_i32())) { parts.push(part.clone()) }
+        }
+    }
+    g.folk.show(.Space, parts)
+}
+
+/// Their numbers begin here, those of the launch crews at 0.
+const MOON_CREWS: u64 = 1048576

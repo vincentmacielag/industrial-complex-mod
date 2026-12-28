@@ -1,0 +1,425 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// "My Businesses" on the tablet and at an office computer: every company and every place of a player with a light,
+// and for each one its jobs, needs, staff, money, deliveries and machines. A row opens the page that has the buttons.
+
+const MINE: u32 = 0
+const FIRM: u32 = 1
+const PLACE: u32 = 2
+
+const DO_FIRM: u32 = 10
+const DO_PLACE: u32 = 11
+const DO_ROW: u32 = 12
+const DO_OPEN: u32 = 13
+/// `a` is the button's place in the row, `b` what `Press.face` says must still be so.
+const DO_PRESS: u32 = 27
+
+const FIRM_TABS: [str; 5] = ["Jobs", "Needs", "Staff", "Money", "Deliveries"]
+const PLACE_TABS: [str; 6] = ["Overview", "Stock", "Staff", "Money", "Deliveries", "Machines"]
+const PLACE_MACHINES: u32 = 5
+/// Of the tabs of "Robots and orders".
+const NEW_ORDER: u32 = 2
+
+const MAX_ROWS: u64 = 150
+const PAGE_LIVES: u64 = 20
+const LAMP_LIVES: u64 = 200
+
+/// The page one player has open, as it was last worked out, and what its rows open.
+struct Sheet { player: u32, view: View, page: Option<ic_ui.Page> = .None, until: u64 = 0, row: u64 = 0, does: Vec<Press> = [], way: Option<ic_site.Goal> = .None, opens: Vec<Option<View>> = [], floor: Floor = Floor {}
+    /// The first machine of the page of the Shop floor's list that shows.
+    from: u64 = 0
+    /// The computer they are signed in at.
+    signed: Option<(i32, i32, i32, i32)> = .None }
+
+/// A light and its words, worked out again when it is old.
+struct Lamp { light: u8, text: str, until: u64 }
+
+pub struct Offices {
+    sheets: Vec<Sheet>
+    lamps: Map<str, Lamp>
+    pub desks: Vec<OfficeDesk>
+    pub frames: Vec<Hung>
+    scans: Vec<Scan>
+    told: ic_market.Told
+    shows: Shows
+    /// Players who are here and were given what they had missed.
+    met: Vec<u64>
+    /// The machine whose queue has the next turn, see `queues_go`.
+    queue_next: u64 = 0
+}
+
+pub fn Offices.new() -> Offices { Offices { sheets: [], lamps: Map.new(), desks: [], frames: [], scans: [], told: ic_market.Told {}, shows: Shows.new(), met: [] } }
+
+fn Offices.sheet(mut o: Offices, player: u32) -> u64 {
+    for i in 0..o.sheets.len() { if o.sheets[i].player == player { return i } }
+    o.sheets.push(Sheet { player: player, view: View { area: .Office } })
+    o.sheets.len() - 1
+}
+
+/// Something was done: whatever is shown is worked out anew.
+fn Offices.stale(mut o: Offices) {
+    for s in mut o.sheets { s.until = 0 }
+    o.lamps = Map.new()
+}
+
+fn office_app(kind: u32) -> View { View { area: .Office, kind: kind, anchored: false } }
+
+fn office_apps(mut out: Vec<App>) {
+    out.push(App { order: 15, label: "My Businesses", item: "indcomplex:shop_computer", color: 0x1D4ED8FF, badge: 0, view: office_app(MINE) })
+    out.push(App { order: 50, label: "Shop floor", item: "indcomplex:robot_arm", color: 0x0F766EFF, badge: 0, view: office_app(FLOORS) })
+}
+
+fn place_id(key: str) -> i64 { (std.hash.xxh64(key, 0) >> 1).to_i64() }
+
+// ---- lights ----
+
+fn pulse(rows: Vec<Chore>) -> (u8, str) {
+    let p = ic_ui.Pulse {}
+    for c in rows { p.add(c.duty) }
+    p.light()
+}
+
+/// The rows of an account are worked out once a page, however many of its places are on it.
+struct Known { account: str, rows: Vec<Chore> }
+
+fn known_rows(mut g: Game, player: u32, key: u64, account: str, mut known: Vec<Known>) -> Vec<Chore> needs { marrow.WorldRead, marrow.WorldWrite } {
+    for k in known { if k.account == account { return k.rows.clone() } }
+    let rows = chores_of(mut g, player, key, account)
+    known.push(Known { account: account.clone(), rows: rows.clone() })
+    rows
+}
+
+fn Offices.lamp(o: Offices, id: str, now: u64) -> Option<(u8, str)> {
+    match o.lamps.get_view(id) { .Some(l) => if now < l.until { .Some((l.light, l.text.clone())) } else { .None }, .None => .None }
+}
+
+fn firm_light(mut g: Game, player: u32, key: u64, account: str, mut known: Vec<Known>) -> (u8, str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id = "$key|$account"
+    if g.offices.lamp(id, g.clock) is .Some(l) { return l }
+    let l = pulse(known_rows(mut g, player, key, account, mut known))
+    g.offices.lamps.insert(id, Lamp { light: l.0, text: l.1.clone(), until: g.clock + LAMP_LIVES })
+    l
+}
+
+/// The rows that belong to one place.
+fn rows_at(rows: Vec<Chore>, h: Holding) -> Vec<Chore> {
+    let out: Vec<Chore> = []
+    if h.shop > 0 { return out }
+    for c in rows { if c.at is .Some((x, z)) && h.area.has(x, z) { out.push(c.clone()) } }
+    out
+}
+
+fn place_light(mut g: Game, player: u32, key: u64, h: Holding, mut known: Vec<Known>) -> (u8, str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if h.shop > 0 { return g.trade.market.shop_light(g.trade.market.shop_at(h.shop).to_u64()) }
+    let id = "$key|${h.key}"
+    if g.offices.lamp(id, g.clock) is .Some(l) { return l }
+    let rows = rows_at(known_rows(mut g, player, key, h.account, mut known), h)
+    let l = if rows.len() == 0 { (ic_ui.LIGHT_GREY, "Nothing needs you") } else { pulse(rows) }
+    g.offices.lamps.insert(id, Lamp { light: l.0, text: l.1.clone(), until: g.clock + LAMP_LIVES })
+    l
+}
+
+// ---- the list ----
+
+/// A company in the list: `id` as in `Trade.staffed`.
+struct Firm { id: i64, name: str, light: u8, text: str, parent: bool = false, under: str = "", tag: str = "" }
+
+/// The player's own account and their companies: parents first, each as red as the worst company under it, then the worst light first.
+fn firms(mut g: Game, player: u32, key: u64, mut known: Vec<Known>) -> Vec<Firm> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let own = firm_light(mut g, player, key, "p:$key", mut known)
+    let out: Vec<Firm> = [Firm { id: 0, name: "Myself", light: own.0, text: own.1 }]
+    let all = g.trade.market.companies_of(key)
+    for i in 0..all.len() {
+        let b = g.trade.market.biz.list[all[i]].clone()
+        let l = firm_light(mut g, player, key, "b:${b.id}", mut known)
+        let tag = if b.holding { "Parent company" } else if g.trade.market.biz_find(b.parent) is .Some(at) { "Part of ${g.trade.market.biz.list[at].name}" } else { "" }
+        out.push(Firm { id: i.to_i64() + 1, name: b.name.clone(), light: l.0, text: l.1, parent: b.holding, under: b.parent.clone(), tag: tag })
+    }
+    for i in 1..out.len() {
+        if !out[i].parent { continue }
+        let mine = g.trade.market.biz.list[all[i - 1]].id.clone()
+        for k in 1..out.len() {
+            if out[k].under != mine || out[k].light >= out[i].light { continue }
+            out[i].light = out[k].light
+            out[i].text = "${out[k].name}: ${out[k].text}"
+        }
+    }
+    out.sort_by { a, b => if a.parent == b.parent { a.light.cmp(b.light) } else if a.parent { .Less } else { .Greater } }
+    out
+}
+
+fn page_mine(mut g: Game, player: u32, key: u64, i: u64, v: View) -> ic_ui.Page needs { marrow.WorldRead, marrow.WorldWrite } {
+    let known: Vec<Known> = []
+    let p = ic_ui.Page.new("My Businesses")
+    p.tabs = ["Everything", "Needs you"]
+    p.tab = std.num.min(v.tab, 1)
+    if v.anchored { tool_buttons(g, key, mut p) }
+    if p.tab == 1 {
+        needs_tab(mut g, player, key, i, mut known, mut p)
+        return p
+    }
+    let lines: Vec<ic_ui.Line> = []
+    for f in firms(mut g, player, key, mut known) {
+        lines.push(ic_ui.Line { a: f.id, cells: [f.name.clone(), f.tag.clone(), f.text.clone()], tone: ic_ui.LIGHT_TONES[f.light.to_u64()] })
+    }
+    let shown = std.num.min(lines.len(), 5).to_u8()
+    p.widgets.push(.List { verb: DO_FIRM, heads: ["Company", "", "Now"], widths: [3, 2, 5], lines: lines, show: shown })
+    let day = g.trade.market.now / DAY
+    let places: Vec<(u8, str, ic_ui.Line)> = []
+    for h in holdings(g, player, key) {
+        let l = place_light(mut g, player, key, h, mut known)
+        let took = if h.till == "" { "" } else { ic_core.money(g.trade.market.took(h.till, day)) }
+        places.push((l.0, h.name.clone(), ic_ui.Line { a: place_id(h.key), cells: [h.name.clone(), h.kind.clone(), owner_label(g.trade, key, h.account), took, l.1.clone()], tone: ic_ui.LIGHT_TONES[l.0.to_u64()] }))
+    }
+    places.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    if places.len() == 0 {
+        p.text("No place yet. Buy land, a lot or an oil plot, or put up a shop counter, and it shows here.", .Muted)
+        return p
+    }
+    p.widgets.push(.List { verb: DO_PLACE, heads: ["Place", "", "Of", "Today", "Now"], widths: [4, 2, 2, 2, 4], lines: [x.2.clone() for x in places], show: 7 })
+    p
+}
+
+fn owner_label(t: Trade, key: u64, account: str) -> str {
+    if t.company(account) is .Some(at) { return t.market.biz.list[at].name.clone() }
+    if account == "p:$key" { "Your own" } else { "Shared with you" }
+}
+
+// ---- one company or place ----
+
+fn state_word(d: ic_ui.Duty) -> (str, ic_ui.Tone) {
+    if d.alert != "" { return ("Attention", .Bad) }
+    match d.stir {
+        .Rest => ("", .Plain),
+        .Going => (if d.tab == ic_ui.OF_STAFF { "Hired" } else { "Running" }, .Good),
+        .Idle => ("Nobody on it", .Warn),
+        .Offer => ("On offer", .Accent),
+    }
+}
+
+/// The rows on the left, and the chosen one in full on the right.
+fn Sheet.show(mut s: Sheet, mut p: ic_ui.Page, rows: Vec<Chore>, none: str) {
+    s.opens = [c.view for c in rows]
+    s.does = []
+    s.way = .None
+    if rows.len() == 0 {
+        p.text(none, .Muted)
+        return
+    }
+    if s.row >= rows.len() { s.row = 0 }
+    let lines: Vec<ic_ui.Line> = []
+    let head = ""
+    for i in 0..std.num.min(rows.len(), MAX_ROWS) {
+        let d = rows[i].duty
+        if d.head != head {
+            head = d.head.clone()
+            lines.push(ic_ui.Line { a: -1, cells: [head.clone(), ""], tone: .Accent })
+        }
+        let (word, tone) = state_word(d)
+        lines.push(ic_ui.Line { a: i.to_i64(), cells: [d.title.clone(), word], tone: tone, chosen: i == s.row })
+    }
+    p.widgets.push(.Split { shares: [6, 5] })
+    p.widgets.push(.List { verb: DO_ROW, heads: [], widths: [4, 1], lines: lines, show: 11 })
+    if rows.len() > MAX_ROWS { p.text("${rows.len() - MAX_ROWS} more are not shown.", .Muted) }
+    p.widgets.push(.Next)
+    let d = rows[s.row].duty
+    p.heading(d.title)
+    if d.detail != "" { p.text(d.detail, .Plain) }
+    if d.alert != "" && d.alert != d.detail { p.text(d.alert, .Bad) }
+    s.does = rows[s.row].does.clone()
+    for n in 0..s.does.len() {
+        let (label, asks, same) = s.does[n].face()
+        if asks { p.button_ask(DO_PRESS, n.to_i64(), same, label, "") } else { p.button(DO_PRESS, n.to_i64(), same, label) }
+    }
+    if rows[s.row].at is .Some((x, z)) {
+        s.way = .Some(ic_site.Goal { name: d.title.clone(), x: x, z: z })
+        p.button(DO_OPEN, 4, 0, "Show me")
+    }
+    if rows[s.row].view is .Some(_) { p.button(DO_OPEN, 0, 0, "Open") }
+    p.widgets.push(.End)
+}
+
+fn page_firm(mut g: Game, player: u32, key: u64, i: u64, v: View) -> ic_ui.Page needs { marrow.WorldRead, marrow.WorldWrite } {
+    let account = g.trade.staffed(key, v.id)
+    let p = ic_ui.Page.new(g.trade.account_name(account))
+    for t in FIRM_TABS { p.tabs.push(t.clone()) }
+    p.tab = std.num.min(v.tab, 4)
+    p.row("Balance", ic_core.money(g.trade.purse(account, 0)), .Good)
+    let rows: Vec<Chore> = []
+    let known: Vec<Known> = []
+    if p.tab == ic_ui.OF_JOBS && g.trade.company(account) is .Some(at) && g.trade.market.biz.list[at].holding {
+        let id = g.trade.market.biz.list[at].id.clone()
+        for f in firms(mut g, player, key, mut known) {
+            if f.under != id { continue }
+            let d = plain(p.tab, "Companies under it", f.name, f.text)
+            if f.light == ic_ui.LIGHT_RED { d.duty.alert = f.text.clone() }
+            d.view = .Some(View { id: f.id, tab: 0, ..v })
+            rows.push(d)
+        }
+        let parent = plain(p.tab, "Companies under it", "Parent company", "Add or remove companies and move money between them.")
+        parent.view = market_far(ic_market.TAB_COMPANY)
+        rows.push(parent)
+    }
+    for c in known_rows(mut g, player, key, account, mut known) { if c.duty.tab == p.tab { rows.push(c.clone()) } }
+    if p.tab == ic_ui.OF_STAFF { p.button(DO_OPEN, 1, 0, "Staff and managers") }
+    if p.tab == ic_ui.OF_JOBS && v.id == 0 { p.button(DO_OPEN, 2, 0, "New order") }
+    g.offices.sheets[i].show(mut p, rows, if p.tab == ic_ui.OF_NEEDS { "Nothing is missing." } else if p.tab == ic_ui.OF_MOVES { "Nothing is on the way." } else { "Nothing here yet." })
+    p
+}
+
+fn plain(tab: u32, head: str, title: str, detail: str) -> Chore { Chore { duty: ic_ui.Duty { tab: tab, head: head.clone(), title: title.clone(), detail: detail.clone() } } }
+
+fn page_place(mut g: Game, player: u32, key: u64, i: u64, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let mine: Option<Holding> = .None
+    for x in holdings(g, player, key) { if place_id(x.key) == v.id { mine = .Some(x.clone()) } }
+    let .Some(h) = mine else { return .None }
+    let known: Vec<Known> = []
+    let all = known_rows(mut g, player, key, h.account, mut known)
+    let here = rows_at(all, h)
+    let owner = owner_label(g.trade, key, h.account)
+    let (x, z) = h.area.middle()
+    let took = g.trade.market.took(h.till, g.trade.market.now / DAY)
+    let p = ic_ui.Page.new(h.name)
+    for t in PLACE_TABS { p.tabs.push(t.clone()) }
+    p.tab = std.num.min(v.tab, PLACE_MACHINES)
+    let light = place_light(mut g, player, key, h, mut known)
+    p.row("${h.kind}, $owner, at $x, $z", light.1, ic_ui.LIGHT_TONES[light.0.to_u64()])
+    let rows: Vec<Chore> = []
+    for c in here { if c.duty.tab == p.tab { rows.push(c.clone()) } }
+    if h.land { equip_chores(mut g, key, h.area, p.tab, mut rows) }
+    let none = "Nothing here needs you."
+    if p.tab == ic_ui.OF_JOBS {
+        p.button(DO_OPEN, 3, 0, "Show me the way")
+        if h.till != "" { p.row("Earned today", ic_core.money(took), .Good) }
+        if h.shop > 0 {
+            for s in g.trade.market.shops.sales { if s.shop == h.shop { rows.push(plain(p.tab, "Sales", s.line, "")) } }
+            none = "Nothing sold yet."
+        }
+    } else if p.tab == ic_ui.OF_NEEDS && h.shop > 0 {
+        for s in g.trade.market.shops.items {
+            if s.shop != h.shop { continue }
+            let c = plain(p.tab, "On the counter", "${s.stock}x ${g.trade.market.item_name(s.item)}", "${ic_core.money(s.price)} each")
+            if s.stock <= 0 { c.duty.alert = "Sold out: put more on the counter." }
+            rows.push(c)
+        }
+        none = "Nothing on the counter. Use the counter to list goods."
+    } else if p.tab == PLACE_MACHINES {
+        for o in g.trade.owned { if o.dim == 0 && h.area.has(o.x, o.z) && machine_at(g, o) is .Some(m) { rows.push(machine_chore(g, ShopUnit { o: o.clone(), at: m })) } }
+        if h.kind == "Refinery" { for c in here { if c.duty.tab == ic_ui.OF_NEEDS { rows.push(c.clone()) } } }
+        else if h.shop > 0 { none = "A shop counter takes no machines: stock it with goods." }
+        else {
+            let buy = plain(p.tab, "More", "Buy machines", "Buy one on the Market and put it down here.")
+            buy.view = market_far(0)
+            rows.push(buy)
+        }
+    } else if p.tab != ic_ui.OF_NEEDS {
+        if p.tab == ic_ui.OF_MONEY {
+            if h.till == "" { rows.push(plain(p.tab, "This place", "Earnings are counted per account", "No separate record for this place: they show under $owner.")) }
+            else {
+                let since = if h.shop > 0 { "All time ${ic_core.money(g.trade.market.shops.shops[g.trade.market.shop_at(h.shop).to_u64()].total_sales)}" } else { "Sales from this place since the game day began." }
+                rows.push(plain(p.tab, "This place", "Earned today ${ic_core.money(took)}", since))
+            }
+        }
+        // What belongs to no place works for all of them.
+        for c in all {
+            if c.duty.tab != p.tab || c.at is .Some(_) || c.duty.head == "Account" { continue }
+            let d = plain(p.tab, "$owner, all places: ${c.duty.head}", c.duty.title, c.duty.detail)
+            d.duty.stir = c.duty.stir
+            d.view = c.view
+            rows.push(d)
+        }
+        if p.tab == ic_ui.OF_MOVES { none = "Nothing is on the way." }
+    }
+    g.offices.sheets[i].show(mut p, rows, none)
+    .Some(p)
+}
+
+fn machine_chore(g: Game, u: ShopUnit) -> Chore {
+    let m = g.work.machines[u.at]
+    let job = m.job_of(g.work.t)
+    let part = if job == u32.MAX { "No part is chosen." } else { "Makes ${g.work.t.items.name(g.work.t.jobs[job.to_u64()].output)}." }
+    let c = plain(PLACE_MACHINES, "Machines here", g.work.t.machines[m.kind.to_u64()].display, "$part ${ic_work.status_text(m.status)}. At ${m.pos.x} ${m.pos.y} ${m.pos.z}.")
+    if m.running && m.status == ic_work.ST_WORKING { c.duty.stir = .Going }
+    c.view = .Some(u.view(FLOORS))
+    c
+}
+
+// ---- the page and its clicks ----
+
+fn office_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if key == 0 || v.kind == FLOORS && v.anchored && computer_at(g.tablet, v.dim, v.x, v.y, v.z) is .None { return .None }
+    let i = g.offices.sheet(player)
+    let same = g.offices.sheets[i].view == v
+    if same && g.clock < g.offices.sheets[i].until { return g.offices.sheets[i].page.clone() }
+    if !same { g.offices.sheets[i].row = 0 }
+    let page = match v.kind {
+        MINE => .Some(page_mine(mut g, player, key, i, v)),
+        COMPUTER => page_computer(mut g, player, key, i, v),
+        FIRM => .Some(page_firm(mut g, player, key, i, v)),
+        FLOORS => page_floor(mut g, player, key, i, v),
+        AUTOMATE => .Some(page_automate(mut g, key, i, v)),
+        CONTRACTS => page_contracts(g, key, v),
+        _ => page_place(mut g, player, key, i, v),
+    }
+    g.offices.sheets[i].view = v
+    g.offices.sheets[i].page = page.clone()
+    g.offices.sheets[i].until = g.clock + PAGE_LIVES
+    page
+}
+
+fn office_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let i = g.offices.sheet(player)
+    let to = View { id: act.a, tab: 0, ..v }
+    if v.kind == COMPUTER {
+        g.offices.sheets[i].until = 0
+        return computer_act(mut g, player, g.trade.account(player), i, v, act)
+    }
+    if v.kind == MINE && act.verb == DO_TOOL { open_tool(mut g, player, g.trade.account(player), act.a) }
+    else if v.kind == MINE && act.verb == DO_NEED && act.a >= 0 {
+        if act.a.to_u64() < g.offices.sheets[i].opens.len() && g.offices.sheets[i].opens[act.a.to_u64()] is .Some(next) {
+            g.offices.stale()
+            g.go(player, next)
+        }
+    } else if v.kind == MINE && act.verb == DO_FIRM { g.go(player, View { kind: FIRM, ..to }) }
+    else if v.kind == MINE && act.verb == DO_PLACE { g.go(player, View { kind: PLACE, ..to }) }
+    else if act.verb == DO_ROW && act.a >= 0 {
+        g.offices.sheets[i].row = act.a.to_u64()
+        g.offices.sheets[i].until = 0
+    } else if v.kind >= FLOORS {
+        let key = g.trade.account(player)
+        g.offices.stale()
+        return if v.kind == FLOORS { floor_act(mut g, player, key, v, act) } else if v.kind == AUTOMATE { automate_act(mut g, player, key, v, act) } else { contracts_act(mut g, player, v, act) }
+    } else if act.verb == DO_OPEN && act.a == 1 && v.kind == FIRM {
+        g.offices.stale()
+        g.go(player, View { area: .Work, kind: APP_STAFF, id: v.id, anchored: false })
+    } else if act.verb == DO_OPEN && act.a == 2 && v.kind == FIRM {
+        g.offices.stale()
+        g.go(player, View { area: .Work, kind: APP_SHOP, tab: NEW_ORDER, anchored: false })
+    } else if act.verb == DO_OPEN && act.a == 3 && v.kind == PLACE {
+        for h in holdings(g, player, g.trade.account(player)) {
+            if place_id(h.key) != v.id { continue }
+            let (x, z) = h.area.middle()
+            point_to(player, ic_site.Goal { name: h.name.clone(), x: x, z: z })
+            return "Waypoint set: follow the arrow at the top of the screen."
+        }
+    } else if act.verb == DO_OPEN && act.a == 4 {
+        let .Some(goal) = g.offices.sheets[i].way.clone() else { return "" }
+        point_to(player, goal)
+        return "Waypoint set: follow the arrow at the top of the screen."
+    } else if act.verb == DO_PRESS && act.a >= 0 {
+        if act.a.to_u64() >= g.offices.sheets[i].does.len() { return "" }
+        let x = g.offices.sheets[i].does[act.a.to_u64()].clone()
+        if x.face().2 != act.b { return "That has changed. Look again." }
+        g.offices.stale()
+        return press_row(mut g, player, x)
+    } else if act.verb == DO_OPEN {
+        let row = g.offices.sheets[i].row
+        if row < g.offices.sheets[i].opens.len() && g.offices.sheets[i].opens[row] is .Some(next) {
+            // Whatever is done there, this list is right again on the way back.
+            g.offices.stale()
+            g.go(player, next)
+        }
+    }
+    ""
+}

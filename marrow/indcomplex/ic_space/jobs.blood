@@ -1,0 +1,385 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// Who flies a job: a Heron, a Heron with a crew capsule, the big stack, or a ship to the Moon.
+@derive(Copy, Eq)
+pub enum FlownBy { Heron, Capsule, Stack, Moon }
+
+/// A row of `jobs.tsv`.
+pub struct JobKind {
+    pub id: str
+    pub words: str
+    pub vehicle: str
+    pub fee: i64
+    /// List price of what a flight uses up.
+    pub expended: i64
+    pub propellant: i64
+    pub flown_by: FlownBy
+    /// Listed once a day to an owner who has what flies it; its nation is drawn from these. 0 for the daily draw.
+    priv owner_mul: i64
+    priv day_mul: i64
+    priv kind_hash: i64
+    supply: str
+}
+
+/// A row of `satellites.tsv`: what a customer or the owner puts in orbit.
+pub struct Satellite {
+    pub item: str
+    pub name: str
+    pub price: i64
+    kind: str
+    pub bonus: str
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum OfferState { Open, Accepted, Aboard }
+
+@derive(bind.Pack)
+pub struct Offer {
+    pub id: u64
+    pub kind: str
+    pub nation: str
+    pub customer: str
+    pub vehicle: str
+    pub fee: i64 = 0
+    pub expended: i64 = 0
+    pub propellant: i64 = 0
+    pub pay: i64 = 0
+    pub satellite: str = ""
+    pub supply: str
+    pub day: i64
+    /// `Aboard`: the pod is on its way to the Moon, so the job neither lapses nor can be given up.
+    pub state: OfferState = .Open
+    pub by: u64 = 0
+    pub accepted_day: i64 = 0
+    /// Ticks its owner was away; they do not count towards its time.
+    pub away: i64 = 0
+    pub waited: bool = false
+    /// Its owner flies it, the hired crew keeps off.
+    pub by_hand: bool = false
+    /// The hired crew worked on it, a manager was there when it was taken: both get a share of the fee.
+    pub crewed: bool = false
+    pub managed: bool = false
+}
+
+/// The job list of one owner.
+@derive(bind.Pack)
+pub struct Board {
+    pub owner: str
+    pub offers: Vec<Offer>
+    day: Option<i64>
+    bare: bool
+    /// The last day each once-a-day job was listed.
+    listed: Map<str, i64>
+}
+
+/// Government jobs a person took on a day, all their companies together.
+@derive(bind.Pack)
+pub struct Taken {
+    pub person: str
+    pub day: i64
+    pub count: i64
+}
+
+@derive(bind.Pack)
+pub struct Jobs {
+    pub boards: Vec<Board>
+    pub taken: Vec<Taken>
+    pub last_id: u64
+}
+
+pub struct Nation {
+    pub id: str
+    pub name: str
+}
+
+const EXPIRE_DAYS: i64 = 3
+const DAY_TICKS: i64 = 24000
+/// A nation that thinks less of somebody than this has no jobs for them.
+pub const MIN_STANDING: i64 = -20
+const DRAWN: [str; 5] = ["weather", "network", "navigation", "observation", "science"]
+
+pub fn Jobs.new() -> Jobs { Jobs { boards: [], taken: [], last_id: 0 } }
+
+priv fn rounded(value: f64) -> i64 { std.f64.floor(value + 0.5).to_i64() }
+
+/// The fee, 1.1 times what the flight uses up and 1.3 times the satellite when the owner supplies it.
+priv fn pay_for(kind: JobKind, satellite: i64) -> i64 {
+    kind.fee + rounded(1.1 * (kind.expended + kind.propellant).to_f64()) + rounded(1.3 * satellite.to_f64())
+}
+
+pub fn Jobs.board(mut jobs: Jobs, owner: str) -> u64 {
+    if jobs.find(owner) is .Some(i) { return i }
+    jobs.boards.push(Board { owner: owner.clone(), offers: [], day: .None, bare: false, listed: Map.new() })
+    jobs.boards.len() - 1
+}
+
+priv fn Jobs.find(jobs: Jobs, owner: str) -> Option<u64> {
+    for i in 0..jobs.boards.len() {
+        if jobs.boards[i].owner == owner { return .Some(i) }
+    }
+    .None
+}
+
+/// Where the job this owner has taken is: its board and its place there.
+pub fn Jobs.accepted(jobs: Jobs, owner: str) -> Option<(u64, u64)> {
+    let .Some(board) = jobs.find(owner) else { return .None }
+    for i in 0..jobs.boards[board].offers.len() {
+        if !(jobs.boards[board].offers[i].state is .Open) { return .Some((board, i)) }
+    }
+    .None
+}
+
+/// Takes the accepted job off its board.
+pub fn Jobs.take(mut jobs: Jobs, owner: str) -> Option<Offer> {
+    let .Some(at) = jobs.accepted(owner) else { return .None }
+    try { .Some(jobs.boards[at.0].offers.remove(at.1)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn Jobs.add(mut jobs: Jobs, board: u64, kind: JobKind, nation: Option<Nation>, satellite: Option<Satellite>, day: i64) {
+    jobs.last_id += 1
+    let offer = Offer {
+        id: jobs.last_id,
+        kind: kind.id.clone(),
+        nation: "",
+        customer: "Your own satellite",
+        vehicle: kind.vehicle.clone(),
+        supply: kind.supply.clone(),
+        day,
+    }
+    if nation is .Some(customer) {
+        offer.nation = customer.id.clone()
+        offer.customer = "${customer.name} Space Agency"
+        offer.fee = kind.fee
+        offer.expended = kind.expended
+        offer.propellant = kind.propellant
+        offer.pay = pay_for(kind, if satellite is .Some(sat) { sat.price } else { 0 })
+    }
+    if satellite is .Some(sat) {
+        offer.satellite = sat.item.clone()
+        offer.supply = if offer.nation == "" {
+            "No pay: ${sat.bonus} Carry 1 ${sat.name} to the mount."
+        } else {
+            "You supply 1 ${sat.name}: carry it to the mount and press Deliver."
+        }
+    }
+    jobs.boards[board].offers.push(move offer)
+}
+
+/// A new day's offers; a job that was taken stays. The same owner and day always give the same ones, and jobs flown or
+/// given up do not come back that day. True when the list changed.
+pub fn Jobs.refresh(mut jobs: Jobs, catalog: Catalog, owner: str, day: i64, nations: Vec<Nation>, count: i64) -> bool {
+    let at = jobs.board(owner)
+    let none = nations.is_empty() || count <= 0
+    let same_day = if jobs.boards[at].day is .Some(last) { last == day } else { false }
+    if same_day && (!jobs.boards[at].bare || none) { return false }
+    jobs.boards[at].day = .Some(day)
+    jobs.boards[at].bare = none
+    jobs.boards[at].offers.retain { offer => !(offer.state is .Open) }
+    let rng = ic_core.Rng.new(ic_core.java_hash(owner) * 31 + day * 1_000_003)
+    let _ = rng.next_bool()
+    let i: i64 = 0
+    while i < count && !nations.is_empty() {
+        let nation = rng.next_int(nations.len())
+        i += 1
+        if count > 1 && i == count {
+            let pick = rng.next_int(catalog.satellites.len())
+            // the customer's kind of satellite is shown, but every satellite the owner supplies earns the network fee
+            jobs.add(at, catalog.job("network"), .Some(nations[nation].clone()), .Some(catalog.satellites[pick].clone()), day)
+            let last = jobs.boards[at].offers.len() - 1
+            jobs.boards[at].offers[last].kind = catalog.satellites[pick].kind.clone()
+        } else {
+            let kind = catalog.job(DRAWN[rng.next_int(DRAWN.len())])
+            jobs.add(at, kind, .Some(nations[nation].clone()), .None, day)
+        }
+    }
+    for satellite in catalog.satellites { jobs.add(at, catalog.job("own"), .None, .Some(satellite.clone()), day) }
+    true
+}
+
+/// A job listed once a day, only to an owner who has what flies it. True when the list changed.
+pub fn Jobs.daily(mut jobs: Jobs, catalog: Catalog, owner: str, day: i64, nations: Vec<Nation>, kind_id: str, has: bool) -> bool {
+    let at = jobs.board(owner)
+    let before = jobs.boards[at].offers.len()
+    jobs.boards[at].offers.retain { offer => offer.kind != kind_id || !(offer.state is .Open) || offer.day == day }
+    let changed = jobs.boards[at].offers.len() != before
+    if !has || nations.is_empty() || jobs.boards[at].listed.lookup(kind_id) == .Some(day) { return changed }
+    for offer in jobs.boards[at].offers { if offer.kind == kind_id { return changed } }
+    jobs.boards[at].listed.insert(kind_id.clone(), day)
+    let kind = catalog.job(kind_id)
+    let rng = ic_core.Rng.new(ic_core.java_hash(owner) * kind.owner_mul + day * kind.day_mul + kind.kind_hash)
+    jobs.add(at, kind, .Some(nations[rng.next_int(nations.len())].clone()), .None, day)
+    true
+}
+
+/// Books one government job taken by this person today. False when the day's number is used up.
+pub fn Jobs.count(mut jobs: Jobs, person: str, day: i64, most: i64) -> bool {
+    for taken in mut jobs.taken {
+        if taken.person != person { continue }
+        if taken.day != day {
+            taken.day = day
+            taken.count = 0
+        }
+        if taken.count >= most { return false }
+        taken.count += 1
+        return true
+    }
+    if most <= 0 { return false }
+    jobs.taken.push(Taken { person: person.clone(), day, count: 1 })
+    true
+}
+
+// ---- the desk
+
+/// What an owner has, for the jobs that need more than a Heron.
+@derive(Copy)
+pub struct Means {
+    pub capsule: bool = false
+    pub lander: bool = false
+    /// A crew cabin is fitted to the Argosy, which lands on the Moon itself.
+    pub cabin: bool = false
+    pub moon_base: bool = false
+}
+
+priv fn Space.owns_built(space: Space, owner: str, kind: Kind) -> bool {
+    for rocket in space.rockets {
+        if rocket.kind == kind && rocket.built && rocket.owner == owner { return true }
+    }
+    false
+}
+
+/// Brings an owner's list up to today. `nations` are those that deal with whoever is looking.
+pub fn Space.list_jobs(mut space: Space, catalog: Catalog, owner: str, day: i64, nations: Vec<Nation>, means: Means) -> bool {
+    if !catalog.rules.open { return false }
+    let heron = space.owns_built(owner, .Heron)
+    let stack = space.owns_built(owner, .Anvil) && space.owns_built(owner, .Argosy)
+    let argosy = stack && means.cabin
+    let changed = space.jobs.refresh(catalog, owner, day, nations, catalog.rules.jobs_per_day)
+    let rows = [
+        ("heavy", stack),
+        ("crew_orbit", means.capsule && heron || argosy),
+        ("crew_moon", means.capsule && means.lander && heron || argosy),
+        ("moon_cargo", means.moon_base),
+    ]
+    for row in rows {
+        if space.jobs.daily(catalog, owner, day, nations, row.0, row.1) { changed = true }
+    }
+    changed
+}
+
+/// A rocket that may carry the job is counting down or flying.
+priv fn Space.job_rocket_out(space: Space, owner: str) -> bool {
+    for flight in space.flights {
+        if flight.active() && flight.owner == owner && flight.plan is .Orbit | .Ascent { return true }
+    }
+    false
+}
+
+/// Who presses a button at the desk. `person` is the name the day's number is counted under.
+pub struct Visitor {
+    pub player: u64
+    pub person: str
+    pub day: i64
+}
+
+/// Takes a job and says so, or says why not. `standing` is the visitor's with the nation of an offer.
+pub fn Space.accept_job(mut space: Space, catalog: Catalog, owner: str, id: u64, who: Visitor, standing: (str) -> i64) -> str {
+    if !catalog.rules.open { return catalog.say("jobs_off", []) }
+    let at = space.jobs.board(owner)
+    let index: Option<u64> = .None
+    for i in 0..space.jobs.boards[at].offers.len() {
+        let offer = space.jobs.boards[at].offers[i]
+        if offer.id == id && offer.state is .Open { index = .Some(i) }
+    }
+    let .Some(i) = index else { return catalog.say("job_gone", []) }
+    if space.jobs.accepted(owner).is_some() { return catalog.say("job_have", []) }
+    if space.job_rocket_out(owner) { return catalog.say("job_wait", []) }
+    let nation = space.jobs.boards[at].offers[i].nation.clone()
+    let kind = space.jobs.boards[at].offers[i].kind.clone()
+    if nation != "" && standing(nation) < MIN_STANDING {
+        let name = space.jobs.boards[at].offers[i].customer.replace(" Space Agency", "")
+        return catalog.say("job_standing", [name, "$MIN_STANDING"])
+    }
+    if kind != "own" && !space.jobs.count(who.person, who.day, catalog.rules.jobs_per_day) {
+        return catalog.say("job_day_full", ["${catalog.rules.jobs_per_day}"])
+    }
+    space.jobs.boards[at].offers[i].state = .Accepted
+    space.jobs.boards[at].offers[i].accepted_day = who.day
+    space.jobs.boards[at].offers[i].away = 0
+    space.jobs.boards[at].offers[i].waited = false
+    space.jobs.boards[at].offers[i].by = who.player
+    let supply = space.jobs.boards[at].offers[i].supply.clone()
+    match catalog.job(kind).flown_by {
+        .Heron => catalog.say("job_heron", []),
+        .Stack => catalog.say("job_stack", []),
+        _ => catalog.say("job_taken", [supply]),
+    }
+}
+
+pub fn Space.drop_job(mut space: Space, catalog: Catalog, owner: str) -> str {
+    let .Some(at) = space.jobs.accepted(owner) else { return catalog.say("drop_none", []) }
+    if space.job_rocket_out(owner) { return catalog.say("drop_flying", []) }
+    if space.jobs.boards[at.0].offers[at.1].state is .Aboard { return catalog.say("drop_aboard", []) }
+    if space.jobs.boards[at.0].offers[at.1].kind == "own" {
+        space.jobs.boards[at.0].offers[at.1].state = .Open
+    } else if space.jobs.take(owner) is .Some(job) {
+        space.standing(job, -2, "space job given up")
+    }
+    catalog.say("dropped", [])
+}
+
+/// The satellite this owner's job asks them to bring: none without a Heron job, empty when the customer brings it.
+pub fn Space.wanted(space: Space, catalog: Catalog, owner: str) -> Option<str> {
+    let .Some(at) = space.jobs.accepted(owner) else { return .None }
+    let job = space.jobs.boards[at.0].offers[at.1]
+    if catalog.job(job.kind).flown_by is .Heron | .Capsule { .Some(job.satellite.clone()) } else { .None }
+}
+
+// ---- the clock of taken jobs
+
+/// Whole days left before a taken job lapses; none for the owner's own satellite and for a pod on its way.
+pub fn Offer.days_left(offer: Offer, now: i64) -> Option<i64> {
+    if offer.kind == "own" || !(offer.state is .Accepted) { return .None }
+    .Some(std.num.max(0, EXPIRE_DAYS - ((now - offer.away) / DAY_TICKS - offer.accepted_day)))
+}
+
+/// After a job has waited it has at least ten minutes left, once.
+const AFTER_WAITING: i64 = 12_000
+
+/// Who took the jobs that have a clock.
+pub fn Space.takers(space: Space) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for board in space.jobs.boards { for offer in board.offers { if offer.state is .Accepted && offer.kind != "own" && offer.by != 0 { out.push(offer.by) } } }
+    out
+}
+
+/// `ticks` passed in which the jobs of those who are `gone` stood still.
+pub fn Space.jobs_wait(mut space: Space, now: i64, ticks: i64, gone: Vec<u64>) {
+    for board in mut space.jobs.boards {
+        for offer in mut board.offers {
+            if !(offer.state is .Accepted) || offer.kind == "own" || offer.by == 0 || !gone.contains(offer.by) { continue }
+            offer.away += ticks
+            let short = now + AFTER_WAITING - ((offer.accepted_day + EXPIRE_DAYS) * DAY_TICKS + offer.away)
+            if short > 0 && !offer.waited {
+                offer.away += short
+                offer.waited = true
+            }
+        }
+    }
+}
+
+/// Takes back the jobs nobody flew in time. While rockets are switched off nobody can fly, so the clock stands.
+pub fn Space.expire_jobs(mut space: Space, catalog: Catalog, now: i64) {
+    for i in 0..space.jobs.boards.len() {
+        let owner = space.jobs.boards[i].owner.clone()
+        let .Some(at) = space.jobs.accepted(owner) else { continue }
+        if !catalog.rules.open {
+            space.jobs.boards[at.0].offers[at.1].accepted_day = now / DAY_TICKS
+            space.jobs.boards[at.0].offers[at.1].away = 0
+            continue
+        }
+        if space.jobs.boards[at.0].offers[at.1].days_left(now) != .Some(0) || space.job_rocket_out(owner) { continue }
+        let .Some(job) = space.jobs.take(owner) else { continue }
+        space.standing(job, -2, "space job ran out of time")
+        space.notices.push(.Tell(owner, catalog.say("job_late", [job.customer.clone()])))
+    }
+}

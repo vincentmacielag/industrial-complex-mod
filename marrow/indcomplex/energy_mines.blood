@@ -1,0 +1,686 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Mines and quarries in the game: their claim desks, who owns a plot (a deed of ic_site), and the money and goods that move.
+
+const MINES: u32 = 2
+const PLOT: u32 = 3
+/// A part of a mine's warehouse, as a chest. Its number is the section's, its tab the page.
+const STORE: u32 = 7
+const MINE_BLOCKS: [str; 2] = ["mine_desk", "ore_counter"]
+/// The warehouse opens to whoever is this near to it.
+const STORE_BLOCKS: i64 = 250
+/// Numbers of miners seen at plots start behind those of the plants' people.
+const CREW_KEYS: u64 = 1024
+const CREW_ROOM: u64 = 16
+const MINE_CLAIM: str = "_claim"
+
+fn energy_blocks() -> Vec<u64> {
+    let out: Vec<u64> = []
+    for b in MINE_BLOCKS { out.push(content.id_hash("indcomplex", b)) }
+    for b in GEAR_BLOCKS { out.push(content.id_hash("indcomplex", b)) }
+    for b in DISPLAY_BLOCKS { out.push(content.id_hash("indcomplex", b)) }
+    out.push(content.id_hash("indcomplex", JACK))
+    out
+}
+
+// ---- plots and land ----
+
+/// The lot a plot is, in the land office's list.
+fn pad_lot(g: Game, pad: u64) -> Option<u64> { g.realty.land.lot_named(g.grid.mines.t.pads[pad].id) }
+
+fn deed_account(d: ic_site.Deed) -> str { if d.company == "" { "p:${d.owner.key}" } else { "b:${d.company}" } }
+
+fn pad_deed(g: Game, pad: u64) -> Option<u64> { g.realty.land.deed_of(pad_lot(g, pad)?) }
+
+/// The deed of each plot, `.None` for a free one: one walk over the deeds, not one for each plot.
+fn pad_deeds(g: Game) -> Vec<Option<u64>> {
+    let out = Vec.filled<Option<u64>>(g.grid.mines.t.pads.len(), .None)
+    for d in 0..g.realty.land.deeds.len() {
+        let .Some(lot) = g.realty.land.lot(g.realty.land.deeds[d]) else { continue }
+        if !g.realty.land.lots[lot].kind.ends_with(MINE_CLAIM) { continue }
+        if g.grid.mines.t.pads.find_index({ p => p.id == g.realty.land.lots[lot].key }) is .Some(pad) && out[pad] is .None { out[pad] = .Some(d) }
+    }
+    out
+}
+
+fn claims_of(g: Game, key: u64) -> Vec<ic_energy.Claimed> {
+    let out: Vec<ic_energy.Claimed> = []
+    for owner in pad_deeds(g) { out.push(match owner { .Some(d) => if deed_lets(g, d, key) { .Mine } else { .Taken }, .None => .Free }) }
+    out
+}
+
+/// May this player spend for the plot? Its owner and their partners; of a company its owners and partners.
+fn plot_runs(g: Game, pad: u64, key: u64) -> bool {
+    let .Some(d) = pad_deed(g, pad) else { return false }
+    let deed = g.realty.land.deeds[d]
+    if deed.company == "" { deed_lets(g, d, key) } else { g.trade.rank(deed_account(deed), key) >= ic_market.PARTNER }
+}
+
+/// Robots, packs and tools of a plot that is sold or no longer rented go into the player's hands. The ore stays in the warehouse.
+fn plot_home(mut g: Game, player: u32, pad: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = g.grid.mines.plot_of(pad) else { return }
+    let (goods, tools) = g.grid.mines.strip(i)
+    for o in goods { g.trade.give(player, ic_market.Gift { item: o.item.clone(), count: o.count, piece: ic_market.Piece {} }) }
+    for t in tools { hand_over(mut g, player, tool_stack(t)) }
+    g.grid.mines.give_up(pad)
+}
+
+/// A lot was sold back: was it a plot, its things go home.
+fn mine_sold(mut g: Game, player: u32, sold: Option<u64>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(lot) = sold else { return }
+    for pad in 0..g.grid.mines.t.pads.len() { if pad_lot(g, pad) == .Some(lot) { plot_home(mut g, player, pad) } }
+}
+
+/// A plot is worked for whoever holds its deed, and given up when nobody does.
+fn mines_owners(mut g: Game) {
+    let held = pad_deeds(g)
+    for pad in 0..g.grid.mines.t.pads.len() {
+        if pad_lot(g, pad) is .None { continue }
+        match held[pad] {
+            .Some(d) => {
+                let payer = g.realty.land.deeds[d].owner.key
+                g.grid.mines.owned(pad, deed_account(g.realty.land.deeds[d]), payer)
+            },
+            .None => g.grid.mines.give_up(pad),
+        }
+    }
+}
+
+/// Why a mine's country does not let this player in, "" when it does: a war of their country, or one of their own. Good will is not asked for.
+fn war_shuts(g: Game, key: u64, mine: u64) -> str {
+    let nation = g.grid.mines.t.mines[mine].nation
+    let own = g.lands.realm.citizen_of(key)
+    let alone = g.camp.war.book.fronts.any({ f => f.player == key && f.campaign.source() == nation })
+    if !alone && (own == "" || own == nation || !g.lands.realm.war_between(own, nation)) { return "" }
+    "You are at war with ${ic_site.nation_name(nation)}. Make peace first: Tablet > Nations."
+}
+
+/// Before a plot moves between a player and their company: the side that gets it needs its own access.
+fn move_gate(g: Game, key: u64, who: ic_site.Who, act: ic_ui.Action) -> str {
+    if act.verb != ic_site.LAND_HAND || act.a < 0 { return "" }
+    let .Some(d) = g.realty.land.deed(act.a.to_u64()) else { return "" }
+    let area = g.realty.land.deeds[d].area
+    let .Some(pad) = g.grid.mines.t.pad_at(area.x0, area.z0) else { return "" }
+    let company = who.pays_as()
+    if g.grid.mines.t.pads[pad].area != area || act.b == 1 && company == "" { return "" }
+    let mine = g.grid.mines.t.pads[pad].mine
+    if g.grid.mines.may_enter(if act.b == 1 { "b:$company" } else { "p:$key" }, mine) { return "" }
+    "${if act.b == 1 { "The company needs" } else { "You need" }} site access to ${g.grid.mines.t.mines[mine].name} first (${ic_core.money(g.grid.mines.t.mines[mine].access_price())}, once). Tablet > Mines."
+}
+
+/// Why this lot cannot be bought yet: a mine's plot needs access to the mine first.
+pub fn mine_gate(g: Game, key: u64, act: ic_ui.Action) -> str {
+    if act.verb != ic_site.LAND_BUY || act.a < 0 || act.a.to_u64() >= g.realty.land.lots.len() || !g.realty.land.lots[act.a.to_u64()].kind.ends_with(MINE_CLAIM) { return "" }
+    let area = g.realty.land.lots[act.a.to_u64()].area
+    let .Some(pad) = g.grid.mines.t.pad_at(area.x0, area.z0) else { return "" }
+    let mine = g.grid.mines.t.pads[pad].mine
+    let war = war_shuts(g, key, mine)
+    if war != "" { return war }
+    if g.grid.mines.may_enter(g.trade.pays_with(key), mine) { return "" }
+    let m = g.grid.mines.t.mines[mine]
+    "You need site access to ${m.name} first (${ic_core.money(m.access_price())}, once). Tablet > Mines."
+}
+
+// ---- money ----
+
+/// What the cheapest supplier the buyer deals with asks for one, sent to the mine; if they know none who has it, the cheapest of all.
+fn mine_price(mut g: Game, key: u64, comms: bool, item: str) -> i64 {
+    let day = market_day(g)
+    let tier = g.trade.market.tier_of(g.trade.market.rep(key)).to_i64()
+    for q in g.trade.market.quotes(key, ic_market.Desk { comms: comms }, item, 1, day) { if tier >= q.tier { return std.num.max(1, q.unit) } }
+    let any = g.trade.market.delivered(item, day)
+    std.num.max(1, if any > 0 { any } else { std.f64.round(g.trade.market.base(item).to_f64() * 1.25).to_i64() })
+}
+
+/// The prices of a plot are those of the player who buys. A Comms Satellite helps only while its owner is in the game.
+fn mine_shop(mut g: Game, i: u64, key: u64) {
+    let here = false
+    for player in g.trade.accounts.keys_view() { if g.trade.accounts.lookup(player) == .Some(key) { here = true } }
+    let comms = here && has_comms(g, key)
+    let shop = ic_energy.ShopPrices { pack: mine_price(mut g, key, comms, ic_energy.PACK), robot: mine_price(mut g, key, comms, ic_energy.ROBOT), jackhammer: mine_price(mut g, key, comms, ic_energy.JACKHAMMER) }
+    g.grid.mines.plots[i].shop = shop
+}
+
+/// Who buys what a mine orders by itself: the company's owner, or the player whose account it is.
+fn mine_buyer(t: Trade, account: str, payer: u64) -> u64 {
+    let .Some(at) = t.company(account) else { return t.market.account_owner(account) }
+    for m in t.market.biz.list[at].members { if m.role == ic_market.OWNER { return m.u } }
+    payer
+}
+
+/// Is anybody of the account in the game, an employee too? `Trade.boss` only counts who may sign for it.
+fn Trade.anyone_in(t: Trade, account: str) -> bool {
+    for player in t.accounts.keys_view() { if t.rank(account, t.accounts.lookup(player) ?? 0) >= 0 { return true } }
+    false
+}
+
+fn mines_purses(mut g: Game, asking: str) {
+    let who: Vec<str> = []
+    if asking != "" { who.push(asking.clone()) }
+    for p in g.grid.mines.plots { if !who.contains(p.account) { who.push(p.account.clone()) } }
+    g.grid.mines.purses = Map.new()
+    for a in who { mines_purse(mut g, a) }
+}
+
+/// A page needs only the purse of who pays there.
+fn mines_purse(mut g: Game, a: str) {
+    let purse = ic_energy.Purse { has: g.trade.purse(a, 0), here: g.trade.anyone_in(a), shift: g.work.on_shift(a) }
+    g.grid.mines.purses.insert(a.clone(), purse)
+}
+
+fn mines_bills(mut g: Game, key: u64) {
+    for b in std.mem.replace(mut g.grid.mines.bills, []) {
+        if key == 0 && b.why.starts_with("Miner wages") && g.trade.boss(b.account) == 0 { g.work.away_money(b.account, -b.amount) }
+        g.trade.post(b.account, key, -b.amount, b.why, false)
+    }
+}
+
+/// The best bid for an ore: until when and on which day it counts, and how far the day's sales had pressed the price.
+@derive(Copy)
+struct OreBid { until: u64, day: i64, slip: f64, pays: f64 }
+
+/// What the best buyer gives for one, 0 without any. Every company is asked, and pages want it for each ore several times a second,
+/// so an answer counts for five seconds while nobody sells of it. A sale asks anew.
+fn ore_bid(mut g: Game, item: str, base: i64, sold: bool) -> f64 {
+    let day = market_day(g)
+    let slip = g.trade.market.sat_mult(item, day, base)
+    if g.grid.bids.lookup(item) is .Some(b) && !sold && g.clock < b.until && b.day == day && b.slip == slip { return b.pays }
+    let bids = g.trade.market.bids(item, day, ic_market.Piece {}, "")
+    let pays: f64 = if bids.is_empty() { 0.0 } else { bids[0].exact }
+    g.grid.bids.insert(item.clone(), OreBid { until: g.clock + 100, day: day, slip: slip, pays: pays })
+    pays
+}
+
+/// What a batch of ore brings, a tenth less than its worth at most. `sold` counts it for tomorrow's prices.
+fn ore_pay(mut g: Game, list: Vec<ic_energy.Goods>, sold: bool) -> i64 {
+    let day = market_day(g)
+    let total: i64 = 0
+    for o in list {
+        let base = g.trade.market.base(o.item)
+        if o.count == 0 || base <= 0 { continue }
+        let bid = ore_bid(mut g, o.item, base, sold)
+        let worth = base.to_f64() * g.trade.market.sat_batch(o.item, day, base, o.count) * o.count.to_f64() * 0.9
+        let pay = std.f64.floor(std.num.min(bid * o.count.to_f64(), worth) + 0.000001).to_i64()
+        if sold && pay > 0 { g.trade.market.sat_record(o.item, day, o.count) }
+        total += pay
+    }
+    total
+}
+
+/// The managers of accounts whose warehouse is full sell some of its ore, one mine a round.
+fn mine_managers(mut g: Game) {
+    let beats = (ic_work.STAFF_ROUND / 10).to_u64()
+    for i in 0..g.work.office.crews.len() {
+        if (i + g.clock / 10) % beats != beats / 4 || g.work.office.crews[i].staff.is_empty() { continue }
+        let account = g.work.office.crews[i].account.clone()
+        if !manager_at_work(g, account) && !(g.trade.boss(account) == 0 && g.work.staff_works(account) && g.work.on_shift(account)) { continue }
+        for p in 0..g.grid.mines.plots.len() { if g.grid.mines.plots[p].account == account && g.grid.mines.plots[p].halt == .Full && manager_sells(mut g, p) { break } }
+    }
+}
+
+/// At most 8 stacks, at what a sale into the same market pays, less the seller's tenth. False when there is nothing to sell.
+fn manager_sells(mut g: Game, i: u64) -> bool {
+    let (account, mine) = (g.grid.mines.plots[i].account.clone(), g.grid.mines.t.pads[g.grid.mines.plots[i].pad].mine)
+    let day = market_day(g)
+    let (sold, total) = (0i64, 0i64)
+    for o in g.grid.mines.ore(i) {
+        let base = g.trade.market.base(o.item)
+        let left = o.count
+        while base > 0 && left > 0 && sold < 8 {
+            let n = g.grid.mines.take(account, mine, o.item, std.num.min(left, ic_energy.pile(o.item)))
+            total += std.f64.round(base.to_f64() * g.trade.market.sat_batch(o.item, day, base, n) * n.to_f64() * 0.9).to_i64()
+            g.trade.market.sat_record(o.item, day, n)
+            left -= n
+            sold += 1
+        }
+    }
+    if sold == 0 { return false }
+    g.trade.post(account, 0, total, "Ore sold by your manager", false)
+    if g.trade.boss(account) == 0 { g.work.away_money(account, total) }
+    manager_notes(mut g, account, "Manager sold $sold stacks of ore for ${ic_core.money(total)}")
+    true
+}
+
+// ---- time ----
+
+fn mines_tick(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.clock % ic_energy.MINE_STEP.to_u64() != 17 { return }
+    mines_owners(mut g)
+    if g.grid.mines.plots.is_empty() { return }
+    mines_purses(mut g, "")
+    for i in 0..g.grid.mines.plots.len() {
+        if !g.grid.mines.plots[i].plan.supply && !g.grid.mines.plots[i].plan.buy_tools { continue }
+        let buyer = mine_buyer(g.trade, g.grid.mines.plots[i].account, g.grid.mines.plots[i].payer)
+        mine_shop(mut g, i, buyer)
+    }
+    g.grid.mines.step(g.folk.people.t, g.trade.market.now)
+    mines_bills(mut g, 0)
+    for (i, load) in std.mem.replace(mut g.grid.mines.sales, []) {
+        let account = g.grid.mines.plots[i].account.clone()
+        let pay = ore_pay(mut g, load, true)
+        if pay > 0 {
+            g.trade.post(account, 0, pay, "Ore sold: ${g.grid.mines.t.pad_name(g.grid.mines.plots[i].pad)}", false)
+            g.trade.market.take("mine:${g.grid.mines.t.pads[g.grid.mines.plots[i].pad].id}", pay, g.trade.market.now / DAY)
+            g.grid.mines.plots[i].route.note = "Last load sold for ${ic_core.money(pay)}."
+        }
+    }
+    for i in 0..g.grid.mines.plots.len() { ship_out(mut g, i) }
+    for pad in std.mem.replace(mut g.grid.mines.ended, []) { if pad_lot(g, pad) is .Some(lot) { g.realty.land.end_lease(lot) } }
+}
+
+/// Tells who may spend an account's money what happened, now or when one of them is there.
+fn grid_notes(mut g: Game, c: Crowd) needs { marrow.WorldWrite } {
+    if g.grid.mines.notes.is_empty() { return }
+    let kept: Vec<ic_energy.Note> = []
+    for note in std.mem.replace(mut g.grid.mines.notes, []) {
+        let told = false
+        for i in 0..c.count { if g.trade.rank(note.account, g.trade.accounts.lookup(c.ids[i]) ?? 0) >= ic_market.PARTNER && ic_host.tell(c.ids[i], note.text) { told = true } }
+        if !told { kept.push(note.clone()) }
+    }
+    for n in kept { g.grid.mines.notes.push(n.clone()) }
+}
+
+/// A block somebody dug, or blew up: in a mine it comes back.
+pub fn mine_dug(mut g: Game, dim: i32, x: i32, y: i32, z: i32, state: u32) needs { marrow.WorldRead } {
+    if dim != 0 || !g.grid.ready || state == 0 { return }
+    let name = bare_state(ic_host.state_name(state))
+    g.grid.regrow.dug(g.grid.mines.t, ic_work.Pos.new(x.to_i64(), y.to_i64(), z.to_i64()), name, g.trade.market.now)
+}
+
+fn bare_state(state: str) -> str { state.split("[")[0].clone() }
+
+fn ore_teaches(mut g: Game, ev: ic_host.Event, state: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.player_id == 0 || state == 0 { return }
+    let (least, most) = ic_energy.ore_experience(bare_state(ic_host.state_name(state)))
+    if most == 0 || !ic_host.learns_from(ev.player_id, state) { return }
+    ic_host.experience(ev.dim, (ev.x.to_f64() + 0.5, ev.y.to_f64() + 0.5, ev.z.to_f64() + 0.5), (least + g.folk.rng.next_int(most - least + 1)).to_i32())
+}
+
+/// Puts back what is due where the chunk is loaded and nobody is within eight blocks.
+fn mines_regrow(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.grid.regrow.cells.is_empty() { return }
+    let back = g.grid.regrow.back(g.trade.market.now, { d =>
+        let ok = ic_host.is_loaded(0, d.x, d.z)
+        for i in 0..c.count {
+            let (dx, dy, dz) = (c.xs[i] - d.x.to_i64(), c.ys[i] - d.y.to_i64(), c.zs[i] - d.z.to_i64())
+            if c.dims[i] == 0 && dx * dx + dy * dy + dz * dz < 64 { ok = false }
+        }
+        ok
+    })
+    for (d, name) in back { if ic_host.is_free(0, d.x, d.y, d.z) { let _ = ic_host.set_named_block(0, d.x, d.y, d.z, name) } }
+}
+
+const MINER_SPEED: f64 = 0.6
+/// Between two who carry ore away, and how long somebody alone digs first.
+const CREW_PAUSE: i64 = 100
+const CREW_ALONE: i64 = 300
+
+/// The crews of plots somebody is near to, while one of the owner's side is in the game. All dig, one at a time carries
+/// ore to the counter in the warehouse, and who has to stop stands still.
+fn mine_crews(g: Game, c: Crowd, mut wanted: Vec<ic_people.Part>) needs { marrow.WorldRead } {
+    for p in g.grid.mines.plots {
+        let crew = (p.crew.miners + p.crew.robots).to_u64()
+        let pad = g.grid.mines.t.pads[p.pad]
+        let (x, z) = pad.area.middle()
+        let near = false
+        for i in 0..c.count { if c.dims[i] == 0 && std.num.max(std.i64.abs(c.xs[i] - x), std.i64.abs(c.zs[i] - z)) <= CREW_BLOCKS { near = true } }
+        if crew == 0 || !near || g.trade.boss(p.account) == 0 { continue }
+        let m = g.grid.mines.t.mines[pad.mine]
+        let owner = if g.trade.company(p.account) is .Some(at) { g.trade.market.biz.list[at].name.clone() } else { g.trade.market.player_name(p.payer) }
+        let up = g.grid.mines.sheds.any({ s => s.mine == pad.mine && s.up })
+        let speed = ic_people.walk_speed(0.24, MINER_SPEED)
+        // The way winds a little.
+        let way = (ic_core.hypot((m.store.0 - x).to_f64(), (m.store.1 - z).to_f64()) * 1.4 / speed).to_i64()
+        let round = way * 2 + if crew == 1 { CREW_ALONE } else { CREW_PAUSE }
+        let turn = (g.folk.now / round % crew.to_i64()).to_u64()
+        let out = g.folk.now % round >= round - way * 2 && g.folk.now % round < round - way
+        for n in 0..crew {
+            let robot = n >= p.crew.miners.to_u64()
+            let still = p.halt.stops(robot)
+            let (dx, dz) = pad.dig_spot(n)
+            // On the ground as it is after the digging; whatever was built above it is not theirs to climb.
+            let top = ic_host.ground_top(0, dx.to_i32(), dz.to_i32()) ?? pad.y.to_i32() - 1
+            let face = ic_people.block(0, dx.to_i32(), if top > pad.y.to_i32() + 1 { pad.y.to_i32() } else { top + 1 }, dz.to_i32())
+            let (sx, sz) = m.shed_spot(12 + n.to_i64() % 5, 13)
+            let carries = up && !still && out && n == turn
+            wanted.push(ic_people.Part { key: CREW_KEYS + p.pad * CREW_ROOM + n, name: "$owner's ${if robot { "mining robot" } else { "miner" }}", line: if !still { "" } else if p.halt == .Battery { "Stopped: needs a battery pack" } else { "Stopped: ${p.halt.text()}" }, look: if robot { "mining_robot" } else { "miner" }, held: if robot { "jackhammer" } else { "iron_pickaxe" }, from: face, safe: true,
+                order: ic_people.Order { role: ic_people.STEADY, place: if carries { ic_people.block(0, sx.to_i32(), m.middle.y.to_i32(), sz.to_i32()) } else { face },
+                    goal: if still { .Stand } else if carries { .Carry } else { .Work }, speed: speed } })
+        }
+    }
+}
+
+/// The plot somebody of a crew belongs to, and whether they are a robot.
+fn crew_of(g: Game, m: u64) -> Option<(u64, bool)> {
+    let one = g.folk.cast.members[m]
+    if one.area != Area.Energy.number() || one.key < CREW_KEYS || one.key >= OIL_KEYS { return .None }
+    let pad = (one.key - CREW_KEYS) / CREW_ROOM
+    let i = g.grid.mines.plots.find_index({ p => p.pad == pad })?
+    .Some((i, (one.key - CREW_KEYS) % CREW_ROOM >= g.grid.mines.plots[i].crew.miners.to_u64()))
+}
+
+/// What a player reads over their own crew, "" over anybody else.
+fn your_crew(g: Game, id: u32, player: u32) -> str {
+    let .Some(m) = g.folk.cast.find(id) else { return "" }
+    let .Some((i, robot)) = crew_of(g, m) else { return "" }
+    // A company's crew has the company's name.
+    if g.grid.mines.plots[i].account != "p:${g.trade.accounts.lookup(player) ?? 0}" { return "" }
+    if robot { "Your mining robot" } else { "Your miner" }
+}
+
+/// What somebody of a crew says when they are clicked.
+fn crew_says(g: Game, m: u64) -> str {
+    let .Some((i, robot)) = crew_of(g, m) else { return "Sorry, I am at work." }
+    let halt = g.grid.mines.plots[i].halt
+    if !halt.stops(robot) { "Sorry, I am at work." } else if halt == .Battery { "Stopped: needs a battery pack" } else { "Stopped: ${halt.text()}" }
+}
+
+/// Picks and jackhammers at work: every half second bits of the ground fly up in front of who digs, and now and then the stone is heard.
+fn crews_dig(g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for m in 0..g.folk.cast.members.len() {
+        if crew_of(g, m) is .None { continue }
+        let .Some(b) = g.folk.crowd.find(g.folk.cast.members[m].id) else { continue }
+        let one = g.folk.crowd.bodies[b]
+        if one.act != .Doing || one.order.goal != .Work { continue }
+        let under = ic_host.get_block(one.dim, std.f64.floor(one.x).to_i32(), std.f64.floor(one.y).to_i32() - 1, std.f64.floor(one.z).to_i32())
+        if under == 0 || under == ic_host.BLOCK_MISSING { continue }
+        let turn = one.yaw.to_f64() / 57.29577951308232
+        ic_host.crumbs(under, one.dim, (one.x - std.f64.sin(turn) * 0.7, one.y + 0.3, one.z + std.f64.cos(turn) * 0.7), (0.25, 0.15, 0.25), 0.05, 10)
+        if (g.clock / 10 + m) % 2 == 0 { ic_host.noise("minecraft:block.stone.hit", one.dim, one.x, one.y, one.z, 0.5, 0.8 + (m % 4).to_f64() * 0.1) }
+    }
+}
+
+// ---- screens ----
+
+fn mine_use(mut g: Game, ev: ic_host.Event) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !g.realty.open || ev.dim != 0 { return .None }
+    let (x, z) = (ev.x.to_i64(), ev.z.to_i64())
+    let v = View { area: .Energy, kind: MINES, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+    let counter = ev.block_hash == content.id_hash("indcomplex", MINE_BLOCKS[1])
+    if !counter && g.grid.mines.t.pad_at(x, z) is .Some(pad) {
+        let .Some(d) = pad_deed(g, pad) else { return .Some(View { id: g.grid.mines.t.pads[pad].mine.to_i64() + 1, ..v }) }
+        if !deed_lets(g, d, g.trade.account(ev.player_id)) {
+            let _ = ic_host.tell(ev.player_id, "This claim belongs to ${g.realty.land.owner_label(g.realty.land.deeds[d])}.")
+            return .None
+        }
+        if g.grid.mines.plot_of(pad) is .None { mines_owners(mut g) }
+        if robot_works(mut g, ev.player_id, pad) { return .None }
+        return .Some(View { kind: PLOT, id: pad.to_i64(), ..v })
+    }
+    let at = g.grid.mines.t.mines.find_index({ m => std.i64.abs(m.store.0 - x) < 40 && std.i64.abs(m.store.1 - z) < 40 })
+    if counter { return store_use(mut g, ev.player_id, at, v) }
+    match at { .Some(m) => .Some(View { id: m.to_i64() + 1, ..v }), .None => .None }
+}
+
+/// A mining robot in hand at the claim desk starts work. False when the hand holds something else.
+fn robot_works(mut g: Game, player: u32, pad: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slot = ic_host.selected_slot(player).to_u64()
+    let .Some(h) = g.trade.held_at(player, slot) else { return false }
+    let .Some(i) = g.grid.mines.plot_of(pad) else { return false }
+    if h.item != ic_energy.ROBOT { return false }
+    let why = if !plot_runs(g, pad, g.trade.account(player)) { "Only the owner (or a partner of the company) can set robots to work." }
+        else if g.grid.mines.plots[i].crew.robots >= ic_energy.MAX_ROBOTS { "This claim already runs ${ic_energy.MAX_ROBOTS} robots." } else { "" }
+    if why != "" {
+        let _ = ic_host.hint(player, why)
+        return true
+    }
+    if !ic_host.is_creative(player) && !take_stack(player, slot, 1) { return true }
+    g.grid.mines.plots[i].crew.robots += 1
+    let _ = ic_host.tell(player, "Mining robot set to work (${g.grid.mines.plots[i].crew.robots}/${ic_energy.MAX_ROBOTS}). It needs one battery pack in the desk per 6 robot-days.")
+    true
+}
+
+/// Lays what a hopper or a belt brings into the rack of a claim desk and gives back what does not go in. A tool keeps all that is on it.
+fn rack_in(mut g: Game, i: u64, h: ic_host.StackInfo) -> ic_host.StackInfo needs { marrow.WorldRead } {
+    let item = g.trade.name_of(h.bits)
+    let n = std.num.min(g.grid.mines.rack_room(i, item), h.count.to_i64())
+    if item == ic_energy.PACK {
+        if h.meta != 0 { return h }
+        g.grid.mines.plots[i].packs += n
+    } else if n > 0 {
+        let .Some(one) = tool_from(g, h) else { return h }
+        for _k in 0..n { g.grid.mines.plots[i].tools.push(one.clone()) }
+    }
+    some_of(h, h.count - n.to_u32())
+}
+
+/// A hopper took this out of the rack.
+fn rack_out(mut g: Game, i: u64, h: ic_host.StackInfo) needs { marrow.WorldWrite } {
+    if g.trade.name_of(h.bits) == ic_energy.PACK {
+        g.grid.mines.plots[i].packs = std.num.max(0, g.grid.mines.plots[i].packs - h.count.to_i64())
+        return
+    }
+    let gone: Option<u64> = .None
+    for n in 0..g.grid.mines.plots[i].tools.len() {
+        let there = tool_stack(g.grid.mines.plots[i].tools[n])
+        if there.bits == h.bits && (gone is .None || there.meta == h.meta) { gone = .Some(n) }
+    }
+    if gone is .Some(n) { let _ = g.grid.mines.plots[i].tools.try_remove(n) }
+}
+
+fn mine_picked(g: Game, v: View, here: (i64, i64)) -> u64 {
+    if v.id > 0 && v.id.to_u64() <= g.grid.mines.t.mines.len() { return v.id.to_u64() - 1 }
+    let (best, far) = (0u64, 9_000_000_000i64)
+    for i in 0..g.grid.mines.t.mines.len() {
+        let (dx, dz) = (g.grid.mines.t.mines[i].middle.x - here.0, g.grid.mines.t.mines[i].middle.z - here.1)
+        if dx * dx + dz * dz < far {
+            far = dx * dx + dz * dz
+            best = i
+        }
+    }
+    best
+}
+
+/// The plot this screen is about, when the player belongs to it.
+fn own_plot(mut g: Game, player: u32, v: View) -> Option<u64> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.id < 0 { return .None }
+    let i = g.grid.mines.plot_of(v.id.to_u64())?
+    if deed_lets(g, pad_deed(g, v.id.to_u64())?, g.trade.account(player)) { .Some(i) } else { .None }
+}
+
+/// Stacks in the player's hands the claim desk takes.
+fn handed(g: Game, player: u32) -> Vec<ic_energy.Handed> needs { marrow.WorldRead } {
+    let out: Vec<ic_energy.Handed> = []
+    for h in g.trade.held(player) {
+        if g.grid.mines.t.tool(h.item) is .None && ic_energy.is_ore(h.item) { continue }
+        out.push(ic_energy.Handed { slot: h.slot, item: h.item.clone(), name: g.trade.market.item_name(h.item), count: h.count })
+    }
+    out
+}
+
+fn store_near(g: Game, mine: u64, here: (i64, i64)) -> bool {
+    let (dx, dz) = (g.grid.mines.t.mines[mine].store.0 - here.0, g.grid.mines.t.mines[mine].store.1 - here.1)
+    dx * dx + dz * dz <= STORE_BLOCKS * STORE_BLOCKS
+}
+
+fn mines_page(mut g: Game, player: u32, v: View, here: (i64, i64)) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if !g.realty.open {
+        let p = ic_ui.Page.new("Mines")
+        p.text("There are no mines in this world. They stand in a world made from the nation map.", .Muted)
+        return .Some(p)
+    }
+    if v.kind == MINES {
+        let account = g.trade.pays_with(key)
+        mines_purse(mut g, account)
+        let picked = mine_picked(g, v, here)
+        return .Some(g.grid.mines.page_list(account, here, picked, claims_of(g, key), war_shuts(g, key, picked)))
+    }
+    let i = own_plot(mut g, player, v)?
+    let (pad, runs) = (g.grid.mines.plots[i].pad, plot_runs(g, v.id.to_u64(), key))
+    let payer = g.grid.mines.plots[i].account.clone()
+    mines_purse(mut g, payer)
+    if v.tab != ic_energy.TAB_PLOT && runs { return .Some(ship_page(mut g, i, key, v.tab)) }
+    mine_shop(mut g, i, key)
+    let stock = g.grid.mines.loose(i)
+    let look = ic_energy.PlotLook { at_desk: v.anchored, owner: "", value: ore_pay(mut g, stock, false), load: load_worth(mut g, i), worth: [], melts: [],
+        handed: handed(g, player), wage: ic_people.worker_wage(g.folk.people.t, "miner") }
+    for o in g.grid.mines.ore(i) {
+        look.worth.push(ore_pay(mut g, [o.clone()], false))
+        look.melts.push(g.grid.mill.melt(o.item) is .Some(_))
+    }
+    if pad_deed(g, pad) is .Some(d) { look.owner = g.realty.land.owner_label(g.realty.land.deeds[d]) }
+    let page = g.grid.mines.page_plot(i, look, g.trade.market.now)
+    if !runs { ic_energy.only_seen(mut page) }
+    .Some(page)
+}
+
+fn mines_act(mut g: Game, player: u32, v: View, act: ic_ui.Action, here: (i64, i64)) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !g.realty.open { return "" }
+    let key = g.trade.account(player)
+    if v.kind == MINES { return mine_list_act(mut g, player, key, v, act) }
+    let .Some(i) = own_plot(mut g, player, v) else { return "That plot is not yours." }
+    if !plot_runs(g, g.grid.mines.plots[i].pad, key) { return "Only the owner (or a partner of the company) can do that." }
+    mines_purses(mut g, "")
+    mine_shop(mut g, i, key)
+    let said = mine_plot_act(mut g, player, i, v, act, here)
+    mines_bills(mut g, key)
+    if i < g.grid.mines.plots.len() { g.grid.mines.mended(g.folk.people.t, i) }
+    said
+}
+
+fn mine_list_act(mut g: Game, player: u32, key: u64, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if act.a < 0 { return "" }
+    let n = act.a.to_u64()
+    if act.verb == ic_energy.MINE_PICK {
+        if n < g.grid.mines.t.mines.len() { g.turn(player, View { id: act.a + 1, ..v }) }
+        return ""
+    }
+    let account = g.trade.pays_with(key)
+    mines_purses(mut g, account)
+    if act.verb == ic_energy.MINE_ACCESS {
+        let mine = n % ic_energy.ACCESS_LOOK
+        if mine >= g.grid.mines.t.mines.len() { return "" }
+        let war = war_shuts(g, key, mine)
+        if war != "" { return war }
+        let said = g.grid.mines.buy_access(account, mine)
+        if g.grid.mines.may_enter(account, mine) { g.grid.mines.pick_look(mine, n / ic_energy.ACCESS_LOOK) }
+        mines_bills(mut g, key)
+        return said
+    }
+    if n >= g.grid.mines.t.pads.len() { return "" }
+    let .Some(lot) = pad_lot(g, n) else { return "There is no such plot." }
+    let mine = g.grid.mines.t.pads[n].mine
+    let war = war_shuts(g, key, mine)
+    if war != "" && act.verb != ic_energy.PLOT_OPEN { return war }
+    match act.verb {
+        ic_energy.PLOT_OPEN => { if claims_of(g, key)[n] == .Mine { g.go(player, View { area: .Energy, kind: PLOT, id: act.a, anchored: false }) } },
+        ic_energy.PLOT_BUY => {
+            if !g.grid.mines.may_enter(account, mine) { return "Buy access to ${g.grid.mines.t.mines[mine].name} first." }
+            let who = who_is(g, player, key)
+            let said = g.realty.buy_mine(mut g.trade, who, lot)
+            mines_owners(mut g)
+            return said
+        },
+        ic_energy.PLOT_RENT => {
+            if g.realty.land.deed_of(lot) is .Some(_) { return "That plot is taken." }
+            let said = g.grid.mines.rent(n, account, key, g.trade.market.now)
+            if said != "" { return said }
+            let who = who_is(g, player, key)
+            g.realty.land.lease(who, lot)
+            mines_bills(mut g, key)
+            return "Plot rented at ${g.grid.mines.t.mines[mine].name} for ${ic_core.money(g.grid.mines.t.mines[mine].rent_price())} per game day (charged while you or your company are online)."
+        },
+        _ => {},
+    }
+    ""
+}
+
+fn Realty.buy_mine(mut r: Realty, mut t: Trade, who: ic_site.Who, lot: u64) -> str {
+    r.land.buy_lot(r.map, who, lot) { n, why => t.market.charge(who.key, n, why, t.market.now / 24000) }
+}
+
+/// The robots a player carries, taken out of their hands.
+fn take_robots(g: Game, player: u32, count: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let left = count
+    for h in handed(g, player) {
+        if h.item != ic_energy.ROBOT || left == 0 { continue }
+        let n = std.num.min(left, h.count)
+        if take_stack(player, h.slot, n) { left -= n }
+    }
+}
+
+fn mine_plot_act(mut g: Game, player: u32, i: u64, v: View, act: ic_ui.Action, here: (i64, i64)) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pad = g.grid.mines.plots[i].pad
+    let mine = g.grid.mines.t.pads[pad].mine
+    let account = g.grid.mines.plots[i].account.clone()
+    match act.verb {
+        ic_energy.HIRE => {
+            let said = ""
+            for _n in 0..std.num.clamp(act.a, 1, ic_people.MAX_MINERS.to_i64()) { if said == "" || g.grid.mines.plots[i].crew.miners < ic_people.MAX_MINERS { said = g.grid.mines.plots[i].crew.hire(g.folk.people.t, true) } }
+            return said
+        },
+        ic_energy.DISMISS => { return g.grid.mines.plots[i].crew.dismiss(true) },
+        ic_energy.ROBOTS_ADD => {
+            let own: i64 = 0
+            for h in handed(g, player) { if h.item == ic_energy.ROBOT { own += h.count } }
+            let (took, said) = g.grid.mines.add_robots(i, act.a, own, act.b)
+            take_robots(g, player, took)
+            return said
+        },
+        ic_energy.ROBOT_BACK => {
+            if g.grid.mines.plots[i].crew.robots == 0 { return "No robot works this claim." }
+            g.grid.mines.plots[i].crew.robots -= 1
+            g.trade.give(player, ic_market.Gift { item: ic_energy.ROBOT, count: 1, piece: ic_market.Piece {} })
+            return "You took a mining robot back (${g.grid.mines.plots[i].crew.robots}/${ic_energy.MAX_ROBOTS} still working)."
+        },
+        ic_energy.PACK_BUY => { return g.grid.mines.buy_pack(i) },
+        ic_energy.SUPPLY => {
+            g.grid.mines.plots[i].plan.supply = !g.grid.mines.plots[i].plan.supply
+            g.grid.mines.plots[i].plan.problem = ""
+            return if g.grid.mines.plots[i].plan.supply { "Keep it supplied is on: battery packs are bought when needed, up to ${ic_core.money(g.grid.mines.plots[i].plan.limit)} a game day." } else { "Keep it supplied is off." }
+        },
+        ic_energy.BUY_TOOLS => {
+            g.grid.mines.plots[i].plan.buy_tools = !g.grid.mines.plots[i].plan.buy_tools
+            return if g.grid.mines.plots[i].plan.buy_tools { "A jackhammer is bought whenever the desk has no working tool (within the daily limit)." } else { "Tools are not bought any more." }
+        },
+        ic_energy.LIMIT => {
+            let at: i64 = 0
+            for l in ic_energy.LIMITS { if l < g.grid.mines.plots[i].plan.limit { at += 1 } }
+            let next = std.num.clamp(at + if act.a > 0 { 1 } else { -1 }, 0, ic_energy.LIMITS.len().to_i64() - 1)
+            g.grid.mines.plots[i].plan.limit = ic_energy.LIMITS[next.to_u64()]
+            return "Daily limit: ${ic_core.money(ic_energy.LIMITS[next.to_u64()])}."
+        },
+        ic_energy.SELL_EACH => {
+            g.grid.mines.plots[i].route.mode = if act.a == 1 { .Sell } else { .Keep }
+            g.grid.mines.plots[i].route.note = ""
+            g.grid.mines.plots[i].route.forget_others()
+            return if act.a == 1 { "Each new load is sold as it comes up." } else { "Each new load stays in the warehouse." }
+        },
+        ic_energy.SELL_NOW => {
+            let stock = g.grid.mines.loose(i)
+            let pay = ore_pay(mut g, stock, true)
+            if pay <= 0 { return "Nothing in the warehouse can be sold." }
+            for o in stock { let _ = g.grid.mines.take(account, mine, o.item, o.count) }
+            g.trade.post(account, g.trade.account(player), pay, "Ore sold: ${g.grid.mines.t.pad_name(pad)}", false)
+            g.trade.market.take("mine:${g.grid.mines.t.pads[pad].id}", pay, g.trade.market.now / DAY)
+            return "Sold for ${ic_core.money(pay)}."
+        },
+        ic_energy.STORE_OPEN => { return store_open(mut g, player, account, mine) },
+        ic_energy.RACK_PUT => {
+            if !v.anchored { return "Stand at the claim desk to open its tool rack." }
+            for h in g.trade.held(player) {
+                if h.slot.to_i64() != act.a { continue }
+                if h.item == ic_energy.PACK {
+                    if take_stack(player, h.slot, h.count) { g.grid.mines.plots[i].packs += h.count }
+                } else if g.grid.mines.t.tool(h.item) is .Some(_) {
+                    if g.grid.mines.plots[i].tools.len() >= ic_energy.RACK_TOOLS { return "The tool rack is full." }
+                    let .Some(t) = tool_from(g, ic_host.player_stack_get(player, h.slot.to_u16())) else { return "" }
+                    if take_stack(player, h.slot, 1) { g.grid.mines.plots[i].tools.push(t) }
+                }
+            }
+        },
+        ic_energy.RACK_TAKE => {
+            if !v.anchored || act.a < 0 || act.a.to_u64() >= g.grid.mines.plots[i].tools.len() { return "" }
+            if g.grid.mines.plots[i].tools.try_remove(act.a.to_u64()) is .Some(t) { hand_over(mut g, player, tool_stack(t)) }
+        },
+        ic_energy.STOP_RENT => {
+            if !g.grid.mines.plots[i].rented { return "That plot is not rented." }
+            plot_home(mut g, player, pad)
+            if pad_lot(g, pad) is .Some(lot) { g.realty.land.end_lease(lot) }
+            return "Rent ended. Your robots and tools are with you; the warehouse goods stay yours."
+        },
+        _ => { return ship_act(mut g, player, i, v, act) },
+    }
+    ""
+}

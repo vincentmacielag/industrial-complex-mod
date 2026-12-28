@@ -1,0 +1,416 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Dealing with suppliers, buyers and other players. What a player gives up leaves their hands through `take` before
+// any money moves; what they get comes back as gifts, which the caller hands over.
+
+/// Where a player deals from: online, or at the counter of one company.
+pub struct Desk {
+    pub company: str = ""
+    pub person: bool = false
+    /// What lies on a town stall, empty at any other counter.
+    pub stall: Vec<str> = []
+    /// What the nation of the counter makes of the player, 0.92 for its citizens.
+    pub favour: f64 = 1.0
+    /// A satellite of their own carries the orders, so shipping is free.
+    pub comms: bool = false
+}
+
+@derive(bind.Pack)
+pub struct Gift {
+    pub item: str, pub count: i64, pub piece: Piece
+    /// Lines this one stack has below its name.
+    pub about: str = ""
+}
+
+/// One stack a player carries. `plain` is one with nothing on it but what a Piece has a field of its own for; see `Piece.extra`.
+pub struct Held { pub slot: u64, pub item: str, pub count: i64, pub piece: Piece, pub plain: bool }
+
+/// Can a shelf give it back just as it was?
+pub fn Held.keeps(h: Held) -> bool { h.plain || h.piece.extra != "" }
+
+@derive(Copy)
+pub struct Quote { pub company: u64, pub unit: i64, pub total: i64, pub tier: i64 }
+
+/// Something a player offers to the others.
+@derive(bind.Pack)
+pub struct Listing {
+    pub id: u64
+    pub seller: u64
+    pub name: str
+    pub item: str
+    pub count: i64
+    pub price: i64
+    pub piece: Piece
+}
+
+const MAX_LISTINGS: u64 = 12
+const MAX_ASK: i64 = 100000000
+
+/// What the price tag is multiplied by: shipping online, the walk-in discount at a counter.
+pub fn Market.fee_factor(market: Market, desk: Desk, day: i64) -> f64 {
+    if desk.person { return rule_float(market, "walkin_factor") * desk.favour }
+    let closed = if event_active(market, day, 2) { rule_float(market, "port_closure_extra") } else { 0.0 }
+    (if desk.comms { 1.0 } else { rule_float(market, "online_shipping") }) + closed
+}
+
+/// Can this player deal with the supplier from here at all?
+priv fn reachable(market: Market, player: u64, desk: Desk, company: u64) -> bool {
+    let id = market.p.co_id[company]
+    if desk.person { return id == desk.company || desk.stall.len() > 0 }
+    !market.p.in_person[company] && market.knows(player, id)
+}
+
+/// Sells machines from its own store in town; whoever goes in once knows them.
+const MACHINE_STORE: str = "hartmann_machine_tools"
+
+/// Reputation tier a supplier asks for; explosives are not for everyone.
+priv fn supplier_tier(id: str) -> i64 { if id == "redline_chemical" { 2 } else { 0 } }
+
+priv fn desk_unit(mut market: Market, desk: Desk, company: u64, item: str, day: i64, qty: i64) -> i64 {
+    let id = market.p.co_id[company].clone()
+    if desk.stall.len() == 0 { return market.unit(id, item, day, qty) }
+    let on_stall = false
+    for kind in desk.stall { if market.stall_stocks(kind, id, item) { on_stall = true } }
+    let unit = if on_stall { market.unit(id, item, day, qty) } else { 0 }
+    if unit > 0 { std.num.max(unit, market.stall_floor(item, day)) } else { 0 }
+}
+
+/// Works out which suppliers have which good today, for up to `most` goods more.
+pub fn Market.sellers_grow(mut market: Market, day: i64, most: u64) {
+    if market.sellers_day != day {
+        market.sellers_day = day
+        market.sellers.clear()
+    }
+    let from = market.sellers.len()
+    for at in from..std.num.min(market.p.goods.len(), from + most) {
+        let item = market.p.goods[at].id.clone()
+        let who: Vec<u64> = []
+        for k in 0..market.p.suppliers.len() {
+            let company = market.p.suppliers[k]
+            let id = market.p.co_id[company].clone()
+            if shelf_markup(mut market, id, item, day, true) > 0.0 { who.push(company) }
+        }
+        market.sellers.push(who)
+    }
+}
+
+priv fn sellers_ready(mut market: Market, day: i64) { market.sellers_grow(day, market.p.goods.len()) }
+/// How many of a thing one purchase may be for.
+pub fn Market.buy_count(market: Market, item: str, wanted: i64) -> i64 {
+    let most = rule_int(market, if market.category(item) == "MACHINE" { "machine_buy_max" } else { "qty_max" })
+    std.num.clamp(wanted, 1, most)
+}
+
+/// What each supplier within reach asks for `qty`, cheapest first.
+pub fn Market.quotes(mut market: Market, player: u64, desk: Desk, item: str, qty: i64, day: i64) -> Vec<Quote> {
+    let out: Vec<Quote> = []
+    let .Some(at) = market.good(item) else { return out }
+    sellers_ready(mut market, day)
+    let fee = market.fee_factor(desk, day)
+    for company in market.sellers[at].clone() {
+        if !reachable(market, player, desk, company) { continue }
+        let unit = desk_unit(mut market, desk, company, item, day, qty)
+        if unit <= 0 { continue }
+        out.push(Quote { company: company, unit: jround(unit.to_f64() * fee), total: jround(unit.to_f64() * qty.to_f64() * fee),
+            tier: supplier_tier(market.p.co_id[company]) })
+    }
+    out.sort_by { x, y => x.total.cmp(y.total) }
+    out
+}
+
+/// What one costs, shipping included, at the cheapest supplier who sends things, whether the player knows them or not; 0 = nobody does.
+pub fn Market.delivered(mut market: Market, item: str, day: i64) -> i64 {
+    let .Some(at) = market.good(item) else { return 0 }
+    sellers_ready(mut market, day)
+    let fee = market.fee_factor(Desk {}, day)
+    let best: i64 = 0
+    for company in market.sellers[at].clone() {
+        if market.p.in_person[company] { continue }
+        let price = jround(desk_unit(mut market, Desk {}, company, item, day, 1).to_f64() * fee)
+        if price > 0 && (best == 0 || price < best) { best = price }
+    }
+    best
+}
+
+/// Where else a thing is sold that nobody within this player's reach has, or "".
+pub fn Market.sold_elsewhere(mut market: Market, player: u64, item: str, day: i64) -> str {
+    let unmet = market.unmet(player, item, day)
+    if unmet.contains(MACHINE_STORE) {
+        return "Sold by Hartmann Machine Tools, you haven't met them yet: visit the Hartmann Machine Store in town once."
+    }
+    if unmet.len() > 0 { return "Sold by ${some_of(unmet.map { id => seller_name(market, id) })}, you haven't met them yet: meet their rep in town." }
+    let .Some(at) = market.good(item) else { return "" }
+    let ids: Vec<str> = []
+    for company in market.sellers[at] { if market.p.in_person[company] { ids.push(market.p.co_id[company].clone()) } }
+    ids.sort()
+    let walk: Vec<str> = []
+    for id in ids {
+        let place = counter_place(market, id)
+        if !walk.contains(place) { walk.push(place) }
+    }
+    if walk.len() > 0 { "Only sold in person: ${some_of(walk)}." } else { "" }
+}
+
+/// The suppliers who send this thing out today, but not to this player, who has not met them.
+pub fn Market.unmet(mut market: Market, player: u64, item: str, day: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(at) = market.good(item) else { return out }
+    sellers_ready(mut market, day)
+    for company in market.sellers[at] {
+        let id = market.p.co_id[company]
+        if !market.p.in_person[company] && !market.knows(player, id) { out.push(id.clone()) }
+    }
+    out
+}
+
+/// How many machines nobody this player knows sells, and where to go for them, or "".
+pub fn Market.more_machines(mut market: Market, player: u64, day: i64) -> str {
+    let more: i64 = 0
+    let store_only = true
+    for at in 0..market.p.goods.len() {
+        if market.p.goods[at].category != "MACHINE" { continue }
+        let item = market.p.goods[at].id.clone()
+        let unmet = market.unmet(player, item, day)
+        if unmet.len() == 0 || market.quotes(player, Desk {}, item, 1, day).len() > 0 { continue }
+        more += 1
+        if !unmet.contains(MACHINE_STORE) { store_only = false }
+    }
+    if more == 0 { return "" }
+    "+$more more machines: ${if store_only { "visit the Hartmann Machine Store in town once" } else { "meet their reps in town" }}"
+}
+
+priv fn seller_name(market: Market, id: str) -> str {
+    let at = market.co_index(id)
+    if at < 0 { id.clone() } else { market.p.co_name[at.to_u64()].clone() }
+}
+
+/// How to find a counter that sells in person only: a nation's shop by its kind and the towns that have one, any other by its name.
+priv fn counter_place(market: Market, id: str) -> str {
+    let name = seller_name(market, id)
+    for i in 0..market.t.nations.len() {
+        let nation = market.t.nations.text(i, 0)
+        if id == nation { return "$name quartermaster" }
+        if !id.starts_with("${nation}_") { continue }
+        let shop = id[nation.len() + 1..id.len()]
+        let towns = if parts("general|food|builders").contains(shop) { "market" } else if parts("ore|tools").contains(shop) { "mining" }
+            else if parts("fish|shipping|chandler").contains(shop) { "port" } else if parts("machines|scrap|metals").contains(shop) { "industrial" }
+            else if parts("seeds|farmstand").contains(shop) { "farming" } else { "black market" }
+        return "${name[market.t.nations.text(i, 2).len() + 1..name.len()]} in $towns towns"
+    }
+    name
+}
+
+priv fn some_of(names: Vec<str>) -> str {
+    if names.len() == 1 { return names[0].clone() }
+    "${names[0]} or ${names[1]}${if names.len() > 2 { " (and others)" } else { "" }}"
+}
+
+/// Where a player gets a thing: "on the phone's Market from X", better one they know, else "at X (in person)", "" when nobody sells it.
+pub fn Market.who_sells(mut market: Market, player: u64, item: str, day: i64) -> str {
+    let .Some(at) = market.good(item) else { return "" }
+    sellers_ready(mut market, day)
+    let best: Option<(bool, i64, str)> = .None
+    let shop: Option<(bool, str)> = .None
+    for company in market.sellers[at].clone() {
+        let id = market.p.co_id[company].clone()
+        let name = market.p.co_name[company].clone()
+        if market.p.in_person[company] {
+            let shady = id.ends_with("_den") || id.ends_with("_fence") || id.ends_with("_arms")
+            if (match shop { .Some(s) => s.0 && !shady || s.0 == shady && name < s.1, .None => true }) { shop = .Some((shady, name)) }
+            continue
+        }
+        let unit = market.unit(id, item, day, 64)
+        if unit <= 0 || id == "rustys_salvage" { continue }
+        let known = market.knows(player, id)
+        if (match best { .Some(b) => known && !b.0 || known == b.0 && unit < b.1, .None => true }) { best = .Some((known, unit, name)) }
+    }
+    if best is .Some(b) { return "on the phone's Market from ${b.2}${if b.0 { "" } else { " (meet them in town first)" }}" }
+    match shop { .Some(s) => "at ${s.1} (in person)", .None => "" }
+}
+
+/// The cheapest company that sends one, and its price with shipping; 0 when none does.
+pub fn Market.cheapest_sent(mut market: Market, item: str, day: i64) -> (str, i64) {
+    let .Some(at) = market.good(item) else { return ("", 0) }
+    sellers_ready(mut market, day)
+    let (name, best) = ("", 0i64)
+    for company in market.sellers[at].clone() {
+        let unit = if market.p.in_person[company] || market.p.co_id[company] == "rustys_salvage" { 0 } else { market.unit(market.p.co_id[company].clone(), item, day, 1) }
+        if unit > 0 && (best == 0 || unit < best) {
+            best = unit
+            name = market.p.co_name[company].clone()
+        }
+    }
+    (name, jround(best.to_f64() * 1.1))
+}
+
+/// Buys from one supplier. `seen` is the total the player agreed to; a higher one is asked again.
+pub fn Market.buy(mut market: Market, player: u64, desk: Desk, company: u64, item: str, wanted: i64, seen: i64, day: i64,
+    mut gifts: Vec<Gift>) -> str {
+    let qty = market.buy_count(item, wanted)
+    let found: Option<Quote> = .None
+    for quote in market.quotes(player, desk, item, qty, day) { if quote.company == company { found = .Some(quote) } }
+    let .Some(quote) = found else { return "They don't stock that today." }
+    if market.tier_of(market.rep(player)).to_i64() < quote.tier {
+        return "Needs ${market.p.tier_names[quote.tier.to_u64()]} reputation."
+    }
+    if quote.total > seen { return "The price is ${ic_core.money(quote.total)} now. Press again to pay that." }
+    let name = market.item_name(item)
+    if !market.charge(player, quote.total, "Bought ${qty}x $name", day) {
+        return "Not enough money: need ${ic_core.money(quote.total)}."
+    }
+    let supplier = market.p.co_id[company].clone()
+    market.shelf_record(supplier, item, qty, day)
+    if quote.total >= 500 { market.award_add(supplier, 1) }
+    gifts.push(Gift { item: item.clone(), count: qty, piece: Piece { paid: market.paid_stamp(item, quote.total / qty) } })
+    market.chime(player, false)
+    "Bought ${qty}x $name for ${ic_core.money(quote.total)} from ${market.p.co_name[company]}."
+}
+
+/// The price to stamp on a new piece, 0 for goods whose price never rose. A dear shop never makes one worth more.
+pub fn Market.paid_stamp(market: Market, item: str, each: i64) -> i64 {
+    let .Some(at) = market.good(item) else { return 0 }
+    if market.p.goods[at].before == 0 { 0 } else { std.num.max(1, std.num.min(market.p.goods[at].base, each)) }
+}
+
+/// Sells from one stack to the best buyer within reach. `wanted` 0 is all of it.
+pub fn Market.sell(mut market: Market, player: u64, desk: Desk, held: Held, wanted: i64, day: i64,
+    take: (u64, i64) -> bool) -> str {
+    let count = if wanted <= 0 { held.count } else { std.num.min(wanted, held.count) }
+    let shop = if desk.person { desk.company.clone() } else { "" }
+    let bids = market.bids(held.item, day, held.piece, shop)
+    if count < 1 || bids.len() == 0 { return if desk.person { "They aren't buying that." } else { "Nobody is buying that." } }
+    let pay = market.batch_pay(held.item, day, bids[0].exact, count)
+    if pay < 1 { return "That isn't worth a dollar yet: sell a bigger stack." }
+    if !take(held.slot, count) { return "Item moved: try again." }
+    market.sat_record(held.item, day, count)
+    let name = market.item_name(held.item)
+    market.deposit(player, pay, "Sold ${count}x $name", day, "")
+    market.chime(player, false)
+    "Sold ${count}x $name to ${market.p.co_name[bids[0].co]} for ${ic_core.money(pay)}."
+}
+
+/// Goods "sell all" takes: plain Minecraft materials in the backpack rows, never tools and never the hotbar.
+pub fn Market.bulk_good(market: Market, held: Held) -> bool {
+    let .Some(at) = market.good(held.item) else { return false }
+    held.slot >= 9 && held.slot < 36 && held.plain && market.p.goods[at].vanilla_item() && market.p.goods[at].stack > 1
+}
+
+/// What everything `bulk_good` would bring now, item by item: the item, how many and the pay.
+pub fn Market.bulk_offers(mut market: Market, desk: Desk, held: Vec<Held>, day: i64) -> Vec<(str, i64, i64)> {
+    let counts: Map<str, i64> = Map.new()
+    for stack in held {
+        if market.bulk_good(stack) { counts.insert(stack.item.clone(), (counts.lookup(stack.item) ?? 0) + stack.count) }
+    }
+    let shop = if desk.person { desk.company.clone() } else { "" }
+    let out: Vec<(str, i64, i64)> = []
+    for item in counts.keys_view() {
+        let count = counts.lookup(item) ?? 0
+        let bids = market.bids(item, day, Piece {}, shop)
+        if bids.len() == 0 { continue }
+        let pay = market.batch_pay(item, day, bids[0].exact, count)
+        if pay >= 1 { out.push((item.clone(), count, pay)) }
+    }
+    out
+}
+
+pub fn Market.sell_all(mut market: Market, player: u64, desk: Desk, held: Vec<Held>, day: i64, take: (u64, i64) -> bool) -> str {
+    let shop = if desk.person { desk.company.clone() } else { "" }
+    let total: i64 = 0
+    let units: i64 = 0
+    let stacks: i64 = 0
+    for offer in market.bulk_offers(desk, held, day) {
+        let gone: i64 = 0
+        for stack in held {
+            if stack.item == offer.0 && market.bulk_good(stack) && take(stack.slot, stack.count) {
+                gone += stack.count
+                stacks += 1
+            }
+        }
+        if gone == 0 { continue }
+        total += if gone == offer.1 { offer.2 } else {
+            market.batch_pay(offer.0, day, market.bids(offer.0, day, Piece {}, shop)[0].exact, gone)
+        }
+        units += gone
+        market.sat_record(offer.0, day, gone)
+    }
+    if units == 0 { return "Nothing to sell in your backpack rows (the hotbar is left alone)." }
+    market.deposit(player, total, "Sold $units materials", day, "")
+    market.chime(player, false)
+    "Sold $units items ($stacks stacks) for ${ic_core.money(total)}."
+}
+
+// ---- from player to player ----
+
+/// Puts a stack up for the others at one price for all of it.
+pub fn Market.list_stack(mut market: Market, player: u64, held: Held, wanted: i64, price: i64, take: (u64, i64) -> bool) -> str {
+    if price < 1 || price > MAX_ASK { return "Enter a price in dollars." }
+    if !held.keeps() { return "The exchange cannot keep what is special about this one." }
+    let mine = market.listings.filter { l => l.seller == player }.len()
+    if mine >= MAX_LISTINGS { return "You already have 12 listings." }
+    let count = if wanted <= 0 { held.count } else { std.num.min(wanted, held.count) }
+    if count < 1 || !take(held.slot, count) { return "Item moved: try again." }
+    let id = market.next_listing
+    market.next_listing += 1
+    market.listings.push(Listing { id: id, seller: player, name: market.player_name(player), item: held.item.clone(),
+        count: count, price: price, piece: held.piece.clone() })
+    "Listed ${count}x ${market.item_name(held.item)} for ${ic_core.money(price)} (5% fee when sold)."
+}
+
+priv fn listing_at(market: Market, id: u64) -> Option<u64> {
+    for i in 0..market.listings.len() { if market.listings[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn listing_out(mut market: Market, at: u64, mut gifts: Vec<Gift>) {
+    let gone = market.listings[at].clone()
+    market.listings = market.listings.filter { l => l.id != gone.id }
+    gifts.push(Gift { item: gone.item, count: gone.count, piece: gone.piece })
+}
+
+pub fn Market.listing_buy(mut market: Market, player: u64, id: u64, day: i64, mut gifts: Vec<Gift>) -> str {
+    let .Some(at) = listing_at(market, id) else { return "Already sold." }
+    let offer = market.listings[at].clone()
+    if offer.seller == player { return "That's your own listing." }
+    let name = market.item_name(offer.item)
+    if !market.charge(player, offer.price, "Exchange: ${offer.count}x $name", day) {
+        return "Not enough money: need ${ic_core.money(offer.price)}."
+    }
+    let net = offer.price - jround(offer.price.to_f64() * 0.05)
+    market.pay(offer.seller, net, "Exchange sale: ${offer.count}x $name", day)
+    market.tell(offer.seller, "[Market] ${market.player_name(player)} bought your ${offer.count}x $name: +${ic_core.money(net)}.")
+    listing_out(mut market, at, mut gifts)
+    market.chime(player, false)
+    "Bought $name for ${ic_core.money(offer.price)}."
+}
+
+pub fn Market.listing_cancel(mut market: Market, player: u64, id: u64, mut gifts: Vec<Gift>) -> str {
+    let .Some(at) = listing_at(market, id) else { return "Not your listing." }
+    if market.listings[at].seller != player { return "Not your listing." }
+    listing_out(mut market, at, mut gifts)
+    "Listing cancelled, item returned."
+}
+
+// ---- banknotes ----
+
+pub fn Market.withdraw(mut market: Market, player: u64, note: i64, wanted: i64, day: i64, mut gifts: Vec<Gift>) -> str {
+    if !parts(rule_string(market, "banknotes")).contains("$note") { return "Bad banknote." }
+    let count = std.num.clamp(wanted, 1, 64)
+    if !market.charge(player, note * count, "Withdrew ${count}x ${ic_core.money(note)}", day) { return "Not enough money." }
+    gifts.push(Gift { item: "banknote_$note", count: count, piece: Piece {} })
+    market.chime(player, false)
+    "Withdrew ${count}x ${ic_core.money(note)} banknote${if count > 1 { "s" } else { "" }}."
+}
+
+/// The value of a banknote item, 0 for anything else.
+pub fn Market.note_value(market: Market, item: str) -> i64 {
+    if !item.starts_with("banknote_") { return 0 }
+    let value = item[9..].clone()
+    if parts(rule_string(market, "banknotes")).contains(value) { std.num.parse_i64(value) ?? 0 } else { 0 }
+}
+
+/// Pays notes in that have already left the player's hands.
+pub fn Market.deposit_notes(mut market: Market, player: u64, note: i64, count: i64, day: i64) -> str {
+    market.deposit(player, note * count, "Deposited ${count}x ${ic_core.money(note)}", day, "")
+    market.chime(player, false)
+    "[Bank] Deposited ${ic_core.money(note * count)}. Balance ${ic_core.money(market.balance(player))}"
+}

@@ -1,0 +1,97 @@
+namespace ic_host
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What a building crew asks of the world.
+
+/// What a block state is, whoever's block it is.
+@derive(Copy, Eq)
+pub struct Matter { pub air: bool, pub loose: bool, pub fluid: bool, pub holds: bool, pub fixed: bool }
+
+pub fn matter(state: u32) -> Matter needs { marrow.WorldRead } {
+    let out: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let _ = marrow.WorldRead.block_facts([state], mut out)
+    let f = out[0].flags
+    Matter { air: state == 0 || f & marrow.BLOCK_AIR != 0, loose: f & marrow.BLOCK_REPLACEABLE != 0, fluid: f & marrow.BLOCK_FLUID_ANY != 0,
+        holds: f & marrow.BLOCK_ENTITY != 0, fixed: out[0].hardness < 0.0 }
+}
+
+pub fn has_tag(block: str, tag: str) -> bool needs { marrow.Data } {
+    marrow.Data.tag_has(std.hash.xxh64(tag, 0), resource.key_from_bits(std.hash.xxh64(block, 0)))
+}
+
+/// Sets a block as it is, without its neighbours joining it, falling off or dropping anything.
+pub fn put_state(dim: i32, x: i32, y: i32, z: i32, state: u32) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.set_block_flags(dim, x, y, z, state, marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_KNOWN_SHAPE)
+}
+
+/// The highest block of a column that stops a body and is not leaves, `.None` where nothing is loaded.
+pub fn ground_top(dim: i32, x: i32, z: i32) -> Option<i32> needs { marrow.WorldRead } {
+    let y = marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, z)?
+    // Some hosts name the first free place above it.
+    let m = matter(get_block(dim, x, y, z))
+    .Some(if (m.air || m.loose) && !m.fluid { y - 1 } else { y })
+}
+
+// ---- states by the original's names ----
+
+/// The state `wanted` in the words of this game, which knows the block as `usual`: "lamp[part=head]" becomes
+/// "lamp[part_base=head,...]" where a property got a longer name. What the block lacks is left out.
+pub fn fitted(wanted: str, usual: str) -> str {
+    let cut = usual.find("[") ?? usual.len()
+    if cut == usual.len() { return usual.clone() }
+    let from = wanted.find("[") ?? wanted.len()
+    let asked: Vec<str> = if from < wanted.len() { wanted[from + 1..wanted.len() - 1].clone().split(",") } else { [] }
+    let parts: Vec<str> = []
+    for part in usual[cut + 1..usual.len() - 1].clone().split(",") {
+        let key = part[0..part.find("=") ?? 0].clone()
+        let put = part.clone()
+        for a in asked {
+            let at = a.find("=") ?? 0
+            if key == a[0..at] || key.starts_with("${a[0..at]}_") { put = "$key${a[at..a.len()]}" }
+        }
+        parts.push(put)
+    }
+    "${usual[0..cut]}[${std.text.join(parts, ",")}]"
+}
+
+/// The number of a state by the original's name for it, `.None` when the game lacks the block.
+pub fn state_like(name: str) -> Option<u32> needs { marrow.WorldRead } {
+    if state_id(name) is .Some(state) { return .Some(state) }
+    let usual = state_id(name[0..name.find("[") ?? name.len()])?
+    .Some(state_id(fitted(name, state_name(usual))) ?? usual)
+}
+// ---- blocks of a town that go and come back ----
+
+/// The block is gone already, and nothing stops that.
+pub const FLAG_GONE: u32 = 8
+pub const FLAG_HARVEST: u32 = marrow.EV_FLAG_CAN_HARVEST
+
+/// What a block holds, in the game's own words; empty when it is more than `most` bytes.
+pub fn block_holds(dim: i32, x: i32, y: i32, z: i32, most: u64) -> Vec<u8> needs { marrow.WorldRead } {
+    let none: [u8; 0] = []
+    let n = marrow.WorldRead.block_entity_nbt(dim, x, y, z, marrow.BE_NBT_INCLUDE_COMPONENTS, mut none)
+    if n <= 0 || n.to_u64() > most { return [] }
+    let out = Vec.filled<u8>(n.to_u64(), 0)
+    if marrow.WorldRead.block_entity_nbt(dim, x, y, z, marrow.BE_NBT_INCLUDE_COMPONENTS, mut out.view_of_mut()) == n { out } else { [] }
+}
+
+pub fn block_fill(dim: i32, x: i32, y: i32, z: i32, holds: Vec<u8>) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.set_block_entity_nbt(dim, x, y, z, marrow.BE_NBT_INCLUDE_COMPONENTS, holds)
+}
+
+/// Takes a block away without a trace: nothing drops, spills or falls after it. `wet` leaves the water it stood in.
+pub fn lift_out(dim: i32, x: i32, y: i32, z: i32, wet: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let left = if wet { state_id("minecraft:water") ?? 0 } else { 0 }
+    let _ = marrow.WorldWrite.set_block_flags(dim, x, y, z, left, marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_KNOWN_SHAPE | marrow.SET_BLOCK_SUPPRESS_DROPS | marrow.SET_BLOCK_SKIP_BE_SIDEEFFECTS)
+}
+
+/// What digging a block up with the tool in that slot gives.
+pub fn drop_dug(player_id: u32, slot: u16, dim: i32, x: i32, y: i32, z: i32, state: u32) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.drop_block_loot(dim, x, y, z, state, player_id, slot, 0, 0, 0)
+}
+
+/// Straight up or down to `y`, looking the same way.
+pub fn raise_body(b: Body, y: f64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if b.player != 0 {
+        if marrow.WorldRead.player_pose(b.player) is .Some((_p, yaw, pitch)) { let _ = teleport_facing(b.player, marrow.WorldRead.player_dim(b.player), [b.at[0], y, b.at[2]], yaw, pitch) }
+    } else { let _ = marrow.WorldWrite.entity_set_pose(ai.EntityId { bits: b.id }, b.at[0], y, b.at[2], 0.0, 0.0) }
+}

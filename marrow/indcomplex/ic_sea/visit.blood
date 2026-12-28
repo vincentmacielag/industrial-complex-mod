@@ -1,0 +1,183 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The container ship: it sails in on a curve, lies at the quay while the cranes work, and goes out to sea again.
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Phase { Arrive, Moor, Docked, Unmoor, Depart }
+
+pub fn Phase.number(p: Phase) -> u8 { match p { .Arrive => 0, .Moor => 1, .Docked => 2, .Unmoor => 3, .Depart => 4 } }
+
+pub const DOCK_TICKS: i64 = 3600
+/// A crane takes a box off and puts one on in this many ticks.
+pub const CRANE_CYCLE: i64 = 640
+const HELM: Helm = Helm { max: CONTAINER_SHIP.max_speed, accel: CONTAINER_SHIP.accel, turn_rate: CONTAINER_SHIP.turn_rate }
+const DEGREES: f64 = 57.2957763671875
+/// It is gone this far from its berth, or after this long.
+const GONE: f64 = 260.0
+const LONGEST_DEPART: i64 = 40000
+/// The way in, as (out to sea, along the quay) from the berth.
+const WAY_IN: [(f64, f64); 4] = [(70.0, -120.0), (70.0, -62.0), (0.0, -95.0), (0.0, -45.0)]
+
+@derive(Copy, bind.Pack)
+pub struct Visit {
+    /// Numbers the ships there ever were.
+    pub id: u64
+    /// Where the export dock stands, which is what the ship empties.
+    pub port: Layout
+    pub phase: Phase = .Arrive
+    pub path: f64 = 0.0
+    pub timer: i64 = 0
+    pub life: i64 = 0
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    /// How high it wants to lie, which only changes with the water.
+    pub keel: f64
+    vx: f64 = 0.0
+    vz: f64 = 0.0
+    /// Somebody has broken its hold open.
+    pub looted: bool = false
+    /// Who of its crew was killed, a bit for each.
+    pub dead: u64 = 0
+}
+
+/// What the world is told of one tick.
+@derive(Copy, Eq)
+pub enum Step { Under, Moored, Leaves, Gone }
+
+/// The heading of the ship at the quay.
+fn Visit.quay_yaw(v: Visit) -> f32 { v.port.sea.right().yaw() }
+
+pub fn Visit.new(id: u64, port: Layout, y: f64) -> Visit {
+    let v = Visit { id: id, port: port, x: 0.0, y: y, z: 0.0, yaw: port.sea.right().yaw(), keel: y }
+    let (x, z) = v.from_berth(WAY_IN[0].0, WAY_IN[0].1)
+    v.x = x
+    v.z = z
+    v
+}
+
+/// Has the ship lie at the quay already, for so many ticks.
+pub fn Visit.moor(mut v: Visit, ticks: i64) {
+    let (x, z) = v.port.berth()
+    v.x = x
+    v.z = z
+    v.yaw = v.quay_yaw()
+    v.path = 1.0
+    v.phase = .Docked
+    v.timer = ticks
+}
+
+/// A place so far out to sea and along the quay from the berth.
+fn Visit.from_berth(v: Visit, out: f64, along: f64) -> (f64, f64) {
+    let (bx, bz) = v.port.berth()
+    let (sx, sz) = v.port.sea.step()
+    let (rx, rz) = v.port.sea.right().step()
+    (bx + sx.to_f64() * out + rx.to_f64() * along, bz + sz.to_f64() * out + rz.to_f64() * along)
+}
+
+/// The three places at which the water decides how high the ship lies.
+pub fn Visit.samples(v: Visit) -> [(f64, f64); 3] { hull_samples(v.x, v.z, v.yaw, CONTAINER_SHIP.half_length) }
+
+/// The same angle between -180 and 180.
+fn half_turn(degrees: f32) -> f32 {
+    let r = degrees % 360.0f32
+    if r >= 180.0f32 { r - 360.0f32 } else if r < -180.0f32 { r + 360.0f32 } else { r }
+}
+
+fn heading(vx: f64, vz: f64) -> f32 { (ic_core.mth_atan2(-vx, vz) * DEGREES).to_f32() }
+
+/// One tick of the visit.
+pub fn Visit.step(mut v: Visit) -> Step {
+    v.life += 1
+    let (bx, bz) = v.port.berth()
+    let (rx, rz) = v.port.sea.right().step()
+    let rise = within((v.keel - v.y) * 0.4, -0.2, 0.2)
+    let far = ic_core.hypot(v.x - bx, v.z - bz)
+    let news: Step = .Under
+    match v.phase {
+        .Arrive => {
+            let slow = if v.path > 0.75 { within((1.0 - v.path) * 4.0, 0.35, 1.0) } else { 1.0 }
+            v.path = std.f64.min(1.0, v.path + 0.34 * slow / 160.0)
+            let (t, u) = (v.path, 1.0 - v.path)
+            let a = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t]
+            let d = [3.0 * u * u, 6.0 * u * t, 3.0 * t * t]
+            let (out, along, dout, dalong) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+            for k in 0..4 {
+                out += a[k] * WAY_IN[k].0
+                along += a[k] * WAY_IN[k].1
+                if k < 3 {
+                    dout += d[k] * (WAY_IN[k + 1].0 - WAY_IN[k].0)
+                    dalong += d[k] * (WAY_IN[k + 1].1 - WAY_IN[k].1)
+                }
+            }
+            let (x, z) = v.from_berth(out, along)
+            let (dx, dz) = v.from_berth(dout, dalong)
+            v.yaw = heading(dx - bx, dz - bz)
+            v.vx = x - v.x
+            v.vz = z - v.z
+            if v.path >= 1.0 { v.phase = .Moor }
+        },
+        .Moor => {
+            let quay = v.quay_yaw()
+            let turn = half_turn(quay - v.yaw)
+            v.yaw += if turn > 0.5f32 { 0.5f32 } else if turn < -0.5f32 { -0.5f32 } else { turn }
+            let speed = within(far * 0.03, 0.03, 0.22)
+            let part = if far < 0.05 { 0.0 } else { speed / far }
+            v.vx = (bx - v.x) * part
+            v.vz = (bz - v.z) * part
+            if far < 0.15 {
+                v.yaw = quay
+                v.phase = .Docked
+                v.timer = DOCK_TICKS
+                v.vx = 0.0
+                v.vz = 0.0
+                return .Moored
+            }
+        },
+        .Docked => {
+            v.vx = 0.0
+            v.vz = 0.0
+            v.timer -= 1
+            if v.timer <= 0 {
+                v.phase = .Unmoor
+                news = .Leaves
+            }
+        },
+        .Unmoor => {
+            v.vx = rx.to_f64() * 0.3
+            v.vz = rz.to_f64() * 0.3
+            if far > 70.0 { v.phase = .Depart }
+        },
+        .Depart => {
+            let (tx, tz) = v.from_berth(500.0, 160.0)
+            let turn = half_turn(heading(tx - v.x, tz - v.z) - v.yaw)
+            let steer = -within((turn / 6.0f32).to_f64(), -1.0, 1.0)
+            let way = sail(HELM, v.yaw, (v.vx, 0.0, v.vz), v.y, 1.0f32, steer.to_f32(), v.keel, false)
+            v.yaw = way.yaw
+            v.vx = way.vx
+            v.vz = way.vz
+            // The way it has made so far counts, as in the original.
+            if far > GONE || v.life > LONGEST_DEPART { return .Gone }
+        },
+    }
+    v.x += v.vx
+    v.y += rise
+    v.z += v.vz
+    news
+}
+
+/// Whether the ship has yet to sail with what stands on the dock.
+pub fn Visit.owes(v: Visit) -> bool { v.phase == .Arrive || v.phase == .Moor || v.phase == .Docked }
+
+/// How far the cranes are in their round, 0 to 1, or none while they rest.
+pub fn Visit.crane(v: Visit) -> Option<f64> {
+    if v.phase != .Docked { return .None }
+    .Some(((DOCK_TICKS - v.timer) % CRANE_CYCLE).to_f64() / CRANE_CYCLE.to_f64())
+}
+
+/// A crane sets a box down now.
+pub fn Visit.clanks(v: Visit) -> bool {
+    let at = (DOCK_TICKS - v.timer) % CRANE_CYCLE
+    v.phase == .Docked && (at == CRANE_CYCLE / 4 || at == CRANE_CYCLE * 7 / 10)
+}

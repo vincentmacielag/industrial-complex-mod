@@ -1,0 +1,84 @@
+namespace ic_mesh
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The arm that carries things from one container to another. Its prop is sent once a cycle and not once a tick: it says from where
+// to where, and everybody works out by themselves how the arm bends.
+//
+// The prop stands on the middle of the arm's block with `yaw` 0. `look` is `arm_look`. `flags` bit 1: it is carrying; then `phase` goes
+// from 0 to 1 in one cycle (`spin` 1 / ARM_CYCLE). It takes at ARM_TAKES and puts down at ARM_PUTS.
+
+/// Seconds of one cycle, and the parts of it at which it takes and puts down.
+pub const ARM_CYCLE: f64 = 3.2
+pub const ARM_TAKES: f64 = 0.25
+pub const ARM_PUTS: f64 = 0.71875
+
+/// Pixels: how long each of its two halves is, how high its shoulder is, and the grip below the wrist.
+const ARM_HALF: f32 = 30.0f32
+const ARM_SHOULDER: f32 = 19.0f32
+const ARM_GRIP: f32 = 10.2f32
+const ARM_WHEN: [f32; 8] = [0.0f32, 8.0f32, 16.0f32, 24.0f32, 36.0f32, 46.0f32, 54.0f32, 64.0f32]
+
+/// In degrees, and how far its fingers are open, up to 1. `wrist` is in pixels from the block's middle at the ground.
+@derive(Copy)
+pub struct ArmPose {
+    pub turn: f32, pub upper: f32, pub fore: f32, pub open: f32, pub wrist: [f32; 3]
+}
+
+/// Where the containers are, in blocks from the arm, up to 7 each way, and whether it holds something while it rests.
+pub fn arm_look(from: [i32; 3], to: [i32; 3], holds: bool) -> u32 {
+    let out = if holds { 1u32 << 24u32 } else { 0u32 }
+    for i in 0..3u64 {
+        out = out | (from[i] + 8i32).to_u32() << (i * 4).to_u32() | (to[i] + 8i32).to_u32() << (12 + i * 4).to_u32()
+    }
+    out
+}
+
+/// The wrist when the fingers reach into the container at `look >> shift`, `lift` pixels higher.
+priv fn arm_over(look: u32, shift: u32, lift: f32) -> [f32; 3] {
+    [arm_side(look >> shift), arm_side(look >> (shift + 4u32)) + 26.0f32 + lift, arm_side(look >> (shift + 8u32))]
+}
+
+priv fn arm_side(bits: u32) -> f32 { ((bits & 15u32).to_f32() - 8.0f32) * 16.0f32 }
+
+priv fn smooth_from(t: f32, a: f32, b: f32) -> f32 { smooth01(math.clamp01((t - a) / (b - a))) }
+
+pub fn arm_pose(look: u32, carries: bool, phase: f64, now: f64) -> ArmPose {
+    let home = [0.0f32, 41.0f32, 5.0f32 + fast_sin((now - std.f64.floor(now / 1200.0) * 1200.0).to_f32()) * 0.6f32]
+    let t = std.f64.clamp(phase, 0.0, 1.0).to_f32() * 64.0f32
+    let w = home
+    let open = if ((look >> 24u32) & 1u32) != 0u32 { 0.0f32 } else { 0.35f32 }
+    if carries {
+        let high = arm_over(look, 0u32, 15.0f32)
+        let away = arm_over(look, 12u32, 15.0f32)
+        let stops = [home, high, arm_over(look, 0u32, 0.0f32), high, away, arm_over(look, 12u32, 0.0f32), away, home]
+        let i = 0u64
+        while i < 6 && t > ARM_WHEN[i + 1] { i += 1 }
+        let part = smooth_from(t, ARM_WHEN[i], ARM_WHEN[i + 1])
+        for k in 0..3u64 { w[k] = stops[i][k] + (stops[i + 1][k] - stops[i][k]) * part }
+        open = if t > 56.0f32 { (1.0f32 - smooth_from(t, 56.0f32, 64.0f32)) * 0.6f32 }
+            else { math.clamp01(1.0f32 - smooth_from(t, 13.0f32, 18.0f32) + smooth_from(t, 45.0f32, 50.0f32)) }
+    }
+    let out = std.f32.sqrt(w[0] * w[0] + w[2] * w[2])
+    let up = w[1] - ARM_SHOULDER
+    let far = std.f32.sqrt(out * out + up * up)
+    let reach = math.clamp_f32(far, 10.0f32, 2.0f32 * ARM_HALF - 0.6f32)
+    let slope = fast_atan2(up, std.f32.max(out, 0.01f32))
+    let bend = fast_acos(reach / (2.0f32 * ARM_HALF))
+    // Out of reach: as near as it gets.
+    let part = if far > reach { reach / far } else { 1.0f32 }
+    ArmPose { turn: if out < 0.5f32 { 0.0f32 } else { fast_atan2(w[0], w[2]) * RAD2DEG }, upper: (slope + bend) * RAD2DEG, fore: (slope - bend) * RAD2DEG,
+        open: open, wrist: [w[0] * part, ARM_SHOULDER + up * part, w[2] * part] }
+}
+
+/// Where the thing between its fingers is, for whoever draws it.
+pub fn arm_grip(p: ic_scene.Prop, now: f64) -> [f64; 3] {
+    let w = arm_pose(p.look, (p.flags & 1u32) != 0u32, p.phase, now).wrist
+    [p.x + w[0].to_f64() / 16.0, p.y + (w[1] - ARM_GRIP).to_f64() / 16.0, p.z + w[2].to_f64() / 16.0]
+}
+
+/// How the vault's door stands when it is `open` from 0 to 1: what its prop gets as `aim_yaw`, `aim_pitch` and `phase`. First the wheel draws
+/// the bolts back, then the leaf swings out by 105 degrees.
+pub fn vault_pose(open: f64) -> (f64, f64, f64) {
+    let bolts = std.f64.clamp(open / 0.3, 0.0, 1.0)
+    let swing = std.f64.clamp((open - 0.3) / 0.7, 0.0, 1.0)
+    (swing * swing * (3.0 - 2.0 * swing) * 0.2916667, bolts * 0.25, bolts * 1.5)
+}

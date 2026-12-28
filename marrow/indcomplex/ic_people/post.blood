@@ -1,0 +1,339 @@
+namespace ic_people
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Where a hired worker works, what they carry, and what they say about it. The block names, the state of both ends of a
+// route and the moving of items come from outside.
+
+/// A stack in somebody's hand, by the game's own numbers, and where it was taken.
+@derive(Copy, bind.Pack)
+pub struct Carried {
+    pub item: u64
+    pub count: u32
+    pub meta: u32
+    pub from: Block
+}
+
+@derive(Copy, bind.Pack)
+pub struct Post {
+    /// Their number in the crowd, 0 before they are in the world.
+    pub id: u32
+    pub hired_at: Block
+    pub source: Option<Block>
+    pub target: Option<Block>
+    pub hand: Option<Carried>
+    /// The block they could not walk to; they try again at `retry_at`.
+    pub unreachable: Option<Block>
+    pub retry_at: i64
+    /// For how many seconds they have found no way to where they go. Not saved.
+    pub still: i64 = 0
+    /// Parts their machine had made when they last looked, -1 before that.
+    pub seen_parts: i64
+    /// What was picked on their machine before an open order used it, and what they picked for the order, 0 for nothing.
+    pub before: Option<u32>
+    pub ran: u32
+}
+
+pub fn Post.new(id: u32, hired_at: Block) -> Post {
+    Post { id: id, hired_at: hired_at, source: .None, target: .None, hand: .None, unreachable: .None, retry_at: 0, seen_parts: -1, before: .None, ran: 0 }
+}
+
+const RETRY_TICKS: i64 = 6000
+
+pub fn block_text(at: Block) -> str { "${at.x}, ${at.y}, ${at.z}" }
+
+pub fn machine_block(worker: Worker, dim: i32) -> Block {
+    block(dim, worker.machine.x.to_i32(), worker.machine.y.to_i32(), worker.machine.z.to_i32())
+}
+
+fn Worker.uses_route(worker: Worker) -> bool {
+    !worker.has_machine && (worker.role == "loader" || worker.role == "hauler" || worker.role == "salesperson")
+}
+
+/// A loader or hauler nobody gave a route: they carry for the open orders.
+pub fn Worker.carries_for_orders(worker: Worker) -> bool {
+    !worker.has_machine && (worker.role == "loader" || worker.role == "hauler") && worker.post.source is .None && worker.post.target is .None
+}
+
+/// What they say while they do. `hand_text` is what they hold.
+pub fn Worker.order_text(worker: Worker, work: str, hand_text: str) -> str {
+    let does = if work == "" { "No open order needs anything carried." } else { work }
+    let load = if hand_text == "" { "" } else { " Carrying $hand_text." }
+    "${if worker.paused { "Paused. " } else { "" }}$does$load For a fixed route instead: ${worker.route_steps()}"
+}
+
+pub fn Worker.needs_route(worker: Worker) -> bool {
+    worker.uses_route() && (worker.post.source is .None || (worker.role != "salesperson" && worker.post.target is .None))
+}
+
+pub fn Worker.route_steps(worker: Worker) -> str {
+    let pick = "Hold the Task Clipboard, right-click ${worker.name}, then sneak + right-click "
+    let get = " (Task Clipboard: $$20 at the Machinists Hall.)"
+    if worker.role == "salesperson" { return "${pick}the chest they should sell from.$get" }
+    "${pick}the chest or machine to take from, then sneak + right-click the one to deliver to.$get"
+}
+
+/// The block they have to be at, `.None` when there is nothing to walk to.
+pub fn Worker.walks_to(worker: Worker, now: i64) -> Option<Block> {
+    if worker.paused || now < worker.post.retry_at { return .None }
+    if worker.has_machine { return .Some(machine_block(worker, worker.post.hired_at.dim)) }
+    if worker.needs_route() { return .None }
+    if worker.role == "hauler" && worker.post.hand is .Some(_) { worker.post.target } else { worker.post.source }
+}
+
+/// What was clicked with the clipboard.
+pub struct Clicked {
+    pub at: Block
+    /// The controller, when it is part of a machine.
+    pub machine: Option<Block>
+    pub holds_items: bool
+    pub name: str
+}
+
+/// Sends a worker to the clicked block. Pickup first, delivery second.
+pub fn Worker.assign(mut worker: Worker, clicked: Clicked) -> str {
+    let place_text = "the ${clicked.name} at ${clicked.at.x} ${clicked.at.y} ${clicked.at.z}"
+    worker.post.retry_at = 0
+    worker.post.unreachable = .None
+    if worker.role == "machinist" {
+        let .Some(machine) = clicked.machine else { return "Click a production machine to move this machinist." }
+        worker.machine = place(machine.x.to_i64(), machine.y.to_i64(), machine.z.to_i64())
+        worker.has_machine = true
+        return "${worker.name} now tends the machine at ${block_text(machine)}."
+    }
+    if !clicked.holds_items { return "That block holds no items. Sneak + right-click a chest or machine." }
+    let end = clicked.machine ?? clicked.at
+    if worker.role == "salesperson" {
+        worker.post.source = .Some(end)
+        worker.paused = false
+        return "${worker.name} sells what is in $place_text."
+    }
+    let .Some(source) = worker.post.source else {
+        worker.post.source = .Some(end)
+        return "${worker.name} takes from $place_text. Now sneak + right-click where to deliver."
+    }
+    if worker.post.target is .Some(_) {
+        worker.post.source = .Some(end)
+        worker.post.target = .None
+        return "${worker.name} takes from $place_text. Now sneak + right-click where to deliver."
+    }
+    if same_block(source, end) {
+        return "That is the pickup. Sneak + right-click a different chest or machine to deliver to."
+    }
+    worker.post.target = .Some(end)
+    worker.paused = false
+    "${worker.name} moves stock from ${block_text(source)} to $place_text."
+}
+
+/// How one end of a route looks from outside.
+@derive(Copy, Eq)
+pub enum EndState { Fine, NotLoaded, Gone }
+
+pub struct RouteView {
+    pub source: EndState
+    pub target: EndState
+    pub source_text: str
+    pub target_text: str
+    /// The pickup holds anything at all.
+    pub anything: bool
+    /// The delivery takes some of it, or of what is in the hand.
+    pub fits: bool
+    pub hand_text: str
+    /// Blocks to the end they are on their way to.
+    pub distance: f64
+}
+
+fn end_problem(state: EndState, which: str, at: Block) -> str {
+    match state {
+        .Fine => "",
+        .NotLoaded => "Waiting: the $which area at ${block_text(at)} is not loaded.",
+        .Gone => "Waiting: there is no chest or machine at the $which (${block_text(at)}) any more.",
+    }
+}
+
+/// What a loader, hauler or salesperson is doing: route, load, and why they stand.
+pub fn Worker.job_text(worker: Worker, view: RouteView, now: i64) -> str {
+    if now < worker.post.retry_at && worker.post.unreachable is .Some(at) { return cannot_reach(view.source_text, at) }
+    let post = worker.post
+    let load = if view.hand_text == "" { "" } else { " Carrying ${view.hand_text}." }
+    if worker.role == "salesperson" {
+        let .Some(source) = post.source else {
+            return "Waiting: ${worker.name} is waiting for a chest. ${worker.route_steps()}"
+        }
+        let sells = " Sells from ${view.source_text}."
+        if worker.paused { return "Paused.$sells" }
+        let bad = end_problem(view.source, "chest", source)
+        if bad != "" { return "$bad$sells" }
+        return if view.anything { "Selling.$sells" } else { "Waiting: nothing to sell.$sells" }
+    }
+    let .Some(source) = post.source else {
+        return "Waiting: ${worker.name} has no route yet. ${worker.route_steps()}$load"
+    }
+    let .Some(target) = post.target else {
+        let route = " From ${view.source_text} (no delivery set).$load"
+        return "Waiting: ${worker.name} has no delivery spot yet. ${worker.route_steps()}$route"
+    }
+    let route = " From ${view.source_text} to ${view.target_text}.$load"
+    if worker.paused { return "Paused.$route" }
+    let holds = post.hand is .Some(_)
+    let bad = if holds { "" } else { end_problem(view.source, "pickup", source) }
+    if bad == "" { bad = end_problem(view.target, "delivery", target) }
+    if bad != "" { return "$bad$route" }
+    if !holds && !view.anything { return "Waiting: nothing to take at the pickup.$route" }
+    if !holds && !view.fits { return "Waiting: the delivery is full or does not take these items.$route" }
+    if holds && !view.fits && view.distance <= 5.0 { return "Waiting: the delivery is full.$route" }
+    if worker.role == "hauler" && view.distance > 5.0 {
+        let blocks = std.f64.round(view.distance).to_i64()
+        let end = if holds { "delivery" } else { "pickup" }
+        return "${if post.still >= 10 { "Can't find a way" } else { "Walking" }} to the $end ($blocks blocks away).$route"
+    }
+    "Moving stock.$route"
+}
+
+fn cannot_reach(what: str, at: Block) -> str {
+    let name = if what == "" { "place" } else { what }
+    "Waiting: Can't walk to the $name at ${block_text(at)}: clear a path to it."
+}
+
+/// Once a second: true when they have found no way for half a minute, by whichever side.
+pub fn Worker.no_way(mut worker: Worker, stuck: bool) -> bool {
+    worker.post.still = if stuck { worker.post.still + 1 } else { 0 }
+    worker.post.still >= 30
+}
+
+/// Without a way there: they wait where they were hired and try again after five minutes.
+pub fn Worker.give_up(mut worker: Worker, at: Block, what: str, now: i64) -> str {
+    worker.post.still = 0
+    worker.post.unreachable = .Some(at)
+    worker.post.retry_at = now + RETRY_TICKS
+    let name = if what == "" { "place" } else { what }
+    "${worker.name}: Can't walk to the $name at ${block_text(at)}: clear a path to it."
+}
+
+/// Counts a day worked; however long nobody was there, it is one. Wages are taken from the owner's money by `worker_pay`.
+pub fn Worker.count_days(mut worker: Worker, day: i64) {
+    if worker.last_pay_day < 0 { worker.last_pay_day = day }
+    if day > worker.last_pay_day {
+        worker.owed_days += 1
+        worker.last_pay_day = day
+    }
+}
+
+/// The worker with this crowd number: whose book, and which line in it.
+pub fn WorkerBook.find(book: WorkerBook, id: u32) -> Option<(u64, u64)> {
+    for slot in 0..book.workers.len() {
+        for index in 0..book.workers[slot].len() {
+            if book.workers[slot][index].post.id == id { return .Some((slot, index)) }
+        }
+    }
+    .None
+}
+
+// ---- pages ----
+
+pub const DO_PAUSE: u32 = 10
+pub const DO_ROUTE: u32 = 11
+pub const DO_FIRE: u32 = 12
+pub const DO_COURSE: u32 = 13
+pub const DO_FOREMAN: u32 = 14
+
+pub fn title_case(role: str) -> str {
+    let words = role.replace("_", " ")
+    if words.len() == 0 { return words }
+    "${words[0..1].upper()}${words[1..words.len()]}"
+}
+
+pub fn page_worker(tables: Tables, worker: Worker, status: str, leads: u64, now: i64) -> ic_ui.Page {
+    let page = ic_ui.Page.new(worker.name)
+    let role = title_case(worker.role)
+    page.row("Job", role, .Plain)
+    page.row("Wage", "${ic_core.money(worker_wage(tables, worker.role) * wage_mult(worker.training))} a day", .Plain)
+    if trainable(worker.role) { page.row("Grade", grade_name(tables, worker.training.grade(tables)), .Accent) }
+    if worker.training.foreman { page.row("Foreman", "leading $leads of ${tables.staff_rules.section}", .Accent) }
+    if worker.owed_days > 0 { page.row("Unpaid", "${worker.owed_days} days", .Warn) }
+    page.text(status, if status.starts_with("Waiting") { .Warn } else { .Plain })
+    page.button(DO_PAUSE, 0, 0, if worker.paused { "Back to work" } else { "Pause" })
+    page.button(DO_ROUTE, 0, 0, "Set where they work")
+    if trainable(worker.role) {
+        let grade = worker.training.grade(tables)
+        if worker.training.course_end > 0 {
+            let minutes = std.num.max(0, worker.training.course_end - now + 1199) / 1200
+            page.row("Course", "${grade_name(tables, worker.training.learning.to_i64())}, $minutes min left", .Accent)
+        } else if grade < 4 {
+            page.button(DO_COURSE, 0, 0, "${grade_name(tables, grade + 1)} course ${ic_core.money(table_int(tables.grades, (grade + 1).to_u64(), 2))}")
+        }
+        if worker.training.foreman {
+            page.button(DO_FOREMAN, 0, 0, "No longer foreman")
+        } else if grade >= 2 {
+            page.button(DO_FOREMAN, 0, 0, "Make foreman ${ic_core.money(tables.staff_rules.foreman_fee)}")
+        }
+    }
+    page.button_ask(DO_FIRE, 0, 0, "Let go", "")
+    page
+}
+
+/// The page "Crew" of the Progress app: everybody who works for the player and can learn.
+pub fn page_crew(tables: Tables, crew: Vec<Worker>, now: i64, mut p: ic_ui.Page) {
+    p.heading("Your crew (${crew.len()} nearby)")
+    p.text("Workers learn by working. A course raises one grade in 20 minutes. Firing loses it.", .Muted)
+    if crew.len() == 0 { p.text("No hired worker is loaded. Hire at the Machinists Hall, or come closer to your shop.", .Muted) }
+    for w in crew {
+        let grade = w.training.grade(tables)
+        let id = w.post.id.to_i64()
+        let chief = if w.training.foreman { ", Foreman" } else { "" }
+        let does = if w.role == "loader" { "carries ${trip_items(grade)} a trip" } else if w.role == "hauler" { "walks +${5 * grade}%" }
+            else if w.role == "salesperson" { "sells ${round_items(grade)} a round" } else { "machine +${3 * grade}% speed" }
+        let done = w.training.units.to_i64()
+        let (from, to) = if grade < 4 { (table_int(tables.grades, grade.to_u64(), 1), table_int(tables.grades, (grade + 1).to_u64(), 1)) } else { (0i64, 1i64) }
+        p.bar("${w.name} (${w.role.replace("_", " ")}): ${grade_name(tables, grade)}$chief", if grade < 4 { std.num.clamp(done - from, 0, to - from) } else { 1 }, to - from, if w.training.foreman { .Accent } else { .Good })
+        let next = if grade < 4 { "$done / $to to ${grade_name(tables, grade + 1)}" } else { "Fully trained" }
+        let left = if w.training.course_end > now { ". On a course, ${(w.training.course_end - now) / 1200} min left" } else { "" }
+        p.text("$does. $next$left", .Muted)
+        if grade < 4 && w.training.course_end == 0 { p.button(ic_market.DO_CREW_COURSE, id, 0, "${grade_name(tables, grade + 1)} course ${ic_core.money(table_int(tables.grades, (grade + 1).to_u64(), 2))}") }
+        if w.training.foreman { p.button(ic_market.DO_CREW_LEAD, id, 0, "Demote") } else if grade >= 2 { p.button(ic_market.DO_CREW_LEAD, id, 0, "Lead $$5k") }
+    }
+    p.text("Lead $$5k makes a Skilled worker foreman: 2x wage, leads 6 within 24 blocks. His section learns 1.5x as fast, works one grade higher, and he fills empty insert slots from a chest by the machine.", .Muted)
+}
+
+pub const DO_SIGN: u32 = 15
+pub const DO_LICENCE: u32 = 16
+pub const CLIPBOARD_PRICE: i64 = 20
+const HALL_LINES: [(str, str); 5] = [("machinist", "Tends a machine, feeds stock, stores parts."), ("loader", "Moves stock between chests and machines."),
+    ("hauler", "Carries stacks over any distance."), ("salesperson", "Sells a chest's items at market price minus a cut."), ("guard", "Defends your property.")]
+
+/// The hiring desk of the Machinists Hall.
+pub fn page_hall(tables: Tables) -> ic_ui.Page {
+    let page = ic_ui.Page.new("Machinists Hall")
+    page.text("Sign a contract, then use it where they are to work. The fee is the first day's wage.", .Muted)
+    for i in 0..HALL_LINES.len() {
+        let (role, line) = HALL_LINES[i]
+        page.heading(title_case(role))
+        page.text(line, .Plain)
+        page.button(DO_SIGN, i.to_i64(), 0, "Hire $role ${ic_core.money(worker_wage(tables, role))}/day")
+    }
+    page.heading("Task Clipboard")
+    page.text("Sets routes, posts and machines for whoever you hired.", .Plain)
+    page.button(DO_SIGN, HALL_LINES.len().to_i64(), 0, "Buy ${ic_core.money(CLIPBOARD_PRICE)}")
+    page
+}
+
+/// What the clerk of a gun shop says to somebody without the licence the nation asks for.
+pub fn page_licence(tables: Tables, nation: str, has: bool) -> ic_ui.Page {
+    let page = ic_ui.Page.new("Gun shop")
+    if has {
+        page.text("You hold a $nation gun licence. Talk to the clerk again to browse the guns.", .Good)
+        return page
+    }
+    page.text("Guns need a licence in $nation: a one-time fee and a clean record.", .Plain)
+    page.button(DO_LICENCE, 0, 0, "Buy a $nation gun licence ${ic_core.money(rule_value(tables, "licence_fee", 250))}")
+    page
+}
+
+/// Their picture, and beside it who they are and what they say; the caller adds the rest and the End.
+pub fn page_person(tables: Tables, name: str, role: str, line: str, look: u32) -> ic_ui.Page {
+    let page = ic_ui.Page.new(name)
+    page.widgets.push(.Split { shares: [1, 4] })
+    page.widgets.push(.Person { look: look })
+    page.widgets.push(.Next)
+    page.row("Job", role_title(tables, role), .Plain)
+    page.text("\"$line\"", .Plain)
+    page
+}

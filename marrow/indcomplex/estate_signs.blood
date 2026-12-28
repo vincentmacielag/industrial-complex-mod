@@ -1,0 +1,281 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Names on what is owned, as letters in the world: the boards before lots, the panel on a bought building, and the company
+// over the door of a headquarters; and on shop counters, with their goods. The server works out what hangs near each player, the client draws it.
+
+pub const CH_SIGNS: str = "indcomplex:signs"
+const SIGN_TICKS: u64 = 20
+const BOARD_NEAR: i64 = 64
+const PANEL_NEAR: i64 = 128
+/// One packet holds this much; the farthest signs are left out.
+const SIGN_BYTES: u64 = 12000
+const BOARD_ID: str = "indcomplex:for_sale_sign"
+
+/// A block drawn from its low corner at this size.
+@derive(Copy, Eq, bind.Pack)
+pub struct Plate { pub x: f64, pub y: f64, pub z: f64, pub wide: f32, pub high: f32, pub deep: f32, pub state: u32 }
+
+/// The `turn` of letters that look at whoever reads them.
+const TURNS_TO_READER: u8 = 4
+
+/// A line whose top middle is there; `turn` in quarters from south to east, or `TURNS_TO_READER`.
+@derive(Eq, bind.Pack)
+pub struct Letters { pub text: str, pub x: f64, pub y: f64, pub z: f64, pub size: f32, pub turn: u8, pub rgba: u32 }
+
+@derive(Eq, bind.Pack)
+pub struct SignSet { pub dim: i32, pub plates: Vec<Plate>, pub letters: Vec<Letters>, pub wares: Vec<Wares>, pub faces: Vec<Face> }
+
+pub fn SignSet.new() -> SignSet { SignSet { dim: 0, plates: [], letters: [], wares: [], faces: [] } }
+
+fn SignSet.weight(h: SignSet) -> u64 {
+    let n = h.plates.len() * 40
+    for f in h.faces { n += 33 + f.name.len() }
+    for w in h.wares { n += 28 + w.items.len() * 8 }
+    for l in h.letters { n += 48 + l.text.len() }
+    n
+}
+
+pub fn signs_pack(h: SignSet) -> Vec<u8> {
+    let out = std.buf.new<u8>()
+    h.pack(mut out)
+    out.view_of().to_vec()
+}
+
+pub fn signs_unpack(raw: [u8]) -> Option<SignSet> {
+    try {
+        let r = bind.reader(raw)?
+        let h: SignSet = bind.Pack.unpack(raw, mut r)?
+        bind.finished(raw, r)?
+        .Some(h)
+    } catch { _ => .None }
+}
+
+/// The side a sign looks to, by its number in ic_build.OUT_STEPS, as a turn of its letters.
+fn turn_of(side: u64) -> u8 { [2u8, 1, 0, 3][side] }
+
+/// The panel found for a name on a deed, with its blocks and the color of its letters.
+struct Found { name: str, panel: Option<ic_build.NamePanel>, plate: u32, frame: u32, ink: u32 }
+
+pub struct Signs {
+    /// By the key of the lot. Looked for once for every name.
+    found: Map<str, Found>
+    bright: Map<str, i64>
+    cells: Map<u32, u8>
+    told: Vec<(u32, Vec<u8>)>
+    /// The lots by one player, the nearest first; kept so that looking takes no memory.
+    by: Vec<(i64, u64)>
+}
+
+pub fn Signs.new() -> Signs {
+    let s = Signs { found: Map.new(), bright: Map.new(), cells: Map.new(), told: [], by: Vec.with_capacity<(i64, u64)>(64) }
+    let t = ic_core.Table.parse(wall_lum_tsv())
+    for r in 0..t.len() { s.bright.insert(t.text(r, 0).to_owned(), t.int(r, 1)) }
+    s
+}
+
+// ---- where panels go ----
+
+/// What shines is no wall for a name.
+const SHINES: [str; 6] = ["lamp", "lantern", "glow", "froglight", "shroomlight", "torch"]
+
+fn cell_bits(state: u32) -> u8 needs { marrow.WorldRead } {
+    if state == 0 || ic_host.matter(state).air { return ic_build.LOOK_AIR | ic_build.LOOK_OPEN }
+    let block = bare_block(ic_host.state_name(state))
+    let door = block.contains("door")
+    let out: u8 = if ic_host.is_passable(state) { ic_build.LOOK_OPEN } else { 0 }
+    if door && !block.contains("button") { return out | ic_build.LOOK_DOOR }
+    if !door && !block.contains("window") && !SHINES.to_vec().any({ w => block.contains(w) }) && ic_host.is_opaque(state) { out |= ic_build.LOOK_WALL }
+    out
+}
+
+fn Signs.look(mut s: Signs, a: ic_site.Area, floor: i64) -> ic_build.Look needs { marrow.WorldRead } {
+    let round = a.grow(ic_build.LOOK_ROUND)
+    let low = ic_build.Place { x: round.x0, y: floor - 1, z: round.z0 }
+    let states = states_of(low, round.width(), ic_build.LOOK_HIGH, round.depth())
+    let cells: Vec<u8> = Vec.with_capacity(states.len())
+    for state in states {
+        if !s.cells.contains(state) { s.cells.insert(state, cell_bits(state)) }
+        cells.push(s.cells.lookup(state) ?? 0)
+    }
+    ic_build.Look { low: low, wide: round.width(), tall: ic_build.LOOK_HIGH, deep: round.depth(), cells: cells }
+}
+
+fn Signs.brightness(s: Signs, state: u32) -> i64 needs { marrow.WorldRead } { s.bright.lookup(bare_block(ic_host.state_name(state))) ?? 128 }
+
+/// Dark letters on a pale panel before a dark wall, and the other way round, in a frame that can be told from the panel.
+fn Signs.search(mut s: Signs, lot: ic_site.Lot, name: str) -> Found needs { marrow.WorldRead } {
+    let look = s.look(lot.area, lot.y)
+    let out = Found { name: name.clone(), panel: .None, plate: 0, frame: 0, ink: 0 }
+    if look.entrance(lot.area, lot.y, lot.board) is .Some(door) { out.panel = look.name_panel(lot.area, door, name) }
+    if out.panel.clone() is .Some(p) {
+        let pale_wall = s.brightness(state_at(p.wall)) > 115
+        out.plate = crew_number(if pale_wall { "minecraft:black_concrete" } else { "minecraft:white_concrete" })
+        out.frame = state_at(p.trim)
+        if std.i64.abs(s.brightness(out.frame) - (if pale_wall { 10 } else { 240 })) < 70 { out.frame = crew_number(if pale_wall { "minecraft:smooth_stone" } else { "minecraft:gray_concrete" }) }
+        out.ink = if pale_wall { 0xF4F1E4FF } else { 0x151515FF }
+    }
+    out
+}
+
+// ---- what hangs ----
+
+/// A box flat on a wall: `u` and `v` from the middle of the panel's lower edge.
+fn SignSet.board(mut h: SignSet, p: ic_build.NamePanel, u: f64, v: f64, wide: f64, high: f64, deep: f64, state: u32) {
+    let (dx, dz) = ic_build.OUT_STEPS[p.out]
+    let back = if dx + dz < 0 { -deep } else { 0.0 }
+    h.plates.push(if dz != 0 { Plate { x: p.x + u, y: p.y + v, z: p.z + back, wide: wide.to_f32(), high: high.to_f32(), deep: deep.to_f32(), state: state } }
+        else { Plate { x: p.x + back, y: p.y + v, z: p.z + u, wide: deep.to_f32(), high: high.to_f32(), deep: wide.to_f32(), state: state } })
+}
+
+const PANEL_FRAME: f64 = 0.12
+
+fn SignSet.panel(mut h: SignSet, f: Found) {
+    let .Some(p) = f.panel else { return }
+    let e = PANEL_FRAME
+    h.board(p, -p.wide / 2.0, 0.0, p.wide, p.high, 0.07, f.plate)
+    h.board(p, -p.wide / 2.0 - e, -e, p.wide + 2.0 * e, e, e, f.frame)
+    h.board(p, -p.wide / 2.0 - e, p.high, p.wide + 2.0 * e, e, e, f.frame)
+    h.board(p, -p.wide / 2.0 - e, 0.0, e, p.high, e, f.frame)
+    h.board(p, p.wide / 2.0, 0.0, e, p.high, e, f.frame)
+    let (dx, dz) = ic_build.OUT_STEPS[p.out]
+    let size = 0.025 * p.scale
+    let top = p.y + (p.high + (p.lines.len().to_i64() * 10 - 1).to_f64() * size) / 2.0
+    for i in 0..p.lines.len() {
+        h.letters.push(Letters { text: "§l${p.lines[i]}", x: p.x + dx.to_f64() * 0.085, y: top - i.to_i64().to_f64() * 10.0 * size, z: p.z + dz.to_f64() * 0.085,
+            size: size.to_f32(), turn: turn_of(p.out), rgba: f.ink })
+    }
+}
+
+/// The name a building is known by: what its owner wrote on it, else the company or the person.
+fn deed_name(land: ic_site.Land, d: ic_site.Deed) -> str { if d.sign.trim() != "" { d.sign.trim().clone() } else { land.owner_label(d) } }
+
+/// What a nation's workshops are called while nobody owns them: a city's first and its second.
+const WORKSHOPS: [(str, str, str); 10] = [
+    ("ostrand", "WERK 4", "WERK 7"), ("valemont", "ATELIER", "LA FORGE"), ("red_mesa", "ATELIER SABA", "ATELIER NOUR"),
+    ("verdant", "TALLER LUNA", "TALLER SOL"), ("ironhaven", "FORGE WORKS", "ANVIL WORKS"), ("brinehold", "SALT & KEEL", "NET & ANCHOR"),
+    ("saltmarsh", "RIVER BOATWORKS", "DELTA BOATWORKS"), ("tarnfell", "ALPENWERK", "HOLZWERK"), ("kaldera", "MORI KOBO", "OKA KOBO"),
+    ("sunreach", "MILLER BROS", "DAWSON BROS")]
+
+/// Empty for all but a finished workshop of a nation.
+fn workshop_name(l: ic_site.Lot) -> str {
+    if l.kind != "workshop" || l.bare { return "" }
+    // Plot 10 is a city's second; Ironhaven has no plot 4 and begins with it.
+    let second = l.key.ends_with(if l.nation == "ironhaven" { "_p9" } else { "_p10" })
+    for i in 0..WORKSHOPS.len() { if WORKSHOPS[i].0 == l.nation { return if second { WORKSHOPS[i].2.clone() } else { WORKSHOPS[i].1.clone() } } }
+    ""
+}
+
+/// The lot's board and the panel with its owner's or its own name. At most `looks` panels are searched for in one go.
+fn lot_signs(mut g: Game, i: u64, near: bool, mut looks: u64, mut out: SignSet) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let deed = g.realty.land.deed_of(i)
+    let board = g.realty.land.lots[i].board
+    let (x, y, z) = (board.0.to_i32(), board.1.to_i32(), board.2.to_i32())
+    let hangs = near && ic_host.is_loaded(0, x, z)
+    let own = if deed is .None { workshop_name(g.realty.land.lots[i]) } else { "" }
+    if !hangs && deed is .None && own == "" { return }
+    let lot = g.realty.land.lots[i].clone()
+    if hangs {
+        let name = ic_host.block_name(0, x, y, z)
+        if name.starts_with(BOARD_ID) {
+            let side = ic_build.index_by(["north", "east", "south", "west"].to_vec(), { s => name.contains("facing=$s") }) ?? 0
+            let sold = deed is .Some(_)
+            if name.contains("sold=true") != sold { let _ = ic_host.set_named_block(0, x, y, z, "$BOARD_ID[facing=${["north", "east", "south", "west"][side]},sold=$sold]") }
+            let owner = if deed is .Some(d) { g.realty.land.owner_label(g.realty.land.deeds[d]) } else { "" }
+            let price = g.realty.land.price(g.realty.map, ic_site.Who { key: 0, name: "" }, i)
+            let (dx, dz) = ic_build.OUT_STEPS[side]
+            for l in ic_build.board_lines(g.realty.land.kinds, lot, price, owner) {
+                out.letters.push(Letters { text: l.text.clone(), x: x.to_f64() + 0.5 + dx.to_f64() * 0.127, y: y.to_f64() + 1.47 - l.down, z: z.to_f64() + 0.5 + dz.to_f64() * 0.127,
+                    size: l.size.to_f32(), turn: turn_of(side), rgba: l.rgba })
+            }
+        }
+    }
+    let name = if deed is .Some(d) { deed_name(g.realty.land, g.realty.land.deeds[d]) } else { own }
+    if name == "" || lot.bare { return }
+    if lot.tier >= 0 {
+        park_sign(g, lot, name, mut out)
+        return
+    }
+    let known = match g.estate.signs.found.get_view(lot.key) { .Some(f) => f.name == name, .None => false }
+    if !known {
+        if looks == 0 || !area_loaded(lot.area.grow(ic_build.LOOK_ROUND)) { return }
+        looks -= 1
+        let f = g.estate.signs.search(lot, name)
+        g.estate.signs.found.insert(lot.key.clone(), f)
+    }
+    if g.estate.signs.found.get_view(lot.key) is .Some(f) { out.panel(f) }
+}
+
+/// The company that paid for a building, else its owner.
+fn hq_label(g: Game, j: ic_build.Job) -> str {
+    for o in g.campus.orders {
+        if o.company != "" && o.slots.any({ s => s.job == j.id }) && g.realty.land.firms.lookup(o.company) is .Some(name) { return name }
+    }
+    let owner = g.trade.market.player_name(j.owner)
+    if owner == "" { "Headquarters" } else { "$owner Headquarters" }
+}
+
+fn hq_sign(g: Game, j: ic_build.Job, mut out: SignSet) needs { marrow.WorldRead } {
+    let name = hq_label(g, j)
+    let .Some(s) = j.hq_name(name) else { return }
+    let (x, y, z) = whole_place(s.at)
+    if !ic_host.is_loaded(0, x, z) || !ic_host.block_name(0, x, y, z).starts_with(ic_build.HQ_BOARD) { return }
+    let size = 0.025 * s.scale
+    out.letters.push(Letters { text: "§l$name", x: s.x, y: s.y + 9.0 * size, z: s.z, size: size.to_f32(), turn: turn_of(s.out), rgba: 0xF4F6F8FF })
+}
+
+fn signs_tick(mut g: Game, crowd: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.clock % SIGN_TICKS != 11 { return }
+    let looks: u64 = 1
+    let posters = g.posters()
+    for p in 0..crowd.count {
+        let out = SignSet.new()
+        out.dim = crowd.dims[p]
+        let (px, pz) = (crowd.xs[p], crowd.zs[p])
+        shop_signs(g, px, pz, mut out)
+        wanted_signs(g, posters, px, pz, mut out)
+        if crowd.dims[p] == 0 {
+            air_signs(g, px, pz, mut out)
+            for j in g.build.firms.jobs {
+                let (x, z) = j.area.middle()
+                if ic_build.has_name_board(j.what) && std.i64.abs(x - px) < PANEL_NEAR && std.i64.abs(z - pz) < PANEL_NEAR { hq_sign(g, j, mut out) }
+            }
+            // the nearest first, for only so much fits
+            let lots = std.mem.take(mut g.estate.signs.by)
+            lots.clear()
+            for i in 0..g.realty.land.lots.len() {
+                let far = g.realty.land.lots[i].area.gap(px, pz).to_i64()
+                if far >= PANEL_NEAR { continue }
+                let at = lots.len()
+                lots.push((far, i))
+                while at > 0 && lots[at - 1].0 > far {
+                    lots[at] = lots[at - 1]
+                    at -= 1
+                }
+                lots[at] = (far, i)
+            }
+            part_labels(g, px, pz, mut out)
+            for (far, i) in lots { if out.weight() < SIGN_BYTES { lot_signs(mut g, i, far < BOARD_NEAR, mut looks, mut out) } }
+            g.estate.signs.by = lots
+        }
+        let player = crowd.ids[p]
+        let at = ic_build.index_by(g.estate.signs.told, { t => t.0 == player }) ?? g.estate.signs.told.len()
+        // nothing hangs here, and they were never told of anything
+        if at == g.estate.signs.told.len() && out.weight() == 0 { continue }
+        let raw = signs_pack(out)
+        if at == g.estate.signs.told.len() { g.estate.signs.told.push((player, signs_pack(SignSet.new()))) }
+        if g.estate.signs.told[at].1 == raw { continue }
+        if ic_host.send_player(player, ic_host.channel_hash(CH_SIGNS), raw.view_of()) { g.estate.signs.told[at].1 = raw }
+    }
+}
+
+// ---- the client's half ----
+
+pub fn signs_draw(h: SignSet, mut words: ic_host.FloatWords) needs { marrow.Gpu } {
+    if h.letters.is_empty() || ic_host.camera_at().0 != h.dim { return }
+    ic_host.draw_plates(h.plates.map { p => ic_host.plate([p.x, p.y, p.z], [p.wide, p.high, p.deep], p.state) })
+    words.clear()
+    for l in h.letters {
+        if l.turn == TURNS_TO_READER { words.add_turning(l.text, l.x, l.y, l.z, l.size.to_f64(), l.rgba) } else { words.add_flat(l.text, l.x, l.y, l.z, l.size.to_f64(), l.turn.to_f64() * 90.0, l.rgba) }
+    }
+    words.draw()
+}

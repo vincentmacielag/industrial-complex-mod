@@ -1,0 +1,656 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The shop floor from afar: every machine of a player's side with its part, state and queue, the crew, hiring, and the
+// checklist that gets a machine to run by itself. Also the contracts a machine can work for, on its own screen.
+
+const FLOORS: u32 = 3
+const AUTOMATE: u32 = 4
+const CONTRACTS: u32 = 5
+
+const DO_PICK: u32 = 14
+const DO_REMOTE: u32 = 15
+const DO_CREW: u32 = 16
+const DO_MOVE: u32 = 17
+const DO_HIRE: u32 = 18
+const DO_BUY_FOR: u32 = 19
+const DO_ROBOTS: u32 = 20
+const DO_PART: u32 = 21
+const DO_TURN: u32 = 22
+// These two are on the screens of machines, beside the verbs of ic_work.
+const DO_AUTOMATE: u32 = 120
+const DO_CONTRACTS: u32 = 121
+
+const FLOOR_TABS: [str; 3] = ["Machines", "Crew", "Hire"]
+const REMOTE: [str; 5] = ["run", "queue", "stop", "qclear", "resume"]
+/// Machines on one page of the list, and how many a look asks again who may use them.
+const FLOOR_SHOWN: u64 = 50
+const FLOOR_ASKS: u64 = 500
+/// In place of a machine: none stands there, or the player may not use it.
+const NO_UNIT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const MAX_QUEUE: u64 = 5
+/// Ticks in which every machine's queue has its turn once.
+const QUEUE_TICKS: u64 = 40
+const MAX_CYCLES: i64 = 500
+const CHEST_PRICE: i64 = 30
+const MAX_WANTED: u64 = 64
+const WANTED_LIVES: u64 = 100
+
+/// Role, name, what they do, and whether they work one machine.
+const HIRES: [(str, str, str, bool); 8] = [
+    ("machinist", "Machinist", "Runs a machine: stock in, parts out.", true),
+    ("loader", "Loader", "Moves stock from a chest to another chest or machine.", false),
+    ("hauler", "Hauler", "Carries full stacks over any distance to a delivery chest.", false),
+    ("salesperson", "Salesperson", "Sells what lands in a chest at market price.", false),
+    ("guard", "Guard", "Guards where you stand. Holds fire until provoked.", false),
+    ("welder", "Welder", "Works one machine: weld cell, aerostructure hall, jig. +35% speed.", true),
+    ("aircraft_tech", "Aircraft Technician", "Works one machine: engine stand, test cell, jig, airframe hall. +35% speed.", true),
+    ("sorter", "Sorter", "Keeps the chests in the buildings of your plot sorted and brings stock to its machines.", false),
+]
+
+/// A machine the player may use: who owns it and its place in the list of machines.
+struct ShopUnit { o: Owned, at: u64 }
+
+/// The name of its queue.
+fn Owned.key(o: Owned) -> str { "${o.dim}|${o.x}|${o.y}|${o.z}" }
+fn ShopUnit.key(u: ShopUnit) -> str { u.o.key() }
+fn ShopUnit.id(u: ShopUnit) -> i64 { place_id("m:${u.key()}") }
+fn ShopUnit.view(u: ShopUnit, kind: u32) -> View { View { id: u.id(), ..office_app(kind) } }
+fn unit_name(g: Game, u: ShopUnit) -> str { g.work.t.machines[g.work.machines[u.at].kind.to_u64()].display.clone() }
+
+@derive(Copy, Eq)
+struct FloorSpot { at: u64, kind: u32, owner: u64, dim: i32, pos: ic_work.Pos }
+
+/// The machines on somebody's page, the best first, each with its number there. `stood` has one entry for each machine in
+/// `Trade.owned`, in that order, as it was when they were sorted. `asked` is where the next look asks on.
+struct Floor { stood: Vec<FloorSpot> = [], units: Vec<ShopUnit> = [], ids: Vec<i64> = [], asked: u64 = 0 }
+
+fn may_run(g: Game, key: u64, u: ShopUnit) -> bool { g.work.may_use(key, u.o.dim, g.work.machines[u.at].pos) }
+
+fn floor_spot(g: Game, key: u64, o: Owned) -> FloorSpot {
+    let s = FloorSpot { at: NO_UNIT, kind: 0, owner: o.owner, dim: o.dim, pos: ic_work.Pos.new(o.x, o.y, o.z) }
+    if machine_at(g, o) is .Some(i) && g.work.may_use(key, o.dim, s.pos) {
+        s.at = i
+        s.kind = g.work.machines[i].kind
+    }
+    s
+}
+
+/// Is the page's list still right? What stands where is compared for all; who may use it, which takes longer and seldom
+/// changes, for a part of them each time.
+fn floor_stands(g: Game, key: u64, f: Floor) -> bool {
+    let n = g.trade.owned.len()
+    if f.stood.len() != n { return false }
+    for k in 0..n {
+        let o = g.trade.owned[k]
+        let s = f.stood[k]
+        if o.owner != s.owner || o.x != s.pos.x || o.z != s.pos.z || o.y != s.pos.y || o.dim != s.dim { return false }
+        if s.at == NO_UNIT { continue }
+        if s.at >= g.work.machines.len() { return false }
+        let m = g.work.machines[s.at]
+        if m.pos != s.pos || m.dim != s.dim || m.kind != s.kind { return false }
+    }
+    for j in 0..std.num.min(FLOOR_ASKS, n) {
+        let k = (f.asked + j) % n
+        if floor_spot(g, key, g.trade.owned[k]) != f.stood[k] { return false }
+    }
+    true
+}
+
+/// Brings the page's machines up to date. They are sorted again only when one came, went or changed hands.
+fn sort_floor(mut g: Game, key: u64, i: u64) {
+    if floor_stands(g, key, g.offices.sheets[i].floor) {
+        g.offices.sheets[i].floor.asked = (g.offices.sheets[i].floor.asked + FLOOR_ASKS) % std.num.max(g.trade.owned.len(), 1)
+        return
+    }
+    let stood: Vec<FloorSpot> = []
+    let units: Vec<ShopUnit> = []
+    for o in g.trade.owned {
+        let s = floor_spot(g, key, o)
+        if s.at != NO_UNIT { units.push(ShopUnit { o: o.clone(), at: s.at }) }
+        stood.push(s)
+    }
+    units.sort_by { a, b => {
+        let x = g.work.t.machines[g.work.machines[a.at].kind.to_u64()]
+        let y = g.work.t.machines[g.work.machines[b.at].kind.to_u64()]
+        if x.tier != y.tier { y.tier.cmp(x.tier) } else if x.display != y.display { x.display.cmp(y.display) } else if a.o.x != b.o.x { a.o.x.cmp(b.o.x) } else { a.o.z.cmp(b.o.z) }
+    } }
+    let ids = [u.id() for u in units]
+    g.offices.sheets[i].floor = Floor { stood: stood, units: units, ids: ids }
+}
+
+/// The machine with this number, for the player whose sheet is `i`.
+fn unit_with(mut g: Game, key: u64, i: u64, id: i64) -> Option<ShopUnit> {
+    sort_floor(mut g, key, i)
+    let at = g.offices.sheets[i].floor.ids.find_index({ x => x == id }) ?? return .None
+    let u = g.offices.sheets[i].floor.units[at].clone()
+    if may_run(g, key, u) { .Some(u) } else { .None }
+}
+
+/// Does a hired worker or a robot of theirs tend this machine?
+fn tends(g: Game, key: u64, i: u64) -> bool {
+    let (dim, pos) = (g.work.machines[i].dim, g.work.machines[i].pos)
+    let book = g.folk.people.workers
+    for slot in 0..book.owners.len() {
+        if !g.work.same_side(key, book.owners[slot]) { continue }
+        for w in book.workers[slot] { if w.has_machine && ic_people.same_block(ic_people.machine_block(w, w.post.hired_at.dim), block_of(pos, dim)) { return true } }
+    }
+    g.work.has_robot(key, dim, pos)
+}
+
+fn remote_machine(g: Game, u: ShopUnit) -> ic_people.Machine {
+    ic_people.Machine { key: u.key(), pos: ic_people.place(u.o.x, u.o.y, u.o.z), owner: u.o.owner, paused: false, upg: g.work.feeds_itself(u.at),
+        type_id: g.work.t.machines[g.work.machines[u.at].kind.to_u64()].id.clone(), job_name: "", queue: [] }
+}
+
+fn runs_remote(g: Game, key: u64, u: ShopUnit) -> bool {
+    let m = remote_machine(g, u)
+    let hands: Vec<ic_people.WorkerLink> = if tends(g, key, u.at) { [ic_people.WorkerLink { owner: u.o.owner, machine: m.pos }] } else { [] }
+    ic_people.machine_remote_allowed(m, u.o.owner, hands, [])
+}
+
+/// What waits in a machine's queue, and whether it was stopped.
+fn queue_of(g: Game, u: ShopUnit) -> (Vec<str>, bool) {
+    let key = u.key()
+    for p in g.folk.people.commerce.owners {
+        if p.player != u.o.owner { continue }
+        for m in p.machines { if m.key == key { return (m.queue.clone(), m.paused) } }
+    }
+    ([], false)
+}
+
+fn job_name(t: ic_work.Tables, job: u32) -> str { t.items.name(t.jobs[job.to_u64()].output) }
+
+fn queued_text(t: ic_work.Tables, entry: str) -> str {
+    let id = entry[0..entry.find(":") ?? entry.len()]
+    let name = match t.job_map.lookup_str(id) { .Some(j) => job_name(t, j), .None => id.clone() }
+    let n = ic_people.parse_queue_cycles(entry[std.num.min(id.len() + 1, entry.len())..entry.len()])
+    if n < 0 { name } else { "$name x$n" }
+}
+
+fn span(seconds: i64) -> str { if seconds >= 60 { "${seconds / 60} min ${seconds % 60} s" } else { "$seconds s" } }
+
+// ---- the page ----
+
+fn page_floor(mut g: Game, player: u32, key: u64, i: u64, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    sort_floor(mut g, key, i)
+    let at = g.offices.sheets[i].floor.ids.find_index({ x => x == v.id })
+    // A machine that was picked just now is on the page of the list that shows.
+    if (g.offices.sheets[i].view.kind != v.kind || g.offices.sheets[i].view.id != v.id) && at is .Some(k) { g.offices.sheets[i].from = k / FLOOR_SHOWN * FLOOR_SHOWN }
+    if g.offices.sheets[i].from >= g.offices.sheets[i].floor.units.len() { g.offices.sheets[i].from = 0 }
+    let all = g.offices.sheets[i].floor
+    let chosen: Option<ShopUnit> = if all.units.len() > 0 { .Some(all.units[at ?? 0].clone()) } else { .None }
+    let p = ic_ui.Page.new(if v.anchored { "Shop computer" } else { "Shop floor" })
+    for t in FLOOR_TABS { p.tabs.push(t.clone()) }
+    p.tab = std.num.min(v.tab, 2)
+    if p.tab == 1 { crew_tab(g, key, chosen, mut p) }
+    else if p.tab == 2 { hire_tab(g, key, chosen, g.offices.sheets[i].row, mut p) }
+    else { units_tab(g, key, all, g.offices.sheets[i].from, chosen, g.offices.sheets[i].row, mut p) }
+    .Some(p)
+}
+
+fn ways_out(mut p: ic_ui.Page) { for i in 0i64..3 { p.button(DO_ROBOTS, i, 0, ["Robots and orders", "Mill", "My Businesses"][i.to_u64()]) } }
+
+/// The list has the machines from number `from` on, one page of them.
+fn units_tab(g: Game, key: u64, all: Floor, from: u64, chosen: Option<ShopUnit>, row: u64, mut p: ic_ui.Page) needs { marrow.WorldRead } {
+    let busy: u64 = 0
+    for u in all.units { if g.work.machines[u.at].running && g.work.machines[u.at].in_process { busy += 1 } }
+    p.row("Working", "$busy of ${all.units.len()}", if busy > 0 { .Good } else { .Muted })
+    let .Some(u) = chosen else {
+        p.text("No machines yet.", .Plain)
+        p.text(if owns_land(g, key) { "Place a machine on your land. It shows up here with its job and progress." }
+            else { "1. Buy land at the Realty office.\n2. Buy a machine and place it there.\n(Or place it anywhere: it is yours too.)" }, .Muted)
+        ways_out(mut p)
+        return
+    }
+    let w = g.work
+    p.widgets.push(.Split { shares: [5, 6] })
+    let lines: Vec<ic_ui.Line> = []
+    let picked = u.id()
+    let to = std.num.min(from + FLOOR_SHOWN, all.units.len())
+    for k in from..to {
+        let x = all.units[k]
+        let m = w.machines[x.at]
+        let job = m.job_of(w.t)
+        let here = ic_host.is_loaded(m.dim, m.pos.x.to_i32(), m.pos.z.to_i32())
+        lines.push(ic_ui.Line { a: all.ids[k], cells: [unit_name(g, x), "${if job == u32.MAX { "no part chosen" } else { job_name(w.t, job) }}${if m.in_process { "  ${m.progress * 100 / std.num.max(m.total, 1)}%" } else { "" }}"],
+            item: ic_ui.item_id("indcomplex:${w.t.machines[m.kind.to_u64()].id}"), chosen: all.ids[k] == picked,
+            tone: if w.problem(x.at) != "" { .Bad } else if m.running && m.in_process { .Good } else if !here { .Muted } else { .Warn } })
+    }
+    p.widgets.push(.List { verb: DO_PICK, heads: [], widths: [1, 1], lines: lines, show: 10 })
+    if all.units.len() > FLOOR_SHOWN {
+        p.row("Shown", "${from + 1} to $to of ${all.units.len()}", .Muted)
+        p.button_if(DO_TURN, -1, 0, "Page before", if from == 0 { "This is the first page." } else { "" })
+        p.button_if(DO_TURN, 1, 0, "Next page", if to == all.units.len() { "This is the last page." } else { "" })
+    }
+    ways_out(mut p)
+    p.widgets.push(.Next)
+    unit_detail(g, key, u, row, mut p)
+    p.widgets.push(.End)
+}
+
+fn unit_detail(g: Game, key: u64, u: ShopUnit, row: u64, mut p: ic_ui.Page) needs { marrow.WorldRead } {
+    let w = g.work
+    let m = w.machines[u.at]
+    let job = m.job_of(w.t)
+    let problem = w.problem(u.at)
+    let left = std.num.max(m.total.to_i64() - m.progress.to_i64(), 0) / 20
+    p.heading(unit_name(g, u))
+    p.text("at ${u.o.x} ${u.o.y} ${u.o.z}${if ic_host.is_loaded(m.dim, m.pos.x.to_i32(), m.pos.z.to_i32()) { "" } else { "  (far away: it works on when somebody is near)" }}", .Muted)
+    p.row("Job", if job == u32.MAX { "none" } else { job_name(w.t, job) }, .Plain)
+    p.bar("", if m.in_process { m.progress.to_i64() } else { 0 }, m.total.to_i64(), if problem == "" { .Accent } else { .Bad })
+    p.row(if m.running { if m.in_process { "Running, ${span(left)} left" } else { "Starting" } } else { "Stopped" },
+        "Parts made: ${m.parts_made}${if m.last_grade >= 0 { "   Grade ${["A", "B", "C"][std.num.min(m.last_grade.to_u64(), 2)]}" } else { "" }}", if m.running { .Good } else { .Muted })
+    if problem != "" { p.text(problem, .Bad) }
+    if m.cycles_left > 0 { p.text("${m.cycles_left} cycles left in this run", .Muted) }
+    if !runs_remote(g, key, u) {
+        p.text("Needs an operator on site.", .Warn)
+        p.text("Press Automate to add what is missing, then you can run it from here.", .Muted)
+    } else {
+        let (queue, paused) = queue_of(g, u)
+        let lines: Vec<ic_ui.Line> = []
+        let jobs = ic_work.jobs_for(w.t, m.kind)
+        for k in 0..jobs.len() { lines.push(ic_ui.Line { a: k.to_i64(), cells: [job_name(w.t, jobs[k])], item: w.t.items.hashes[w.t.jobs[jobs[k].to_u64()].output.to_u64()], chosen: k == row }) }
+        if lines.len() > 0 {
+            p.widgets.push(.List { verb: DO_ROW, heads: [], widths: [1], lines: lines, show: 3 })
+            p.field(DO_REMOTE, 0, "Cycles, 1 to $MAX_CYCLES", "1", 3)
+            p.button(DO_REMOTE, 0, 0, "Run now")
+            p.button_if(DO_REMOTE, 1, 0, "Add to queue", if queue.len() >= MAX_QUEUE { "The queue is full ($MAX_QUEUE jobs)." } else { "" })
+        }
+        p.button_if(DO_REMOTE, 2, 0, "Stop", if m.running || queue.len() > 0 { "" } else { "Nothing is running or queued." })
+        p.button_if(DO_REMOTE, 3, 0, "Clear queue", if queue.len() > 0 { "" } else { "The queue is empty." })
+        p.button_if(DO_REMOTE, 4, 0, "Resume queue", if paused { "" } else { "The machine is not paused." })
+        p.text("Queue ${queue.len()}/$MAX_QUEUE${if queue.len() == 0 { ": empty" } else { "" }}", .Muted)
+        for k in 0..queue.len() { p.text("${k + 1}. ${queued_text(w.t, queue[k])}", .Plain) }
+    }
+    p.button(DO_AUTOMATE, 0, 0, "Automate this machine")
+}
+
+fn owns_land(g: Game, key: u64) -> bool { g.realty.land.deeds.any({ d => d.owner.key == key }) }
+
+fn wage_of(g: Game, role: str) -> i64 { ic_people.worker_wage(g.folk.people.t, role) }
+
+fn hire_title(role: str) -> str {
+    for h in HIRES { if h.0 == role { return h.1.clone() } }
+    ic_people.title_case(role)
+}
+
+fn crew_tab(g: Game, key: u64, chosen: Option<ShopUnit>, mut p: ic_ui.Page) {
+    let lines: Vec<ic_ui.Line> = []
+    let book = g.folk.people.workers
+    for slot in 0..book.owners.len() {
+        if book.owners[slot] != key { continue }
+        for w in book.workers[slot] {
+            let slow = w.paused || w.stuck_text != "" || w.order_status.starts_with("Waiting") || w.order_status.starts_with("No ")
+            lines.push(ic_ui.Line { a: w.post.id.to_i64(), cells: [w.name.clone(), "${hire_title(w.role)}, ${ic_core.money(wage_of(g, w.role) * ic_people.wage_mult(w.training))}/day", if w.paused { "Paused" } else { w.order_status.clone() }],
+                tone: if slow { .Warn } else { .Good } })
+        }
+    }
+    for l in g.work.robot_lines(key) { lines.push(l.clone()) }
+    p.button(DO_ROBOTS, 0, 0, "Robots and orders")
+    if lines.len() == 0 {
+        p.text("No workers or robots yet.", .Plain)
+        p.text("Hire tab: machinists, loaders, haulers, salespeople, guards.\nRobots: buy one at Skyfield Robotics, put it down and open it with the Task Tablet.", .Muted)
+        return
+    }
+    p.widgets.push(.List { verb: DO_CREW, heads: ["Name", "", "Now"], widths: [3, 3, 6], lines: lines, show: 9 })
+    p.text("Click somebody to pause them, train them or let them go.", .Muted)
+    let .Some(u) = chosen else { return }
+    let at = block_of(g.work.machines[u.at].pos, u.o.dim)
+    for slot in 0..book.owners.len() {
+        if book.owners[slot] != key { continue }
+        for w in book.workers[slot] {
+            if w.role != "machinist" || w.has_machine && ic_people.same_block(ic_people.machine_block(w, w.post.hired_at.dim), at) { continue }
+            p.button_if(DO_MOVE, w.post.id.to_i64(), 0, "Move ${w.name} to: ${unit_name(g, u)}", if tended_by(g, at, "machinist") { "This machine already has a machinist." } else { "" })
+        }
+    }
+}
+
+fn hire_tab(g: Game, key: u64, chosen: Option<ShopUnit>, row: u64, mut p: ic_ui.Page) {
+    let bare = chosen is .None && !owns_land(g, key)
+    p.text(if bare { "You need property and a machine first (Realty office, then a machine dealer)." } else { "Signing fee = 1 day's wage, then paid daily. Let them go on the Crew tab." }, if bare { .Bad } else { .Muted })
+    let lines: Vec<ic_ui.Line> = []
+    let at = std.num.min(row, HIRES.len() - 1)
+    for k in 0..HIRES.len() { lines.push(ic_ui.Line { a: k.to_i64(), cells: [HIRES[k].1.clone(), "${ic_core.money(wage_of(g, HIRES[k].0))}/day"], chosen: k == at }) }
+    p.widgets.push(.Split { shares: [5, 6] })
+    p.widgets.push(.List { verb: DO_ROW, heads: [], widths: [2, 1], lines: lines, show: 8 })
+    p.widgets.push(.Next)
+    let h = HIRES[at]
+    let fee = wage_of(g, h.0)
+    p.heading(h.1)
+    p.text(h.2, .Plain)
+    p.text(if h.3 { match chosen { .Some(u) => "For: ${unit_name(g, u)} (selected on the Machines tab)", .None => "Pick a machine on the Machines tab first." } }
+        else if h.0 == "guard" { "Stand where it should guard." } else if h.0 == "sorter" { "Stand on your own plot with a facility on it." } else { "Then set its chests with the Task Clipboard." }, .Warn)
+    p.button_if(DO_HIRE, at.to_i64(), 0, "Hire  ${ic_core.money(fee)}", if h.3 && chosen is .None { "Pick a machine on the Machines tab first." } else { "" })
+    p.widgets.push(.End)
+}
+
+// ---- its clicks ----
+
+fn floor_act(mut g: Game, player: u32, key: u64, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if act.verb == DO_PICK { g.turn(player, View { id: act.a, ..v }) }
+    if act.verb == DO_ROBOTS {
+        g.go(player, if act.a == 1 { View { area: .Energy, kind: MILL, anchored: false } } else if act.a == 2 { office_app(MINE) } else { View { area: .Work, kind: APP_SHOP, anchored: false } })
+    }
+    if act.verb == DO_CREW { g.go(player, if act.a < 0 { bot_view((-act.a).to_u32()) } else { View { area: .People, kind: KIND_WORKER, id: act.a, anchored: false } }) }
+    let sheet = g.offices.sheet(player)
+    let chosen = unit_with(mut g, key, sheet, v.id)
+    let n = g.offices.sheets[sheet].floor.units.len()
+    if act.verb == DO_TURN {
+        let from = g.offices.sheets[sheet].from
+        g.offices.sheets[sheet].from = if act.a < 0 { from - std.num.min(from, FLOOR_SHOWN) } else if from + FLOOR_SHOWN < n { from + FLOOR_SHOWN } else { from }
+        return ""
+    }
+    if chosen is .None && n > 0 && may_run(g, key, g.offices.sheets[sheet].floor.units[0]) { chosen = .Some(g.offices.sheets[sheet].floor.units[0].clone()) }
+    if act.verb == DO_HIRE && act.a >= 0 && act.a.to_u64() < HIRES.len() {
+        let h = HIRES[act.a.to_u64()]
+        if h.0 == "sorter" { return hire_sorter_near(mut g, player) }
+        return hire_far(mut g, player, h.0, if h.3 { chosen } else { .None })
+    }
+    let .Some(u) = chosen else { return "" }
+    if act.verb == DO_AUTOMATE { g.go(player, u.view(AUTOMATE)) }
+    if act.verb == DO_MOVE {
+        g.folk.chosen.insert(player, act.a.to_u32())
+        return assign(mut g, player, block_of(g.work.machines[u.at].pos, u.o.dim))
+    }
+    if act.verb != DO_REMOTE || act.a < 0 || act.a.to_u64() >= REMOTE.len() { return "" }
+    let row = g.offices.sheets[sheet].row
+    remote(mut g, key, u, REMOTE[act.a.to_u64()], row, std.num.clamp(ic_people.parse_queue_cycles(act.text), 1, MAX_CYCLES))
+}
+
+/// Runs, queues, stops, empties the queue or goes on. The rules are ic_people's, which keeps the queues.
+fn remote(mut g: Game, key: u64, u: ShopUnit, what: str, row: u64, cycles: i64) -> str needs { marrow.WorldRead } {
+    let kind = g.work.machines[u.at].kind
+    let jobs = ic_work.jobs_for(g.work.t, kind)
+    let starts = what == "run" || what == "queue"
+    let valid = row < jobs.len()
+    if starts && !valid { return "That machine can't make this part." }
+    let job = if valid { jobs[row] } else { 0u32 }
+    let item = if valid { g.work.t.items.ids[g.work.t.jobs[job.to_u64()].output.to_u64()].clone() } else { "" }
+    let allowed = runs_remote(g, key, u)
+    let (need, has) = (g.trade.market.job_rep(item), g.trade.market.rep(key))
+    if starts && allowed && has >= need {
+        let nation = nation_at(mut g, u.o.dim, u.o.x, u.o.z)
+        let why = g.trade.market.job_refusal(key, item, nation)
+        if why != "" { return why }
+    }
+    let loaded = ic_host.is_loaded(u.o.dim, u.o.x.to_i32(), u.o.z.to_i32())
+    let started = what == "run" && allowed && has >= need && loaded && g.work.remote_run(u.at, job, cycles)
+    if g.folk.people.commerce.machine_at(u.o.owner, u.key()) < 0 {
+        let m = remote_machine(g, u)
+        let _ = g.folk.people.commerce.add_machine(u.o.owner, m)
+    }
+    let said = g.folk.people.commerce.machine_action(u.o.owner, u.key(), ic_people.MachineActionInput {
+        player: u.o.owner, action: what.clone(), remote_allowed: allowed, job_valid: valid, job_id: if valid { g.work.t.jobs[job.to_u64()].id.clone() } else { "" },
+        job_name: if valid { job_name(g.work.t, job) } else { "" }, cycles: cycles, can_run: valid, moved: false, moved_text: "", rep_needed: need, player_rep: has, loaded: loaded, run_started: started })
+    if allowed && what == "stop" {
+        let attended = tended_by(g, block_of(g.work.machines[u.at].pos, u.o.dim), "machinist")
+        g.work.remote_stop(u.at, attended)
+    }
+    if allowed && what == "resume" { g.work.machines[u.at].off_orders = false }
+    said
+}
+
+/// Hires from the tablet: the fee is a day's wage. Those for one machine start at it, the others where the player stands.
+fn hire_far(mut g: Game, player: u32, role: str, unit: Option<ShopUnit>) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return "" }
+    people_clock(mut g)
+    let name = new_name(mut g, player)
+    let (state, had, display, machine): (str, str, str, Option<u64>) = match unit {
+        .Some(u) => (if ic_host.is_loaded(u.o.dim, u.o.x.to_i32(), u.o.z.to_i32()) { "loaded" } else { "unloaded" }, if tended_by(g, block_of(g.work.machines[u.at].pos, u.o.dim), role) { role.clone() } else { "" }, unit_name(g, u), .Some(u.at)),
+        .None => ("none", "", "", .None),
+    }
+    let done = ic_people.hire_worker(g.folk.people.t, mut g.trade.market, ic_host.account_key(player),
+        ic_people.HireRequest { role: role.clone(), rec_state: state, existing: had, machine_display: display, npc_name: name.clone() }, g.folk.day)
+    if !done.hired { return done.text }
+    let here = ic_people.block(dim, std.f64.floor(x).to_i32(), std.f64.floor(y).to_i32(), std.f64.floor(z).to_i32())
+    if done.guard {
+        post_guard(mut g, ic_host.account_key(player), floor_under(here) ?? here)
+        return done.text
+    }
+    let spot = if machine is .Some(m) { work_spot(g, m, role) } else { here }
+    let steps = take_on(mut g, player, role, name, spot, machine)
+    if machine is .None { let _ = ic_host.tell(player, "$name hired as $role (${ic_core.money(done.fee)}/day). $name is waiting: $steps") }
+    done.text
+}
+
+// ---- time ----
+
+/// A machine that feeds itself also takes from a Loading Bay beside it. The game's own chests have their turn in `Work.chests_due`.
+fn feed_from_bays(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dim = g.work.machines[i].dim
+    for p in ic_work.neighbors(g.work.t.machines[g.work.machines[i].kind.to_u64()], g.work.machines[i].pos, g.work.machines[i].face) {
+        if workers_bay(g, block_of(p, dim)) is .Some(_) { feed_from(mut g, i, block_of(p, dim)) }
+    }
+}
+
+/// Queues go on where a machine stands idle, and machines beside a Loading Bay are fed, each once in 20 ticks.
+fn office_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    desks_tick(mut g)
+    trucks_tick(mut g, c)
+    drills_tick(c, g.clock)
+    if g.clock % 20 == 13 { papers_tick(mut g, c) }
+    if g.clock % LOOK_EVERY == 31 {
+        frames_tick(mut g)
+        if g.trade.market.seed != 0 { for line in g.trade.market.call_out(mut g.offices.told) { tell_all("§6[Market] $line") } }
+    }
+    if !g.waters.company.bays.is_empty() {
+        for k in 0..g.trade.owned.len() {
+            if (g.clock + k) % 20 != 7 { continue }
+            let .Some(i) = machine_at(g, g.trade.owned[k]) else { continue }
+            if g.work.feeds_itself(i) && runs(c, g.awake, g.work.machines[i].dim, g.work.machines[i].pos) { feed_from_bays(mut g, i) }
+        }
+    }
+    if g.folk.people.commerce.owners.any({ p => p.machines.any({ m => m.queue.len() > 0 && !m.paused }) }) { queues_go(mut g, g.trade.owned.len() / QUEUE_TICKS + 1) }
+}
+
+/// Goes on with the queues at the next `most` machines, so that each has its turn once in `QUEUE_TICKS`. When a machine goes
+/// meanwhile, the one behind it may miss a turn.
+fn queues_go(mut g: Game, most: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for _n in 0..std.num.min(most, g.trade.owned.len()) {
+        if g.offices.queue_next >= g.trade.owned.len() { g.offices.queue_next = 0 }
+        let o = g.trade.owned[g.offices.queue_next]
+        g.offices.queue_next += 1
+        let .Some(i) = machine_at(g, o) else { continue }
+        let u = ShopUnit { o: o, at: i }
+        let key = u.key()
+        let free = !g.work.machines[i].running && !g.work.machines[i].in_process && ic_host.is_loaded(u.o.dim, u.o.x.to_i32(), u.o.z.to_i32())
+        let next = g.folk.people.commerce.queue_pop(u.o.owner, key, ic_people.QueueGate { force: true, now: 0, pos_hash: 0, can_start: free })
+        if !next.ran { continue }
+        let went = match g.work.t.job_map.lookup_str(next.job_id) { .Some(j) => g.work.remote_run(i, j, next.cycles), .None => false }
+        if !went { tell_owner(u.o.owner, "[Orders] Shop floor: the ${unit_name(g, u)} at ${u.o.x}, ${u.o.y}, ${u.o.z} dropped a queued order.") }
+    }
+}
+
+// ---- the checklist ----
+
+fn has_chest(g: Game, i: u64) -> bool needs { marrow.WorldRead } {
+    let m = g.work.machines[i]
+    for p in ic_work.neighbors(g.work.t.machines[m.kind.to_u64()], m.pos, m.face) {
+        match g.work.cell_at(m.dim, p) {
+            .Some(c) => if c.role == .Store { return true },
+            .None => if ic_host.has_inside(m.dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32()) { return true },
+        }
+    }
+    false
+}
+
+/// The upgrade that has a machine feed itself.
+fn feeder_item(t: ic_work.Tables) -> u32 {
+    for i in 1..t.items.upgrade.len() { if t.items.upgrade[i] == ic_work.UP_AUTOMATION { return i.to_u32() } }
+    0
+}
+
+fn feeder_price(g: Game) -> i64 {
+    let base = g.trade.market.base(g.work.t.items.ids[feeder_item(g.work.t).to_u64()])
+    if base > 0 { base } else { 2500 }
+}
+
+fn page_automate(mut g: Game, key: u64, i: u64, v: View) -> ic_ui.Page needs { marrow.WorldRead } {
+    let .Some(u) = unit_with(mut g, key, i, v.id) else {
+        let p = ic_ui.Page.new("Automate")
+        p.text("Machine not found. It has to be yours, or stand on your property.", .Bad)
+        return p
+    }
+    let p = ic_ui.Page.new("Automate: ${unit_name(g, u)}")
+    let has = g.trade.market.balance(key)
+    let (chest, module, hand) = (has_chest(g, u.at), g.work.feeds_itself(u.at), tends(g, key, u.at))
+    let job = g.work.machines[u.at].job_of(g.work.t) != u32.MAX
+    p.text("What is done is green. Buy what is missing; it is placed for you.", .Muted)
+    let items: [(str, bool, str, i64); 5] = [
+        ("It is yours (on your property)", true, "", 0),
+        ("A chest touching the machine (stock + cutting inserts in, parts out)", chest, "Add chest", CHEST_PRICE),
+        ("Automation module installed (feeds itself from the chest)", module, "Buy + install", feeder_price(g)),
+        ("A machinist or robot tending it (alternative)", hand, "Hire machinist", wage_of(g, "machinist")),
+        ("A part chosen (Shop floor app > Machines > pick a part)", job, "", 0),
+    ]
+    for k in 0..items.len() {
+        let (label, done, button, price) = items[k]
+        p.row(label, if done { "Done" } else { "Missing" }, if done { .Good } else { .Bad })
+        if !done && button != "" { p.button_if(DO_BUY_FOR, k.to_i64(), 0, "$button  ${ic_core.money(price)}", if has < price { "Not enough money." } else { "" }) }
+    }
+    let ready = chest && (module || hand) && job
+    p.text(if ready { "Ready. Open the Shop floor app to run jobs from anywhere." } else { "Not ready yet." }, if ready { .Good } else { .Warn })
+    p.button(DO_PICK, 0, 0, "Open Shop floor")
+    p
+}
+
+fn automate_act(mut g: Game, player: u32, key: u64, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let sheet = g.offices.sheet(player)
+    let .Some(u) = unit_with(mut g, key, sheet, v.id) else { return "That machine is not yours." }
+    if act.verb == DO_PICK { g.turn(player, u.view(FLOORS)) }
+    if act.verb != DO_BUY_FOR { return "" }
+    if !ic_host.is_loaded(u.o.dim, u.o.x.to_i32(), u.o.z.to_i32()) { return "Stand near the machine first." }
+    if act.a == 1 { place_chest(mut g, player, key, u) } else if act.a == 2 { add_feeder(mut g, key, u) } else if act.a == 3 { hire_far(mut g, player, "machinist", .Some(u)) } else { "" }
+}
+
+fn place_chest(mut g: Game, player: u32, key: u64, u: ShopUnit) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((_dim, px, py, pz, _yaw)) = ic_host.server_player_pose(player) else { return "" }
+    let m = g.work.machines[u.at].clone()
+    let best: Option<(f64, ic_work.Pos)> = .None
+    for p in ic_work.neighbors(g.work.t.machines[m.kind.to_u64()], m.pos, m.face) {
+        let (x, y, z) = (p.x.to_i32(), p.y.to_i32(), p.z.to_i32())
+        if p.y != m.pos.y || ic_host.get_block(m.dim, x, y, z) != 0 || ic_host.get_block(m.dim, x, y + 1, z) != 0 || ic_host.get_block(m.dim, x, y - 1, z) == 0 { continue }
+        let (dx, dy, dz) = (p.x.to_f64() - px, p.y.to_f64() - py, p.z.to_f64() - pz)
+        let far = dx * dx + dy * dy + dz * dz
+        if best is .Some(b) && b.0 <= far { continue }
+        best = .Some((far, p))
+    }
+    let .Some((_far, at)) = best else { return "No free floor next to the machine. Clear a spot beside it." }
+    if !g.trade.market.charge(key, CHEST_PRICE, "Chest for machine", g.trade.market.now / DAY) { return "You need ${ic_core.money(CHEST_PRICE)}." }
+    let _ = ic_host.set_named_block(m.dim, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), "minecraft:chest")
+    "Chest placed at ${at.x}, ${at.y}, ${at.z}. Put stock in it; parts come back into it."
+}
+
+fn add_feeder(mut g: Game, key: u64, u: ShopUnit) -> str {
+    if g.work.feeds_itself(u.at) { return "Already installed." }
+    let price = feeder_price(g)
+    for s in 7u64..10 {
+        if !g.work.machines[u.at].slots[s].is_empty() { continue }
+        if !g.trade.market.charge(key, price, "Automation module", g.trade.market.now / DAY) { return "You need ${ic_core.money(price)}." }
+        g.work.set_slot(ic_work.Cell { role: .Machine, idx: u.at }, s, ic_work.Stack.of(feeder_item(g.work.t), 1))
+        g.work.machines[u.at].dirty = true
+        return "Automation module installed (${ic_core.money(price)})."
+    }
+    "All upgrade slots are full. Remove one in the machine screen."
+}
+
+// ---- contracts on a machine's screen ----
+
+/// A won contract that this machine makes, or a part (0 for none) it makes for one.
+struct Wanted { contract: u64, part: u32 }
+
+/// What can be made here for contracts the player or their partners won, and for how many contracts. The soonest due first, whole goods before parts.
+fn wanted_here(g: Game, key: u64, c: ic_work.Cell) -> (u64, Vec<Wanted>) {
+    let mine: Vec<u64> = []
+    for k in 0..g.trade.market.board.contracts.len() {
+        let x = g.trade.market.board.contracts[k]
+        if x.state == 1 && x.winner != 0 && (x.winner == key || g.trade.market.together(x.winner, key)) { mine.push(k) }
+    }
+    if mine.len() == 0 { return (0, []) }
+    mine.sort_by { a, b => g.trade.market.board.contracts[a].deliver_by.cmp(g.trade.market.board.contracts[b].deliver_by) }
+    let makes = g.work.makes(c)
+    let (whole, parts): (Vec<Wanted>, Vec<Wanted>) = ([], [])
+    let n: u64 = 0
+    for k in mine {
+        let item = g.work.t.item(g.trade.market.board.contracts[k].item)
+        if item == 0 || ic_work.is_forbidden(g.work.t, item) { continue }
+        let before = whole.len() + parts.len()
+        if makes.contains(item) { whole.push(Wanted { contract: k, part: 0 }) }
+        else { for part in ic_work.parts_for(g.work.t, item, makes) { parts.push(Wanted { contract: k, part: part }) } }
+        if whole.len() + parts.len() > before { n += 1 }
+    }
+    for x in parts { if whole.len() < MAX_WANTED { whole.push(x.clone()) } }
+    (n, whole)
+}
+
+/// Adds the two buttons of this page to the screen of a machine or furnace, at the end of its last column.
+fn office_buttons(mut g: Game, player: u32, v: View, c: ic_work.Cell, mut p: ic_ui.Page) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if c.role != .Machine && c.role != .Smelter { return }
+    let key = g.trade.account(player)
+    let id = "$key|w|${v.dim}|${v.x}|${v.y}|${v.z}"
+    let label = match g.offices.lamp(id, g.clock) {
+        .Some(l) => l.1,
+        .None => {
+            let n = wanted_here(g, key, c).0
+            let text = if n == 0 { "" } else { "Contracts ($n)" }
+            g.offices.lamps.insert(id, Lamp { light: 0, text: text.clone(), until: g.clock + WANTED_LIVES })
+            text
+        },
+    }
+    let _ = p.widgets.pop() ?? return
+    if label == "" { p.text("No contracts here", .Muted) } else { p.button(DO_CONTRACTS, 0, 0, label) }
+    if c.role == .Machine { p.button(DO_AUTOMATE, 0, 0, "Automate") }
+    p.widgets.push(.End)
+}
+
+/// True when the click on a machine's screen was for one of them.
+fn office_button(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if act.verb == DO_CONTRACTS { g.go(player, View { area: .Office, kind: CONTRACTS, ..v }) }
+    else if act.verb == DO_AUTOMATE {
+        let at = work_cell(g, v)
+        if at is .Some(c) && c.role == .Machine {
+            let m = g.work.machines[c.idx]
+            let u = ShopUnit { o: Owned { owner: 0, dim: m.dim, x: m.pos.x, y: m.pos.y, z: m.pos.z }, at: c.idx }
+            g.go(player, u.view(AUTOMATE))
+        }
+    } else { return false }
+    true
+}
+
+fn page_contracts(g: Game, key: u64, v: View) -> Option<ic_ui.Page> {
+    // The number of this page means a backpack to the machines' own pages.
+    let c = work_cell(g, View { kind: 0, ..v })?
+    let p = ic_ui.Page.new("Contracts")
+    let picks = c.role == .Machine
+    p.text(if picks { "Your contracts made here - click to select the part" } else { "Your contracts made here" }, .Accent)
+    let lines: Vec<ic_ui.Line> = []
+    for x in wanted_here(g, key, c).1 {
+        let k = g.trade.market.board.contracts[x.contract]
+        let item = if x.part > 0 { x.part } else { g.work.t.item(k.item) }
+        let grade = if k.min_grade < 0 { "Any grade" } else { "Grade ${["A", "B", "C"][std.num.min(k.min_grade.to_u64(), 2)]}${if k.min_grade == 0 { "" } else { " or better" }}" }
+        let left = (k.deliver_by - g.trade.market.now) / 20
+        lines.push(ic_ui.Line { a: item.to_i64(), item: g.work.t.items.hashes[item.to_u64()], tone: if x.part > 0 { .Accent } else { .Plain },
+            cells: [if x.part > 0 { "${g.work.t.items.name(item)} - part for ${g.trade.market.item_name(k.item)}" } else { g.trade.market.item_name(k.item) }, "${k.delivered}/${k.qty}", grade,
+                if left <= 0 { "due now" } else { "${left / 60}:${if left % 60 < 10 { "0" } else { "" }}${left % 60} left" }, "pays ${ic_core.money(k.win_bid)}"] })
+    }
+    if lines.len() == 0 { p.text("No contracts here", .Muted) }
+    else { p.widgets.push(.List { verb: if picks { DO_PART } else { 0 }, heads: ["Goods", "Done", "Grade", "Time", "Pay"], widths: [6, 2, 3, 2, 3], lines: lines, show: 12 }) }
+    .Some(p)
+}
+
+/// Sets the machine to the part and shows its screen again.
+fn contracts_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = work_cell(g, View { kind: 0, ..v })
+    let .Some(c) = at else { return "" }
+    if act.verb != DO_PART || c.role != .Machine { return "" }
+    let jobs = g.work.t.machines[g.work.machines[c.idx].kind.to_u64()].jobs.clone()
+    for k in 0..jobs.len() {
+        if g.work.t.jobs[jobs[k].to_u64()].output.to_i64() != act.a || !ic_work.can_run(g.work.t, g.work.machines[c.idx].kind, jobs[k]) { continue }
+        let machine = View { area: .Work, kind: 0, ..v }
+        let said = work_act(mut g, player, machine, ic_ui.Action { screen: act.screen, verb: ic_work.DO_CHOOSE, a: k.to_i64() })
+        let s = g.session(player)
+        g.sessions[s].view = .Some(g.sessions[s].back.pop() ?? return said)
+        return said
+    }
+    ""
+}

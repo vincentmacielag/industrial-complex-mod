@@ -1,0 +1,499 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The trucks, ships and planes that are seen at yards, ports, airports and Loading Bays, and the people who load them. The
+// trips behind them are the shipping company's; nothing here moves goods or can be boarded.
+
+const STAND_PROPS: u64 = 1 << 48
+/// A stand looks for its spot again after this long, sooner when it found none.
+const SPOT_KEEPS: u64 = 1200
+const SPOT_AGAIN: u64 = 200
+/// So many spots of the search for a berth are looked at in a tick.
+const SPOTS_A_TICK: u64 = 40
+/// Its number after the vehicle's: up to three loaders, then the crates that wait.
+const CRATES_AT: u64 = 4
+const PLACE_SIGN_FAR: u8 = 40
+
+const NO_SPOT: (f64, f64, f64) = (0.0, 0.0, 0.0)
+
+/// What stands at one place, where it rests, and along which line it comes and goes.
+struct ShowStand {
+    key: u64
+    shown: ic_sea.Shown
+    search: Option<ic_sea.MooringSearch> = .None
+    big: bool = false
+    until: u64 = 0
+    found: bool = false
+    /// Its prop is where it belongs and does not move.
+    still: bool = false
+    model: u32 = 0
+    x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, dx: f64 = 0.0, dz: f64 = 0.0
+    /// How far ahead of its rest it appears and disappears; behind it when less than 0.
+    come: f64 = 0.0
+    go: f64 = 0.0
+    /// The loaders walk between these two, over ground this high at each block of the way from the store.
+    store: (f64, f64, f64) = NO_SPOT
+    rear: (f64, f64, f64) = NO_SPOT
+    floor: Vec<f64> = []
+    /// A truck's way in over a real road and out again; with `out_back` it leaves backwards.
+    enter: Option<ic_sea.Lead> = .None
+    leave: Option<ic_sea.Lead> = .None
+    out_back: bool = false
+    looks: [u32; 3] = [0; 3]
+    people: u64 = 0
+    /// How high its sign hangs, and what it says.
+    high: f64 = 0.0
+    sign: str = ""
+}
+
+pub struct Stands {
+    list: Vec<ShowStand>
+    parted: Vec<ic_sea.Shown>
+    /// Whether the block states met so far are leaves.
+    leafy: Map<u32, bool>
+}
+
+pub fn Stands.new() -> Stands { Stands { list: [], parted: [], leafy: Map.new() } }
+
+fn stand_key(s: ic_sea.Shown) -> u64 {
+    let mode: u64 = match s.mode { .Truck => 0, .Sea => 1, .Air => 2 }
+    STAND_PROPS + (s.place.to_u64() << 8) + (mode << 4)
+}
+
+fn stand_prop(key: u64, n: u64) -> u64 { ic_scene.prop_id(Area.Sea.number(), key + n) }
+
+fn places_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.clock % 20 == 12 { see_places(mut g, c) }
+    for i in 0..g.waters.stands.list.len() {
+        find_spot(mut g, i)
+        if g.waters.stands.list[i].found { move_stand(mut g, i) }
+    }
+}
+
+// ---- what is there ----
+
+fn see_places(mut g: Game, c: Crowd) {
+    if g.waters.stands.list.is_empty() && g.waters.stands.parted.is_empty() && g.waters.company.trips.is_empty() && g.waters.company.vehicles.is_empty() { return }
+    let near: Vec<bool> = []
+    let reach = ic_sea.SHOW_RANGE.to_i64()
+    for p in g.waters.company.atlas.places { near.push(nearest_eyes(c, p.x.to_f64(), p.z.to_f64()) <= reach * reach) }
+    let parted = std.mem.take(mut g.waters.stands.parted)
+    let list = g.waters.company.shown(g.trade.market.now, mut parted, { p => p.to_u64() < near.len() && near[p.to_u64()] })
+    g.waters.stands.parted = parted
+    let i: u64 = 0
+    while i < g.waters.stands.list.len() {
+        let key = g.waters.stands.list[i].key
+        let ride = g.waters.stands.list[i].shown.ride
+        if list.any({ s => stand_key(s) == key && s.ride == ride }) {
+            i += 1
+            continue
+        }
+        clear_stand(mut g, i)
+        let _ = g.waters.stands.list.swap_remove(i) ?? return
+    }
+    for s in list {
+        let key = stand_key(s)
+        if g.waters.stands.list.find_index({ o => o.key == key }) is .Some(at) {
+            if g.waters.stands.list[at].shown.doing != s.doing { g.waters.stands.list[at].still = false }
+            g.waters.stands.list[at].shown = s.clone()
+        } else {
+            g.waters.stands.list.push(ShowStand { key: key, shown: s.clone(), big: s.ride is .None })
+        }
+        if g.waters.stands.list.find_index({ o => o.key == key }) is .Some(at) { hang_sign(mut g, at) }
+    }
+}
+
+fn clear_stand(mut g: Game, i: u64) {
+    let key = g.waters.stands.list[i].key
+    for n in 0..CRATES_AT + 1 { g.scene.remove(stand_prop(key, n)) }
+    g.folk.names.unhang(stand_prop(key, 0))
+}
+
+/// The places have other numbers after loading.
+fn clear_stands(mut g: Game) {
+    for i in 0..g.waters.stands.list.len() { clear_stand(mut g, i) }
+    g.waters.stands.list.clear()
+    g.waters.stands.parted.clear()
+}
+
+/// The owner's name over it, and who drives.
+/// The colour of an account, red first, on its planes and signs.
+fn owner_color(account: str) -> u32 { ((ic_people.java_string_hash(account) & 0x7F7F7F) + 0x404040).to_u32() }
+
+fn hang_sign(mut g: Game, i: u64) {
+    if !g.waters.stands.list[i].found { return }
+    let account = g.waters.stands.list[i].shown.account.clone()
+    if account == "" { return }
+    let owner = ic_sea.account_name(g.trade.market, account)
+    let crew = g.waters.stands.list[i].shown.crew.clone()
+    let says = if crew == "" { owner } else { "$owner - $crew" }
+    if says == g.waters.stands.list[i].sign { return }
+    g.waters.stands.list[i].sign = says.clone()
+    let (x, y, z, high) = (g.waters.stands.list[i].x, g.waters.stands.list[i].y, g.waters.stands.list[i].z, g.waters.stands.list[i].high)
+    let color = (owner_color(account) << 8) | 0xFF
+    g.folk.names.hang(HungName { dim: SEA_DIM, x: x, y: y + high, z: z,
+        tag: NameTag { prop: stand_prop(g.waters.stands.list[i].key, 0), town: false, name: says, job: "", high: high, far: PLACE_SIGN_FAR, color: color } })
+}
+
+// ---- where it stands ----
+
+fn Terrain.ground_at(mut t: Terrain, mut leafy: Map<u32, bool>, x: i64, y: i64, z: i64) -> ic_sea.Ground needs { marrow.WorldRead } {
+    let state = ic_host.get_block(SEA_DIM, x.to_i32(), y.to_i32(), z.to_i32())
+    if state == ic_host.UNLOADED { return .Unloaded }
+    if state == 0 { return .Air }
+    let s = t.shape(state)
+    if s.count == 0 { return if s.water { .Water } else { .Air } }
+    if leafy.lookup(state) is .Some(is) { return if is { .Leaves } else { .Solid } }
+    let is = ic_host.block_name(SEA_DIM, x.to_i32(), y.to_i32(), z.to_i32()).contains("leaves")
+    leafy.insert(state, is)
+    if is { .Leaves } else { .Solid }
+}
+
+fn drive_at(mut t: Terrain, mut leafy: Map<u32, bool>, bay: ic_sea.Pos) -> Option<ic_sea.Strip> needs { marrow.WorldRead } {
+    ic_sea.driveway({ x, y, z => t.ground_at(mut leafy, x, y, z) }, bay)
+}
+
+fn runway_at(mut t: Terrain, mut leafy: Map<u32, bool>, roof: i64, x0: i64, z0: i64) -> Option<ic_sea.Strip> needs { marrow.WorldRead } {
+    ic_sea.strip_near({ x, y, z => t.ground_at(mut leafy, x, y, z) }, roof, x0, z0)
+}
+
+fn apron_at(mut t: Terrain, mut leafy: Map<u32, bool>, roof: i64, x0: i64, z0: i64) -> Option<ic_sea.Pos> needs { marrow.WorldRead } {
+    ic_sea.apron({ x, y, z => t.ground_at(mut leafy, x, y, z) }, roof, x0, z0)
+}
+
+fn berth_search(mut t: Terrain, mut leafy: Map<u32, bool>, mut m: ic_sea.MooringSearch) needs { marrow.WorldRead } {
+    m.step({ x, y, z => t.ground_at(mut leafy, x, y, z) }, SPOTS_A_TICK)
+}
+
+/// The ground's height at each block of the way from `a` to `b`, never more than 2 from where it is expected.
+fn walk_floor(mut t: Terrain, mut leafy: Map<u32, bool>, a: (f64, f64, f64), b: (f64, f64, f64)) -> Vec<f64> needs { marrow.WorldRead } {
+    let n = std.f64.ceil(ic_core.hypot(b.0 - a.0, b.2 - a.2)).to_i64()
+    let out: Vec<f64> = []
+    for i in 0..n + 1 {
+        let part = if n == 0 { 0.0 } else { i.to_f64() / n.to_f64() }
+        let (x, y, z) = (cell(a.0 + (b.0 - a.0) * part), a.1 + (b.1 - a.1) * part, cell(a.2 + (b.2 - a.2) * part))
+        let floor = y
+        for d in 0..5i64 {
+            let at = cell(y) + 2 - d
+            if t.ground_at(mut leafy, x, at - 1, z) == .Solid && t.ground_at(mut leafy, x, at, z) != .Solid {
+                floor = at.to_f64()
+                break
+            }
+        }
+        out.push(floor)
+    }
+    out
+}
+
+/// How long and how wide the hull is, and how deep it lies. The coaster has the freighter's hull until it has its own.
+fn ShowStand.is_coaster(s: ShowStand) -> bool { !s.big && s.shown.ride is .Some(_) && s.shown.ride == ic_sea.ride_named("coaster") }
+
+/// Length, width and draught of the ship that is shown.
+fn ShowStand.hull(s: ShowStand) -> (i64, i64, f64) { if s.big { (102, 18, ic_sea.CONTAINER_SHIP.draft) } else if s.is_coaster() { (28, 8, 1.57) } else { (50, 13, 2.8) } }
+
+fn start_search(mut g: Game, i: u64, roof: i64) {
+    let place = g.waters.stands.list[i].shown.place.to_u64()
+    let (long, wide, _deep) = g.waters.stands.list[i].hull()
+    let (x, z) = (g.waters.company.atlas.places[place].x, g.waters.company.atlas.places[place].z)
+    g.waters.stands.list[i].search = .Some(ic_sea.MooringSearch { cx: x, cz: z, sea: SEA_LEVEL, long: long, wide: wide, roof: roof })
+}
+
+fn find_spot(mut g: Game, i: u64) needs { marrow.WorldRead } {
+    let place = g.waters.stands.list[i].shown.place.to_u64()
+    let (px, py, pz) = (g.waters.company.atlas.places[place].x, g.waters.company.atlas.places[place].y, g.waters.company.atlas.places[place].z)
+    let mode = g.waters.stands.list[i].shown.mode
+    if std.mem.replace(mut g.waters.stands.list[i].search, .None) is .Some(m) {
+        berth_search(mut g.garage.terrain, mut g.waters.stands.leafy, mut m)
+        if !m.done {
+            g.waters.stands.list[i].search = .Some(m)
+            return
+        }
+        // No room for the line's big ship: a smaller one.
+        if m.best is .None && g.waters.stands.list[i].big {
+            g.waters.stands.list[i].big = false
+            start_search(mut g, i, m.roof)
+            return
+        }
+        moor(mut g, i, m.best, m.roof, px, pz)
+        settle(mut g, i)
+        return
+    }
+    if g.clock < g.waters.stands.list[i].until || !ic_host.is_loaded(SEA_DIM, px.to_i32(), pz.to_i32()) { return }
+    // Nothing comes or goes under the visitor's eyes because its spot is looked for again.
+    if g.waters.stands.list[i].found && (g.waters.stands.list[i].shown.doing == .Arrive || g.waters.stands.list[i].shown.doing == .Leave) { return }
+    let roof = cell(g.realty.map.height(px.to_f64(), pz.to_f64())) + 48
+    match mode {
+        .Sea => {
+            g.waters.stands.list[i].until = u64.MAX
+            start_search(mut g, i, roof)
+            return
+        },
+        .Truck => {
+            let bay = g.waters.company.is_bay(place.to_u32())
+            if road_in(mut g, i, ic_sea.Pos { x: px, y: py, z: pz }, bay) {
+                settle(mut g, i)
+                return
+            }
+            let strip = if bay { drive_at(mut g.garage.terrain, mut g.waters.stands.leafy, ic_sea.Pos { x: px, y: py, z: pz }) } else { runway_at(mut g.garage.terrain, mut g.waters.stands.leafy, roof, px, pz) }
+            g.waters.stands.list[i].found = strip is .Some(_)
+            if strip is .Some(s) { park_stand(mut g.waters.stands.list[i], s, if bay { .Some((px, pz)) } else { .None }) }
+        },
+        .Air => {
+            let at = apron_at(mut g.garage.terrain, mut g.waters.stands.leafy, roof, px, pz)
+            g.waters.stands.list[i].found = at is .Some(_)
+            if at is .Some(p) { land_plane(mut g.waters.stands.list[i], p) }
+        },
+    }
+    settle(mut g, i)
+}
+
+/// How long and high its truck is, and the model.
+fn ShowStand.truck(s: ShowStand) -> (f64, f64, str) { if s.shown.ride == .Some(0) { (8.0, 3.4, "car_box_truck") } else { (16.5, 4.0, "semi") } }
+
+/// The surface of a road under a truck there, near the height it should have; .None where something is in the way.
+fn road_floor(mut t: Terrain, mut leafy: Map<u32, bool>, x: f64, y: f64, z: f64, sx: f64, sz: f64) -> Option<f64> needs { marrow.WorldRead } {
+    let out: Option<f64> = .None
+    for side in [0.0f64, -1.3, 1.3] {
+        let (bx, bz) = (cell(x + sx * side), cell(z + sz * side))
+        let top: Option<i64> = .None
+        for d in 0..5i64 {
+            let by = cell(y + 0.01) + 2 - d
+            if top is .None && t.ground_at(mut leafy, bx, by - 1, bz) == .Solid && t.ground_at(mut leafy, bx, by, bz) == .Air { top = .Some(by) }
+        }
+        let .Some(by) = top else { return .None }
+        for up in 1..4i64 { if t.ground_at(mut leafy, bx, by + up, bz) == .Solid { return .None } }
+        if side == 0.0 { out = .Some(by.to_f64()) }
+    }
+    out
+}
+
+/// A road near enough to the place: the truck comes in over it, backs up to a Loading Bay or stops at the roadside, and
+/// goes on. False when there is none, or no room on it.
+fn road_in(mut g: Game, i: u64, at: ic_sea.Pos, bay: bool) -> bool needs { marrow.WorldRead } {
+    g.waters.stands.list[i].enter = .None
+    g.waters.stands.list[i].leave = .None
+    let .Some(on) = g.streets.roads.nearest(at.x.to_f64() + 0.5, at.z.to_f64() + 0.5, ic_sea.ROAD_NEAR) else { return false }
+    let (long, high, model) = g.waters.stands.list[i].truck()
+    let length = g.streets.roads.roads[on.road].path.length()
+    let roads = g.streets.roads
+    let .Some(way) = ic_sea.truck_way({ d => roads.roads[on.road].path.at(d) }, length, on.d, if bay { .Some(at) } else { .None }, long) else { return false }
+    let .Some(enter) = ic_sea.clear_lead({ x, y, z, sx, sz => road_floor(mut g.garage.terrain, mut g.waters.stands.leafy, x, y, z, sx, sz) }, way.way_in, way.back, true) else { return false }
+    let leave = if way.out_back { enter.reversed() } else {
+        let .Some(l) = ic_sea.clear_lead({ x, y, z, sx, sz => road_floor(mut g.garage.terrain, mut g.waters.stands.leafy, x, y, z, sx, sz) }, way.way_out, .None, false) else { return false }
+        move l
+    }
+    let end = enter.long()
+    let (x, y, z) = enter.at(end)
+    let nose = enter.yaw(end, end > enter.back_at)
+    let (sin, cos) = ic_core.sin_cos(nose / 180.0 * 3.141592653589793)
+    let s = g.waters.stands.list[i].clone()
+    s.model = ic_scene.model_key(model)
+    s.x = x
+    s.y = y
+    s.z = z
+    s.dx = -sin
+    s.dz = cos
+    s.high = high + 0.7
+    s.rear = (x - s.dx * (long / 2.0 + 0.3), y, z - s.dz * (long / 2.0 + 0.3))
+    s.store = if bay { (at.x.to_f64() + 0.5 - s.dz * 2.0, y, at.z.to_f64() + 0.5 + s.dx * 2.0) } else { (s.rear.0 - s.dz * 5.0 - s.dx, y, s.rear.2 + s.dx * 5.0 - s.dz) }
+    s.out_back = way.out_back
+    s.enter = .Some(enter)
+    s.leave = .Some(leave)
+    s.found = true
+    g.waters.stands.list[i] = s
+    true
+}
+
+/// Where a truck on its road is: the place, the direction in degrees, and how far it has rolled. .None once it has left.
+fn ShowStand.on_road(s: ShowStand, now: f64) -> Option<(f64, f64, f64, f64, f64)> {
+    let u = s.shown.part(now)
+    if s.shown.doing == .Leave {
+        if u >= 1.0 { return .None }
+        let l = s.leave?
+        let far = l.long() * u * u
+        let (x, y, z) = l.at(far)
+        return .Some((x, y, z, l.yaw(far, s.out_back), far))
+    }
+    let l = s.enter?
+    let far = if s.shown.doing == .Arrive { l.long() * (1.0 - (1.0 - u) * (1.0 - u)) } else { l.long() }
+    let (x, y, z) = l.at(far)
+    .Some((x, y, z, l.yaw(far, far > l.back_at), far))
+}
+
+/// Parked with its back to the goods; it reverses in and drives out forwards.
+fn park_stand(mut s: ShowStand, d: ic_sea.Strip, bay: Option<(i64, i64)>) {
+    let (long, high, model) = s.truck()
+    let (fx, fz) = (d.dx.to_f64(), d.dz.to_f64())
+    let (x, y, z) = (d.x.to_f64() + 0.5, d.y.to_f64(), d.z.to_f64() + 0.5)
+    s.model = ic_scene.model_key(model)
+    s.x = x + fx * long / 2.0
+    s.y = y
+    s.z = z + fz * long / 2.0
+    s.dx = fx
+    s.dz = fz
+    s.come = std.f64.max(0.0, d.clear.to_f64() - long)
+    s.go = s.come
+    s.high = high + 0.7
+    s.rear = (x - fx * 0.3, y, z - fz * 0.3)
+    s.store = if bay is .Some((bx, bz)) { (bx.to_f64() + 0.5 - fz * 2.0, y, bz.to_f64() + 0.5 + fx * 2.0) } else { (s.rear.0 - fz * 5.0 - fx, y, s.rear.2 + fx * 5.0 - fz) }
+}
+
+/// Turns a second of a cargo plane's propellers while it moves.
+const PROPELLER: f64 = 3.7222
+
+/// Nose to the south. It comes down the last way and rolls in; later it rolls, lifts off and climbs away.
+fn land_plane(mut s: ShowStand, p: ic_sea.Pos) {
+    let prop = s.shown.ride == .Some(2)
+    s.model = ic_scene.model_key(if prop { "cargo_turboprop" } else { "cargo_jet" })
+    s.x = p.x.to_f64() + 0.5
+    s.y = p.y.to_f64()
+    s.z = p.z.to_f64() + 0.5
+    s.dx = 0.0
+    s.dz = 1.0
+    s.come = -90.0
+    s.go = 130.0
+    s.high = 8.0
+    s.rear = if prop { (s.x, s.y, s.z - 9.0) } else { (s.x + 2.2, s.y, s.z + 3.65625) }
+    s.store = if prop { (s.x, s.y, s.z - 16.0) } else { (s.x + 10.2, s.y, s.z + 3.65625) }
+}
+
+fn on_block(p: ic_sea.Pos) -> (f64, f64, f64) { (p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5) }
+
+fn moor(mut g: Game, i: u64, best: Option<ic_sea.Mooring>, roof: i64, px: i64, pz: i64) needs { marrow.WorldRead } {
+    g.waters.stands.list[i].found = best is .Some(_)
+    let .Some(m) = best else { return }
+    let (_long, _wide, deep) = g.waters.stands.list[i].hull()
+    // Without a quay the crew still works on shore.
+    let ends: Option<((f64, f64, f64), (f64, f64, f64))> = .None
+    if m.quay is .Some(q) && m.shed is .Some(s) { ends = .Some((on_block(q), on_block(s))) }
+    else if runway_at(mut g.garage.terrain, mut g.waters.stands.leafy, roof, px, pz) is .Some(d) {
+        let at = on_block(ic_sea.Pos { x: d.x, y: d.y, z: d.z })
+        ends = .Some((at, (at.0 + d.dx.to_f64() * 8.0, at.1, at.2 + d.dz.to_f64() * 8.0)))
+    }
+    let big = g.waters.stands.list[i].big
+    g.waters.stands.list[i].model = ic_scene.model_key(if big { SHIP_MODEL } else if g.waters.stands.list[i].is_coaster() { "cargo_coaster" } else { "cargo_freighter" })
+    g.waters.stands.list[i].x = m.x
+    g.waters.stands.list[i].y = m.y.to_f64() - deep
+    g.waters.stands.list[i].z = m.z
+    g.waters.stands.list[i].dx = m.dx.to_f64()
+    g.waters.stands.list[i].dz = m.dz.to_f64()
+    g.waters.stands.list[i].come = -m.astern.to_f64()
+    g.waters.stands.list[i].go = m.ahead.to_f64()
+    g.waters.stands.list[i].high = (if g.waters.stands.list[i].is_coaster() { 10.0 } else { 18.0 }) + deep
+    let (rear, store) = ends ?? (NO_SPOT, NO_SPOT)
+    g.waters.stands.list[i].rear = rear
+    g.waters.stands.list[i].store = store
+}
+
+/// After the search: when to look again, the loaders' way and faces, and the sign.
+fn settle(mut g: Game, i: u64) needs { marrow.WorldRead } {
+    let found = g.waters.stands.list[i].found
+    g.waters.stands.list[i].until = g.clock + if found { SPOT_KEEPS } else { SPOT_AGAIN }
+    g.waters.stands.list[i].still = false
+    g.waters.stands.list[i].sign = ""
+    if !found {
+        clear_stand(mut g, i)
+        return
+    }
+    let (store, rear) = (g.waters.stands.list[i].store, g.waters.stands.list[i].rear)
+    g.waters.stands.list[i].floor = walk_floor(mut g.garage.terrain, mut g.waters.stands.leafy, store, rear)
+    let job = ic_people.job_of_role(g.folk.people.t, "hauler")
+    for k in 0..3u64 { g.waters.stands.list[i].looks[k] = look_by(g.folk, (g.waters.stands.list[i].shown.trip.to_u64() * 4 + k).to_i64(), "", job) }
+    hang_sign(mut g, i)
+}
+
+// ---- how it moves ----
+
+/// Where it is now: how far ahead of its rest, how high, and its pitch in degrees. .None once it has left.
+fn ShowStand.where_now(s: ShowStand, now: f64) -> Option<(f64, f64, f64)> {
+    let u = s.shown.part(now)
+    let plane = s.shown.mode == .Air
+    if s.shown.doing == .Arrive {
+        let k = (1.0 - u) * (1.0 - u)
+        let up = if plane { 28.0 * std.f64.max(0.0, (k - 0.15) / 0.85) } else { 0.0 }
+        return .Some((s.come * k, up, if up > 0.0 { -5.0 } else { 0.0 }))
+    }
+    if s.shown.doing == .Leave {
+        if u >= 1.0 { return .None }
+        let up = if plane { 40.0 * std.f64.max(0.0, u * u - 0.25) / 0.75 } else { 0.0 }
+        return .Some((s.go * u * u, up, if up > 0.0 { -10.0 } else { 0.0 }))
+    }
+    .Some((0.0, 0.0, 0.0))
+}
+
+/// A real ship that lies there wins.
+fn other_ship(g: Game, x: f64, z: f64) -> bool {
+    for v in g.waters.sea.visits { if std.f64.abs(v.x - x) < 12.0 && std.f64.abs(v.z - z) < 12.0 { return true } }
+    for s in g.waters.navy.fleet.ships { if std.f64.abs(s.x - x) < 12.0 && std.f64.abs(s.z - z) < 12.0 { return true } }
+    false
+}
+
+fn move_stand(mut g: Game, i: u64) needs { marrow.WorldRead } {
+    let now = g.trade.market.now.to_f64()
+    let doing = g.waters.stands.list[i].shown.doing
+    let moves = doing == .Arrive || doing == .Leave
+    let key = g.waters.stands.list[i].key
+    let ship = g.waters.stands.list[i].shown.mode == .Sea
+    if moves || !g.waters.stands.list[i].still || ship && g.clock % 20 == 0 {
+        let (x0, y0, z0, dx, dz) = (g.waters.stands.list[i].x, g.waters.stands.list[i].y, g.waters.stands.list[i].z, g.waters.stands.list[i].dx, g.waters.stands.list[i].dz)
+        g.waters.stands.list[i].still = !moves
+        if g.waters.stands.list[i].enter is .Some(_) {
+            if g.waters.stands.list[i].on_road(now) is .Some((x, y, z, yaw, far)) {
+                g.scene.put(stand_prop(key, 0), ic_scene.Prop { model: g.waters.stands.list[i].model, flags: if moves { ic_mesh.MF_ENGINE } else { 0 }, x: x, y: y, z: z,
+                    yaw: yaw / 360.0, phase: far / (6.2831853 * 0.52), far: 160.0 })
+            } else { g.scene.remove(stand_prop(key, 0)) }
+            load_stand(mut g, i, now, doing)
+            return
+        }
+        let at = g.waters.stands.list[i].where_now(now)
+        let plane = g.waters.stands.list[i].shown.mode == .Air
+        let look = if plane { owner_color(g.waters.stands.list[i].shown.account) } else if ship && g.waters.stands.list[i].big { g.waters.stands.list[i].shown.trip % 8 } else { 0 }
+        if at is .Some((off, up, pitch)) && !(ship && other_ship(g, x0 + dx * off, z0 + dz * off)) {
+            g.scene.put(stand_prop(key, 0), ic_scene.Prop { model: g.waters.stands.list[i].model, look: look, flags: if moves { ic_mesh.MF_ENGINE } else { 0 }, x: x0 + dx * off, y: y0 + up, z: z0 + dz * off,
+                yaw: ic_core.atan2(-dx, dz) * TURNS, pitch: pitch / 360.0, phase: if ship || plane { 0.0 } else { off / (6.2831853 * 0.52) }, spin: if plane && moves { PROPELLER } else { 0.0 }, far: if ship { SHIP_FAR } else { 160.0 } })
+        } else {
+            g.scene.remove(stand_prop(key, 0))
+        }
+    }
+    load_stand(mut g, i, now, doing)
+}
+
+/// The loaders' rounds. They run by the clock, so there is nothing to keep.
+fn load_stand(mut g: Game, i: u64, now: f64, doing: ic_sea.Doing) {
+    let key = g.waters.stands.list[i].key
+    let (store, rear) = (g.waters.stands.list[i].store, g.waters.stands.list[i].rear)
+    let far = ic_core.hypot(rear.0 - store.0, rear.2 - store.2)
+    let want: u64 = if (doing != .Load && doing != .Unload) || far < 0.5 { 0 } else { std.num.clamp(1 + g.waters.stands.list[i].shown.loads / 4, 2, 3).to_u64() }
+    let had = g.waters.stands.list[i].people
+    if want != had {
+        for n in want..had { g.scene.remove(stand_prop(key, 1 + n)) }
+        if want == 0 { g.scene.remove(stand_prop(key, CRATES_AT)) }
+        else { g.scene.put(stand_prop(key, CRATES_AT), ic_scene.Prop { model: ic_scene.model_key("crate_stack"), x: store.0, y: g.waters.stands.list[i].floor[0], z: store.2, far: 64.0 }) }
+        g.waters.stands.list[i].people = want
+    }
+    if want == 0 { return }
+    let load = doing == .Load
+    let (a, b) = if load { (store, rear) } else { (rear, store) }
+    let (wx, wz) = ((b.0 - a.0) / far, (b.2 - a.2) / far)
+    let since = now - g.waters.stands.list[i].shown.start.to_f64()
+    let last = (g.waters.stands.list[i].floor.len() - 1).to_f64()
+    for n in 0..want {
+        let p = ic_sea.walk_at(since + n.to_f64() * ic_sea.walk_round(far) / want.to_f64(), far)
+        // They keep to their own side going and coming.
+        let side = if p.out { 0.5 } else { -0.5 }
+        let step = std.f64.floor((if load { p.part } else { 1.0 - p.part }) * last + 0.5).to_u64()
+        let turn = if p.out { 1.0 } else { -1.0 }
+        g.scene.put(stand_prop(key, 1 + n), ic_scene.Prop { model: g.folk.model, look: g.waters.stands.list[i].looks[n], flags: if p.carries { ic_mesh.DO_CARRY } else { ic_mesh.DO_STAND },
+            x: a.0 + wx * far * p.part - wz * side, y: g.waters.stands.list[i].floor[step], z: a.2 + wz * far * p.part + wx * side, yaw: ic_core.atan2(-wx * turn, wz * turn) * TURNS,
+            phase: p.part * far / ic_mesh.PERSON_STRIDE, spin: if p.moves { 2.2 / ic_mesh.PERSON_STRIDE } else { 0.0 }, far: 64.0 })
+    }
+}
+
+/// The desk tells the owner when nobody can see their trucks at the first Loading Bay.
+fn bay_note(mut g: Game, account: str) -> str needs { marrow.WorldRead } {
+    let bays = g.waters.company.bays_of(account)
+    if bays.is_empty() { return "" }
+    let p = bays[0].to_u64()
+    let at = ic_sea.Pos { x: g.waters.company.atlas.places[p].x, y: g.waters.company.atlas.places[p].y, z: g.waters.company.atlas.places[p].z }
+    if !ic_host.is_loaded(SEA_DIM, at.x.to_i32(), at.z.to_i32()) || drive_at(mut g.garage.terrain, mut g.waters.stands.leafy, at) is .Some(_) { return "" }
+    "No driveway at your Loading Bay, so the truck is not shown there. Trips still run."
+}

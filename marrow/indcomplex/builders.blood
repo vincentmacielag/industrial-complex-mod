@@ -1,0 +1,761 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The builder firms at work: orders from the Builders app, crews that change the world block by block, and gates that
+// open for their owner. Prices, plans and the order of the blocks are ic_build's.
+
+const BUILDERS: u32 = 1
+const OUTLINE_VIEW: u32 = 2
+/// How far off a player may order something, in blocks.
+const ORDER_REACH: i64 = 200
+const WORLD_TOP: i64 = 320
+const WORLD_BOTTOM: i64 = -64
+const SCAFFOLD_TALL: i32 = 4
+/// The crew's scaffolding and places to stand are looked at this often.
+const CREW_TICKS: i64 = 100
+const GATE_TICKS: u64 = 10
+/// Blocks all crews together look at in a tick, as many as the original let each of them.
+const CREWS_A_TICK: u64 = 400
+const SITE_PAGE_TICKS: u64 = 20
+const CREW_SPEED: f64 = 0.7
+const MEASURING: str = "The crew is measuring the ground..."
+const MARKS: [str; 3] = ["ammo_dump", "command_post", "barracks"]
+
+/// One player at the Builders app, with their page as last worked out.
+struct Desk { player: u32, plan: ic_build.Planner, page: Option<ic_ui.Page>, view: View, until: u64 }
+
+pub struct Builders {
+    pub book: ic_build.Book
+    pub jobs: Vec<ic_build.Job>
+    next: u64
+    desks: Vec<Desk>
+    /// By job: the game's numbers for its palette, and where its crew stands.
+    numbers: Map<u64, Vec<u32>>
+    crews: Map<u64, Vec<ic_people.Part>>
+    /// What the crews know of each state they met.
+    known: Map<u32, u32>
+    /// The jobs whose blocks are all up. After a restart these begin anew, which changes nothing.
+    endings: Vec<Ending>
+    /// Orders whose ground is still measured, one of a player at most. They end with a restart, and nothing is paid yet.
+    asked: Vec<Commission>
+    /// What this tick still has room for of that.
+    pub room: ic_build.Budget
+}
+
+/// An order before it is one. `area` is what has to be in sight, `known` tells that its land was looked at.
+struct Commission { player: u32, key: u64, price: i64, label: str, job: ic_build.Job, upgrade: bool, equip: Option<u64>, area: ic_site.Area, survey: ic_build.Survey, known: bool }
+
+/// The last work at a building: which kinds of its palette are looked at once more, which of them are lamps, and how far the crew is.
+struct Ending { job: u64, ties: Vec<bool>, lamps: Vec<Option<u32>>, next: u64 }
+
+fn Builders.new() -> Builders {
+    Builders { book: ic_build.Book.empty(), jobs: [], next: 1, desks: [], numbers: Map.new(), crews: Map.new(), known: Map.new(), endings: [], asked: [], room: ic_build.Budget.new(ic_build.SURVEY_ROOM) }
+}
+
+/// Reads the price list out of the mod's own files.
+fn Builders.open(mut b: Builders) needs { marrow.Core, marrow.Assets } {
+    match read_asset_file(ic_build.PLANS_FILE) {
+        .Some(data) => b.book = ic_build.Book.read(move data),
+        .None => ic_host.warn("the builders' plans are missing: nothing can be ordered"),
+    }
+}
+
+// ---- the ground as a crew sees it ----
+
+// The game's "minecraft:dirt" has no grass, mud or moss in it, and its "minecraft:ice" has what players build of ice.
+const TAGS: [(str, u32); 7] = [("minecraft:logs", ic_build.LOG), ("minecraft:base_stone_overworld", ic_build.ROCK), ("minecraft:snow", ic_build.ROCK),
+    ("c:ores", ic_build.ROCK), ("minecraft:substrate_overworld", ic_build.SOIL), ("minecraft:sand", ic_build.SOIL), ("minecraft:flowers", ic_build.LOOSE_GROUND)]
+// Command post and barracks keep nothing in the original, which puts new ones down after a better tier; here that would lose them.
+const NAMED: [(str, u32); 11] = [("indcomplex:command_post", ic_build.HOLDS), ("indcomplex:barracks", ic_build.HOLDS), ("minecraft:ice", ic_build.ROCK), ("minecraft:packed_ice", ic_build.ROCK), ("minecraft:blue_ice", ic_build.ROCK),
+    ("minecraft:frosted_ice", ic_build.ROCK), ("minecraft:brittle_ice", ic_build.ROCK), ("minecraft:sandstone", ic_build.ROCK), ("minecraft:red_sandstone", ic_build.ROCK),
+    ("minecraft:gravel", ic_build.LOOSE_GROUND), ("minecraft:clay", ic_build.LOOSE_GROUND)]
+
+fn bare_block(state: str) -> str { state[0..state.find("[") ?? state.len()].clone() }
+
+fn crew_bits(state: u32) -> u32 needs { marrow.Data, marrow.WorldRead } {
+    if state == ic_host.UNLOADED { return ic_build.FIXED }
+    let m = ic_host.matter(state)
+    if m.air { return ic_build.AIR | ic_build.LOOSE }
+    let out = (if m.loose { ic_build.LOOSE } else { 0 }) | (if m.holds { ic_build.HOLDS } else { 0 }) | (if m.fixed { ic_build.FIXED } else { 0 })
+    let name = ic_host.state_name(state)
+    let block = bare_block(name)
+    if block.ends_with("leaves") { out |= if name.contains("persistent=true") { ic_build.PUT_LEAVES } else { ic_build.WILD_LEAVES } }
+    for (tag, bit) in TAGS { if ic_host.has_tag(block, tag) { out |= bit } }
+    for (id, bit) in NAMED { if block == id { out |= bit } }
+    // the game knows nothing of what is in ours
+    if keeps_things(block) { out |= ic_build.HOLDS }
+    out
+}
+
+/// Whether this block of ours has something in it or knows whose it is, as the original's block entities do: machines, racks,
+/// crates, guns, consoles. The last column of the table of blocks says so.
+fn keeps_things(block: str) -> bool {
+    if !block.starts_with("indcomplex:") { return false }
+    let all = blocks_tsv()
+    let from = all.find("\n${block[11..block.len()]}\t") ?? return false
+    let row = all[from + 1..all.len()]
+    row[0..row.find("\n") ?? row.len()].ends_with("\ttrue")
+}
+
+/// The game's number for a state of the plans.
+fn crew_number(name: str) -> u32 needs { marrow.WorldRead } { ic_host.state_like(name) ?? 0 }
+
+fn whole_place(p: ic_build.Place) -> (i32, i32, i32) { (p.x.to_i32(), p.y.to_i32(), p.z.to_i32()) }
+
+fn state_at(p: ic_build.Place) -> u32 needs { marrow.WorldRead } {
+    let (x, y, z) = whole_place(p)
+    ic_host.get_block(0, x, y, z)
+}
+
+fn crew_ground(x: i64, z: i64) -> i64 needs { marrow.WorldRead } { (ic_host.ground_top(0, x.to_i32(), z.to_i32()) ?? WORLD_BOTTOM.to_i32()).to_i64() }
+
+fn states_of(low: ic_build.Place, wide: i64, tall: i64, deep: i64) -> Vec<u32> needs { marrow.WorldRead } {
+    // what cannot be read counts as in the way; below the world there is nothing to read
+    let out = Vec.filled<u32>((wide * tall * deep).to_u64(), ic_host.UNLOADED)
+    let under = std.num.clamp(WORLD_BOTTOM - low.y, 0, tall)
+    let from = (under * wide * deep).to_u64()
+    if from < out.len() { let _ = ic_host.blocks(0, low.x, low.y + under, low.z, wide.to_u64(), (tall - under).to_u64(), deep.to_u64(), mut out[from..out.len()]) }
+    out
+}
+
+pub layer Ground.World: ic_build.Ground needs { marrow.Data, marrow.WorldRead } {
+    fn state(at: ic_build.Place) -> u32 { state_at(at) }
+    fn states(low: ic_build.Place, wide: i64, tall: i64, deep: i64) -> Vec<u32> { states_of(low, wide, tall, deep) }
+    fn bits(state: u32) -> u32 { crew_bits(state) }
+    fn number(name: str) -> u32 { crew_number(name) }
+    fn top(x: i64, z: i64) -> i64 { crew_ground(x, z) }
+    fn label(state: u32) -> str { ic_site.nation_name(ic_site.state_block(ic_host.state_name(state))) }
+    fn block(state: u32) -> str { bare_block(ic_host.state_name(state)) }
+}
+
+/// Crews only work on the player's own land. Until it is known which world this is all ground will do.
+fn owns_ground(g: Game, who: ic_site.Who, x: i64, z: i64) -> bool {
+    if !g.realty.asked { return true }
+    match g.realty.land.at(x, z) {
+        .Owned { deed } => !(g.realty.land.deeds[deed].what is .Lot { .. }) && g.realty.land.deeds[deed].shared_with(who),
+        _ => false,
+    }
+}
+
+// ---- ordering ----
+
+fn rebuilt(b: ic_build.Book, j: ic_build.Job, tier: i64) -> Option<ic_build.Plan> {
+    if j.run is .Some(r) {
+        return b.wall_plan(j.what, tier, r, { x, z => known_ground(j.grounds, x, z) ?? j.floor })
+    }
+    b.building(j.what, tier, j.look, j.rot, j.x, j.z, .Some(j.floor), { _, _ => j.floor })
+}
+
+fn known_ground(list: Vec<ic_build.Place>, x: i64, z: i64) -> Option<i64> {
+    for g in list { if g.x == x && g.z == z { return .Some(g.y) } }
+    .None
+}
+
+/// The ground under the player's own walls, so that a run that joins one does not climb onto it.
+fn walls_grounds(b: Builders, key: u64, a: ic_site.Area) -> Vec<ic_build.Place> {
+    let out: Vec<ic_build.Place> = []
+    for j in b.jobs { if j.is_wall() && j.owner == key && j.area.meets(a) { for k in j.grounds { out.push(k) } } }
+    out
+}
+
+/// The plan of a job at one of its tiers, still to be loaded; walls are laid at once.
+fn sketch_of(b: ic_build.Book, j: ic_build.Job, tier: i64) -> ic_build.Sketch {
+    if j.is_wall() { ic_build.Sketch.of(rebuilt(b, j, tier)) } else { ic_build.Sketch.new(j.what, tier, j.look, j.rot, j.x, j.z, .Some(j.floor)) }
+}
+
+/// Whether all of this ground is theirs, one piece of land after the other.
+fn owns_all(g: Game, who: ic_site.Who, a: ic_site.Area) -> bool {
+    if !g.realty.asked { return true }
+    let x = a.x0
+    while x <= a.x1 {
+        let (z, next) = (a.z0, a.x1 + 1)
+        while z <= a.z1 {
+            if !owns_ground(g, who, x, z) { return false }
+            let .Owned { deed } = g.realty.land.at(x, z) else { return false }
+            z = g.realty.land.deeds[deed].area.z1 + 1
+            next = std.num.min(next, g.realty.land.deeds[deed].area.x1 + 1)
+        }
+        x = next
+    }
+    true
+}
+
+/// Why this order cannot go ahead, "" when it can. Asked before its ground is measured and again after it.
+fn refuses_work(g: Game, n: u64) -> str needs { marrow.WorldRead } {
+    let c = g.build.firms.asked[n]
+    let a = c.survey.sketch.plan.area()
+    if c.upgrade {
+        if !g.build.firms.jobs.any({ j => j.id == c.job.id && j.owner == c.key && j.done }) { return "That isn't your building." }
+    } else if !is_close(c.player, c.job.x, c.job.z) { return "Too far away: stand closer to the site." }
+    if !owns_all(g, who_is(g, c.player, c.key), a) { return "The whole footprint (${a.width()} x ${a.depth()}) must be on your own deeded land." }
+    if c.survey.sketch.plan.high().y >= WORLD_TOP - 2 || c.survey.sketch.plan.floor <= WORLD_BOTTOM + 1 { return "No room up or down here." }
+    let promised = ic_build.spot_taken(g.campus.orders, a)
+    if promised != "" { return promised }
+    if g.build.firms.jobs.any({ j => !j.done && j.id != c.job.id && j.area.meets(a) }) { return "The crew is still working there." }
+    if g.trade.market.building_money(c.key) < c.price { return "That costs ${ic_core.money(c.price)}. You can't afford it." }
+    ""
+}
+
+/// Goes on with an order's ground. `.None` while it is measured, then what the player hears of it.
+fn measure_work(mut g: Game, n: u64) -> Option<str> needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if !area_loaded(g.build.firms.asked[n].area.grow(3)) { return .Some("Stand closer: part of the site is out of sight.") }
+    if !g.build.firms.asked[n].known {
+        let laid = provide { Ground.World } { g.build.firms.asked[n].survey.sketch.lay(g.build.firms.book, mut g.build.firms.room) }
+        if !laid { return .None }
+        if g.build.firms.asked[n].survey.sketch.is_missing() { return .Some(if g.build.firms.asked[n].upgrade { "No plans for that tier." } else { "That building has no plans yet." }) }
+        let why = refuses_work(g, n)
+        if why != "" { return .Some(why) }
+        let others: Vec<ic_build.Sketch> = []
+        let a = g.build.firms.asked[n].survey.sketch.plan.area()
+        for j in g.build.firms.jobs {
+            if j.id == g.build.firms.asked[n].job.id || !j.area.meets(a) || j.is_wall() && g.build.firms.asked[n].job.is_wall() { continue }
+            others.push(sketch_of(g.build.firms.book, j, j.tier))
+        }
+        g.build.firms.asked[n].survey.among(others)
+        g.build.firms.asked[n].known = true
+    }
+    let through = provide { Ground.World } { g.build.firms.asked[n].survey.load(g.build.firms.book, mut g.build.firms.room) && g.build.firms.asked[n].survey.step(mut g.build.firms.room) }
+    if !through { return .None }
+    if g.build.firms.asked[n].survey.why != "" { return .Some(g.build.firms.asked[n].survey.why.clone()) }
+    let why = refuses_work(g, n)
+    if why != "" { return .Some(why) }
+    .Some(start_work(mut g, n))
+}
+
+/// Takes the money for an order whose ground was measured, and sends the crew.
+fn start_work(mut g: Game, n: u64) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let job = g.build.firms.asked[n].job.clone()
+    let (player, key, price, equip) = (g.build.firms.asked[n].player, g.build.firms.asked[n].key, g.build.firms.asked[n].price, g.build.firms.asked[n].equip)
+    let f = g.build.firms.book.firms[g.build.firms.book.firm(job.firm) ?? 0].clone()
+    job.company = company_id(g, key)
+    if !g.trade.market.charge_building(key, price, "${f.name}: ${g.build.firms.asked[n].label}", g.trade.market.now / DAY) { return "That costs ${ic_core.money(price)}. You can't afford it." }
+    g.build.firms.asked[n].survey.give(mut job)
+    job.roll()
+    job.paid = price
+    job.ticks = ic_build.crew_ticks(job.steps, f.speed)
+    raise_scaffold(mut job, g, who_is(g, player, key))
+    let said = "Work has started: ${ic_core.money(price)}."
+    if ic_build.index_by(g.build.firms.jobs, { j => j.id == job.id }) is .Some(i) {
+        // its gate went on opening while the crew measured
+        swing_job(mut g.build.firms.jobs[i], false)
+        let _ = g.build.firms.numbers.remove(job.id)
+        g.build.firms.jobs[i] = job
+        return said
+    }
+    job.id = g.build.firms.next
+    g.build.firms.next += 1
+    g.build.firms.jobs.push(job)
+    if equip is .Some(choice) { "$said${equip_with(mut g, key, choice)}" } else { said }
+}
+
+/// Asks for a building, a wall or a higher tier. What is measured within this tick is answered at once.
+fn ask_work(mut g: Game, move c: Commission) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let player = c.player
+    if g.build.firms.asked.any({ o => o.player == player }) { return MEASURING }
+    g.build.firms.asked.push(c)
+    let n = g.build.firms.asked.len() - 1
+    let .Some(said) = measure_work(mut g, n) else { return MEASURING }
+    let _ = g.build.firms.asked.try_remove(n)
+    said
+}
+
+/// Goes on with the orders that were not answered at once, the oldest first. Whoever left the game has none.
+fn measure_all(mut g: Game) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let n: u64 = 0
+    while n < g.build.firms.asked.len() {
+        let player = g.build.firms.asked[n].player
+        let here = ic_host.server_player_pose(player) is .Some(_)
+        let said: Option<str> = if here { measure_work(mut g, n) } else { .Some("") }
+        let over = said is .Some(_)
+        if here { tell_builders(mut g, player, said ?? MEASURING, over) }
+        if over { let _ = g.build.firms.asked.try_remove(n) } else { n += 1 }
+    }
+}
+
+/// Puts a line on the Builders page the player has open. News go into the chat when it is not.
+fn tell_builders(mut g: Game, player: u32, text: str, news: bool) needs { marrow.WorldWrite } {
+    let i = g.session(player)
+    let open = if g.sessions[i].view is .Some(v) { v.area == .Build } else { false }
+    if open {
+        g.sessions[i].said = text.clone()
+        g.sessions[i].said_until = g.clock + SAID_TICKS
+        let d = g.build.firms.desk(player)
+        if news { g.build.firms.desks[d].page = .None }
+    } else if news { let _ = ic_host.tell(player, "[Construction] $text") }
+}
+
+fn is_close(player: u32, x: i64, z: i64) -> bool needs { marrow.WorldRead } {
+    let .Some((dim, px, _, pz, _)) = ic_host.server_player_pose(player) else { return false }
+    dim == 0 && std.i64.abs(x - whole(px)) <= ORDER_REACH && std.i64.abs(z - whole(pz)) <= ORDER_REACH
+}
+
+fn order_building(mut g: Game, player: u32, key: u64, s: ic_build.Planner) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((dim, _, _, _, _)) = ic_host.server_player_pose(player) else { return "" }
+    if dim != 0 { return "Construction firms only work in the overworld." }
+    if g.build.firms.asked.any({ o => o.player == player }) { return MEASURING }
+    if !is_close(player, s.x, s.z) || (s.walls && !is_close(player, s.x2, s.z2)) { return "Too far away: stand closer to the site." }
+    let a = s.area(g.build.firms.book)
+    if !area_loaded(a.grow(3)) { return "Stand closer: part of the site is out of sight." }
+    let firm = g.build.firms.book.firms[s.seller(g.build.firms.book)].id.clone()
+    let price = s.price(g.build.firms.book)
+    let tier = s.tier.to_i64()
+    // its number comes with the start of the work
+    let job = ic_build.Job { id: 0, owner: key, firm: firm, what: "", run: .None, grounds: [], tier: tier, look: 0, rot: s.rot, x: s.x, z: s.z, floor: 0,
+        area: a, paid: 0, before: .None, done: false, gates: [], open: false, low: ic_build.Place { x: 0, y: 0, z: 0 }, wide: 1, deep: 1,
+        palette: [], cells: [], kinds: [], next: 0, steps: 0, ticks: 0, elapsed: 0, scaffold: [] }
+    let label = ""
+    let sketch = ic_build.Sketch.of(.None)
+    if s.walls {
+        let run = s.run()
+        if run.length() < ic_build.MIN_WALL { return "Too short: make the wall at least ${ic_build.MIN_WALL} blocks." }
+        if run.length() > ic_build.MAX_WALL { return "Too long: ${ic_build.MAX_WALL} blocks per order." }
+        let known = walls_grounds(g.build.firms, key, a.grow(3))
+        job.what = g.build.firms.book.walls[s.wall].id.clone()
+        job.run = .Some(run)
+        label = "${g.build.firms.book.walls[s.wall].label}, ${run.length()} blocks"
+        sketch = ic_build.Sketch.of(g.build.firms.book.wall_plan(job.what, tier, run, { x, z => known_ground(known, x, z) ?? crew_ground(x, z) }))
+        // each column asks for its ground three times
+        g.build.firms.room.spend(run.length().to_u64() * 3 * ic_build.HEIGHT)
+    } else {
+        job.what = g.build.firms.book.pieces[s.piece].id.clone()
+        job.look = s.look_number(g.build.firms.book)
+        label = g.build.firms.book.pieces[s.piece].label.clone()
+        sketch = ic_build.Sketch.new(job.what, tier, job.look, s.rot, s.x, s.z, .None)
+    }
+    let survey = ic_build.Survey.new(sketch, [], job, WORLD_BOTTOM)
+    let equip: Option<u64> = if s.walls { .None } else { .Some(s.equip) }
+    ask_work(mut g, Commission { player: player, key: key, price: price, label: label, job: job, upgrade: false, equip: equip, area: a, survey: survey, known: false })
+}
+
+fn upgrade_building(mut g: Game, player: u32, key: u64, id: u64) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = ic_build.index_by(g.build.firms.jobs, { j => j.id == id && j.owner == key }) else { return "That isn't your building." }
+    let job = g.build.firms.jobs[i].clone()
+    if !job.done { return "It is still being built." }
+    let .Some(price) = g.build.firms.book.upgrade_cost(job) else { return "Already at the top tier." }
+    if !area_loaded(job.area.grow(3)) { return "Stand closer: part of the site is out of sight." }
+    let label = "${g.build.firms.book.label(job)} upgrade"
+    let olds: Vec<ic_build.Sketch> = [sketch_of(g.build.firms.book, job, job.tier)]
+    job.open = false
+    job.before = .Some(job.paid)
+    job.tier += 1
+    let survey = ic_build.Survey.new(sketch_of(g.build.firms.book, job, job.tier), olds, job, WORLD_BOTTOM)
+    let area = job.area
+    ask_work(mut g, Commission { player: player, key: key, price: price, label: label, job: job, upgrade: true, equip: .None, area: area, survey: survey, known: false })
+}
+
+/// Stops a job. What is built stays, and money comes back for what is not.
+fn cancel_building(mut g: Game, key: u64, id: u64) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = ic_build.index_by(g.build.firms.jobs, { j => j.id == id && j.owner == key }) else { return "That isn't your job." }
+    if g.build.firms.jobs[i].done { return "It is already finished." }
+    drop_scaffold(mut g.build.firms.jobs[i])
+    keep_lamps(mut g, i)
+    let j = g.build.firms.jobs[i]
+    let company = j.company.clone()
+    let back = ic_build.refund(j.paid, j.built(), j.steps, j.kept({ piece => list_price(g.trade.market, piece) ?? 0 }))
+    pay_back(mut g, key, company, back, "Construction cancelled")
+    if !g.build.firms.jobs[i].take_back() { let _ = g.build.firms.jobs.try_remove(i) }
+    g.build.firms.forget(id)
+    "Cancelled. What is built stays. Refund: ${ic_core.money(back)}."
+}
+
+// ---- the crew ----
+
+fn raise_scaffold(mut j: ic_build.Job, g: Game, who: ic_site.Who) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(state) = ic_host.state_id("minecraft:scaffolding[bottom=false,distance=0,waterlogged=false]") else { return }
+    for (x, z) in ic_build.scaffold_spots(j.area) {
+        if !owns_ground(g, who, x, z) { continue }
+        let (sx, y, sz) = (x.to_i32(), crew_ground(x, z).to_i32(), z.to_i32())
+        if !ic_host.is_firm(0, sx, y, sz) { continue }
+        for up in 1..SCAFFOLD_TALL + 1 {
+            if ic_host.get_block(0, sx, y + up, sz) != 0 { break }
+            ic_host.put_state(0, sx, y + up, sz, state)
+            j.scaffold.push(ic_build.Place { x: x, y: (y + up).to_i64(), z: z })
+        }
+    }
+}
+
+fn drop_scaffold(mut j: ic_build.Job) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for s in j.scaffold {
+        let (x, y, z) = whole_place(s)
+        if ic_host.block_name(0, x, y, z).starts_with("minecraft:scaffolding") { ic_host.put_state(0, x, y, z, 0) }
+    }
+    j.scaffold = []
+}
+
+/// Two to four people who walk round the site and work.
+fn Builders.send_crew(mut b: Builders, i: u64) needs { marrow.WorldRead } {
+    let j = b.jobs[i]
+    let parts: Vec<ic_people.Part> = []
+    for k in 0..ic_build.crew_size(j.steps) {
+        let (x, z) = ic_build.beside(j.area, k * 35 + j.elapsed / CREW_TICKS * 5)
+        let at = ic_people.block(0, x.to_i32(), crew_ground(x, z).to_i32() + 1, z.to_i32())
+        parts.push(ic_people.Part { key: j.id * 8 + k.to_u64(), name: "", look: "civilian", from: at, safe: false,
+            order: ic_people.Order { role: ic_people.STEADY, place: at, goal: .Work, speed: ic_people.walk_speed(0.25, CREW_SPEED) } })
+    }
+    b.crews.insert(j.id, parts)
+}
+
+/// Nobody works at this job any more.
+fn Builders.forget(mut b: Builders, id: u64) {
+    let _ = b.numbers.remove(id)
+    let _ = b.crews.remove(id)
+    if ic_build.index_by(b.endings, { e => e.job == id }) is .Some(e) { let _ = b.endings.try_remove(e) }
+}
+
+/// The crew's work of one tick at a job whose ground is here. `room` is what the crews may still do this tick.
+fn Builders.work(mut b: Builders, mut w: ic_work.Work, i: u64, mut room: u64) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let id = b.jobs[i].id
+    if !b.numbers.contains(id) { b.numbers.insert(id, b.jobs[i].palette.map { s => crew_number(s) }) }
+    let .Some(numbers) = b.numbers.get_view(id) else { return }
+    let due = std.num.min(room, b.jobs[i].due())
+    room -= due
+    for _ in 0..due {
+        let n = b.jobs[i].next
+        let at = b.jobs[i].place(n)
+        let now = state_at(at)
+        if !b.known.contains(now) { b.known.insert(now, crew_bits(now)) }
+        let clear = provide { Ground.World } { b.jobs[i].still_clear(at, b.known.lookup(now) ?? 0) }
+        if clear {
+            let (x, y, z) = whole_place(at)
+            if now != 0 { w.built_over(0, ic_work.Pos.new(at.x, at.y, at.z)) }
+            ic_host.put_state(0, x, y, z, numbers[b.jobs[i].kinds[n].to_u64()])
+        }
+        b.jobs[i].next += 1
+    }
+    b.jobs[i].elapsed += 1
+}
+
+fn arm_reaches(at: ic_build.Place) -> bool needs { marrow.WorldRead } {
+    let (x, y, z) = whole_place(at)
+    let name = ic_host.block_name(0, x, y, z)
+    ic_build.joins(name) || ic_host.is_firm(0, x, y, z)
+}
+
+/// Joins a bar or a piece of wall to what stands beside it.
+fn join_block(at: ic_build.Place) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (x, y, z) = whole_place(at)
+    let name = ic_host.block_name(0, x, y, z)
+    if !ic_build.joins(name) { return }
+    let links: [bool; 4] = [false; 4]
+    for side in 0..4 { links[side] = arm_reaches(ic_build.Place { x: at.x + ic_build.STEP_X[side].to_i64(), z: at.z + ic_build.STEP_Z[side].to_i64(), ..at }) }
+    let to = ic_build.joined(name, links, ic_host.get_block(0, x, y + 1, z) != 0)
+    if to != name && ic_host.state_id(to) is .Some(state) { ic_host.put_state(0, x, y, z, state) }
+}
+
+/// Joins some of the bars and walls of a building to what stands beside them and puts its lamps on the town's grid. True once all are.
+fn tie_job(mut g: Game, i: u64, mut room: u64) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let id = g.build.firms.jobs[i].id
+    if ic_build.index_by(g.build.firms.endings, { e => e.job == id }) is .None {
+        let lamps = lamp_kinds(g, g.build.firms.jobs[i])
+        let ties: Vec<bool> = []
+        for k in 0..lamps.len() { ties.push(lamps[k] is .Some(_) || ic_build.joins(g.build.firms.jobs[i].palette[k])) }
+        g.build.firms.endings.push(Ending { job: id, ties: ties, lamps: lamps, next: 0 })
+    }
+    let e = ic_build.index_by(g.build.firms.endings, { e => e.job == id }) ?? 0
+    let ties = g.build.firms.endings[e].ties.clone()
+    let next = g.build.firms.endings[e].next
+    while g.build.firms.jobs[i].next_tie(ties, mut next, mut room) is .Some(at) {
+        let k = g.build.firms.jobs[i].kinds[next - 1].to_u64()
+        if g.build.firms.endings[e].lamps[k] is .Some(kind) { hang_lamp(mut g, kind, at, g.build.firms.jobs[i].palette[k].clone()) } else { join_block(at) }
+    }
+    g.build.firms.endings[e].next = next
+    repaint(mut g)
+    next >= g.build.firms.jobs[i].kinds.len()
+}
+
+/// By the kinds of a job's palette: what lamp each is. A street light counts by its foot.
+fn lamp_kinds(g: Game, j: ic_build.Job) -> Vec<Option<u32>> {
+    let out: Vec<Option<u32>> = []
+    for s in j.palette {
+        let kind = kind_of(g, content.id_hash("indcomplex", ic_site.state_block(s))) ?? 0
+        let is_lamp = g.work.t.machines[kind.to_u64()].role == .Light && s.starts_with("indcomplex:") && (!s.contains("part") || s.contains("=base"))
+        let lamp: Option<u32> = if is_lamp { .Some(kind) } else { .None }
+        out.push(lamp)
+    }
+    out
+}
+
+/// Puts a lamp of the crew on the town's grid. A street light with something built through its pole stays as it is.
+fn hang_lamp(mut g: Game, kind: u32, at: ic_build.Place, state: str) needs { marrow.WorldRead } {
+    let pos = ic_work.Pos.new(at.x, at.y, at.z)
+    let block = bare_block(state)
+    for p in ic_work.cells(g.work.t.machines[kind.to_u64()], pos, 0) {
+        let (x, y, z) = (p.x.to_i32(), p.y.to_i32(), p.z.to_i32())
+        if g.work.cell_at(0, p) is .Some(_) { return }
+        if bare_block(ic_host.block_name(0, x, y, z)) != block && (p == pos || !ic_host.is_free(0, x, y, z)) { return }
+    }
+    g.work.town_lamp(kind, pos, state)
+}
+
+/// What a building that is given up has of lamps burns on as the town's too.
+fn keep_lamps(mut g: Game, i: u64) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let lamps = lamp_kinds(g, g.build.firms.jobs[i])
+    for n in 0..std.num.min(g.build.firms.jobs[i].next, g.build.firms.jobs[i].kinds.len()) {
+        let k = g.build.firms.jobs[i].kinds[n].to_u64()
+        if lamps[k] is .Some(kind) { hang_lamp(mut g, kind, g.build.firms.jobs[i].place(n), g.build.firms.jobs[i].palette[k].clone()) }
+    }
+    repaint(mut g)
+}
+
+/// Puts the special blocks in once everything is joined, and tells the owner.
+fn finish_job(mut g: Game, i: u64) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    drop_scaffold(mut g.build.firms.jobs[i])
+    let things = crew_things(g, g.build.firms.jobs[i])
+    g.build.firms.jobs[i].finish()
+    let j = g.build.firms.jobs[i].clone()
+    for (at, state) in things { crew_hands_over(mut g, at, state, j.owner) }
+    repaint(mut g)
+    // only small fortifications have any
+    if g.build.firms.book.has_marks(j) && rebuilt(g.build.firms.book, j, j.tier) is .Some(p) {
+        for (kind, at) in p.marks {
+            if !MARKS.any({ m => m == kind }) { continue }
+            let (x, y, z) = whole_place(at)
+            if ic_host.get_block(0, x, y, z) == 0 { let _ = ic_host.set_named_block(0, x, y, z, "indcomplex:$kind") }
+            if bare_block(ic_host.block_name(0, x, y, z)) == "indcomplex:$kind" { g.camp.war.stands(kind, ic_war.Spot { x: at.x, y: at.y, z: at.z }, j.owner) }
+        }
+    }
+    g.build.firms.forget(j.id)
+    if j.owner != 0 { g.trade.market.tell(j.owner, "[Construction] ${g.build.firms.book.label(j)} is done at ${j.x}, ${j.z}.") }
+}
+
+/// What a crew laid that does nothing until its area knows of it: the parts of a launch site, and the first block of each rack.
+fn crew_things(g: Game, j: ic_build.Job) -> Vec<(ic_build.Place, str)> {
+    let wanted = j.palette.map { s =>
+        ic_space.piece_named(ic_site.state_block(s)) is .Some(_) || is_first_part(s) && crew_rack(g, s) is .Some(_)
+    }
+    let out: Vec<(ic_build.Place, str)> = []
+    for n in 0..j.kinds.len() {
+        let kind = j.kinds[n].to_u64()
+        if wanted[kind] { out.push((j.place(n), j.palette[kind].clone())) }
+    }
+    out
+}
+
+/// Whether nothing says that this is a later part of something. The plans have the original's "part=2", the game "part_3=2".
+fn is_first_part(state: str) -> bool {
+    let from = state.find("[") ?? return true
+    let told: Vec<str> = state[from + 1..state.len() - 1].clone().split(",")
+    !told.any({ p => p.starts_with("part") && !p.ends_with("=0") })
+}
+
+fn crew_rack(g: Game, state: str) -> Option<u32> {
+    let kind = kind_of(g, content.id_hash("indcomplex", ic_site.state_block(state)))?
+    if g.work.t.machines[kind.to_u64()].role == .Store { .Some(kind) } else { .None }
+}
+
+/// It is now as if whoever ordered the building had put it down. A launch part belongs to the land, as every other does.
+fn crew_hands_over(mut g: Game, at: ic_build.Place, state: str, owner: u64) needs { marrow.WorldRead } {
+    let (x, y, z) = whole_place(at)
+    let block = bare_block(state)
+    if bare_block(ic_host.block_name(0, x, y, z)) != block { return }
+    if ic_space.piece_named(ic_site.state_block(state)) is .Some(part) {
+        let whose = builds_for(g, owner, spot(x, y, z))
+        if whose != "p:0" && piece_at(g, spot(x, y, z)) is .None { g.cosmos.space.site.place(spot(x, y, z), part, whose) }
+        return
+    }
+    let .Some(kind) = crew_rack(g, state) else { return }
+    let pos = ic_work.Pos.new(at.x, at.y, at.z)
+    let face = state_face(state) ?? 0
+    for c in ic_work.cells(g.work.t.machines[kind.to_u64()], pos, face) {
+        if g.work.cell_at(0, c) is .Some(_) || bare_block(ic_host.block_name(0, c.x.to_i32(), c.y.to_i32(), c.z.to_i32())) != block { return }
+    }
+    let _ = g.work.put(ic_work.Place { kind: kind, pos: pos, face: face, dim: 0 })
+    g.work.belongs(0, pos, owner)
+}
+
+// ---- gates ----
+
+fn swing_job(mut j: ic_build.Job, open: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if j.open == open || j.gates.is_empty() { return }
+    j.open = open
+    for gate in mut j.gates {
+        let (x, y, z) = whole_place(gate.at)
+        if open {
+            // Somebody may have broken or changed it: then it does not come back either.
+            gate.missing = bare_block(ic_host.block_name(0, x, y, z)) != bare_block(gate.state)
+            if !gate.missing { ic_host.put_state(0, x, y, z, 0) }
+        } else if !gate.missing && ic_host.get_block(0, x, y, z) == 0 { ic_host.put_state(0, x, y, z, crew_number(gate.state)) }
+    }
+    let at = j.gates[0].at
+    ic_host.noise(if open { "minecraft:block.iron_door.open" } else { "minecraft:block.iron_door.close" }, 0, at.x.to_f64(), at.y.to_f64(), at.z.to_f64(), 1.0, 0.7)
+}
+
+/// The corners of a gate's opening.
+fn gate_box(j: ic_build.Job) -> ((f64, f64, f64), (f64, f64, f64)) {
+    let (low, high) = (j.gates[0].at, j.gates[0].at)
+    for gate in j.gates {
+        let at = gate.at
+        low = ic_build.Place { x: std.num.min(low.x, at.x), y: std.num.min(low.y, at.y), z: std.num.min(low.z, at.z) }
+        high = ic_build.Place { x: std.num.max(high.x, at.x), y: std.num.max(high.y, at.y), z: std.num.max(high.z, at.z) }
+    }
+    ((low.x.to_f64(), low.y.to_f64(), low.z.to_f64()), (high.x.to_f64() + 1.0, high.y.to_f64() + 1.0, high.z.to_f64() + 1.0))
+}
+
+/// Does somebody who stands there touch the opening, made wider by `side`, and by `up` above and below?
+fn is_by(low: (f64, f64, f64), high: (f64, f64, f64), side: f64, up: f64, x: f64, y: f64, z: f64) -> bool {
+    x > low.0 - side - 0.3 && x < high.0 + side + 0.3 && y > low.1 - up - 1.8 && y < high.1 + up && z > low.2 - side - 0.3 && z < high.2 + side + 0.3
+}
+
+/// Is somebody who raids a place within 16 blocks of the opening, 6 up or down?
+fn raider_near(f: Folk, low: (f64, f64, f64), high: (f64, f64, f64)) -> bool {
+    for m in f.cast.members {
+        if !m.raider || m.health <= 0.0 { continue }
+        let .Some(i) = f.crowd.find(m.id) else { continue }
+        let b = f.crowd.bodies[i]
+        if b.dim == 0 && is_by(low, high, 16.0, 6.0, b.x, b.y, b.z) { return true }
+    }
+    false
+}
+
+/// Whose worker or hired guard somebody is, 0 for everybody else.
+fn boss_of(g: Game, id: u32) -> u64 {
+    if g.folk.people.workers.find(id) is .Some((slot, i)) { return g.folk.people.workers.workers[slot][i].owner }
+    match g.folk.cast.find(id) { .Some(m) => guard_owner(g, m), .None => 0 }
+}
+
+/// Whether a gate opens for this account: its owner's, or one that shares the land under it.
+fn gate_knows(g: Game, owner: u64, deed: Option<u64>, key: u64) -> bool {
+    if key == 0 || key == owner { return key != 0 }
+    match deed { .Some(d) => g.realty.land.deeds[d].shared_with(who_of(g, key)), .None => false }
+}
+
+/// Is somebody within four blocks of the opening whom the gate knows: its owner, those who share the land, their workers, guards or pets?
+fn friend_near(g: Game, owner: u64, low: (f64, f64, f64), high: (f64, f64, f64), crowd: Crowd) -> bool needs { marrow.WorldRead } {
+    let deed: Option<u64> = .None
+    if g.realty.asked && g.realty.land.at(whole((low.0 + high.0) / 2.0), whole((low.2 + high.2) / 2.0)) is .Owned { deed: d } { deed = .Some(d) }
+    for k in 0..crowd.count {
+        if crowd.dims[k] != 0 || ic_host.is_watching(crowd.ids[k]) { continue }
+        let .Some((_, x, y, z, _)) = ic_host.server_player_pose(crowd.ids[k]) else { continue }
+        if is_by(low, high, 4.0, 2.0, x, y, z) && gate_knows(g, owner, deed, g.trade.accounts.lookup(crowd.ids[k]) ?? 0) { return true }
+    }
+    for b in g.folk.crowd.bodies { if b.dim == 0 && is_by(low, high, 4.0, 2.0, b.x, b.y, b.z) && gate_knows(g, owner, deed, boss_of(g, b.id)) { return true } }
+    ic_host.pet_in(0, (low.0 - 4.0, low.1 - 2.0, low.2 - 4.0), (high.0 + 4.0, high.1 + 2.0, high.2 + 4.0), { key => gate_knows(g, owner, deed, key) })
+}
+
+/// Opens for friends and shuts behind them. With a raider near it stays shut for everybody.
+fn tend_gate(mut g: Game, i: u64, crowd: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (low, high) = gate_box(g.build.firms.jobs[i])
+    if !raider_near(g.folk, low, high) && friend_near(g, g.build.firms.jobs[i].owner, low, high, crowd) { swing_job(mut g.build.firms.jobs[i], true) }
+    else if g.build.firms.jobs[i].open && !ic_host.is_taken(0, low, high, 0.0, true) { swing_job(mut g.build.firms.jobs[i], false) }
+}
+
+// ---- time ----
+
+fn builders_tick(mut g: Game, crowd: Crowd) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    // what was ordered since the last tick has already used some of this one's
+    measure_all(mut g)
+    g.build.firms.room = ic_build.Budget.new(ic_build.SURVEY_ROOM)
+    let changed = false
+    let room = CREWS_A_TICK
+    let all = g.build.firms.jobs.len()
+    for k in 0..all {
+        // another job comes first each tick, so that none waits for all the rest
+        let i = (g.clock + k) % all
+        let j = g.build.firms.jobs[i]
+        if j.done {
+            if !j.gates.is_empty() && (g.clock + j.id) % GATE_TICKS == 0 && area_loaded(j.area) { tend_gate(mut g, i, crowd) }
+            continue
+        }
+        if j.paused || !area_loaded(j.area) { continue }
+        if j.elapsed % CREW_TICKS == 0 || !g.build.firms.crews.contains(j.id) {
+            g.build.firms.send_crew(i)
+            changed = true
+        }
+        g.build.firms.work(mut g.work, i, mut room)
+    }
+    // finishing gets what laying left over, so that no crew stands still for another's
+    for k in 0..all {
+        if room == 0 { break }
+        let i = (g.clock + k) % all
+        if g.build.firms.jobs[i].done || !g.build.firms.jobs[i].is_over() || g.build.firms.jobs[i].paused || !area_loaded(g.build.firms.jobs[i].area) { continue }
+        if tie_job(mut g, i, mut room) {
+            finish_job(mut g, i)
+            changed = true
+        }
+    }
+    if !changed { return }
+    let all: Vec<ic_people.Part> = []
+    g.build.firms.crews.for_each { _id, parts => for p in parts { all.push(p.clone()) } }
+    for i in 0..all.len() { all[i].name = g.folk.new_name(Area.Build.number(), all[i].key) }
+    g.folk.show(.Build, all)
+}
+
+// ---- the app ----
+
+fn build_apps(g: Game, mut out: Vec<App>) {
+    if !g.build.firms.book.firms.is_empty() {
+        out.push(App { order: 41, label: "Builders", item: "minecraft:bricks", color: 0xB45309FF, badge: 0, view: View { area: .Build, kind: BUILDERS, anchored: false } })
+    }
+}
+
+fn Builders.desk(mut b: Builders, player: u32) -> u64 {
+    if ic_build.index_by(b.desks, { d => d.player == player }) is .Some(i) { return i }
+    b.desks.push(Desk { player: player, plan: ic_build.Planner {}, page: .None, view: View { area: .Build }, until: 0 })
+    b.desks.len() - 1
+}
+
+/// Where a new outline goes: a little before the player, so that they do not stand in it.
+fn spot_before(player: u32) -> (i64, i64) needs { marrow.WorldRead } {
+    let .Some((_, x, _, z, _)) = ic_host.server_player_pose(player) else { return (0, 0) }
+    (whole(x), whole(z))
+}
+
+fn ground_kind(g: Game, who: ic_site.Who, x: i64, z: i64) -> u8 {
+    for j in g.build.firms.jobs { if !j.is_wall() && j.area.has(x, z) { return ic_build.GROUND_BUILT } }
+    if owns_ground(g, who, x, z) { ic_build.GROUND_OPEN } else { ic_build.GROUND_OTHER }
+}
+
+fn builders_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead } {
+    let key = g.trade.accounts.lookup(player) ?? 0
+    let i = g.build.firms.desk(player)
+    if g.build.firms.desks[i].page is .Some(p) && g.build.firms.desks[i].view == v && g.clock < g.build.firms.desks[i].until { return .Some(p.clone()) }
+    let balance = g.trade.market.balance(key)
+    if v.kind == BUILDERS && v.tab < 2 { g.build.firms.desks[i].plan.walls = v.tab == 1 }
+    let page = if v.kind == OUTLINE_VIEW {
+        let who = who_is(g, player, key)
+        g.build.firms.desks[i].plan.outline_page(g.build.firms.book, spot_before(player), g.trade.market.building_money(key), { x, z => ground_kind(g, who, x, z) })
+    } else if v.tab == 2 {
+        let takes = equip_targets(mut g, key).map { t => t.job }
+        let who = who_is(g, player, key)
+        let claims: u64 = 0
+        for d in g.realty.land.deeds { if !(d.what is .Lot { .. }) && d.shared_with(who) { claims += 1 } }
+        ic_build.jobs_page(g.build.firms.book, g.build.firms.jobs, key, takes, claims)
+    } else {
+        let offers = package_offers(mut g, i)
+        g.build.firms.desks[i].plan.list_page(g.build.firms.book, balance, offers)
+    }
+    g.build.firms.desks[i].page = .Some(page.clone())
+    g.build.firms.desks[i].view = v
+    g.build.firms.desks[i].until = g.clock + SITE_PAGE_TICKS
+    .Some(page)
+}
+
+fn builders_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let i = g.build.firms.desk(player)
+    g.build.firms.desks[i].page = .None
+    let here = spot_before(player)
+    let id = std.num.max(act.a, 0).to_u64()
+    if act.verb == ic_build.UPGRADE { return upgrade_building(mut g, player, key, id) }
+    if act.verb == ic_build.CANCEL { return cancel_building(mut g, key, id) }
+    if act.verb == ic_build.EQUIP && v.tab == 2 { return equip_open(mut g, player, act.a) }
+    if act.verb == ic_build.ORDER {
+        if v.kind != OUTLINE_VIEW { return "" }
+        let plan = g.build.firms.desks[i].plan.clone()
+        // The price they saw is the price they pay.
+        if act.a != plan.price(g.build.firms.book) { return "The price has changed. Look again." }
+        return order_building(mut g, player, key, plan)
+    }
+    if act.verb == ic_build.AIM { return outline_start(mut g, player, g.build.firms.desks[i].plan) }
+    if act.verb == ic_build.OUTLINE {
+        let walls = g.build.firms.desks[i].plan.walls
+        g.build.firms.desks[i].plan.x = here.0
+        g.build.firms.desks[i].plan.z = here.1
+        g.build.firms.desks[i].plan.x2 = here.0 + if walls { 15 } else { 0 }
+        g.build.firms.desks[i].plan.z2 = here.1
+        g.build.firms.desks[i].plan.gate = .None
+        g.go(player, View { kind: OUTLINE_VIEW, tab: 0, ..v })
+        return ""
+    }
+    g.build.firms.desks[i].plan.act(g.build.firms.book, act.verb, act.a, act.b, here)
+    ""
+}

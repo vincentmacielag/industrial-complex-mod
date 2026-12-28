@@ -1,0 +1,169 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Which machine makes what, and what is missing before a player can make an order. The game hands over its machine
+// tables once; a player's machines are places in that list.
+
+/// `each` is the list price of the materials in one piece, 0 when one of them has none.
+pub struct MakeJob { pub item: str, pub inputs: Vec<str>, pub each: f64 = 0.0 }
+
+pub struct Maker { pub name: str, pub kind: str, pub price: i64, pub jobs: Vec<MakeJob> }
+
+/// The cheapest machine for a good, and which of its jobs.
+@derive(Copy)
+pub struct Way { pub maker: u64, pub job: u64 }
+
+/// Per good also its materials in the cheapest job, 0 for none.
+pub struct Works { pub makers: Vec<Maker>, pub ways: Vec<Option<Way>>, pub cost: Vec<f64> }
+
+pub fn Works.of(data: PriceData, move makers: Vec<Maker>) -> Works {
+    let ways: Vec<Option<Way>> = []
+    let cost: Vec<f64> = []
+    for _g in 0..data.goods.len() {
+        ways.push(.None)
+        cost.push(0.0)
+    }
+    for m in 0..makers.len() {
+        for j in 0..makers[m].jobs.len() {
+            let .Some(good) = data.at.lookup(makers[m].jobs[j].item) else { continue }
+            let better = if ways[good] is .Some(w) { makers[m].price < makers[w.maker].price } else { true }
+            if better { ways[good] = .Some(Way { maker: m, job: j }) }
+            let each = makers[m].jobs[j].each
+            if each > 0.0 && (cost[good] == 0.0 || each < cost[good]) { cost[good] = each }
+        }
+    }
+    Works { makers: makers, ways: ways, cost: cost }
+}
+
+/// Per good: does one of these machines make it?
+pub fn Works.can(works: Works, mine: Vec<u64>, data: PriceData) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _g in 0..data.goods.len() { out.push(false) }
+    for m in mine {
+        if m >= works.makers.len() { continue }
+        for job in works.makers[m].jobs { if data.at.lookup(job.item) is .Some(good) { out[good] = true } }
+    }
+    out
+}
+
+/// "Manual Lathe, CNC Lathe": up to `most` machines that make this good.
+priv fn made_on(works: Works, item: str, most: u64) -> str {
+    let out = ""
+    let found: u64 = 0
+    for maker in works.makers {
+        let makes = false
+        for job in maker.jobs { if job.item == item { makes = true } }
+        if !makes { continue }
+        found += 1
+        if found <= most { out.push("${if found > 1 { ", " } else { "" }}${maker.name}") }
+    }
+    if found > most { out.push(" (+${found - most} more)") }
+    out
+}
+
+/// Every machine on the way to a good, each part made on the cheapest machine for it.
+priv fn chain(works: Works, data: PriceData, item: str) -> Vec<u64> {
+    let used: Vec<u64> = []
+    let seen: Vec<str> = [item.clone()]
+    let at: u64 = 0
+    while at < seen.len() {
+        let next = seen[at].clone()
+        at += 1
+        let .Some(good) = data.at.lookup(next) else { continue }
+        let .Some(way) = works.ways[good] else { continue }
+        if !used.contains(way.maker) { used.push(way.maker) }
+        for input in works.makers[way.maker].jobs[way.job].inputs { if !seen.contains(input) { seen.push(input.clone()) } }
+    }
+    used
+}
+
+priv fn needs_machine(maker: Maker) -> str {
+    let first = lower(maker.name.byte(0))
+    let vowel = first == 'a' || first == 'e' || first == 'i' || first == 'o' || first == 'u'
+    "Needs ${if vowel { "an" } else { "a" }} ${maker.name} (${ic_core.money(maker.price)})"
+}
+
+/// What the player lacks to make this good for an order, or "". Ordinary goods need nothing.
+pub fn Market.order_need(market: Market, look: Look, item: str) -> str {
+    let .Some(good) = market.good(item) else { return "" }
+    let group = market.p.goods[good].group.clone()
+    if group == "" || group == "POWER" { return "" }
+    // Dry docks are property; until the world has them nobody can build a ship.
+    if group == "SHIPS" { return "Needs a shipyard (none can be built in this world)" }
+    if group != "FAB" && group != "PHARMA_PRODUCT" {
+        if look.can.len() > good && look.can[good] { return "" }
+        return if market.works.ways[good] is .Some(way) { needs_machine(market.works.makers[way.maker]) } else { "Cannot be made yet" }
+    }
+    if chain(market.works, market.p, item).len() == 0 { return "Cannot be made yet" }
+    if group == "PHARMA_PRODUCT" { return missing_lab(market, look, item) }
+    missing_step(market, look, item)
+}
+
+/// The dearest machine on the way to a good that the player has none of its kind of, or "". Processor and AI chips can be made
+/// from the wafers of an EUV scanner, so whoever has one needs no thin-film machine for them.
+priv fn missing_step(market: Market, look: Look, item: str) -> str {
+    let missing: Option<u64> = .None
+    let steps = chain(market.works, market.p, item)
+    let scanned = item == "processor_chip" || item == "ai_chip"
+    for step in steps {
+        let have = false
+        for m in look.tools {
+            if market.works.makers[m].kind == market.works.makers[step].kind { have = true }
+            if scanned && market.works.makers[step].kind == "THINFILM" && market.works.makers[m].kind == "EUV" { have = true }
+        }
+        let dearer = if missing is .Some(m) { market.works.makers[step].price > market.works.makers[m].price } else { true }
+        if !have && dearer { missing = .Some(step) }
+    }
+    if missing is .Some(m) { needs_machine(market.works.makers[m]) } else { "" }
+}
+
+/// Every lab machine on the way to a medicine that the player lacks, cheapest first, with the price of them together, or "".
+/// They are all of one kind, so here each counts for itself.
+priv fn missing_lab(market: Market, look: Look, item: str) -> str {
+    let left = chain(market.works, market.p, item).filter { m => !look.tools.contains(m) }
+    if left.len() == 0 { return "" }
+    let names = ""
+    let total: i64 = 0
+    while left.len() > 0 {
+        let next: u64 = 0
+        for i in 1..left.len() { if market.works.makers[left[i]].price < market.works.makers[left[next]].price { next = i } }
+        if names != "" { names.push(", ") }
+        names.push(market.works.makers[left[next]].name)
+        total += market.works.makers[left[next]].price
+        let done = left[next]
+        left = left.filter { m => m != done }
+    }
+    "Needs $names (${ic_core.money(total)} together)"
+}
+
+/// The same for an order of a customer: chips need the whole line, other goods the last machine, hand work nothing.
+pub fn Market.client_need(market: Market, look: Look, item: str) -> str {
+    let .Some(good) = market.good(item) else { return "" }
+    if market.p.goods[good].group == "FAB" || market.p.goods[good].fab { return missing_step(market, look, item) }
+    if look.can.len() > good && look.can[good] { return "" }
+    if market.works.ways[good] is .Some(way) { needs_machine(market.works.makers[way.maker]) } else { "" }
+}
+
+/// Is this order on the player's board at all? Special goods show only to somebody who can make them.
+pub fn Market.order_offered(market: Market, look: Look, contract: Contract) -> bool {
+    if contract.client { return true }
+    let .Some(good) = market.good(contract.item) else { return true }
+    if market.p.goods[good].group != "" || !market.p.goods[good].special { return true }
+    contract.winner == look.player || market.bid_amount(contract.id, look.player) > 0 || (look.can.len() > good && look.can[good])
+}
+
+/// The machines this player may use, as places in `works.makers`.
+pub fn Market.set_tools(market: Market, mut look: Look, move tools: Vec<u64>) {
+    if look.can.len() > 0 && look.tools == tools { return }
+    look.can = market.works.can(tools, market.p)
+    look.tools = tools
+}
+
+/// Which special goods anybody in this world has a machine for; the board offers only those.
+pub fn Market.set_makeable(mut market: Market, all: Vec<u64>) {
+    let can = market.works.can(all, market.p)
+    let out: Vec<str> = []
+    for at in 0..can.len() { if can[at] && market.p.goods[at].special && market.p.goods[at].group == "" { out.push(market.p.goods[at].id.clone()) } }
+    if out == market.can_make { return }
+    market.can_make = out
+    market.tally.changes += 1
+}

@@ -1,0 +1,390 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What stands on the Moon: a base goes up block by block while one of its people is near, and the things players set
+// down themselves: machines, flags, station modules.
+
+const BASE_NEAR: i64 = 160
+/// Shells have no item, so nobody breaks one; a station module is packed up at its core.
+const SHELLS: [str; 9] =
+    ["moon_hull", "moon_hull_window", "moon_lamp", "moon_solar", "moon_pad", "moon_airlock", "moon_robot", "moon_station_core", "moon_ship_shell"]
+const MOON_SITES: [str; 7] =
+    ["moon_oxygen_plant", "lunar_lab", "rover_charger", "company_flag", "first_footprint", "space_telescope", "moon_station_core"]
+const MOON_GROUND: [str; 4] = ["moon_regolith", "moon_rock", "lunar_ice", "moon_robot"]
+const VIEWS: i64 = 6
+
+fn is_shell(hash: u64) -> bool {
+    for id in SHELLS { if content.id_hash(NS, id) == hash { return true } }
+    false
+}
+
+/// Air, the Moon's own ground, or a robot at work: all that builders ever replace.
+fn may_replace(mut g: Game, pos: ic_space.Pos) -> bool needs { marrow.WorldRead } {
+    let state = there(g.cosmos.moon, pos)
+    if state == 0 { return true }
+    for block in MOON_GROUND { if state_of(mut g, block) == .Some(state) { return true } }
+    false
+}
+
+// ---- bases
+
+/// Brings a base up to what its builders have done, one module at a time, while a member is near.
+fn visit_base(mut g: Game, at: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dim = g.cosmos.moon
+    let site = g.cosmos.space.bases[at].site()
+    let near = false
+    for person in g.cosmos.people {
+        if person.dim != dim || (person.pos.x - site.x).abs() >= BASE_NEAR || (person.pos.z - site.z).abs() >= BASE_NEAR { continue }
+        if belongs(g.trade.market, g.cosmos.space.bases[at].owner, person.key) { near = true }
+    }
+    if !near { return }
+    dock_ships(mut g, at)
+    if g.cosmos.space.bases[at].modules.is_empty() { return }
+    if g.cosmos.space.bases[at].ground is .None {
+        let .Some(free) = free_height(dim, site) else { return }
+        g.cosmos.space.bases[at].ground = .Some(free - 1)
+    }
+    let tubes = g.cosmos.space.bases[at].tubes(g.cosmos.catalog)
+    for tube in tubes { raise_tube(mut g, tube.0, tube.1) }
+    for i in 0..g.cosmos.space.bases[at].modules.len() { if raise_module(mut g, at, i) { return } }
+}
+
+fn dock_ships(mut g: Game, at: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.cosmos.now
+    if g.cosmos.space.bases[at].dock_spot(now) is .Some(spot) && free_height(g.cosmos.moon, spot) is .Some(y) {
+        g.cosmos.space.bases[at].dock(now, ic_space.Pos { y: y, ..spot })
+        tell_members(g, g.cosmos.space.bases[at].owner, g.cosmos.catalog.say("ship_coming", []))
+    }
+    for i in 0..g.cosmos.space.bases[at].ships.len() {
+        let ship = g.cosmos.space.bases[at].ships[i]
+        if ship.leave is .None && now >= ship.land { close_hull(mut g, ship.at, ic_space.CARGO_HIGH) }
+    }
+}
+
+/// True when blocks were put. The first time its inside is levelled; a finished module is looked over once after a start.
+fn raise_module(mut g: Game, at: u64, index: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dim = g.cosmos.moon
+    let module = g.cosmos.space.bases[at].modules[index]
+    let kind = g.cosmos.catalog.modules[module.kind].clone()
+    let floor = g.cosmos.space.bases[at].origin(kind, module.number)
+    let wide = kind.half + 1
+    for x in [-wide, wide] {
+        for z in [-wide, wide] { if !is_there(dim, ic_space.Pos { x: floor.x + x, y: floor.y, z: floor.z + z }) { return false } }
+    }
+    let robot = ic_space.Pos { x: floor.x + wide, y: floor.y + 1, z: floor.z + kind.half }
+    let working = stands(mut g, dim, robot, "moon_robot")
+    if module.done() {
+        if working { clear_block(dim, robot) }
+    } else if !working && may_replace(mut g, robot) { put_block(mut g, dim, robot, "moon_robot") }
+    let want = ic_space.steps_built(module)
+    let mark = at * 64 + index
+    let look_over = module.done() && module.placed >= want && !g.cosmos.checked.contains(mark)
+    if module.placed >= want && !look_over { return false }
+    if module.done() && !g.cosmos.checked.contains(mark) { g.cosmos.checked.push(mark) }
+    if module.placed == 0 {
+        for x in -kind.half..=kind.half {
+            for z in -kind.half..=kind.half {
+                for y in 1..=kind.height {
+                    let pos = ic_space.Pos { x: floor.x + x, y: floor.y + y, z: floor.z + z }
+                    if there(dim, pos) != 0 && may_replace(mut g, pos) { clear_block(dim, pos) }
+                }
+            }
+        }
+    }
+    let pieces = kind.pieces(floor)
+    let steps = ic_space.STEPS.to_u64()
+    let from = if look_over { 0 } else { pieces.len() * module.placed.to_u64() / steps }
+    for i in from..pieces.len() * want.to_u64() / steps { if may_replace(mut g, pieces[i].pos) { put_block(mut g, dim, pieces[i].pos, pieces[i].block) } }
+    g.cosmos.space.bases[at].modules[index].placed = want
+    true
+}
+
+/// A covered way between two finished rooms, once nothing of a player's is in it.
+fn raise_tube(mut g: Game, west: ic_space.Pos, east: ic_space.Pos) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dim = g.cosmos.moon
+    if !is_there(dim, west) || !is_there(dim, east) { return }
+    let door = ic_space.Pos { y: west.y + 1, ..west }
+    if stands(mut g, dim, door, "moon_airlock") && stands(mut g, dim, ic_space.Pos { x: east.x, ..door }, "moon_airlock") { return }
+    for x in west.x + 1..east.x {
+        for up in 1..3 { if !may_replace(mut g, ic_space.Pos { x: x, y: west.y + up.to_i64(), z: west.z }) { return } }
+    }
+    for x in west.x + 1..east.x {
+        for step in 0..3 {
+            for up in 0..4 {
+                let side = step.to_i64() - 1
+                let pos = ic_space.Pos { x: x, y: west.y + up.to_i64(), z: west.z + side }
+                if !may_replace(mut g, pos) { continue }
+                let block = ic_space.tube_block(x - west.x, side, up.to_i64())
+                if block == "" { clear_block(dim, pos) } else { put_block(mut g, dim, pos, block) }
+            }
+        }
+    }
+    for x in [west.x, east.x] { for up in 1..3 { put_block(mut g, dim, ic_space.Pos { x: x, y: west.y + up.to_i64(), z: west.z }, "moon_airlock") } }
+}
+
+// ---- whose ground
+
+/// The owner of the base whose ground this is, 64 blocks around its site, when the player is not one of them.
+fn strangers_base(g: Game, player: u32, dim: i32, pos: ic_space.Pos) -> str needs { marrow.WorldRead } {
+    if world_of(g, dim) != .Moon || ic_host.is_staff(player) { return "" }
+    let .Some(at) = g.cosmos.space.base_near(pos) else { return "" }
+    let base = g.cosmos.space.bases[at]
+    let site = base.site()
+    let inside = (site.x - pos.x).abs() <= 64 && (site.z - pos.z).abs() <= 64
+    if inside && !belongs(g.trade.market, base.owner, ic_host.account_key(player)) { base.owner.clone() } else { "" }
+}
+
+/// Must this block stay, or not be placed? Tells the player why. A company's launch site on Earth stays too.
+pub fn Game.moon_forbids(g: Game, ev: ic_host.Event, breaks: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    // The cabin in orbit can neither be taken apart nor filled up.
+    if world_of(g, ev.dim) == .Orbit && !ic_host.plays_free(ev.player_id) { return true }
+    if breaks && is_shell(ev.block_hash) && !ic_host.plays_free(ev.player_id) { return true }
+    if breaks && company_piece(g, ev) && !(ic_host.plays_free(ev.player_id) && ic_host.operator(ev.player_id)) {
+        ic_host.hint(ev.player_id, g.cosmos.catalog.say("company_own", []))
+        return true
+    }
+    let owner = strangers_base(g, ev.player_id, ev.dim, spot(ev.x, ev.y, ev.z))
+    if owner == "" { return false }
+    let _ = ic_host.tell(ev.player_id, g.cosmos.catalog.say("base_land", [owner_name(g.trade.market, owner)]))
+    true
+}
+
+// ---- machines and marks
+
+fn moon_site(hash: u64) -> str {
+    for id in MOON_SITES { if content.id_hash(NS, id) == hash { return id.clone() } }
+    ""
+}
+
+fn use_site(mut g: Game, ev: ic_host.Event, key: u64, id: str) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let pos = spot(ev.x, ev.y, ev.z)
+    let place = world_of(g, ev.dim)
+    let words = match id {
+        "moon_oxygen_plant" | "lunar_lab" => run_site(mut g, ev.player_id, key, id, place, pos),
+        "rover_charger" => g.cosmos.catalog.say("charger", []),
+        "space_telescope" => {
+            let _ = g.open(ev.player_id, View { area: .Space, kind: TELESCOPE, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z })
+            ""
+        },
+        "moon_station_core" => pack_room(mut g, ev, key, place),
+        _ => read_mark(g, place, pos, id == "company_flag"),
+    }
+    if words != "" { let _ = ic_host.tell(ev.player_id, words) }
+}
+
+/// The oxygen plant and the lab. On a base only its people work them; only what is in the hand goes in.
+fn run_site(mut g: Game, player: u32, key: u64, id: str, place: ic_space.World, pos: ic_space.Pos) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let power = false
+    if place == .Moon && g.cosmos.space.base_near(pos) is .Some(at) {
+        let base = g.cosmos.space.bases[at]
+        if !belongs(g.trade.market, base.owner, key) { return g.cosmos.catalog.say("belongs_to", [owner_name(g.trade.market, base.owner)]) }
+        power = base.powered(g.cosmos.catalog)
+    }
+    let deal = deal_for(g, player, key)
+    let hand = ic_host.selected_slot(player).to_u64()
+    for slot in 0..deal.stock.len() { if slot != hand { deal.stock[slot].item = "" } }
+    let before = g.cosmos.space.clone()
+    let words = if id == "lunar_lab" {
+        g.cosmos.space.use_lab(g.cosmos.catalog, place, pos, key, mut deal)
+    } else {
+        g.cosmos.space.use_plant(g.cosmos.catalog, place, pos, power, mut deal)
+    }
+    let _ = settle_deal(mut g, player, key, deal, before)
+    words
+}
+
+fn read_mark(g: Game, place: ic_space.World, pos: ic_space.Pos, flag: bool) -> str {
+    let catalog = g.cosmos.catalog
+    let .Some(i) = g.cosmos.space.mark_at(place, pos) else { return catalog.say(if flag { "flag_bare" } else { "foot_bare" }, []) }
+    let mark = g.cosmos.space.marks[i]
+    if flag { catalog.say("flag_says", [mark.name.clone()]) } else { catalog.say("foot_says", [mark.name.clone(), mark.who.clone(), "${mark.day}"]) }
+}
+
+/// What the telescope shows, or why it shows nothing.
+fn look_up(g: Game, dim: i32, pos: ic_space.Pos) -> Vec<str> needs { marrow.WorldRead } {
+    let catalog = g.cosmos.catalog
+    let moon = world_of(g, dim) == .Moon
+    let (time, rain, _thunder) = ic_host.sky() ?? (0, false, false)
+    if !moon {
+        let hour = time % DAY
+        if !ic_host.sees_sky(dim, pos.x.to_i32(), pos.y.to_i32() + 1, pos.z.to_i32()) { return [catalog.say("sky_roof", [])] }
+        if rain { return [catalog.say("sky_cloud", [])] }
+        if hour < 13000 || hour > 23000 { return [catalog.say("sky_day", [])] }
+    }
+    let flying: i64 = 0
+    for flight in g.cosmos.space.flights { if flight.active() { flying += 1 } }
+    let lit: i64 = 0
+    for base in g.cosmos.space.bases { if base.ground.is_some() { lit += 1 } }
+    let seen = ((time / DAY + ic_realm.pack_pos(pos.x, pos.y, pos.z)) % VIEWS + VIEWS) % VIEWS
+    let phase = catalog.say("phase_${time / DAY % 8}", [])
+    [
+        if moon { catalog.say("sky_home", []) } else { catalog.say("sky_moon", [phase]) },
+        if flying == 0 { catalog.say("sky_quiet", []) } else { catalog.say("sky_flights", ["$flying"]) },
+        if lit == 0 { catalog.say("sky_dark", []) } else { catalog.say("sky_lights", ["$lit"]) },
+        catalog.say("view_$seen", []),
+    ]
+}
+
+/// A flag stands for the land or base it is planted on when the planter belongs there, else for who plants it.
+fn plant_flag(mut g: Game, ev: ic_host.Event, key: u64) needs { marrow.WorldWrite } {
+    let pos = spot(ev.x, ev.y, ev.z)
+    let place = world_of(g, ev.dim)
+    let owner = if place == .Earth { land_owner(g, pos) } else { "" }
+    if !belongs(g.trade.market, owner, key) { owner = "p:$key" }
+    if place == .Moon && g.cosmos.space.base_near(pos) is .Some(at) && belongs(g.trade.market, g.cosmos.space.bases[at].owner, key) {
+        owner = g.cosmos.space.bases[at].owner.clone()
+    }
+    let name = owner_name(g.trade.market, owner)
+    g.cosmos.space.marks.retain { mark => mark.place != place || mark.pos != pos }
+    g.cosmos.space.marks.push(ic_space.Mark { place: place, pos: pos, owner: owner, name: name.clone() })
+    let _ = ic_host.tell(ev.player_id, g.cosmos.catalog.say("flag_planted", [name]))
+}
+
+/// The first of an owner's crew to stand on the Moon leaves a footprint that says so.
+fn first_steps(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dim = g.cosmos.moon
+    for i in 0..g.cosmos.space.away.len() {
+        if !(g.cosmos.space.away[i].phase is .Moon) { continue }
+        let gantry = g.cosmos.space.away[i].gantry
+        let at = match g.cosmos.space.away[i].ship_at { .Some(hatch) => ic_space.Pos { x: hatch.x - 2, ..hatch }, .None => ic_space.LANDING }
+        let owner = ""
+        for other in g.cosmos.space.gantries { if other.pos == gantry { owner = other.owner.clone() } }
+        if owner == "" || !is_there(dim, at) { continue }
+        let .Some(player) = player_of(g, g.cosmos.space.away[i].player) else { continue }
+        for pos in g.cosmos.space.footprint_spots(owner, at) {
+            if there(dim, pos) != 0 || there(dim, ic_space.Pos { y: pos.y - 1, ..pos }) == 0 { continue }
+            put_block(mut g, dim, pos, "first_footprint")
+            let name = owner_name(g.trade.market, owner)
+            g.cosmos.space.marks.push(ic_space.Mark {
+                place: .Moon, pos: pos, owner: owner.clone(), name: name, who: called(player), day: g.cosmos.now / DAY,
+            })
+            let _ = ic_host.tell(player, g.cosmos.catalog.say("footprint", []))
+            break
+        }
+    }
+}
+
+/// What a machine held comes out when it goes. A station module whose core is gone goes with it.
+fn drop_site(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if moon_site(ev.block_hash) == "moon_station_core" {
+        if g.room_with_core(world_of(g, ev.dim), spot(ev.x, ev.y, ev.z)) is .Some(i) { take_room_down(mut g, ev.dim, i) }
+    }
+    for part in g.cosmos.space.remove_site(world_of(g, ev.dim), spot(ev.x, ev.y, ev.z), g.cosmos.now) {
+        drop_cargo(ev, ic_space.Cargo { item: part.item.clone(), count: part.count })
+    }
+}
+
+// ---- items
+
+/// Weapons and combat vehicles do nothing off the Earth, whichever area they belong to. Tells the player why.
+pub fn Game.stays_on_earth(g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldWrite } {
+    if world_of(g, ev.dim) == .Earth || !banned_off_earth(g.trade.name_of(ev.item_hash)) { return false }
+    ic_host.hint(ev.player_id, g.cosmos.catalog.say("off_earth", []))
+    true
+}
+
+/// A right click with one of our items in the hand.
+fn space_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let item = g.trade.name_of(ev.item_hash)
+    let place = world_of(g, ev.dim)
+    let key = g.trade.account(ev.player_id)
+    if key == 0 { return false }
+    let words = match item {
+        "sample_kit" => bag_sample(mut g, ev, place),
+        "space_station_module" => set_room(mut g, ev, key, place),
+        _ => return false,
+    }
+    if words != "" { let _ = ic_host.tell(ev.player_id, words) }
+    true
+}
+
+fn bag_sample(mut g: Game, ev: ic_host.Event, place: ic_space.World) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pos = spot(ev.x, ev.y, ev.z)
+    let ground = place == .Moon && (stands(mut g, ev.dim, pos, "moon_regolith") || stands(mut g, ev.dim, pos, "moon_rock"))
+    if !ground { return g.cosmos.catalog.say("sample_ground", []) }
+    if !g.cosmos.space.take_sample(pos) { return g.cosmos.catalog.say("sample_done", []) }
+    g.trade.give(ev.player_id, ic_market.Gift { item: "lunar_sample", count: 1, piece: ic_market.Piece {} })
+    g.cosmos.catalog.say("sample_taken", [])
+}
+
+/// Sets a station module down in front of the player, whole or not at all.
+fn set_room(mut g: Game, ev: ic_host.Event, key: u64, place: ic_space.World) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let clicked = spot(ev.x, ev.y, ev.z)
+    if there(ev.dim, clicked) == 0 { return "" }
+    let to = facing_of(ev.player_id)
+    let room = ic_space.Room { place: place, at: ic_space.Pos { x: clicked.x + to.x, y: clicked.y + 1, z: clicked.z + to.z }, to: to, placer: key }
+    let pieces = room.pieces()
+    let ground = ic_site.Area { x0: clicked.x, z0: clicked.z, x1: clicked.x, z1: clicked.z }
+    for piece in pieces {
+        ground.x0 = std.num.min(ground.x0, piece.pos.x)
+        ground.z0 = std.num.min(ground.z0, piece.pos.z)
+        ground.x1 = std.num.max(ground.x1, piece.pos.x)
+        ground.z1 = std.num.max(ground.z1, piece.pos.z)
+    }
+    if g.ground_refused(ev.player_id, ev.dim, ground) != "" { return g.cosmos.catalog.say("room_land", []) }
+    for piece in pieces {
+        let owner = strangers_base(g, ev.player_id, ev.dim, piece.pos)
+        if owner != "" { return g.cosmos.catalog.say("base_land", [owner_name(g.trade.market, owner)]) }
+        if !gives_way(ev.dim, piece.pos, false) { return g.cosmos.catalog.say("room_blocked", ["${piece.pos.x}", "${piece.pos.y}", "${piece.pos.z}"]) }
+    }
+    for pos in room.hollow() { if !gives_way(ev.dim, pos, true) { return g.cosmos.catalog.say("room_inside", []) } }
+    if !take_stack(ev.player_id, ic_host.selected_slot(ev.player_id).to_u64(), 1) { return "" }
+    for piece in pieces { put_block(mut g, ev.dim, piece.pos, piece.block) }
+    g.cosmos.space.rooms.push(room)
+    ""
+}
+
+/// Air, or what gives way to a block by itself, like grass and snow; water only where it is `wet`.
+fn gives_way(dim: i32, pos: ic_space.Pos, wet: bool) -> bool needs { marrow.WorldRead } {
+    let state = there(dim, pos)
+    if state == 0 { return true }
+    let m = ic_host.matter(state)
+    m.air || m.loose && (wet || !m.fluid)
+}
+
+/// One step the way the player looks.
+fn facing_of(player: u32) -> ic_space.Pos needs { marrow.WorldRead } {
+    let yaw: f32 = match ic_host.server_player_pose(player) { .Some(p) => p.4, .None => 0.0 }
+    let quarter = std.f32.round(yaw / 90.0).to_i64()
+    match (quarter % 4 + 4) % 4 {
+        0 => ic_space.Pos { x: 0, y: 0, z: 1 },
+        1 => ic_space.Pos { x: -1, y: 0, z: 0 },
+        2 => ic_space.Pos { x: 0, y: 0, z: -1 },
+        _ => ic_space.Pos { x: 1, y: 0, z: 0 },
+    }
+}
+
+/// Sneaking at the core takes a module down, for whoever set it up and for the owner of the land; the item comes back
+/// once, to whoever set it up, now or when they are in the game again.
+fn pack_room(mut g: Game, ev: ic_host.Event, key: u64, place: ic_space.World) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !ic_host.is_sneaking(ev.player_id) { return g.cosmos.catalog.say("room_core", []) }
+    let .Some(i) = g.room_with_core(place, spot(ev.x, ev.y, ev.z)) else { return "" }
+    let placer = g.cosmos.space.rooms[i].placer
+    let on_own_land = false
+    if place == .Earth && g.realty.asked && g.realty.land.at(ev.x.to_i64(), ev.z.to_i64()) is .Owned { deed } { on_own_land = g.realty.land.deeds[deed].owner.key == key }
+    if placer != key && !on_own_land && !ic_host.is_staff(ev.player_id) { return g.cosmos.catalog.say("room_placer", []) }
+    take_room_down(mut g, ev.dim, i)
+    g.cosmos.space.rooms_back.push(placer)
+    hand_rooms_back(mut g)
+    if placer == key { "" } else { g.cosmos.catalog.say("room_back", []) }
+}
+
+/// Packed modules go to their owners who are in the game; the others wait.
+fn hand_rooms_back(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for key in std.mem.take(mut g.cosmos.space.rooms_back) {
+        match player_of(g, key) {
+            .Some(player) => g.trade.give(player, ic_market.Gift { item: "space_station_module", count: 1, piece: ic_market.Piece {} }),
+            .None => g.cosmos.space.rooms_back.push(key),
+        }
+    }
+}
+
+fn Game.room_with_core(g: Game, place: ic_space.World, core: ic_space.Pos) -> Option<u64> {
+    for i in 0..g.cosmos.space.rooms.len() { if g.cosmos.space.rooms[i].place == place && g.cosmos.space.rooms[i].core() == core { return .Some(i) } }
+    .None
+}
+
+/// Its blocks go, but nothing a player put in their place, and its air with them.
+fn take_room_down(mut g: Game, dim: i32, at: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let room = g.cosmos.space.rooms.remove(at) ?? return
+    for piece in room.pieces() { if stands(mut g, dim, piece.pos, piece.block) { clear_block(dim, piece.pos) } }
+}

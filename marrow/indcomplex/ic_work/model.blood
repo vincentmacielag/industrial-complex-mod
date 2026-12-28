@@ -1,0 +1,607 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let quotient = a / b
+    if a < 0 && a % b != 0 {
+        quotient - 1
+    } else {
+        quotient
+    }
+}
+
+pub fn floor_mod(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 {
+        r + b
+    } else {
+        r
+    }
+}
+
+// Item stacks, machine state and status names shared by every rule.
+@derive(Copy)
+pub struct Stack {
+    pub id: u32,
+    pub count: u32,
+    pub wear: u16,
+    pub grade: i8,
+    pub inspected: bool,
+}
+
+/// Nine of ten slots are empty: such a one is a single 0 in a save.
+impl bind.Pack for Stack {
+    fn pack(x: Stack, mut out: buf<u8>) {
+        if x.id == 0 && x.count == 0 && x.wear == 0 && x.grade == -1 && !x.inspected {
+            out.push(0u8)
+            return
+        }
+        out.push(if x.inspected { 2u8 } else { 1u8 })
+        bind.Pack.pack(x.id, mut out)
+        bind.Pack.pack(x.count, mut out)
+        bind.Pack.pack(x.wear, mut out)
+        bind.Pack.pack(x.grade, mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Stack fails { std.Malformed } {
+        let kind = bind.byte(bytes, mut r)?
+        if kind == 0 { return Stack.empty() }
+        if kind > 2 { fail std.Malformed { at: r.at } }
+        let id: u32 = bind.Pack.unpack(bytes, mut r)?
+        let count: u32 = bind.Pack.unpack(bytes, mut r)?
+        let wear: u16 = bind.Pack.unpack(bytes, mut r)?
+        let grade: i8 = bind.Pack.unpack(bytes, mut r)?
+        Stack { id: id, count: count, wear: wear, grade: grade, inspected: kind == 2 }
+    }
+}
+
+pub fn Stack.empty() -> Stack {
+    Stack { id: 0, count: 0, wear: 0, grade: -1, inspected: false }
+}
+
+pub fn Stack.of(id: u32, count: u32) -> Stack {
+    Stack { id: id, count: count, ..Stack.empty() }
+}
+
+pub fn Stack.is_empty(s: Stack) -> bool {
+    s.count == 0 || s.id == 0
+}
+
+pub fn Stack.with_count(s: Stack, n: u32) -> Stack {
+    Stack { count: n, ..s }
+}
+
+pub fn Stack.same(a: Stack, b: Stack) -> bool {
+    a.id == b.id && a.grade == b.grade && a.inspected == b.inspected && a.wear == b.wear
+}
+
+pub const ST_IDLE: u8 = 0
+
+pub const ST_WORKING: u8 = 1
+
+pub const ST_NO_INPUT: u8 = 2
+
+pub const ST_NO_INSERT: u8 = 3
+
+pub const ST_INSERT_WEAK: u8 = 4
+
+pub const ST_OUTPUT_FULL: u8 = 5
+
+pub const ST_NO_JOB: u8 = 6
+
+pub const ST_TOO_BIG: u8 = 7
+
+pub const ST_NEED_LICENSE: u8 = 8
+
+pub const ST_LOT_SMALL: u8 = 9
+
+pub const ST_MOVED: u8 = 10
+
+pub const ST_NO_POWER: u8 = 11
+
+pub const ST_SWITCHED_OFF: u8 = 12
+
+pub const ST_NOT_CLEAN: u8 = 13
+
+pub const ST_DAMAGED: u8 = 14
+
+const STATUS_TEXT: [str; 15] = [
+    "Idle", "Running", "Waiting for stock", "Needs a cutting insert",
+    "Insert too weak for this metal", "Output full", "Pick a part",
+    "Part too big for this machine", "Needs a manufacturing license for this nation",
+    "Lot too small: needs a bigger industrial lot", "This part moved to another machine",
+    "No power", "Switched off on this server",
+    "Not a clean zone: needs a roof and a GMP Air Unit within 12 blocks", "Damaged: repair it in the War Room",
+]
+
+pub fn status_text(s: u8) -> str {
+    if s < 15 {
+        STATUS_TEXT[s.to_u64()].clone()
+    } else {
+        "Idle"
+    }
+}
+
+// Feed slots 0..5 map to 0..5; k 6..11 map to 16..21.
+pub fn stock_slot(k: u64) -> u64 {
+    if k < 6 {
+        k
+    } else {
+        k + 10
+    }
+}
+
+pub fn is_lab_type(t: Tables, type_idx: u32) -> bool {
+    t.machines[type_idx].lab
+}
+
+// What an item does in an upgrade slot; the order of UPGRADE_ROLES in data.blood.
+pub const UP_COOLANT: u8 = 4
+
+pub const UP_AUTOMATION: u8 = 5
+
+pub const UP_PRECISION: u8 = 6
+
+pub const UP_VISE: u8 = 7
+
+pub const UP_CHUCK: u8 = 8
+
+pub const UP_COLLET: u8 = 9
+
+pub const UP_END_MILL: u8 = 10
+
+const SPINDLE_SPEED: [f64; 4] = [1.0, 1.5, 2.0, 3.0]
+
+pub const USED_MOST: u64 = 16
+
+pub const WAITING_MOST: u64 = 8
+
+@derive(bind.Pack)
+pub struct Machine {
+    pub kind: u32,
+    pub pos: Pos,
+    pub face: u8,
+    pub dim: i32,
+    pub brand: u8,
+    pub slots: Vec<Stack>,
+    pub job: u32,
+    pub inspect_id: u32,
+    pub running: bool,
+    pub repeat: bool,
+    pub in_process: bool,
+    pub progress: u32,
+    pub total: u32,
+    pub batch: u32,
+    pub status: u8,
+    pub powered: bool,
+    pub parts_made: i64,
+    pub last_grade: i8,
+    pub cycles_left: i32,
+    pub cycle_no: u32,
+    pub hand: u8,
+    pub off_orders: bool,
+    pub held_until: i64,
+    pub power_at: i64,
+    pub dirty: bool,
+    pub saved_at: i64,
+    pub inspecting: Stack,
+    /// What the cycle at work has taken, at most `USED_MOST`.
+    pub used: Vec<Stack>,
+    /// What found no room among the outputs, at most `WAITING_MOST`.
+    pub waiting: Vec<Stack>,
+    pub licensed: bool,
+    pub rng_seed: i64,
+    pub rng_draws: u64,
+    pub near: bool,
+    /// How much faster who helps here makes it, worked out in crew.blood from the two below.
+    pub crew: f64,
+    /// What the training of a machinist, welder and technician adds, below 0 where there is none.
+    pub help: Vec<f64>,
+    /// When a welding and a fitting robot last worked here.
+    pub bots_at: Vec<i64>,
+    // Research and the operator's skill, together at most 1.5; the operator's level also saves inserts and betters grades.
+    pub perk: f64,
+    pub skill: u8,
+    pub serviced_until: i64,
+    // Part ids of a machine put together on the build bench, joined with ','; empty for a dealer machine.
+    pub build: str,
+    pub build_speed: f64,
+    pub build_better: f64,
+    pub build_worse: f64,
+    // The setup a player dialled in: it holds for one part, and the cycle keeps the level it started with.
+    pub true_level: u8,
+    pub true_job: u32,
+    pub cycle_true: u8,
+    pub setup_until: i64,
+    pub lot_rank: u8,
+    pub clean: bool,
+    /// When it was last looked at whether the room is clean.
+    pub clean_at: i64,
+    pub damaged: bool,
+    // What `seen` gave when the last tick found nothing to do, 0 after a tick that did something.
+    pub resting: u64,
+    /// The part of it that is not in the slots. Who changes a slot sets `resting` to 0.
+    pub resting_state: u64,
+}
+
+fn empty_stacks(n: u64) -> Vec<Stack> {
+    let out: Vec<Stack> = []
+    for _i in 0..n {
+        out.push(Stack.empty())
+    }
+    out
+}
+
+pub fn Machine.new(t: Tables, type_idx: u32, pos: Pos, face: u8, brand: u8, seed: i64) -> Machine {
+    let _ = t
+    Machine {
+        kind: type_idx,
+        pos: pos,
+        face: face,
+        dim: 0,
+        brand: brand,
+        slots: empty_stacks(22),
+        job: 0,
+        inspect_id: 0,
+        running: false,
+        repeat: true,
+        in_process: false,
+        progress: 0,
+        total: 1,
+        batch: 1,
+        status: ST_IDLE,
+        powered: false,
+        parts_made: 0,
+        last_grade: -1,
+        cycles_left: -1,
+        cycle_no: 0,
+        hand: 0,
+        off_orders: false,
+        held_until: 0,
+        power_at: -1000,
+        dirty: false,
+        saved_at: 0,
+        inspecting: Stack.empty(),
+        used: Vec.with_capacity<Stack>(USED_MOST),
+        waiting: Vec.with_capacity<Stack>(WAITING_MOST),
+        licensed: true,
+        rng_seed: seed,
+        rng_draws: 0,
+        near: false,
+        crew: 1.0,
+        help: [-1.0, -1.0, -1.0],
+        bots_at: [-1000, -1000],
+        perk: 1.0,
+        skill: 0,
+        serviced_until: 0,
+        build: "",
+        build_speed: 1.0,
+        build_better: 0.0,
+        build_worse: 0.0,
+        true_level: 0,
+        true_job: 0,
+        cycle_true: 0,
+        setup_until: 0,
+        lot_rank: u8.MAX,
+        clean: true,
+        clean_at: -1000,
+        damaged: false,
+        resting: 0,
+        resting_state: 0,
+    }
+}
+
+// All a machine looks at to begin a cycle, but for its slots.
+fn Machine.state(m: Machine) -> u64 {
+    let sum = (m.job.to_u64() << 16) | (m.lot_rank.to_u64() << 8) | m.status.to_u64()
+    (sum << 4) | (if m.running { 1u64 } else { 0u64 }) | (if m.licensed { 2u64 } else { 0u64 }) | (if m.clean { 4u64 } else { 0u64 }) | if m.powered { 8u64 } else { 0u64 }
+}
+
+@overflow(wrap)
+// One number for all of it: while it stays the same, so does the answer.
+fn Machine.seen(m: Machine) -> u64 {
+    let sum = m.state()
+    // Mixed first, or 24 more items in the first slot would cancel out a change of status.
+    sum *= 0x9E37_79B9_7F4A_7C15u64
+    for s in 0..22 {
+        let stack = m.slots[s]
+        let kind = (stack.id.to_u64() << 8) + (stack.grade + 2).to_u64() * 2 + if stack.inspected { 1u64 } else { 0u64 }
+        sum = (sum ^ ((kind << 24) + stack.count.to_u64())) * 0x9E37_79B9_7F4A_7C15u64
+    }
+    sum | 1
+}
+
+/// The speed of a build and its odds of a better and a worse grade. Speeds multiply within 0.75..1.2; better grades add up to 22%, worse ones to 25%.
+fn build_odds(t: Tables, spec: str) -> (f64, f64, f64) {
+    let speed: f32 = 1.0
+    let better: f32 = 0.0
+    let worse: f32 = 0.0
+    for id in spec.split(",") {
+        for part in t.build_parts {
+            if part.id == id {
+                speed *= part.speed.to_f32()
+                better += part.better.to_f32()
+                worse += part.worse.to_f32()
+            }
+        }
+    }
+    (std.num.clamp(speed.to_f64(), 0.75, f32r(1.2)), std.num.min(better.to_f64(), f32r(0.22)), std.num.min(worse.to_f64(), 0.25))
+}
+
+pub fn Machine.set_build(mut m: Machine, t: Tables, spec: str) {
+    let (speed, better, worse) = build_odds(t, spec)
+    m.build = spec.clone()
+    m.build_speed = speed
+    m.build_better = better
+    m.build_worse = worse
+}
+
+// A dialled-in setup is lost when the part changes.
+pub fn Machine.indicated(mut m: Machine) -> u8 {
+    if m.true_level > 0 && m.true_job != m.job {
+        m.true_level = 0
+    }
+    m.true_level
+}
+
+/// The same for one who only looks: 0, 1 when a crew or a robot trued it up, 2 when a player did.
+pub fn Machine.trued(m: Machine) -> u8 { if m.true_job == m.job { m.true_level } else { 0 } }
+
+/// Lathes and mills are what a dial indicator is for.
+pub fn Machine.can_be_trued(m: Machine, t: Tables) -> bool {
+    let def = t.machines[m.kind.to_u64()]
+    def.family == "LATHE" || def.family == "MILL" || def.family == "FIVE"
+}
+
+pub fn Machine.set_indicated(mut m: Machine, level: u8) {
+    if level > m.indicated() {
+        m.true_level = level
+        m.true_job = m.job
+        m.dirty = true
+    }
+}
+
+pub fn Machine.rand(mut m: Machine) -> f64 {
+    let r = ic_core.Rng.new(m.rng_seed + m.rng_draws.to_i64())
+    m.rng_draws += 1
+    r.next_f64()
+}
+
+pub fn Machine.job_of(m: Machine, t: Tables) -> u32 {
+    if m.job == 0 {
+        return u32.MAX
+    }
+    if m.job - 1 < t.jobs.len().to_u32() {
+        m.job - 1
+    } else {
+        u32.MAX
+    }
+}
+
+pub fn Machine.set_job(mut m: Machine, t: Tables, id: str) -> bool {
+    if m.in_process {
+        return false
+    }
+    if t.job_map.lookup_str(id) is .Some(job_index) {
+        m.job = job_index + 1
+        m.status = if m.running {
+            ST_WORKING
+        } else {
+            ST_IDLE
+        }
+        true
+    } else {
+        false
+    }
+}
+
+pub fn Machine.spindle(m: Machine, t: Tables) -> f64 {
+    let lvl: u8 = 0
+    for s in 7..10 {
+        let role = m.upgrade_in(t, s)
+        if role < UP_COOLANT && role > lvl {
+            lvl = role
+        }
+    }
+    SPINDLE_SPEED[lvl.to_u64()]
+}
+
+fn Machine.upgrade_in(m: Machine, t: Tables, slot: u64) -> u8 {
+    let stack = m.slots[slot]
+    if stack.is_empty() {
+        0
+    } else {
+        t.items.upgrade[stack.id.to_u64()]
+    }
+}
+
+pub fn Machine.has_upgrade(m: Machine, t: Tables, which: u8) -> bool {
+    m.upgrade_in(t, 7) == which || m.upgrade_in(t, 8) == which || m.upgrade_in(t, 9) == which
+}
+
+pub fn Machine.insert_level(m: Machine, t: Tables) -> u8 {
+    let stack = m.slots[6]
+    if !stack.is_empty() && t.items.is_insert[stack.id.to_u64()] {
+        t.items.ins_lvl[stack.id.to_u64()]
+    } else {
+        0
+    }
+}
+
+/// Is its insert good enough for the chosen part?
+pub fn Machine.cuts(m: Machine, t: Tables) -> bool {
+    let job = m.job_of(t)
+    job == u32.MAX || m.insert_level(t) >= t.jobs[job.to_u64()].insert_level
+}
+
+/// May a better insert go in now? Never while the old one is cutting.
+pub fn Machine.wants_better(m: Machine, t: Tables) -> bool { !m.cuts(t) && (m.slots[6].is_empty() || !m.in_process) }
+
+pub fn Machine.select_index(mut m: Machine, t: Tables, idx: u32) -> bool {
+    let machine_def = t.machines[m.kind.to_u64()]
+    if idx.to_u64() >= machine_def.jobs.len() || m.in_process {
+        return false
+    }
+    m.job = machine_def.jobs[idx.to_u64()] + 1
+    m.inspect_id = 0
+    m.status = if m.running {
+        ST_WORKING
+    } else {
+        ST_IDLE
+    }
+    true
+}
+
+pub fn Machine.set_powered(mut m: Machine, powered: bool) {
+    if m.powered != powered {
+        m.powered = powered
+        m.dirty = true
+    }
+}
+
+// Labs run inspections; moved machines or missing jobs refuse to start.
+pub fn Machine.toggle_running(mut m: Machine, t: Tables) {
+    m.running = !m.running
+    if m.running && m.job == 0 && m.inspect_id == 0 && !is_lab_type(t, m.kind) {
+        m.running = false
+        m.status = ST_NO_JOB
+    } else if m.running && m.moved(t) {
+        m.running = false
+        m.status = ST_MOVED
+    } else {
+        m.status = if m.running {
+            ST_WORKING
+        } else {
+            ST_IDLE
+        }
+    }
+    if !m.running {
+        m.hand = 0
+    }
+}
+
+// Job no longer fits the machine kind or tier (the part moved to another machine).
+pub fn Machine.moved(m: Machine, t: Tables) -> bool {
+    if is_lab_type(t, m.kind) {
+        return false
+    }
+    let job_index = m.job_of(t)
+    if job_index == u32.MAX {
+        return false
+    }
+    let job = t.jobs[job_index.to_u64()]
+    let machine_def = t.machines[m.kind.to_u64()]
+    job.kind != machine_def.kind || job.min_tier > machine_def.tier
+}
+
+// Two passes: top up matching stock stacks first, then fill empty feed slots.
+pub fn Machine.add_stock(mut m: Machine, t: Tables, stack: Stack) -> u32 {
+    if stack.is_empty() {
+        return 0
+    }
+    let rem = stack
+    let lim = t.items.max_stack[stack.id.to_u64()]
+    for pass in 0..2 {
+        let k: u64 = 0
+        while k < 12 && !rem.is_empty() {
+            let s = stock_slot(k)
+            let cur = m.slots[s]
+            if pass == 0 && !cur.is_empty() && cur.same(rem) && cur.count < lim {
+                let n = std.num.min(lim - cur.count, rem.count)
+                m.resting = 0
+                m.slots[s] = cur.with_count(cur.count + n)
+                rem = rem.with_count(rem.count - n)
+            } else if pass == 1 && cur.is_empty() {
+                let n = std.num.min(lim, rem.count)
+                m.resting = 0
+                m.slots[s] = rem.with_count(n)
+                rem = rem.with_count(rem.count - n)
+            }
+            k += 1
+        }
+    }
+    rem.count
+}
+
+pub fn Machine.outputs_empty(m: Machine) -> bool {
+    for s in 10..16 {
+        if !m.slots[s].is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Machine.take_contents(mut m: Machine, t: Tables) -> Vec<Stack> {
+    let out: Vec<Stack> = []
+    let taken = m.used.len() > 0 || !m.inspecting.is_empty()
+    for s in m.used { out.push(s) }
+    for s in 0..22 {
+        if !m.slots[s].is_empty() {
+            out.push(m.slots[s])
+            m.resting = 0
+            m.slots[s] = Stack.empty()
+        }
+    }
+    if !m.inspecting.is_empty() {
+        out.push(m.inspecting)
+        m.inspecting = Stack.empty()
+    }
+    for s in m.waiting { out.push(s) }
+    m.used.clear()
+    m.waiting.clear()
+    if taken {
+        m.in_process = false
+        m.progress = 0
+    }
+    out
+}
+
+@derive(bind.Pack)
+pub struct Smelter {
+    pub kind: u8,
+    pub pos: Pos,
+    pub face: u8,
+    pub dim: i32,
+    pub type_idx: u32,
+    pub slots: Vec<Stack>,
+    pub heat: i64,
+    pub heat_max: i64,
+    pub progress: i64,
+    pub cycle: i64,
+    pub units: i64,
+    pub active: i32,
+    pub running: bool,
+    pub check: u16,
+    pub used: Vec<Stack>,
+    pub nused: u8,
+    pub grid: bool,
+    pub researched: Vec<str>,
+}
+
+pub fn Smelter.new(kind: u8) -> Smelter {
+    Smelter {
+        kind: kind,
+        pos: Pos.new(0, 0, 0),
+        face: 0,
+        dim: 0,
+        type_idx: u32.MAX,
+        slots: empty_stacks(5),
+        heat: 0,
+        heat_max: 1600,
+        progress: 0,
+        cycle: 0,
+        units: 0,
+        active: -1,
+        running: false,
+        check: 0,
+        used: empty_stacks(8),
+        nused: 0,
+        grid: false,
+        researched: [],
+    }
+}
+
+pub const BARREL_CRUDE: u8 = 0
+
+pub const BARREL_FUEL: u8 = 1
+
+pub const BARREL_JET: u8 = 2

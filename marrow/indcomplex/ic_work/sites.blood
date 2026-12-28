@@ -1,0 +1,244 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Which chests of the game robots and hired people use (orders/Sites.java), whose they are, and where a missing thing comes
+// from (orders/Where.java). The host lends the chests of `order_chests` before it lets robots look or act.
+
+const CHESTS_MOST: u64 = 256
+
+/// A chest of the game stands there. `by` who put it down, .None when one that stood there was opened.
+pub fn Work.chest_known(mut w: Work, dim: i32, p: Pos, by: Option<u64>) {
+    let key = cell_key(dim, p)
+    w.game_chests.insert(key, 1)
+    let .Some(who) = by else { return }
+    let _ = w.bulk.remove(key)
+    let _ = w.placed.remove(key)
+    w.belongs(dim, p, who)
+}
+
+pub fn Work.chest_gone(mut w: Work, dim: i32, p: Pos) {
+    let key = cell_key(dim, p)
+    if w.game_chests.remove(key) is .None { return }
+    let _ = w.bulk.remove(key)
+    let _ = w.placed.remove(key)
+}
+
+/// The chests of the game that somebody working on orders may want now: all around the machines when the floors are looked
+/// over (`all`, or every other second), else those a robot plans with or has reached. What a robot is linked to needs no record.
+pub fn Work.order_chests(w: Work, all: bool) -> Vec<(i32, Pos)> {
+    let out: Vec<(i32, Pos)> = []
+    let seen: Set<CellKey> = Set.new()
+    if all || w.time % LOOK_EVERY == 0 {
+        for key in w.game_chests.keys_view() {
+            if out.len() >= CHESTS_MOST { break }
+            let p = key.pos()
+            let near = w.hands.any({ h => h.dim == key.dim && w.same_site(h.dim, h.at, p) && w.may_use(h.owner, key.dim, p) })
+            for b in w.bots {
+                if near { break }
+                if b.packed || b.dim != key.dim || !w.has_orders(b.owner) || !w.may_use(b.owner, key.dim, p) { continue }
+                near = w.same_site(b.dim, b.block(), p) || (match w.views.get_view(b.owner) { .Some(v) => v.dim == b.dim && v.spots.any({ s => w.same_site(b.dim, s.pos, p) }), .None => false })
+            }
+            if near && seen.insert(key) { out.push((key.dim, p)) }
+        }
+    }
+    for b in w.bots {
+        if b.packed { continue }
+        let want: Vec<Pos> = []
+        if b.errand.kind != E_NONE { for p in [b.errand.at, b.errand.mach] { if b.block().dist_sqr(p) <= 36 { want.push(p) } } }
+        else if w.time >= b.rest_until && w.time >= b.work_until {
+            for p in [b.a, b.b] { if p is .Some(at) { want.push(at) } }
+            for who in w.views.keys_view() { if w.same_side(b.owner, who) && w.views.get_view(who) is .Some(v) && v.dim == b.dim { for p in v.boxes { want.push(p) } } }
+        }
+        for p in want {
+            let linked = (b.a == .Some(p) || b.b == .Some(p)) && w.cell_at(b.dim, p) is .None
+            if (linked || w.game_chests.contains(cell_key(b.dim, p))) && seen.insert(cell_key(b.dim, p)) { out.push((b.dim, p)) }
+        }
+    }
+    out
+}
+
+// ---- /robots mine ----
+
+/// Puts a chest or shelf on record as this player's, or takes it off; `cells` are both halves of a double chest.
+pub fn Work.mark_store(mut w: Work, who: u64, dim: i32, cells: Vec<Pos>, mine: bool) -> str {
+    let lot = if cells.is_empty() { -1 } else { w.lot_at(dim, cells[0]) }
+    if lot < 0 || !w.of_lot(who, lot) { return "That is not on a lot you belong to." }
+    for p in cells {
+        let by = w.placed.lookup(cell_key(dim, p)) ?? 0
+        if mine && by != 0 && by != who { return "Somebody else is on record for that one." }
+        if !mine && by != who && !(by != 0 && w.bulk.contains(cell_key(dim, p))) { return "That one is not on record as yours." }
+    }
+    for p in cells {
+        if mine { w.belongs(dim, p, who) } else { let _ = w.placed.remove(cell_key(dim, p)) }
+        let _ = w.bulk.remove(cell_key(dim, p))
+    }
+    if mine { "Marked as yours: your robots and workers may use it now." } else { "Not marked as yours any more." }
+}
+
+/// Every store on the lot at `at` that nobody is on record for becomes this player's. Everybody else there is told.
+pub fn Work.mark_lot(mut w: Work, who: u64, name: str, dim: i32, at: Pos) -> str {
+    let lot = w.lot_at(dim, at)
+    if lot < 0 || !w.of_lot(who, lot) { return "Stand on a lot you belong to first." }
+    let done: Vec<Pos> = []
+    let open: Vec<Pos> = []
+    for b in w.containers { if b.at.dim == dim && !b.items.is_empty() && w.t.machines[b.at.kind.to_u64()].kind != "CRATE" { open.push(b.at.pos) } }
+    for key in w.game_chests.keys_view() { if key.dim == dim { open.push(key.pos()) } }
+    for p in open {
+        if !w.lot_shared(who, lot) || w.lot_at(dim, p) != lot || w.placed.contains(cell_key(dim, p)) { continue }
+        w.belongs(dim, p, who)
+        w.bulk.insert(cell_key(dim, p), 1)
+        done.push(p)
+    }
+    let n = done.len()
+    if n == 0 { return "No chest here is waiting to be marked." }
+    let chests = if n == 1 { "1 old chest" } else { "$n old chests" }
+    let c = w.claims[lot.to_u64()].clone()
+    let others = c.partners.clone()
+    others.push(std.num.parse_u64(if c.holder.starts_with("p:") { c.holder[2..c.holder.len()].clone() } else { "0" }) ?? 0)
+    for s in w.sides { if w.member(s.who, c.owner) || c.owner == "p:${s.who}" || !c.owner.starts_with("b:") && w.member(std.num.parse_u64(c.owner[2..c.owner.len()]) ?? 0, s.account) { others.push(s.who) } }
+    let told: Vec<u64> = [who, 0]
+    for u in others {
+        if told.contains(u) { continue }
+        told.push(u)
+        w.letters.push((u, "$name marked $chests on ${if c.name == "" { "the land at ${c.x0} ${c.z0}" } else { c.name }} for their robots. Look at yours and type /robots notmine to take it back."))
+    }
+    let first: Vec<str> = []
+    for p in done { if first.len() < 8 { first.push(at_text(p)) } }
+    "Marked $chests as yours, at ${std.text.join(first, ", ")}${if n > 8 { " and ${n - 8} more" } else { "" }}. If one is somebody else's, look at it and type /robots notmine."
+}
+
+// ---- who sells it ----
+
+/// Where this player gets a thing: `buy` as in "You can buy it ...", and the cheapest shop that sends one, with its price.
+pub struct Seller { pub who: u64, pub item: u32, pub buy: str = "", pub shop: str = "", pub price: i64 = 0 }
+
+fn Work.seller(w: Work, who: u64, item: u32) -> Seller {
+    for s in w.sellers { if s.who == who && s.item == item { return s.clone() } }
+    Seller { who: who, item: item }
+}
+
+/// Has the host find out who sells what an order is short of; the next look can say it.
+fn Work.ask_sellers(mut w: Work, o: ShopOrder, p: Plan, no_crate: str) {
+    let want: Vec<u32> = []
+    for (item, _n) in p.missing { want.push(item) }
+    for gap in p.no_machine {
+        want.push(gap.item)
+        for m in w.t.machines { if m.role == .Machine && m.jobs.contains(gap.job) { want.push(w.t.item(m.id)) } }
+    }
+    if p.problems.contains(NO_LAB) { for m in w.t.machines { if m.lab { want.push(w.t.item(m.id)) } } }
+    if no_crate != "" { want.push(w.t.item("ship_crate")) }
+    for item in want { if !w.sellers.any({ s => s.who == o.owner && s.item == item }) && !w.sellers_asked.contains((o.owner, item)) { w.sellers_asked.push((o.owner, item)) } }
+}
+
+/// "You need a X for order #N: SHOP sells it for $P.", or "" when no shop sends a machine for the job.
+fn Work.machine_offer(w: Work, o: ShopOrder, fits: (MachineDef) -> bool) -> str {
+    let (best, price) = ("", 0i64)
+    for m in w.t.machines {
+        if m.role != .Machine || !fits(m) { continue }
+        let s = w.seller(o.owner, w.t.item(m.id))
+        if s.price > 0 && (price == 0 || s.price < price) {
+            price = s.price
+            best = "You need a ${m.display} for order #${o.id}: ${s.shop} sells it for ${ic_core.money(s.price)}."
+        }
+    }
+    best
+}
+
+/// A machine of theirs within reach of a robot of theirs that could do the job but is no part of this floor.
+fn Work.idle_machine(w: Work, o: ShopOrder, v: ShopView, job: u32) -> str {
+    for m in w.machines {
+        if m.dim != v.dim || v.spots.any({ s => s.pos == m.pos }) || !runs(w.t, m.kind, job) || !w.may_use(o.owner, m.dim, m.pos) { continue }
+        if !w.bots.any({ b => !b.packed && b.dim == m.dim && w.same_side(b.owner, o.owner) && b.block().dist_sqr(m.pos) < RANGE * RANGE }) { continue }
+        let reached = w.bots.any({ b => !b.packed && b.dim == m.dim && w.same_side(b.owner, o.owner) && b.covers(m.pos) })
+        return "Your ${w.t.machines[m.kind.to_u64()].display} at ${at_text(m.pos)} isn't assigned to your robot. ${if reached { "It is in reach: the robot cannot use it right now." } else { "Switch a robot to Auto, or add it with +/- machine (Shop floor > Crew)." }}"
+    }
+    ""
+}
+
+/// The fullest store around that has the thing and that robots do not take from.
+fn Work.other_store(w: Work, who: u64, v: ShopView, item: u32) -> Option<(i64, str)> {
+    let best: Option<(i64, str)> = .None
+    for i in 0..w.containers.len() {
+        let b = w.containers[i]
+        if b.at.dim != v.dim || v.boxes.contains(b.at.pos) || v.crate_at == .Some(b.at.pos) || !w.may_use(who, v.dim, b.at.pos) { continue }
+        if v.boxes.is_empty() || v.boxes[0].dist_sqr(b.at.pos) > RANGE * RANGE { continue }
+        let n: i64 = 0
+        for st in b.items { if st.id == item { n += st.count.to_i64() } }
+        if n > 0 && (match best { .Some(x) => n > x.0, .None => true }) { best = .Some((n, "the ${w.title(Cell { role: .Store, idx: i })} at ${at_text(b.at.pos)}")) }
+    }
+    best
+}
+
+/// What the player has to do, in short sentences: machines that are missing first, then what to buy and what to bring.
+fn Work.words(w: Work, o: ShopOrder, p: Plan, v: ShopView, crate_text: str) -> str {
+    let (machines, assign, buy, bring, other): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [], [])
+    let under: Vec<u32> = []
+    let quiet: Vec<str> = []
+    let supply = if v.boxes.len() > 0 && w.cell_at(v.dim, v.boxes[0]) is .Some(c) { "the ${w.title(c)} at ${at_text(v.boxes[0])}" } else { "" }
+    let unused = if w.bots.any({ b => !b.packed && w.same_side(b.owner, o.owner) }) { "The robot doesn't use that one." } else { "Your workers don't use that one." }
+    // The dearest part first: what hangs under a part that cannot be made is not worth saying.
+    let k = p.no_machine.len()
+    while k > 0 {
+        k -= 1
+        let gap = p.no_machine[k]
+        if under.contains(gap.item) || quiet.contains(gap.line) { continue }
+        quiet.push(gap.line.clone())
+        let idle = w.idle_machine(o, v, gap.job)
+        if idle != "" {
+            assign.push(idle)
+            continue
+        }
+        let shop = if gap.item == o.item { "" } else { w.seller(o.owner, gap.item).buy }
+        if shop == "" {
+            let offer = w.machine_offer(o, { m => m.jobs.contains(gap.job) })
+            machines.push(if offer == "" { "${gap.line}." } else { offer })
+            for i in gap.under { under.push(i) }
+            for s in gap.under_lines { quiet.push(s.clone()) }
+            continue
+        }
+        let name = w.t.items.name(gap.item)
+        buy.push("Buy ${gap.count} ${name} ${shop}.")
+        if supply != "" { buy.push("Put it in ${supply}.") }
+        for i in gap.under {
+            if w.other_store(o.owner, v, i) is .Some((n, at)) {
+                other.push("${n} ${w.t.items.name(i)} are in ${at}. ${unused}")
+                other.push("Making ${name} yourself needs a ${machine_for(w.t, gap.job)}.")
+            }
+            under.push(i)
+        }
+        for s in gap.under_lines { quiet.push(s.clone()) }
+    }
+    for s in p.problems {
+        if quiet.contains(s) { continue }
+        let offer = if s == NO_LAB { w.machine_offer(o, { m => m.lab }) } else { "" }
+        if s == NO_LAB { machines.push(if offer == "" { "${s}." } else { offer }) } else { other.push("${s}.") }
+    }
+    let short: Vec<str> = []
+    for (item, n) in p.missing {
+        if under.contains(item) { continue }
+        let name = w.t.items.name(item)
+        short.push("${n} ${name}")
+        bring.push("Need ${n} more ${name}${if w.t.makers[item.to_u64()].len() == 0 { " (no machine makes it)" } else { "" }}.")
+        bring.push(if supply == "" { "Put it in a chest or shelf on your land." } else { "Put ${n} ${name} in ${supply}." })
+        let there: i64 = 0
+        if w.other_store(o.owner, v, item) is .Some((some, at)) {
+            there = some
+            bring.push("${some} are in ${at}. ${unused}")
+        }
+        let shop = w.seller(o.owner, item).buy
+        if there < n && shop != "" { bring.push("You can buy it ${shop}.") }
+    }
+    let out: Vec<str> = []
+    if p.missing.len() > 1 && short.len() > 0 { out.push("Missing: ${std.text.join(short, ", ")}.") }
+    // The list of machines is never cut.
+    let keep = std.num.max(8, machines.len() + 6) + 1
+    for part in [machines, assign, buy, bring, other] { for s in part { if !out.contains(s) { out.push(s.clone()) } } }
+    if crate_text.len() > 0 {
+        let shop = w.seller(o.owner, w.t.item("ship_crate")).buy
+        out.push(if shop == "" { crate_text.clone() } else { crate_text.replace("Needs a Shipping Crate: craft it", "Needs a Shipping Crate: buy it ${shop} or craft it") })
+    }
+    if out.len() > keep {
+        out = out.slice(0, keep)
+        out.push("And more after that.")
+    }
+    std.text.join(out, " ")
+}

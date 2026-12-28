@@ -1,0 +1,495 @@
+namespace ic_mesh
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Draws the client's scene. Marrow draws all instances of a mesh in one go, so they are grouped by mesh.
+
+/// Parts gathered before the farthest are left out.
+const MAX_DRAWS: u64 = 12000
+/// Props whose light is looked up in one frame: of those just come, and of the others.
+const LIGHT_NEW: u64 = 256
+const LIGHT_MOST: u64 = 64
+/// Fewer things than this never fill a frame.
+const MANY: u64 = 400
+/// How deep below its engines the ground matters to a rocket.
+const GROUND_LOOK: f32 = 60.0f32
+/// Wide enough for a 21:9 window; the hook is not told the real shape.
+const WIDEST_ASPECT: f32 = 2.4f32
+const VIEW_DISTANCE: f32 = 256.0f32
+const MESH_KEY: u64 = 0x4D45534800000000u64
+const FLOOR_KEY: u64 = 18
+
+const FOLDER: str = "assets/indcomplex/data/mesh/"
+
+/// The uploaded models and the props they are drawn for.
+pub struct Draw {
+    pub models: MeshLib,
+    pub cast: Cast,
+    pub folk: Folk,
+    smoke: Smoke,
+    /// The twentieth of a second of the last look at the light.
+    lit: u64, lit_at: f64,
+    /// So many props are due for a look at their light.
+    due: f64,
+    pub drawn: u32,
+    /// Of how many meshes, and how many parts were left out because they did not fit.
+    pub kinds: u32,
+    pub cut: u64,
+    /// For measuring where time goes: 1 makes the list and draws none of it, 2 draws every part too small to see, 3 as many squares instead, 4 one part of each mesh.
+    pub trial: u8,
+    /// Nanoseconds of each step of making the list, added up while `trial` is 1, and when the last one ended.
+    pub laps: [u64; 8],
+    lap_at: u64,
+    /// A model had to be opened in this frame.
+    pub missing: bool,
+    /// Nanoseconds it took to open the atlas and the people, and over how many frames.
+    pub opened: [u64; 2],
+    open: Opening,
+    /// The longest step of opening models so far, in nanoseconds, and what it was.
+    pub slow: u64, pub slow_step: str,
+    /// `SKY_*`: which planet hangs in the sky here.
+    pub sky: u8,
+    planet: [u32; 5],
+    /// The finer pictures of the planet, and how many of their rows are painted.
+    fine: [u32; 2],
+    painted: u64,
+    row: Vec<u8>,
+    /// Ground to show where the game has none, for a webcast from afar.
+    pub floor: Vec<Patch>,
+    floor_meshes: [u32; 2],
+    /// Soft puffs of this frame that somebody else worked out.
+    pub fog: Vec<Fog>,
+    /// The number of the flight console, which `mod` writes on.
+    pub console: u16,
+    atlas: u32,
+    /// The atlas's file until all its rows are written, and how many are.
+    atlas_file: Vec<u8>, atlas_row: u64,
+    /// Atlas, puffs and people are there.
+    ready: bool,
+    /// The desktop machines of bench.blood and the picture of their colors.
+    bench_meshes: Vec<u32>,
+    bench_picture: u32,
+    /// What moves in the 3D printers, and by model which printer it is.
+    prints: Prints,
+    print_meshes: Vec<u32>,
+    printer: Vec<u8>,
+    /// Something in the pack was missing: said once, then left alone.
+    broken: bool,
+    /// What the last frame drew.
+    pub items: Vec<DrawItem>,
+    /// By mesh id: its triangles, and which model it is of, 65535 for none.
+    pub weight: Vec<(u32, u16)>,
+    sorted: Vec<marrow.MeshInstance>,
+    /// For each mesh id, where its run in `sorted` starts.
+    starts: Vec<u32>,
+    /// The things in sight, nearest first; only filled when there are many.
+    order: Vec<u32>,
+}
+
+pub fn Draw.new() -> Draw {
+    let models = MeshLib.new()
+    let cast = Cast.new(models)
+    let printer: Vec<u8> = []
+    for m in models.models { printer.push(printer_of(m.ident_id)) }
+    let console: u16 = 65535u16
+    for i in 0..models.models.len() { if models.models[i].ident_id == "flight_console" { console = i.to_u16() } }
+    Draw {
+        models: models, cast: cast, folk: Folk.new(), smoke: Smoke.new(), lit: 0, lit_at: 0.0, due: 0.0, drawn: 0, kinds: 0, cut: 0, trial: 0, laps: [0; 8], lap_at: 0, missing: false, opened: [0; 2], atlas_file: [], atlas_row: 0, ready: false, open: Opening { model: 0, raw: [], packed: [], ids: [] }, slow: 0, slow_step: "", sky: SKY_NONE, planet: [0u32; 5], fine: [0u32; 2], painted: 0, row: [], floor: [], fog: [], floor_meshes: [0u32; 2], console: console, atlas: 0, bench_meshes: [], bench_picture: 0,
+        prints: Prints.new(), print_meshes: [], printer: printer, broken: false,
+        items: Vec.with_capacity<DrawItem>(MAX_DRAWS), weight: [],
+        sorted: Vec.filled<marrow.MeshInstance>(MOST_PARTS, marrow.MeshInstance.identity()),
+        starts: [], order: [],
+    }
+}
+
+priv fn read_file(name: str) -> Vec<u8> needs { marrow.Assets } {
+    let key = std.hash.xxh64("${FOLDER}${name}", 0)
+    let probe: [u8; 1] = [0u8]
+    let size = marrow.Assets.read_asset(key, mut probe)
+    if size <= 0 { return [] }
+    let out = Vec.filled<u8>(size.to_u64(), 0u8)
+    if marrow.Assets.read_asset(key, mut out) != size { return [] }
+    inflated(out)
+}
+
+/// Uploads one mesh under a key of its own; 0 for an empty one.
+fn Draw.upload(mut draw: Draw, key: u64, shape: Geometry, texture: u32) -> u32 needs { marrow.Gpu } {
+    if shape.indices.len() == 0 { return 0u32 }
+    let id = marrow.Gpu.mesh_upload_v32(MESH_KEY + key, shape.verts, shape.indices, 0u32)
+    if id != 0u32 {
+        let _: bool = marrow.Gpu.mesh_set_texture(id, texture)
+        while draw.starts.len() < id.to_u64() + 2 { draw.starts.push(0u32) }
+        while draw.weight.len() <= id.to_u64() { draw.weight.push((0u32, 65535u16)) }
+        draw.weight[id.to_u64()] = ((shape.indices.len() / 3).to_u32(), 65535u16)
+    }
+    id
+}
+
+/// Rows of the atlas that are written at once.
+const ATLAS_STRIP: u64 = 32
+
+/// The next step of what everything needs: the atlas, strip by strip, then puffs and flames, then the people. False when a file is missing.
+priv fn Draw.begin_step(mut draw: Draw) -> bool needs { marrow.Core, marrow.Gpu, marrow.Assets } {
+    if draw.atlas == 0u32 {
+        if draw.atlas_file.len() == 0 {
+            draw.atlas_file = read_file("atlas.bin")
+            return atlas_size(draw.atlas_file) is .Some(_)
+        }
+        let .Some((w, h)) = atlas_size(draw.atlas_file) else { return false }
+        draw.atlas = marrow.Gpu.texture_upload_rgba8(w.to_u32(), h.to_u32(), Vec.filled<u8>(w * h * 4, 0u8), 0u32)
+        return draw.atlas != 0u32
+    }
+    if atlas_size(draw.atlas_file) is .Some((w, h)) {
+        if !marrow.Gpu.texture_write_rgba8(draw.atlas, 0u32, draw.atlas_row.to_u32(), w.to_u32(), ATLAS_STRIP.to_u32(), atlas_rows(draw.atlas_file, draw.atlas_row, ATLAS_STRIP)) { return false }
+        draw.atlas_row += ATLAS_STRIP
+        if draw.atlas_row >= h { draw.atlas_file = [] }
+        return true
+    }
+    if draw.models.fx_meshes[0] == 0u32 {
+        let puff = marrow.Gpu.texture_upload_rgba8(FX_TEX_W, FX_TEX_H, puff_pixels(), marrow.TEX_FLAG_LINEAR)
+        for i in 0..8u64 { draw.models.fx_meshes[i] = draw.upload(i + 1, puff_quad(i), puff) }
+        return puff != 0u32 && draw.models.fx_meshes[0] != 0u32
+    }
+    if draw.models.flames[0] == 0u32 {
+        let fire = marrow.Gpu.texture_upload_rgba8(FLAME_W, FLAME_H, flame_pixels(), marrow.TEX_FLAG_LINEAR)
+        for i in 0..7u64 { draw.models.flames[i] = draw.upload(i + 9, flame_shape(i), fire) }
+        return draw.models.flames[0] != 0u32
+    }
+    draw.people_step()
+    draw.ready = draw.folk.wardrobe.shapes.len() > 0 && draw.folk.made.len() > 0
+    true
+}
+
+/// Steps for a moment in the first frames of a world, with or without anything to show, so that it is over before there is something to see.
+priv fn Draw.begin(mut draw: Draw) needs { marrow.Core, marrow.Gpu, marrow.Assets } {
+    let start = marrow.Core.monotonic_ns()
+    let last = start
+    while !draw.ready && (last == start || last - start < LOAD_NS) {
+        let what = if draw.atlas == 0u32 { if draw.atlas_file.len() == 0 { "reading the atlas" } else { "making the atlas" } } else if draw.atlas_file.len() > 0 { "a strip of the atlas" }
+            else if draw.models.flames[0] == 0u32 { "puffs and flames" } else { "the people" }
+        if !draw.begin_step() {
+            draw.broken = true
+            marrow.Core.log(marrow.LogLevel.Error, "the model pictures are missing, so nothing is drawn")
+            return
+        }
+        let t = marrow.Core.monotonic_ns()
+        draw.note_step(t - last, what)
+        last = t
+    }
+    draw.missing = true
+    draw.opened[0] += last - start
+    draw.opened[1] += 1
+}
+
+/// Remembers the longest step of opening things.
+priv fn Draw.note_step(mut draw: Draw, took: u64, what: str) {
+    if took <= draw.slow { return }
+    draw.slow = took
+    draw.slow_step = what.clone()
+}
+
+/// The planet, made when it is first in the sky.
+priv fn Draw.raise_planet(mut draw: Draw) needs { marrow.Gpu } {
+    let globe = marrow.Gpu.texture_upload_rgba8(GLOBE_W.to_u32(), GLOBE_H.to_u32(), globe_pixels(), marrow.TEX_FLAG_LINEAR)
+    let shade = marrow.Gpu.texture_upload_rgba8(SHADE_W.to_u32(), SHADE_H.to_u32(), shade_pixels(), marrow.TEX_FLAG_LINEAR)
+    let clear = Vec.filled<u8>(FINE_W * FINE_H * 4, 0u8)
+    for i in 0..2u64 { draw.fine[i] = marrow.Gpu.texture_upload_rgba8(FINE_W.to_u32(), FINE_H.to_u32(), clear, marrow.TEX_FLAG_LINEAR) }
+    let pictures = [globe, draw.fine[0], draw.fine[1], shade, shade]
+    for i in 0..5u64 { draw.planet[i] = draw.upload(i + 16, planet_shape(i), pictures[i]) }
+}
+
+/// Paints on at the planet's finer picture for a moment.
+priv fn Draw.paint_planet(mut draw: Draw) needs { marrow.Core, marrow.Gpu } {
+    let start = marrow.Core.monotonic_ns()
+    let row = std.mem.take(mut draw.row)
+    while draw.painted < FINE_H && marrow.Core.monotonic_ns() - start < FINE_NS {
+        for half in 0..2u64 {
+            let y = fine_row(draw.painted, half, mut row)
+            let _: bool = marrow.Gpu.texture_write_rgba8(draw.fine[half], 0u32, y.to_u32(), FINE_W.to_u32(), 1u32, row)
+        }
+        draw.painted += 1
+    }
+    draw.row = move row
+}
+
+/// A model file on its way to the graphics card: `ids` are the meshes that are there already. Nothing is open without `packed`.
+struct Opening { model: u64, raw: Vec<u8>, packed: Vec<Packed>, ids: Vec<u32> }
+
+/// Reads one file, for every model that is made from it. They count as loaded from now on, and have nothing to draw until `load_step` is through.
+priv fn Draw.load_begin(mut draw: Draw, first: u64) needs { marrow.Core, marrow.Assets } {
+    let file = draw.models.models[first].file.clone()
+    let raw = read_file("${file}.bin")
+    let packed: Vec<Packed> = []
+    for i in 0..draw.models.models.len() {
+        if draw.models.models[i].file == file { packed = Model.read(mut draw.models.models[i], raw) }
+    }
+    if packed.len() == 0 { marrow.Core.log(marrow.LogLevel.Warn, "cannot read the model ${draw.models.models[first].ident_id}") }
+    draw.open = Opening { model: first, raw: move raw, packed: move packed, ids: [] }
+}
+
+/// Uploads the next mesh of the open file. After the last one its shadow follows, and all of it is seen at once.
+priv fn Draw.load_step(mut draw: Draw) needs { marrow.Gpu } {
+    let first = draw.open.model
+    let n = draw.open.ids.len()
+    let key = (first + 1) * 1024 + n
+    if n < draw.open.packed.len() {
+        let shape = unpack(draw.open.raw, draw.open.packed[n])
+        let id = draw.upload(key, shape, draw.atlas)
+        if id != 0u32 { draw.weight[id.to_u64()].1 = first.to_u16() }
+        draw.open.ids.push(id)
+        return
+    }
+    let shadow: u32 = 0
+    if shadow_of(draw.open.raw) is .Some((patch, picture)) {
+        let dark = marrow.Gpu.texture_upload_rgba8(SHADOW_SIZE.to_u32(), SHADOW_SIZE.to_u32(), picture, marrow.TEX_FLAG_LINEAR)
+        shadow = draw.upload(key, patch, dark)
+    }
+    let done = std.mem.take(mut draw.open.ids)
+    done.push(shadow)
+    done.push(0u32)
+    let file = draw.models.models[first].file.clone()
+    for i in 0..draw.models.models.len() {
+        if draw.models.models[i].file == file { Model.set_meshes(mut draw.models.models[i], done) }
+    }
+    draw.open.raw = []
+    draw.open.packed = []
+}
+
+/// So long may opening models take in one frame; one step is always done.
+const LOAD_NS: u64 = 2000000
+
+/// Opens models that are not there yet, those of the nearest things first, for a moment each frame. One that is too big for the moment goes on in the next.
+priv fn Draw.load_next(mut draw: Draw, camera: [f64; 3]) needs { marrow.Core, marrow.Gpu, marrow.Assets } {
+    let start = marrow.Core.monotonic_ns()
+    let last = start
+    draw.missing = false
+    while !draw.missing || last - start < LOAD_NS {
+        let reads = draw.open.packed.len() == 0
+        if reads {
+            let .Some(model) = nearest_missing(draw.models, draw.cast.views, camera) else { return }
+            draw.load_begin(model)
+        } else { draw.load_step() }
+        draw.missing = true
+        let t = marrow.Core.monotonic_ns()
+        if t - last > draw.slow { draw.note_step(t - last, "${if reads { "reading" } else { "a part of" }} ${draw.models.models[draw.open.model].ident_id}") }
+        last = t
+    }
+}
+
+/// Which model that is not there yet the nearest thing has.
+pub fn nearest_missing(models: MeshLib, views: [MachineView], camera: [f64; 3]) -> Option<u64> {
+    let out: Option<u64> = .None
+    let least = std.f64.INFINITY
+    for v in views {
+        let model = v.model.to_u64()
+        if model >= models.models.len() || models.models[model].loaded { continue }
+        let (x, y, z) = (v.x - camera[0], v.y - camera[1], v.z - camera[2])
+        let d = x * x + y * y + z * z
+        if d < least {
+            least = d
+            out = .Some(model)
+        }
+    }
+    out
+}
+
+priv fn host_flags(flags: u16) -> u16 {
+    let host = marrow.MESH_FLAG_WORLD_LIT
+    if (flags & DI_BILLBOARD) != 0u16 { host |= marrow.MESH_FLAG_BILLBOARD }
+    if (flags & DI_TRANSLUCENT) != 0u16 { host |= marrow.MESH_FLAG_TRANSLUCENT }
+    if (flags & DI_CUTOUT) != 0u16 { host |= marrow.MESH_FLAG_CUTOUT }
+    if (flags & DI_UNSHADED) != 0u16 { host |= marrow.MESH_FLAG_UNSHADED }
+    host
+}
+
+priv fn instance_of(item: DrawItem) -> marrow.MeshInstance {
+    marrow.MeshInstance {
+        rel_pos_sx: [item.x, item.y, item.z, item.scale],
+        quat: [item.quat_q.x, item.quat_q.y, item.quat_q.z, item.quat_q.w],
+        scale_yz: [item.scale, item.scale * item.long],
+        uv_rect: tile_rect(item.tile),
+        rgba_le: marrow.pack_rgba_le(item.tint),
+        light_mat: [item.light_blk, item.light_sky, item.emissive / 5u8, 255u8],
+        meta: [0u16, 0u16, host_flags(item.flags), 0u16],
+    }
+}
+
+/// Counting sort of `items` by mesh, then one call per mesh.
+priv fn Draw.submit(mut draw: Draw) needs { marrow.Gpu } {
+    let i: u64 = 0
+    while i < draw.starts.len() {
+        draw.starts[i] = 0u32
+        i += 1
+    }
+    for item in draw.items { draw.starts[item.mesh.to_u64() + 1] += 1u32 }
+    i = 1
+    while i < draw.starts.len() {
+        draw.starts[i] += draw.starts[i - 1]
+        i += 1
+    }
+    for item in draw.items {
+        let at = draw.starts[item.mesh.to_u64()]
+        draw.sorted[at.to_u64()] = instance_of(item)
+        draw.starts[item.mesh.to_u64()] = at + 1u32
+    }
+    draw.kinds = 0
+    if draw.trial == 1u8 { return }
+    if draw.trial > 1u8 {
+        for k in 0..draw.items.len() {
+            draw.sorted[k].rel_pos_sx[3] = 0.0f32
+            draw.sorted[k].scale_yz = [0.0f32; 2]
+        }
+        // Four corners, as often as there are parts: what a part costs.
+        if draw.trial == 3u8 && draw.items.len() > 0 {
+            marrow.Gpu.mesh_draw_instanced(draw.models.fx_meshes[0], draw.sorted[0..draw.items.len()])
+            return
+        }
+    }
+    // Each start now holds the end of its run.
+    let from: u64 = 0
+    i = 0
+    while i < draw.starts.len() {
+        let end = draw.starts[i].to_u64()
+        if end > from {
+            draw.kinds += 1
+            marrow.Gpu.mesh_draw_instanced(i.to_u32(), draw.sorted[from..(if draw.trial == 4u8 { from + 1 } else { end })])
+        }
+        from = std.num.max(from, end)
+        i += 1
+    }
+}
+
+/// The brighter of the air above a thing and the air in front of it: the blocks it stands in are dark.
+priv fn Draw.light_of(draw: Draw, dim: i32, i: u64) -> Option<(u8, u8)> needs { marrow.WorldRead } {
+    let v = draw.cast.views[i]
+    if is_person(v.model) {
+        let x = std.f64.floor(v.x).to_i32()
+        let z = std.f64.floor(v.z).to_i32()
+        if !marrow.WorldRead.is_loaded(dim, x >> 4, z >> 4) { return .None }
+        return .Some(marrow.WorldRead.light_at(dim, x, std.f64.floor(v.y + 1.2).to_i32(), z))
+    }
+    let m = draw.models.models[v.model.to_u64()]
+    let q = rotq(1u8, v.name_yaw)
+    let machine = v.model.to_u64() < MACHINE_COUNT
+    let out: Option<(u8, u8)> = .None
+    for k in 0..2u64 {
+        let side = if machine { 0.5f32 } else { 0.0f32 }
+        let ahead = if !machine { 0.0f32 } else if k == 0 { m.depth_d.to_f32() - 0.5f32 } else { m.depth_d.to_f32() + 0.5f32 }
+        let up = if k == 0 && machine { m.height_h.to_f64() + 0.5 } else if k == 0 { 1.5 } else { 0.5 }
+        let at = qrot(q, side, 0.0f32, ahead)
+        let x = std.f64.floor(v.x + at[0].to_f64()).to_i32()
+        let z = std.f64.floor(v.z + at[2].to_f64()).to_i32()
+        // A chunk that is not there yet reads as pitch dark.
+        if !marrow.WorldRead.is_loaded(dim, x >> 4, z >> 4) { continue }
+        let (block, sky) = marrow.WorldRead.light_at(dim, x, std.f64.floor(v.y + up).to_i32(), z)
+        let was = out ?? (0u8, 0u8)
+        out = .Some((std.num.max(was.0, block), std.num.max(was.1, sky)))
+    }
+    out
+}
+
+/// Looks up the light of prop `i`, and what is below it if it is a burning rocket or has its searchlight on.
+priv fn Draw.light(mut draw: Draw, dim: i32, i: u64) needs { marrow.WorldRead } {
+    let model = draw.cast.views[i].model
+    if model.to_u64() >= draw.models.models.len() && !is_person(model) { return }
+    if draw.light_of(dim, i) is .Some((block, sky)) {
+        draw.cast.set_light(i, marrow.pack_mesh_light(block), marrow.pack_mesh_light(sky))
+    }
+    let v = draw.cast.views[i]
+    if v.far_seen && v.lit != 0 || searches(draw.models, v) {
+        let from = marrow.Vec3d { x: v.x, y: v.y - 0.1, z: v.z }
+        let hit = marrow.WorldRead.raycast(dim, from, marrow.Vec3d { x: 0.0, y: -1.0, z: 0.0 }, GROUND_LOOK)
+        draw.cast.set_ground(i, match hit { .Some(h) => h.hit_pos.y, .None => v.y - 10000.0 })
+    }
+}
+
+/// New props first, then all in turn, each one twice a second as long as that is not too many for one frame.
+priv fn Draw.relight(mut draw: Draw, dim: i32, now: f64) needs { marrow.WorldRead } {
+    let n = draw.cast.views.len()
+    let past = std.f64.clamp(now - draw.lit_at, 0.0, 0.25)
+    draw.lit_at = now
+    let fresh: u64 = 0
+    for i in 0..n {
+        if fresh == LIGHT_NEW { break }
+        if draw.cast.first_light(i) {
+            draw.light(dim, i)
+            fresh += 1
+        }
+    }
+    draw.due = std.f64.min(draw.due + n.to_f64() * past * 2.0, std.num.min(n, LIGHT_MOST).to_f64())
+    while draw.due >= 1.0 && fresh < LIGHT_NEW {
+        draw.due -= 1.0
+        draw.lit = (draw.lit + 1) % n
+        draw.light(dim, draw.lit)
+    }
+}
+
+/// Ends step `i`; step 0 is what went before the first.
+priv fn Draw.lap(mut draw: Draw, i: u64) needs { marrow.Core } {
+    if draw.trial != 1u8 { return }
+    let t = marrow.Core.monotonic_ns()
+    if i > 0 { draw.laps[i] += t - draw.lap_at } else { draw.laps[0] += 1 }
+    draw.lap_at = t
+}
+
+/// Draws everything on the stage as it is at `now`, the clock the stage was fed with.
+pub fn Draw.frame(mut draw: Draw, stage: ic_scene.Stage, now: f64) -> u32 needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.Assets } {
+    if draw.broken { return 0u32 }
+    if !draw.ready {
+        draw.begin()
+        return 0u32
+    }
+    draw.lap(0)
+    draw.cast.follow(draw.models, stage, now)
+    draw.lap(1)
+    let camera = marrow.Gpu.camera_pose()
+    draw.load_next([camera.x, camera.y, camera.z])
+    draw.relight(camera.dim, now)
+    // The stage only ever holds the player's own dimension.
+    let view = View.default()
+    view.cam_x = camera.x
+    view.cam_y = camera.y
+    view.cam_z = camera.z
+    view.name_yaw = camera.yaw
+    view.pitch = camera.pitch
+    view.fov_y = marrow.Gpu.camera_state().fov_deg
+    view.aspect = WIDEST_ASPECT
+    view.max_dist = VIEW_DISTANCE
+    if draw.sky != SKY_NONE && draw.planet[0] == 0u32 { draw.raise_planet() }
+    if !draw.floor.is_empty() && draw.floor_meshes[0] == 0u32 {
+        for i in 0..2u64 {
+            let size = if i == 0 { LAND_PIXELS.to_u32() } else { PAVED_PIXELS.to_u32() }
+            let picture = marrow.Gpu.texture_upload_rgba8(size, size, floor_pixels(i == 1), marrow.TEX_FLAG_LINEAR)
+            draw.floor_meshes[i] = draw.upload(FLOOR_KEY + i, floor_shape(), picture)
+        }
+    }
+    if draw.sky == SKY_ORBIT && draw.painted < FINE_H { draw.paint_planet() }
+    draw.items.clear()
+    let items = std.mem.take(mut draw.items)
+    draw_planet(draw.planet, draw.sky, now, mut items)
+    draw_floor(draw.floor_meshes, draw.floor, view, mut items)
+    draw.lap(2)
+    let first = items.len()
+    if draw.cast.views.len() > MANY { nearest_first(draw.cast.views.view_of(), view, mut draw.order) } else { draw.order.clear() }
+    draw.lap(3)
+    draw.drawn = draw_frame(draw.models, draw.cast.views.view_of(), draw.order.view_of(), view, { item =>
+        if items.len() < MAX_DRAWS { items.push(item) }
+    })
+    draw.lap(4)
+    draw_flames(draw.models, draw.cast.views.view_of(), view, mut items)
+    draw_searchlights(draw.models, draw.cast.views.view_of(), view, mut items)
+    draw.smoke.follow(draw.models, draw.cast.views.view_of(), now)
+    draw.smoke.draw(draw.models, view, now, 240u8, mut items)
+    draw_fog(draw.models, draw.fog, view, mut items)
+    items.truncate(MAX_DRAWS)
+    draw.items = move items
+    draw.lap(5)
+    draw.people(view, now)
+    draw.lap(6)
+    draw.cut = draw.items.len()
+    cut_far(mut draw.items, first, MOST_PARTS)
+    draw.cut -= draw.items.len()
+    draw.drawn = draw.items.len().to_u32()
+    draw.submit()
+    draw.printers(view)
+    draw.lap(7)
+    draw.drawn
+}

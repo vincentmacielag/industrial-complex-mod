@@ -1,0 +1,352 @@
+namespace ic_move
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(Copy)
+pub struct AirTouch {
+    pub client_side: bool,
+    pub hcol: bool,
+    pub vcol: bool,
+}
+
+fn clamp_f32_air(value: f32, low: f32, high: f32) -> f32 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+fn wrap_deg_f32_air(value: f32) -> f32 {
+    let out = value % 360.0f32
+    if out >= 180.0f32 { out - 360.0f32 } else if out < -180.0f32 { out + 360.0f32 } else { out }
+}
+
+fn min_f32_air(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+fn max_f32_air(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+// Pure helicopter tick: base serverTick/fuel/damage, V2.filterControls and
+// Helicopter.physics (server branch; client-side input path is selected by client_side).
+pub fn step_heli(mut moves: Move, index: u64, client_side: bool) -> Wanted {
+    let hot = moves.t.hot[moves.v[index].profile.to_u64()]
+    let rules = moves.t.rules
+    let tick_before = moves.v[index].tick.to_u64()
+    let tick = tick_before + 1
+    moves.v[index].tick = tick.to_u32()
+
+    let old_yaw = moves.v[index].yaw
+    let old_vx = moves.v[index].vx
+    let old_vy = moves.v[index].vy
+    let old_vz = moves.v[index].vz
+    let on_ground = moves.v[index].on_ground != 0
+
+    let fwd0 = moves.v[index].in_fwd.to_f32()
+    let steer0 = moves.v[index].in_steer.to_f32()
+    let thr0 = moves.v[index].in_throttle.to_f32()
+    let raw_flags = moves.v[index].in_flags
+    let raw_driver = moves.v[index].in_driver != 0
+    let driver = raw_driver && hot.controls
+    let ai_fwd = moves.v[index].in_ai_fwd.to_f32()
+    let ai_steer = moves.v[index].in_ai_steer.to_f32()
+    let ai_pitch = moves.v[index].in_ai_pitch.to_f32()
+    let look_yaw = moves.v[index].in_look_yaw.to_f32()
+    let look_pitch = moves.v[index].in_look_pitch.to_f32()
+    let ai_request = ai_fwd != 0.0f32 || ai_steer != 0.0f32 || ai_pitch != 0.0f32
+
+    let flags = moves.v[index].flags
+    let flags_in = flags
+    let dmg = moves.v[index].dmg
+    let fuel_f = moves.v[index].fuel.to_f32()
+    let burn_acc_f = moves.v[index].burn_acc.to_f32()
+    let health = moves.v[index].health
+    let health_in = health
+    let burn_ticks = moves.v[index].burn_ticks
+    let removed = moves.v[index].removed
+    let wrecked = moves.v[index].wrecked
+    let wreck_timer = moves.v[index].wreck_timer
+    let needs_fuel = driver && hot.needs_fuel
+    let out_level = rules.fuel_out_level.to_f32()
+    let low_frac = rules.fuel_low_frac.to_f32()
+    let warn: u8 = 0
+
+    let burning_before = (flags & 64) != 0
+    let engine_out_before = (needs_fuel && fuel_f <= out_level) || (dmg & 2) != 0
+        || (dmg & 32) != 0 || burning_before
+    if (driver || ai_request) && !engine_out_before {
+        if (flags & 1) == 0 { flags = flags + 1 }
+    } else if (flags & 1) != 0 {
+        flags = flags - 1
+    }
+    if burning_before {
+        if burn_ticks <= 1 {
+            burn_ticks = 0
+            removed = 1
+            if (flags & 1) != 0 { flags = flags - 1 }
+        } else {
+            burn_ticks = burn_ticks - 1
+        }
+    } else if health <= 0.0 && tick > rules.wreck_after_ticks.to_u64() {
+        health = 0.0
+        if (flags & 64) == 0 { flags = flags + 64 }
+        if (flags & 1) != 0 { flags = flags - 1 }
+        if (flags & 32) != 0 { flags = flags - 32 }
+        if (flags & 16) != 0 { flags = flags - 16 }
+        let offset = (tick % rules.wreck_burn_span.to_u64()).to_u32()
+        burn_ticks = rules.wreck_burn_base + offset
+    }
+
+    // V2.tick fuel burn. The original server tick resets xo/zo before serverTick,
+    // so V2.load's horizontal displacement is zero and the heli load is 0.45F.
+    let burning = (flags & 64) != 0
+    if needs_fuel && !burning && (flags & 1) != 0 {
+        let before = fuel_f
+        let step = hot.fuel_per.to_f32() * 0.45f32
+        burn_acc_f = burn_acc_f + step
+        if burn_acc_f >= rules.fuel_burn_batch.to_f32() || burn_acc_f >= before {
+            let raw = before - burn_acc_f
+            let clamped = clamp_f32_air(raw, 0.0f32, hot.fuel_cap.to_f32())
+            let diff = clamped - before
+            let abs_diff = if diff < 0.0f32 { -diff } else { diff }
+            if abs_diff > rules.fuel_set_epsilon.to_f32() {
+                fuel_f = clamped
+            }
+            burn_acc_f = 0.0f32
+            let cap_f = hot.fuel_cap.to_f32()
+            let frac = fuel_f / cap_f
+            let before_frac = before / cap_f
+            if frac <= low_frac && before_frac > low_frac { warn = warn | 1 }
+            if fuel_f <= out_level && before > out_level { warn = warn | 2 }
+        }
+    }
+
+    // HeavyLift.serverTick (after VehicleBase.serverTick): flag 4 is its landed/stationary flag.
+    if hot.speed_mul_hooked > 0.0 {
+        let still = on_ground && old_vx * old_vx + old_vz * old_vz < 4.0e-4
+        if still {
+            if (flags & 4) == 0 { flags = flags + 4 }
+        } else if (flags & 4) != 0 {
+            flags = flags - 4
+        }
+    }
+
+    moves.v[index].flags = flags
+    moves.v[index].fuel = fuel_f.to_f64()
+    moves.v[index].burn_acc = burn_acc_f.to_f64()
+    moves.v[index].health = health
+    moves.v[index].burn_ticks = burn_ticks
+    moves.v[index].removed = removed
+    moves.v[index].wrecked = wrecked
+    moves.v[index].wreck_timer = wreck_timer
+    moves.v[index].want_warn = warn
+
+    let burning_now = (flags & 64) != 0
+    let engine_out = (needs_fuel && fuel_f <= out_level) || (dmg & 2) != 0
+        || (dmg & 32) != 0 || burning_now
+    let power: f32 = if engine_out {
+        0.0f32
+    } else if (dmg & 1) != 0 {
+        if tick % rules.engine_flash_period.to_u64() < rules.engine_flash_off.to_u64() {
+            0.0f32
+        } else {
+            rules.engine_flash_power.to_f32()
+        }
+    } else {
+        1.0f32
+    }
+
+    let fwd = fwd0
+    let steer = steer0
+    let thr = thr0
+    let in_flags = raw_flags
+    if removed == 0 && power < 1.0f32 {
+        fwd = fwd * power
+        thr = thr * power
+        if power <= 0.0f32 {
+            in_flags = in_flags & 0xffff_ffbfu32
+        }
+    }
+    let _ = thr
+
+    if moves.v[index].slung != 0 {
+        return Wanted { vx: 0.0, vy: 0.0, vz: 0.0, yaw: old_yaw, warn: warn }
+    }
+
+    let powered = driver || ai_request
+    let engine = powered && power > 0.0f32
+    let autorot = powered && engine_out && !burning_now
+    let yaw = old_yaw.to_f32()
+    let tail_spin = moves.v[index].tail_spin.to_f32()
+    let flare_left = moves.v[index].flare_left
+    let vertical_input: f64 = 0.0
+    let fwd_p = fwd
+    let strafe_p = steer
+
+    if driver && client_side {
+        if (in_flags & 8) != 0 { vertical_input += 1.0 }
+        if (in_flags & 16) != 0 { vertical_input -= 1.0 }
+        let dy = wrap_deg_f32_air(look_yaw - yaw)
+        yaw = yaw + clamp_f32_air(dy, -3.8f32, 3.8f32)
+        if (dmg & 16) != 0 && !on_ground {
+            tail_spin = min_f32_air(4.6f32, tail_spin + 0.08f32)
+            yaw = yaw + tail_spin
+        } else {
+            tail_spin = max_f32_air(0.0f32, tail_spin - 0.2f32)
+        }
+    } else if !driver {
+        vertical_input = ai_pitch.to_f64()
+        yaw = yaw - (ai_steer * 2.2f32)
+        strafe_p = 0.0f32
+    }
+
+    let rad = (yaw * rules.deg_to_rad.to_f32()).to_f64()
+    let (sin_rad, cos_rad) = ic_core.sin_cos(rad)
+    let head_x = -sin_rad
+    let head_z = cos_rad
+    let left_z = head_x * -1.0
+    let forward_speed = old_vx * head_x + old_vz * head_z
+    let lateral_speed = old_vx * head_z + old_vz * left_z
+    let new_vx = 0.0
+    let new_vy = 0.0
+    let new_vz = 0.0
+
+    if engine {
+        let mul = if moves.v[index].hooked != 0 && hot.speed_mul_hooked > 0.0 {
+            hot.speed_mul_hooked
+        } else {
+            hot.speed_mul
+        }
+        let max_speed = 0.78 * mul
+        forward_speed += (fwd_p.to_f64() * max_speed - forward_speed) * 0.045
+        lateral_speed += (strafe_p.to_f64() * max_speed * 0.6 - lateral_speed) * 0.045
+        let vy_target = vertical_input * 0.38
+        let velocity_y = old_vy + (vy_target - old_vy) * 0.08
+        new_vx = head_x * forward_speed + head_z * lateral_speed
+        new_vy = velocity_y
+        new_vz = head_z * forward_speed + left_z * lateral_speed
+    } else if autorot && driver && !on_ground {
+        let flaring = client_side && (in_flags & 8) != 0 && flare_left > 0
+        if flaring { flare_left = flare_left - 1 }
+        let max_speed = 0.39
+        forward_speed += (fwd_p.to_f64() * max_speed - forward_speed) * 0.02
+        lateral_speed += (strafe_p.to_f64() * max_speed * 0.5 - lateral_speed) * 0.02
+        let vy_t = if flaring { -0.07 } else { -0.27 }
+        let k = if flaring { 0.12 } else { 0.05 }
+        let velocity_y = old_vy + (vy_t - old_vy) * k
+        new_vx = head_x * forward_speed + head_z * lateral_speed
+        new_vy = velocity_y
+        new_vz = head_z * forward_speed + left_z * lateral_speed
+    } else {
+        if on_ground { flare_left = 45 }
+        forward_speed *= 0.9
+        lateral_speed *= 0.9
+        let vy0 = if old_vy - 0.03 > -0.32 { old_vy - 0.03 } else { -0.32 }
+        let velocity_y = if on_ground {
+            if vy0 < -0.01 { vy0 } else { -0.01 }
+        } else {
+            vy0
+        }
+        new_vx = head_x * forward_speed + head_z * lateral_speed
+        new_vy = velocity_y
+        new_vz = head_z * forward_speed + left_z * lateral_speed
+    }
+    let _ = look_pitch
+
+    moves.v[index].yaw = yaw.to_f64()
+    moves.v[index].tail_spin = tail_spin.to_f64()
+    moves.v[index].flare_left = flare_left
+    moves.v[index].pitch_vel = moves.v[index].pitch_vel
+    let _ = flags_in
+    let _ = health_in
+    let _ = steer
+    let _ = moves.v[index].rotor_angle
+    Wanted { vx: new_vx, vy: new_vy, vz: new_vz, yaw: yaw.to_f64(), warn: warn }
+}
+
+// Original collision damage after the host clipped the move. Uses the pre-physics
+// velocity left in state, exactly like Helicopter.physics' fall/v snapshots.
+pub fn finish_heli(mut moves: Move, index: u64, touch: AirTouch, roll: u32) {
+    if moves.v[index].slung != 0 { return }
+    let old_vx = moves.v[index].vx
+    let old_vy = moves.v[index].vy
+    let old_vz = moves.v[index].vz
+    if !touch.client_side && touch.vcol && old_vy < -0.42 {
+        crash_damage(mut moves, index, round_f32(-old_vy * 55.0), roll)
+    }
+    if !touch.client_side && touch.hcol && ic_core.sqrt(old_vx * old_vx + old_vz * old_vz) > 0.55 {
+        crash_damage(mut moves, index, 14.0, roll)
+    }
+}
+
+// VehicleBase.clientVisuals + Helicopter.visualTick after the host wrote the
+// post-move position, on_ground/in_water, yaw, flags, fuel, dmg and tick.
+pub fn visual_heli(mut moves: Move, index: u64, prev_yaw: f64, moved_x: f64, moved_y: f64,
+    moved_z: f64) {
+    let hot = moves.t.hot[moves.v[index].profile.to_u64()]
+    let rules = moves.t.rules
+    let yaw = moves.v[index].yaw.to_f32()
+    let rad = (yaw * rules.deg_to_rad.to_f32()).to_f64()
+    let (sin_rad, cos_rad) = ic_core.sin_cos(rad)
+    let head_x = -sin_rad
+    let head_z = cos_rad
+    let signed = moved_x * head_x + moved_z * head_z
+
+    let vis0 = moves.v[index].vis_speed.to_f32()
+    let diff = (abs_f64(signed) - vis0.to_f64()).to_f32()
+    let vis = vis0 + diff * 0.35f32
+    moves.v[index].vis_speed = vis.to_f64()
+    moves.v[index].last_vis_signed = signed
+    let yaw_rate = wrap_deg_f32_air(yaw - prev_yaw.to_f32())
+
+    let forward_speed = moved_x * head_x + moved_z * head_z
+    let lateral_speed = moved_x * head_z - moved_z * head_x
+    let want_p = clamp_f64(forward_speed * 18.0, -12.0, 14.0).to_f32()
+    let want_r = clamp_f64(-lateral_speed * 22.0 + yaw_rate.to_f64() * 1.2, -14.0, 14.0).to_f32()
+
+    let pitch_velocity = moves.v[index].pitch_vel.to_f32()
+    let pvis = moves.v[index].pitch_vis.to_f32()
+    let pv_new = pitch_velocity + ((want_p - pvis) * 0.1f32 - pitch_velocity * 0.3f32)
+    moves.v[index].pitch_vel = pv_new.to_f64()
+    moves.v[index].pitch_vis = (pvis + pv_new).to_f64()
+
+    let roll_velocity = moves.v[index].roll_vel.to_f32()
+    let rvis = moves.v[index].roll_vis.to_f32()
+    let rv_new = roll_velocity + ((want_r - rvis) * 0.1f32 - roll_velocity * 0.3f32)
+    moves.v[index].roll_vel = rv_new.to_f64()
+    moves.v[index].roll_vis = (rvis + rv_new).to_f64()
+
+    let flag1 = (moves.v[index].flags & 1) != 0
+    let burning = (moves.v[index].flags & 64) != 0
+    let dmg = moves.v[index].dmg
+    let driver = moves.v[index].in_driver != 0 && hot.controls
+    let needs_fuel = driver && hot.needs_fuel
+    let engine_out = (needs_fuel && moves.v[index].fuel <= rules.fuel_out_level)
+        || (dmg & 2) != 0 || (dmg & 32) != 0 || burning
+    let grounded = moves.v[index].on_ground != 0
+    let target: f32 = if flag1 {
+        50.0f32
+    } else if engine_out && !burning && !grounded && driver {
+        15.0f32
+    } else {
+        0.0f32
+    }
+    let factor: f32 = if flag1 { 0.02f32 } else { 0.006f32 }
+    let rs0 = moves.v[index].rotor_speed.to_f32()
+    let rotor_speed = rs0 + (target - rs0) * factor
+    moves.v[index].rotor_speed = rotor_speed.to_f64()
+    moves.v[index].rotor_angle = (moves.v[index].rotor_angle.to_f32() + rotor_speed).to_f64()
+
+    let bob: f32 = 0.0f32
+    if rotor_speed > 20.0f32 && grounded {
+        let arg = moves.v[index].tick.to_f32() * 2.3f32
+        bob = bob + ic_core.MthTable.sin(moves.t.mth, arg) * 0.01f32
+    }
+    moves.v[index].bob_vis = bob.to_f64()
+
+    // clientVisuals after visualTick
+    let door_progress = moves.v[index].door_prog.to_f32()
+    let want_d: f32 = if (moves.v[index].flags & 4) != 0 { 1.0f32 } else { 0.0f32 }
+    moves.v[index].door_prog = (door_progress + (want_d - door_progress) * 0.12f32).to_f64()
+    let gear_progress = moves.v[index].gear_prog.to_f32()
+    let want_g: f32 = if (moves.v[index].flags & 8) != 0 { 1.0f32 } else { 0.0f32 }
+    moves.v[index].gear_prog = (gear_progress + (want_g - gear_progress) * 0.12f32).to_f64()
+    let _ = moved_y
+}

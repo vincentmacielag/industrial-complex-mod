@@ -1,0 +1,233 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What a launch and the Moon do to one player: sounds that come late over the distance, and the air gauge. The server works it out for each player (`ic_space.hear`), their client plays and draws it.
+
+pub const CH_SPACE: str = "indcomplex:space"
+/// Without news for so many ticks the gauge goes away.
+const AIR_ENDS: u32 = 60
+const WALL_ENDS: u32 = 60
+const WALL_SEEN: i64 = 48
+const MARK_COLOURS: [u32; 4] = [0x4A7FA0FF, 0xF0F0F0FF, 0xFF6050FF, 0xFFE070FF]
+const LAND: u32 = 0x2F7A46FF
+
+@derive(bind.Pack)
+pub enum SpaceNews {
+    /// `dx`.. is the way to the sound, of length 1 or 0. `voice` is 0 for a sound nobody stops.
+    Sound { sound: u64, volume: f32, pitch: f32, dx: f32, dy: f32, dz: f32, voice: u64, stop: bool }
+    Air { left: u16, suit: bool }
+    /// A webcast: the flight's record, whose it is, how many ticks after ignition it is now, and whether the viewer just asked for it.
+    Cast { film: str, owner: str, tick: i32, first: bool }
+    /// A flight nearby, for its effects: its record and how many ticks after ignition it is now.
+    Flight { film: str, tick: i32 }
+    /// A picture on a wall: its lower left panel, where it faces, its size, its lines and what is marked on the map.
+    Wall { x: i32, y: i32, z: i32, quarter: u8, wide: u8, tall: u8, lines: Vec<str>, marks: Vec<WallMark> }
+}
+
+/// In cells of the map; `tone` is a place in `MARK_COLOURS`.
+@derive(Copy, bind.Pack)
+pub struct WallMark { pub x: f32, pub y: f32, pub tone: u8 }
+
+pub fn space_news_pack(n: SpaceNews) -> Vec<u8> {
+    let out = std.buf.new<u8>()
+    n.pack(mut out)
+    out.view_of().to_vec()
+}
+
+pub fn space_news_unpack(raw: [u8]) -> Option<SpaceNews> {
+    try {
+        let r = bind.reader(raw)?
+        let n: SpaceNews = bind.Pack.unpack(raw, mut r)?
+        bind.finished(raw, r)?
+        .Some(n)
+    } catch { _ => .None }
+}
+
+fn tell_space(player: u32, n: SpaceNews) needs { marrow.Net } { let _ = ic_host.send_player(player, ic_host.channel_hash(CH_SPACE), space_news_pack(n)) }
+
+// ---- the server's side
+
+fn sound_news(h: ic_space.Heard, me: [f64; 3]) -> SpaceNews {
+    let way = [h.at[0] - me[0], h.at[1] - me[1], h.at[2] - me[2]]
+    let far = std.f64.max(1.0, ic_core.hypot(ic_core.hypot(way[0], way[1]), way[2]))
+    .Sound { sound: ic_host.hash_of(h.sound), volume: h.volume.to_f32(), pitch: h.pitch.to_f32(), dx: (way[0] / far).to_f32(), dy: (way[1] / far).to_f32(), dz: (way[2] / far).to_f32(), voice: h.voice, stop: h.stop }
+}
+
+/// Lets everybody on the ground hear the launches around them.
+fn launch_sounds(mut g: Game) needs { marrow.Net } {
+    let now = g.cosmos.now
+    let flights = [flight.clone() for flight in g.cosmos.space.flights if flight.sounds(now)]
+    for i in g.cosmos.awake { for flight in g.cosmos.space.companies[i].flight { if flight.sounds(now) { flights.push(flight.clone()) } } }
+    if flights.is_empty() {
+        g.cosmos.ears.clear()
+        return
+    }
+    let ears: Vec<ic_space.Ear> = []
+    for person in g.cosmos.people {
+        if person.dim != 0 { continue }
+        let me = [person.pos.x.to_f64() + 0.5, person.pos.y.to_f64() + 1.6, person.pos.z.to_f64() + 0.5]
+        for flight in flights {
+            let ear = ic_space.Ear { flight: flight.id, player: person.key }
+            for known in g.cosmos.ears { if known.flight == flight.id && known.player == person.key { ear = known.clone() } }
+            for h in g.cosmos.space.hear(g.cosmos.catalog, flight, now, me, mut ear) { tell_space(person.player, sound_news(h, me)) }
+            ears.push(move ear)
+        }
+    }
+    g.cosmos.ears = ears
+}
+
+/// Once a second for the Mission Screens somebody is near to.
+fn show_walls(mut g: Game) needs { marrow.WorldRead, marrow.Net } {
+    let quarters: Map<u64, i64> = Map.new()
+    for i in 0..g.cosmos.space.site.pieces.len() {
+        let piece = g.cosmos.space.site.pieces[i]
+        if piece.kind == .Screen { quarters.insert(place_key(piece.pos), (facing_at(mut g, piece.pos) * 4.0).to_i64()) }
+    }
+    if quarters.is_empty() { return }
+    for wall in g.cosmos.space.site.walls({ pos => quarters.lookup(place_key(pos)) ?? 0 }) {
+        let near = [person.player for person in g.cosmos.people if person.dim == 0 && near(person.pos, wall.corner, WALL_SEEN)]
+        if near.is_empty() { continue }
+        // At a whole second, so that a pad in use is always told as red: the client makes it blink.
+        let markers: Vec<ic_ui.Marker> = []
+        let _ = g.cosmos.space.track(g.cosmos.catalog, wall.owner, g.cosmos.now / 20 * 20, mut markers)
+        let marks = [WallMark { x: m.x, y: m.y, tone: match m.tone { .Muted => 0, .Bad => 2, .Accent => 3, _ => 1 } } for m in markers]
+        let news: SpaceNews = .Wall { x: wall.corner.x.to_i32(), y: wall.corner.y.to_i32(), z: wall.corner.z.to_i32(), quarter: wall.quarter.to_u8(), wide: wall.wide.to_u8(), tall: wall.tall.to_u8(),
+            lines: g.cosmos.space.wall_lines(g.cosmos.catalog, wall.owner, g.cosmos.now), marks }
+        let raw = space_news_pack(news)
+        for player in near { let _ = ic_host.send_player(player, ic_host.channel_hash(CH_SPACE), raw) }
+    }
+}
+
+// ---- the client's side
+
+/// A picture and until when it is shown.
+pub struct WallView { x: i32, y: i32, z: i32, quarter: u8, wide: u8, tall: u8, lines: Vec<str>, marks: Vec<WallMark>, until: u32 }
+
+pub struct SpaceView { pub walls: Vec<WallView>, land: Vec<u8>, ticks: u32, air: u16, suit: bool, told: u32 }
+
+pub fn SpaceView.new() -> SpaceView { SpaceView { walls: [], land: ic_space.map_land(), ticks: 0, air: 0, suit: true, told: 0 } }
+
+pub fn SpaceView.hear(mut v: SpaceView, n: SpaceNews) needs { marrow.Ui, marrow.Gpu } {
+    match n {
+        .Sound { sound, volume, pitch, dx, dy, dz, voice, stop } => ic_host.sound_from(sound, volume, pitch, [dx, dy, dz], voice, stop),
+        .Air { left, suit } => {
+            v.air = left
+            v.suit = suit
+            v.told = v.ticks + AIR_ENDS
+        },
+        .Cast { .. } | .Flight { .. } => {},
+        .Wall { x, y, z, quarter, wide, tall, lines, marks } => {
+            v.walls.retain { w => w.x != x || w.y != y || w.z != z }
+            v.walls.push(WallView { x, y, z, quarter, wide, tall, lines: lines.clone(), marks: marks.clone(), until: v.ticks + WALL_ENDS })
+        },
+    }
+}
+
+pub fn SpaceView.tick(mut v: SpaceView) {
+    v.ticks += 1
+    let now = v.ticks
+    v.walls.retain { w => w.until > now }
+}
+
+/// The words of the gauge, how full it is, and whether it is red; `.None` when there is no gauge.
+pub fn SpaceView.gauge(v: SpaceView) -> Option<(str, f32, bool)> {
+    if v.ticks >= v.told { return .None }
+    let full: u32 = if v.suit { ic_space.AIR_MAX.to_u32() } else { ic_space.AIR_BARE.to_u32() }
+    let left = v.air.to_u32()
+    let rest = left / 20 % 60
+    .Some(("${if v.suit { "AIR" } else { "NO SUIT" }} ${left / 1200}:${if rest < 10 { "0" } else { "" }}$rest", std.num.min(left, full).to_f32() / full.to_f32(), left * 5 < full))
+}
+
+pub fn SpaceView.draw_hud(v: SpaceView) needs { marrow.Ui } {
+    let .Some((words, part, low)) = v.gauge() else { return }
+    ic_host.fill(ic_host.box(4.0, 4.0, 84.0, 19.0), 0x101418A0)
+    word(words, 6.0, 6.0, 0xFFFFFFFF)
+    ic_host.fill(ic_host.box(6.0, 17.0, 80.0, 3.0), 0x303840FF)
+    ic_host.fill(ic_host.box(6.0, 17.0, 80.0 * part, 3.0), if low { 0xE0483AFF } else { 0x4FB0E8FF })
+}
+
+// ---- the ground shakes under a launch
+
+/// What the shaking view is told of the rockets in sight that burn: how far away, how far it reaches, how many degrees.
+pub fn launch_shakes(stage: ic_scene.Stage, eye: (f64, f64, f64), now: f64) -> Vec<(f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64)> = []
+    for i in 0..stage.len() {
+        let id = stage.id(i)
+        // Bodies have no bit 54; part 9 are a tower's arms, whose `look` is their length and no engine.
+        if id >> 56 != Area.Space.number().to_u64() || id >> 54 & 1 != 0 || id & 15 == 9 { continue }
+        let p = stage.at(i, now)
+        if p.look == 0 && p.flags >> 8 & 1 == 0 { continue }
+        let far = ic_core.hypot(ic_core.hypot(p.x - eye.0, p.z - eye.2), p.y - eye.1)
+        out.push((far, 64.0, if p.model == ic_scene.model_key("cricket") { 0.21 } else { 0.42 }))
+        for big in ["anvil_stack", "anvil_booster", "argosy_ship"] { if p.model == ic_scene.model_key(big) { out.push((far, 160.0, 0.77)) } }
+    }
+    out
+}
+
+// ---- the Mission Screen, 64 pixels to a panel
+
+const WALL_PX: f64 = 64.0
+/// A full block of the game's font with the gap after it, so the map looks like a wall of lamps.
+const LAMP: f64 = 9.0
+
+/// Where a pixel of a picture is in the world, counted from its upper left corner.
+fn WallView.spot(w: WallView, px: f64, py: f64) -> (f64, f64, f64) {
+    let (rx, rz) = ic_space.wall_right(w.quarter.to_i64())
+    // The front of the panel is 5 pixels of 16 behind the middle of its block; it faces the way that is left of its right.
+    let along = px / WALL_PX - 0.5
+    let out = -0.3125 + 0.006
+    (w.x.to_f64() + 0.5 + rx.to_f64() * along - rz.to_f64() * out, w.y.to_f64() + w.tall.to_f64() - py / WALL_PX, w.z.to_f64() + 0.5 + rz.to_f64() * along + rx.to_f64() * out)
+}
+
+fn WallView.write(w: WallView, mut words: ic_host.FloatWords, text: str, px: f64, py: f64, size: f64, rgba: u32) {
+    let (x, y, z) = w.spot(px, py)
+    words.lay_flat(text, x, y, z, 180.0 + w.quarter.to_f64() * 90.0, size / WALL_PX, rgba)
+}
+
+/// How large a line may be to fit: no letter of the font is wider than six pixels.
+fn wall_fits(text: str, most: f64) -> f64 { std.f64.min(1.0, most / (text.len().to_f64() * 6.0)) }
+
+/// A red mark is a pad in use: it blinks.
+fn mark_colour(tone: u8, ticks: u32) -> u32 { MARK_COLOURS[if tone == 2 && ticks / 10 % 2 == 1 { 1 } else { (tone & 3).to_u64() }] }
+
+/// Draws a picture: status on the left and the map on the right where there is width for it, else one above the other.
+fn WallView.draw(w: WallView, land: Vec<u8>, ticks: u32, mut words: ic_host.FloatWords) {
+    let (wide, tall) = (w.wide.to_f64() * WALL_PX, w.tall.to_f64() * WALL_PX)
+    let beside = wide >= tall * 2.0 && wide >= 128.0
+    let column = if beside { std.f64.min(wide / 2.0, 90.0) } else { wide - 6.0 }
+    w.write(mut words, "FLIGHT STATUS", 3.0, 2.0, wall_fits("FLIGHT STATUS", wide - 6.0), 0xFFFFFFFF)
+    let y: f64 = 12.0
+    for line in w.lines {
+        if y + 9.0 > tall - 2.0 { break }
+        w.write(mut words, line, 3.0, y, wall_fits(line, column), 0xBFE6FFFF)
+        y += 9.0
+    }
+    let left = if beside { column + 6.0 } else { 3.0 }
+    let top = if beside { 12.0 } else { y + 2.0 }
+    let lamp = std.f64.min((wide - left - 3.0) / 72.0, (tall - top - 3.0) / 36.0)
+    if lamp * 36.0 < 14.0 { return }
+    for row in 0..36u64 {
+        let from: u64 = 0
+        while from < 72 {
+            if land[row * 72 + from] == 0 {
+                from += 1
+                continue
+            }
+            let to = from
+            let run = ""
+            while to < 72 && land[row * 72 + to] != 0 {
+                run = "$run\u{2588}"
+                to += 1
+            }
+            w.write(mut words, run, left + from.to_f64() * lamp, top + row.to_f64() * lamp, lamp / LAMP, LAND)
+            from = to
+        }
+    }
+    for m in w.marks { w.write(mut words, "\u{2588}", left + m.x.to_f64() * lamp, top + m.y.to_f64() * lamp, lamp / LAMP, mark_colour(m.tone, ticks)) }
+}
+
+pub fn walls_draw(v: SpaceView, mut words: ic_host.FloatWords) needs { marrow.Gpu } {
+    if v.walls.is_empty() { return }
+    words.clear()
+    for w in v.walls { w.draw(v.land, v.ticks, mut words) }
+    words.draw()
+}

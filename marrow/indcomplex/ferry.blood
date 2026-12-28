@@ -1,0 +1,438 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Ferries: ticket booths at the harbours, and the crossing for everybody at the counter and the vehicle they sit in. Flights go the same way.
+
+const TICKETS: str = "ticket_counter"
+const FERRY_VIEW: u32 = 4
+/// A booth is built when somebody first comes this near to its harbour.
+const BOOTH_NEAR: i64 = 70
+const CLERK_NEAR: i64 = 48
+/// The rings around a harbour that are searched for flat ground.
+const RING_FIRST: i64 = 4
+const RING_LAST: i64 = 28
+const RING_STEP: i64 = 3
+/// Ticks from the ticket until it goes dark, and until they are there; so long at most the land there may take to load.
+const DARK_AT: u64 = 10
+const LAND_TICKS: u64 = 200
+const DARK_TICKS: i32 = 70
+/// The land under a flight may take longer.
+const RUNWAY_TICKS: u64 = 900
+/// Whoever hit somebody, or was hit, within so many ticks buys no ticket.
+const FIGHT_TICKS: u64 = 400
+/// A clerk sells the tickets of the nearest counter within so many blocks to each side, and up or down.
+const CLERK_REACH: i32 = 4
+const CLERK_TALL: i32 = 2
+/// How far from a harbour a counter that stands already is looked for, and how far up and down.
+const BOOTH_REACH: i64 = 31
+const BOOTH_TALL: i64 = 4
+/// What fits on one line of the sign over a booth.
+const SIGN_LETTERS: u64 = 14
+/// Clerks are numbered behind the welders of the docks.
+const CLERK_KEYS: u64 = 4096
+
+/// `keys` are the accounts of `people`; `takes` is how many ticks they are on their way.
+struct Crossing { people: Vec<u32>, keys: Vec<u64>, to: ic_sea.Pos, name: str, since: u64, takes: u64, air: bool, landed: bool, car: u32, seats: Vec<u64> }
+
+/// `ring` is the harbour a booth is wanted at, and how far out the ground was looked at.
+struct Ferries { stops: Vec<ic_sea.FerryStop>, known: u64, crossings: Vec<Crossing>, fights: Vec<(u32, u64)>, ring: (u64, i64) }
+
+fn Ferries.new() -> Ferries { Ferries { stops: [], known: u64.MAX, crossings: [], fights: [], ring: (0, RING_FIRST) } }
+
+fn Ferries.aboard(f: Ferries, player: u32) -> bool { f.crossings.any({ c => c.people.contains(player) }) }
+
+/// Remembers who fought, attackers and those they hit.
+fn fought(mut g: Game, h: ic_host.Hurt) needs { marrow.WorldRead } {
+    if h.attacker == 0 { return }
+    let clock = g.clock
+    for id in [h.player, ic_host.player_of(h.target)] {
+        if id == 0 { continue }
+        g.waters.ferry.fights.retain { f => f.0 != id && f.1 + FIGHT_TICKS > clock }
+        g.waters.ferry.fights.push((id, clock))
+    }
+}
+
+fn ferry_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.clock % 20 == 3 {
+        // A list of its own, made anew only when another port was found.
+        if g.waters.ferry.known != g.waters.sea.ports.len() {
+            g.waters.ferry.known = g.waters.sea.ports.len()
+            g.waters.ferry.stops = g.waters.sea.ferry_stops(g.realty.open)
+        }
+        want_booths(mut g, c)
+        lost_flights(mut g)
+        if g.clock % 100 == 3 { look_at_airports(mut g) }
+    }
+    let k: u64 = 0
+    while k < g.waters.ferry.crossings.len() {
+        if crossing_over(mut g, k) { let _ = g.waters.ferry.crossings.swap_remove(k) ?? return } else { k += 1 }
+    }
+}
+
+// ---- booths ----
+
+/// Looks at one harbour that somebody is near and that has no booth, one ring at a time.
+fn want_booths(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.waters.ferry.stops.len() {
+        let at = g.waters.ferry.stops[i].at
+        if g.waters.ferry.stops[i].flies() || nearest_eyes(c, at.x.to_f64(), at.z.to_f64()) >= BOOTH_NEAR * BOOTH_NEAR || !ic_host.is_loaded(SEA_DIM, at.x.to_i32(), at.z.to_i32()) { continue }
+        if g.waters.company.booth_of(at) is .Some(b) {
+            if !ic_host.is_loaded(SEA_DIM, b.x.to_i32(), b.z.to_i32()) || is_block(SEA_DIM, b, TICKETS) { continue }
+        }
+        if map_unfinished(g, at) { continue }
+        let far = if g.waters.ferry.ring.0 == i { g.waters.ferry.ring.1 } else { RING_FIRST }
+        if far == RING_FIRST && standing_counter(g.waters.ferry.stops, i) is .Some(c) {
+            g.waters.company.put_booth(at, c)
+            return
+        }
+        let spot = if far <= RING_LAST { flat_ring(at, far) } else { crate_spot(at) }
+        g.waters.ferry.ring = (i, if spot is .None && far <= RING_LAST { far + RING_STEP } else { RING_FIRST })
+        if spot is .Some(s) {
+            lay_booth(s, g.waters.ferry.stops[i].name)
+            g.waters.company.put_booth(at, s)
+        }
+        return
+    }
+}
+
+/// Whether some of the original's blocks around a harbour are still to come. Its own booth may be among them.
+fn map_unfinished(g: Game, at: ic_sea.Pos) -> bool needs { marrow.WorldRead } {
+    if !g.realty.open || g.built.names.is_empty() { return false }
+    for cx in ((at.x - BOOTH_REACH) >> 4)..((at.x + BOOTH_REACH) >> 4) + 1 { for cz in ((at.z - BOOTH_REACH) >> 4)..((at.z + BOOTH_REACH) >> 4) + 1 {
+        if ic_host.is_loaded(SEA_DIM, (cx * 16).to_i32(), (cz * 16).to_i32()) && !g.built.is_done(cx.to_i32(), cz.to_i32()) { return true }
+    } }
+    false
+}
+
+/// The counter nearest to a harbour that stands there already and sells for no other one.
+fn standing_counter(stops: Vec<ic_sea.FerryStop>, stop: u64) -> Option<ic_sea.Pos> needs { marrow.WorldRead } {
+    let kinds: Vec<u32> = []
+    for face in ["north", "south", "east", "west"] { if ic_host.state_like("$NS:$TICKETS[facing=$face]") is .Some(s) && s != 0 { kinds.push(s) } }
+    let at = stops[stop].at
+    let best: Option<ic_sea.Pos> = .None
+    let near = std.i64.MAX
+    let seen: [u32; 2304] = [0; 2304]
+    for cx in ((at.x - BOOTH_REACH) >> 4)..((at.x + BOOTH_REACH) >> 4) + 1 { for cz in ((at.z - BOOTH_REACH) >> 4)..((at.z + BOOTH_REACH) >> 4) + 1 {
+        let (x0, y0, z0) = (cx * 16, at.y - BOOTH_TALL, cz * 16)
+        if !ic_host.is_loaded(SEA_DIM, x0.to_i32(), z0.to_i32()) || !ic_host.get_blocks(SEA_DIM, x0.to_i32(), y0.to_i32(), z0.to_i32(), 16, 9, mut seen) { continue }
+        for i in 0..2304u64 {
+            if seen[i] == 0 || !kinds.contains(seen[i]) { continue }
+            let p = ic_sea.Pos { x: x0 + (i & 15).to_i64(), y: y0 + (i >> 8).to_i64(), z: z0 + (i >> 4 & 15).to_i64() }
+            let d = (p.x - at.x) * (p.x - at.x) + (p.z - at.z) * (p.z - at.z)
+            if d < near && ic_sea.stop_near(stops, p) == .Some(stop) {
+                near = d
+                best = .Some(p)
+            }
+        }
+    } }
+    best
+}
+
+/// A flat free patch of 7 by 6 on a ring around the harbour: where its counter goes.
+fn flat_ring(want: ic_sea.Pos, far: i64) -> Option<ic_sea.Pos> needs { marrow.WorldRead } {
+    let steps = far * 2 / RING_STEP + 1
+    for i in 0..steps { for j in 0..steps {
+        let (dx, dz) = (i * RING_STEP - far, j * RING_STEP - far)
+        if far > RING_FIRST && std.num.max(std.num.max(dx, -dx), std.num.max(dz, -dz)) != far { continue }
+        if is_flat(want.x + dx, want.z + dz) is .Some(y) { return .Some(ic_sea.Pos { x: want.x + dx, y: y, z: want.z + dz }) }
+    } }
+    .None
+}
+
+fn is_flat(x: i64, z: i64) -> Option<i64> needs { marrow.WorldRead } {
+    let y = ic_host.ground_top(SEA_DIM, x.to_i32(), z.to_i32())?
+    for dx in -3..4i64 { for dz in -2..4i64 {
+        let (bx, bz) = ((x + dx).to_i32(), (z + dz).to_i32())
+        let top = ic_host.ground_top(SEA_DIM, bx, bz)?
+        if top > y + 1 || top < y - 1 || !bears(ic_host.get_block(SEA_DIM, bx, top, bz)) { return .None }
+    } }
+    .Some((y + 1).to_i64())
+}
+
+fn booth_block(c: ic_sea.Pos, dx: i64, dy: i64, dz: i64, block: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let state = if block == "" { 0 } else { ic_host.state_like(block) ?? return }
+    ic_host.put_state(SEA_DIM, (c.x + dx).to_i32(), (c.y + dy).to_i32(), (c.z + dz).to_i32(), state)
+}
+
+/// The original's ticket booth with its counter at `c`, open to the south, on ground made level.
+fn lay_booth(c: ic_sea.Pos, harbour: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for dx in -4..5i64 { for dz in -2..5i64 {
+        for k in 0..7i64 { booth_block(c, dx, k, dz, "") }
+        for k in 1..7i64 {
+            if bears(ic_host.get_block(SEA_DIM, (c.x + dx).to_i32(), (c.y - k).to_i32(), (c.z + dz).to_i32())) { break }
+            booth_block(c, dx, -k, dz, "minecraft:stone")
+        }
+        booth_block(c, dx, -1, dz, if dz >= 2 { "minecraft:smooth_stone" } else if dx >= -2 && dx <= 2 { "minecraft:polished_andesite" } else { "minecraft:stone_bricks" })
+    } }
+    for (dx, face) in [(-4i64, "east"), (4, "west")] {
+        for k in 0..7i64 { booth_block(c, dx, k, 4, "$NS:street_light[facing=$face,lit=true,part_base=${if k == 0 { "base" } else if k == 6 { "head" } else { "pole" }}]") }
+    }
+    for k in 0..3i64 {
+        for dx in [-2i64, 2] {
+            for dz in -2..1i64 { booth_block(c, dx, k, dz, if k == 1 && dz == -1 { "minecraft:glass_pane[north=true,south=true]" } else { "minecraft:dark_oak_planks" }) }
+            booth_block(c, dx, k, 1, "minecraft:stripped_dark_oak_log[axis=y]")
+        }
+        for dx in -1..2i64 { booth_block(c, dx, k, -2, if k == 1 && dx == 0 { "minecraft:glass_pane[east=true,west=true]" } else { "minecraft:spruce_planks" }) }
+    }
+    for dx in -3..4i64 { for dz in -2..3i64 {
+        booth_block(c, dx, 3, dz, if dx == -3 || dx == 3 || dz == -2 || dz == 2 { "minecraft:dark_oak_planks" } else { "minecraft:stone_brick_slab[type=top]" })
+    } }
+    for (dx, dz) in [(0i64, -1i64), (0, 0), (-1, 2), (1, 2)] { booth_block(c, dx, 2, dz, "$NS:light_panel[alt=false,facing=down,lit=true]") }
+    booth_block(c, -1, 0, 0, "minecraft:dark_oak_planks")
+    booth_block(c, 0, 0, 0, "$NS:$TICKETS[facing=south]")
+    booth_block(c, 1, 0, 0, "minecraft:dark_oak_planks")
+    booth_block(c, -1, 0, -1, "minecraft:barrel")
+    booth_block(c, 1, 0, -1, "minecraft:bookshelf")
+    booth_block(c, 0, 3, 3, "minecraft:dark_oak_wall_sign[facing=south,waterlogged=false]")
+    ic_host.write_sign(SEA_DIM, c.x.to_i32(), c.y.to_i32() + 3, c.z.to_i32() + 3, ["FERRY", "Tickets", if harbour.len() > SIGN_LETTERS { harbour[0..SIGN_LETTERS].clone() } else { harbour.clone() }, ""])
+}
+
+/// Whether the map's own people have a port clerk at this counter.
+fn has_town_clerk(towns: ic_people.TownList, at: ic_sea.Pos) -> bool {
+    let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+    let squares: Vec<i64> = []
+    for dx in [-CLERK_REACH, CLERK_REACH] { for dz in [-CLERK_REACH, CLERK_REACH] {
+        let key = ic_people.square_of(x + dx, z + dz)
+        if !squares.contains(key) { squares.push(key) }
+    } }
+    for key in squares { for row in towns.square(key) {
+        let man = towns.rows[row.to_u64()]
+        if man.role == "clerk" && man.company == "port_authority" && (man.at.x - x).abs() <= CLERK_REACH && (man.at.y - y).abs() <= CLERK_TALL && (man.at.z - z).abs() <= CLERK_REACH { return true }
+    } }
+    false
+}
+
+/// The clerk behind each counter that somebody is near, where the map has none.
+fn add_clerks(g: Game, c: Crowd, mut crew: Vec<ic_people.Part>) {
+    for i in 0..g.waters.company.booths.len() {
+        let at = g.waters.company.booths[i].1
+        if nearest_eyes(c, at.x.to_f64(), at.z.to_f64()) >= CLERK_NEAR * CLERK_NEAR || g.realty.open && has_town_clerk(g.folk.people.t.towns, at) { continue }
+        crew.push(ic_people.crew_part(CLERK_KEYS + i, g.folk.new_name(Area.Sea.number(), CLERK_KEYS + i), "clerk", ic_people.block(SEA_DIM, at.x.to_i32(), at.y.to_i32(), at.z.to_i32() - 1), .Stand,
+            g.folk.line_of("clerk", "port_authority")))
+    }
+}
+
+// ---- the counter ----
+
+/// What to show for the ticket counter nearest to a place, which may be the counter's own; .None when a clerk there has none to sell for.
+fn tickets_at(dim: i32, x: i32, y: i32, z: i32) -> Option<View> needs { marrow.WorldRead } {
+    if dim != SEA_DIM { return .None }
+    let best: Option<View> = .None
+    let near = std.i32.MAX
+    for dy in -CLERK_TALL..CLERK_TALL + 1 { for dz in -CLERK_REACH..CLERK_REACH + 1 { for dx in -CLERK_REACH..CLERK_REACH + 1 {
+        let d = dx * dx + dy * dy + dz * dz
+        if d >= near || !is_block(dim, ic_sea.Pos { x: (x + dx).to_i64(), y: (y + dy).to_i64(), z: (z + dz).to_i64() }, TICKETS) { continue }
+        near = d
+        best = .Some(View { area: .Sea, kind: FERRY_VIEW, id: -1, dim: dim, x: x + dx, y: y + dy, z: z + dz })
+    } } }
+    best
+}
+
+/// Opens the ticket counter nearest to a place for a player, as a port clerk who stands there does. False when there is none in reach.
+fn open_tickets(mut g: Game, player: u32, dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.trade.account(player) == 0 { return false }
+    let .Some(v) = tickets_at(dim, x, y, z) else { return false }
+    g.open(player, v)
+}
+
+/// A click on somebody of this area, by their number. True when it was a ticket clerk.
+fn clerk_click(mut g: Game, player: u32, key: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if key < CLERK_KEYS || key - CLERK_KEYS >= g.waters.company.booths.len() { return false }
+    let at = g.waters.company.booths[key - CLERK_KEYS].1
+    open_tickets(mut g, player, SEA_DIM, at.x.to_i32(), at.y.to_i32(), at.z.to_i32() - 1)
+}
+
+/// Where tickets from this place are sold: an airport's own desk, or the booth at a harbour.
+fn counter_of(g: Game, s: ic_sea.FerryStop) -> Option<ic_sea.Pos> { if s.flies() { s.desk } else { g.waters.company.booth_of(s.at) } }
+
+/// Which vehicle this account sits in.
+fn Garage.ridden_by(g: Garage, key: u64) -> Option<u64> {
+    for i in 0..g.m.len() { if g.m.v[i].extra.passengers.contains(key) { return .Some(i) } }
+    .None
+}
+
+/// Who travels when this player buys: they first, everybody near the counter, and who sits in their vehicle.
+fn party_at(g: Game, player: u32, at: ic_sea.Pos) -> Vec<ic_host.Rider> {
+    let out: Vec<ic_host.Rider> = []
+    let key: u64 = 0
+    for r in g.garage.riders {
+        if r.id == player {
+            key = r.key
+            out.push(r)
+        }
+    }
+    let car = g.garage.ridden_by(key)
+    for r in g.garage.riders {
+        if r.id == player || r.dim != SEA_DIM || r.watching || r.health <= 0.0 { continue }
+        let rides = if car is .Some(i) { g.garage.m.v[i].extra.passengers.contains(r.key) } else { false }
+        if rides || from_counter(r, at) <= ic_sea.PARTY_BLOCKS { out.push(r) }
+    }
+    out
+}
+
+fn from_counter(r: ic_host.Rider, at: ic_sea.Pos) -> f64 {
+    let (dx, dy, dz) = (r.x - at.x.to_f64() - 0.5, r.y - at.y.to_f64(), r.z - at.z.to_f64() - 0.5)
+    ic_core.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+fn ferry_page(g: Game, player: u32, key: u64, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead } {
+    let at = desk_pos(v)
+    if key == 0 || !is_block(v.dim, at, TICKETS) { return .None }
+    let with: Vec<str> = []
+    for r in party_at(g, player, at) { if r.id != player { with.push(ic_host.player_name(r.id)) } }
+    let stops = g.waters.ferry.stops
+    .Some(ic_sea.page_ferry(stops, ic_sea.stop_near(stops, at), v.id, with, g.garage.ridden_by(key) is .Some(_), g.trade.market.balance(key)))
+}
+
+fn ferry_act(mut g: Game, player: u32, key: u64, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if act.verb == ic_sea.DO_STOP_PICK {
+        g.turn(player, View { id: act.a, ..v })
+        return ""
+    }
+    if act.verb != ic_sea.DO_SAIL || key == 0 { return "" }
+    let why = sail_off(mut g, player, key, desk_pos(v), act.a, act.b)
+    if why == "" { "" } else { "Cannot travel: $why." }
+}
+
+/// Sells the tickets and sets out, or gives the reason why not.
+fn sail_off(mut g: Game, player: u32, key: u64, at: ic_sea.Pos, to: i64, sum: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let party = party_at(g, player, at)
+    if party.is_empty() || party[0].dim != SEA_DIM { return "tickets are only sold in the overworld" }
+    if !is_block(SEA_DIM, at, TICKETS) || from_counter(party[0], at) > ic_sea.COUNTER_BLOCKS { return "stay at the counter" }
+    let .Some(from) = ic_sea.stop_near(g.waters.ferry.stops, at) else { return "this counter is not connected to a harbour or airfield" }
+    if to < 0 || to >= g.waters.ferry.stops.len().to_i64() || to == from.to_i64() { return "that destination is gone" }
+    let (here, end) = (g.waters.ferry.stops[from].clone(), g.waters.ferry.stops[to.to_u64()].clone())
+    if here.shut || end.shut { return if here.building || end.building { "airport is still being built" } else { "airport not open yet" } }
+    let (name, there) = (g.waters.ferry.stops[to.to_u64()].name.clone(), g.waters.ferry.stops[to.to_u64()].at)
+    let air = g.waters.ferry.stops[from].flies()
+    if g.waters.ferry.stops[to.to_u64()].flies() != air { return "that destination is gone" }
+    let car = g.garage.ridden_by(key)
+    if air && car is .Some(_) { return "get out of the vehicle first: charter flights cannot take it" }
+    let clock = g.clock
+    for r in party {
+        let who = if r.id == player { "you are" } else { "${ic_host.player_name(r.id)} is" }
+        if g.lands.realm.stars(r.key) > 0 { return "$who wanted: no tickets while the police are after you" }
+        if g.waters.ferry.fights.any({ f => f.0 == r.id && f.1 + FIGHT_TICKS > clock }) { return "$who in a fight: wait until it is over" }
+        if g.waters.ferry.aboard(r.id) { return "$who already travelling" }
+    }
+    let n = party.len().to_i64()
+    let fare = ic_sea.ferry_fare(g.waters.ferry.stops[from], g.waters.ferry.stops[to.to_u64()])
+    let total = fare * n
+    if total != sum { return "the price has changed to ${ic_core.money(total)} for $n, look again" }
+    // Whose money it is now, should a flight not land.
+    let purse = if g.trade.market.payer(key) is .Some(b) { "b:${g.trade.market.biz.list[b].id}" } else { ic_sea.player_account(key) }
+    if !g.trade.market.charge(key, total, "${if air { "Flight" } else { "Ferry" }} to $name", g.trade.market.now / DAY) {
+        return "you need ${ic_core.money(total)} for $n ${if n == 1 { "ticket" } else { "tickets" }}"
+    }
+    for r in party { let _ = ic_host.tell(r.id, "[Travel] Boarding ${if air { "your flight" } else { "the ferry" }} to $name${if n > 1 { " ($n travellers)" } else { "" }}.") }
+    if air { for r in party { g.waters.company.paid_flight(r.key, key, purse, fare, name) } }
+    let takes = if air { ic_sea.flight_ticks(g.waters.ferry.stops[from], g.waters.ferry.stops[to.to_u64()]) } else { ic_sea.CROSSING_TICKS }
+    let trip = Crossing { people: party.map { r => r.id }, keys: party.map { r => r.key }, to: there, name: name, since: clock, takes: takes, air: air, landed: false, car: 0, seats: [] }
+    if car is .Some(i) {
+        trip.car = g.garage.m.v[i].uid
+        trip.seats = g.garage.m.v[i].extra.passengers.clone()
+    }
+    g.waters.ferry.crossings.push(trip)
+    ""
+}
+
+// ---- the crossing ----
+
+/// One tick of a crossing; true when it is over.
+fn crossing_over(mut g: Game, k: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let age = g.clock - g.waters.ferry.crossings[k].since
+    let (air, takes) = (g.waters.ferry.crossings[k].air, g.waters.ferry.crossings[k].takes)
+    if air {
+        leave_flight(mut g, k)
+        if g.waters.ferry.crossings[k].people.is_empty() { return true }
+    }
+    if air && age == takes && !lands(mut g, k) { return true }
+    if age < takes {
+        if air {
+            in_flight(g.waters.ferry.crossings[k].people, age, takes)
+            return false
+        }
+        if age != DARK_AT { return false }
+        for id in g.waters.ferry.crossings[k].people {
+            ic_host.effect(id, "minecraft:blindness", DARK_TICKS)
+            ic_host.say_bar(id, "Sailing to ${g.waters.ferry.crossings[k].name}...")
+        }
+        return false
+    }
+    let t = g.waters.ferry.crossings[k].clone()
+    // In front of the counter where there is one, else on the quay.
+    let quay = if air { ic_sea.Pos { z: t.to.z + 2, ..t.to } } else if g.waters.company.booth_of(t.to) is .Some(b) { ic_sea.Pos { z: b.z + 3, ..b } } else { t.to }
+    if age == takes {
+        g.garage.unload_for(t.car, quay)
+        for i in 0..t.people.len() { if g.garage.riders.any({ r => r.id == t.people[i] && r.health > 0.0 }) { set_ashore(t.people[i], abreast(quay, i)) } }
+        return false
+    }
+    if !t.landed {
+        if !ic_host.is_loaded(SEA_DIM, quay.x.to_i32(), quay.z.to_i32()) {
+            if age <= takes + (if air { RUNWAY_TICKS } else { LAND_TICKS }) {
+                if air && age % 40 == 0 { for id in t.people { ic_host.effect(id, "minecraft:blindness", 60) } }
+                return false
+            }
+            for key in t.keys { g.waters.company.flight_landed(key) }
+            return true
+        }
+        // Now that the land is there they get firm ground under their feet.
+        for i in 0..t.people.len() {
+            let want = abreast(quay, i)
+            if g.garage.riders.any({ r => r.id == t.people[i] && r.health > 0.0 }) {
+                set_ashore(t.people[i], crate_spot(want) ?? want)
+                let _ = ic_host.tell(t.people[i], "[Travel] Welcome to ${t.name}.")
+                if air { wake_up(t.people[i]) }
+            }
+        }
+        for key in t.keys { g.waters.company.flight_landed(key) }
+        if t.car != 0 { g.garage.set_down_at(t.car, crate_spot(ic_sea.Pos { x: quay.x + 6, ..quay }) ?? quay) }
+        g.waters.ferry.crossings[k].landed = true
+        return t.car == 0
+    }
+    g.garage.seat_again(t.car, t.seats, g.clock) || age > ic_sea.CROSSING_TICKS + LAND_TICKS
+}
+
+/// Three abreast.
+fn abreast(quay: ic_sea.Pos, i: u64) -> ic_sea.Pos { ic_sea.Pos { x: quay.x + (i % 3).to_i64() - 1, y: quay.y, z: quay.z + (i / 3).to_i64() } }
+
+fn set_ashore(player: u32, at: ic_sea.Pos) needs { marrow.WorldWrite } {
+    let _ = ic_host.teleport(player, SEA_DIM, at.x.to_f64() + 0.5, at.y.to_f64(), at.z.to_f64() + 0.5)
+}
+
+fn Garage.with_uid(g: Garage, uid: u32) -> Option<u64> {
+    for i in 0..g.m.len() { if uid != 0 && g.m.v[i].uid == uid { return .Some(i) } }
+    .None
+}
+
+/// Takes everybody off a car that crosses, and the car out of the harbour it leaves.
+fn Garage.unload_for(mut g: Garage, uid: u32, at: ic_sea.Pos) needs { marrow.WorldWrite } {
+    let .Some(i) = g.with_uid(uid) else { return }
+    for key in g.m.v[i].extra.passengers.clone() {
+        if g.rider_of(key) is .Some(r) { ic_host.seat_leave(r.id) }
+        let _ = ic_move.vehicle_remove_passenger(mut g.m, i, key)
+    }
+    g.set_down_at(uid, at)
+}
+
+/// Stands a car still at a spot. It gets its seats there when somebody is near.
+fn Garage.set_down_at(mut g: Garage, uid: u32, at: ic_sea.Pos) needs { marrow.WorldWrite } {
+    let .Some(i) = g.with_uid(uid) else { return }
+    g.hush(i)
+    if g.stands[i].entity != 0 { ic_host.seat_remove(g.stands[i].entity) }
+    g.stands[i] = Stand { hand: g.stands[i].hand }
+    g.m.v[i].x = at.x.to_f64() + 0.5
+    g.m.v[i].y = at.y.to_f64()
+    g.m.v[i].z = at.z.to_f64() + 0.5
+    g.m.v[i].vx = 0.0
+    g.m.v[i].vy = 0.0
+    g.m.v[i].vz = 0.0
+}
+
+/// Everybody back into the seats they had, once the car has some; true when that is done.
+fn Garage.seat_again(mut g: Garage, uid: u32, seats: Vec<u64>, clock: u64) -> bool needs { marrow.WorldWrite } {
+    let .Some(i) = g.with_uid(uid) else { return true }
+    if g.stands[i].entity == 0 { return false }
+    for key in seats { if g.rider_of(key) is .Some(_) { let _ = ic_move.vehicle_add_passenger(mut g.m, i, key) } }
+    if g.m.v[i].extra.passengers.len() > 0 { g.sit(i, clock) }
+    true
+}

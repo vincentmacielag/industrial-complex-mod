@@ -1,0 +1,202 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What the models of belts, arms, bins, docks and drone pads want to know besides what every machine tells. `mesh\*.mesh` says what each number means.
+
+/// Blocks a second: a belt runs whether something lies on it or not.
+const BELT_SPEED: f64 = 1.2
+const NO_LEFT_RAIL: u32 = 1u32 << 18u32
+const NO_RIGHT_RAIL: u32 = 1u32 << 19u32
+const PAD_AWAITS: u32 = 1u32 << 18u32
+const ARM_TICKS: f64 = 64.0
+/// Above the 25 bits of `arm_look`: when this cycle began, so that each one is news.
+const ARM_BEGAN: u32 = 25
+
+fn dressed(g: Game, c: ic_work.Cell, at: ic_work.Place, id: u64, p: ic_scene.Prop) -> ic_scene.Prop {
+    match c.role {
+        .Belt => belt_look(g, g.work.belts[c.idx].slope, at, p),
+        .Arm => arm_prop(g, c.idx, at, id, p),
+        .Store => store_look(g, c.idx, at, p),
+        // The two aerospace robots stand the same way however they were put down.
+        .Node => if g.work.nodes[c.idx].is == ic_work.WELD_ROBOT || g.work.nodes[c.idx].is == ic_work.FIT_ROBOT { ic_scene.Prop { yaw: 0.0, ..p } } else { p },
+        _ => p,
+    }
+}
+
+fn belt_look(g: Game, slope: u8, at: ic_work.Place, p: ic_scene.Prop) -> ic_scene.Prop {
+    let left = belt_feeds(g, at, 1)
+    let right = belt_feeds(g, at, 3)
+    let out = p
+    out.spin = BELT_SPEED
+    if slope != ic_work.SLOPE_FLAT { out.model = ic_scene.model_key("conveyor_slope") }
+    if slope == ic_work.SLOPE_DOWN {
+        // The climbing one turned round, so its sides change places.
+        out.yaw += 0.5
+        out.spin = -BELT_SPEED
+        let was = left
+        left = right
+        right = was
+    }
+    out.flags = (if left { NO_LEFT_RAIL } else { 0 }) | (if right { NO_RIGHT_RAIL } else { 0 })
+    out
+}
+
+/// Another belt runs into this one from the side that many quarter turns to the right of where it goes.
+fn belt_feeds(g: Game, at: ic_work.Place, turns: u8) -> bool {
+    let side = (at.face + turns) % 4
+    let d = ic_work.dir_vec(side)
+    let .Some(c) = g.work.cell_at(at.dim, ic_work.Pos.new(at.pos.x + d.x, at.pos.y, at.pos.z + d.z)) else { return false }
+    c.role == .Belt && g.work.belts[c.idx].at.face == (side + 2) % 4
+}
+
+/// Told once a cycle: the client knows how the arm goes on from there.
+fn arm_prop(g: Game, i: u64, at: ic_work.Place, id: u64, p: ic_scene.Prop) -> ic_scene.Prop {
+    let arm = g.work.arms[i]
+    let out = p
+    out.yaw = 0.0
+    // The model only asks for bit 1; above it is what the hand holds.
+    out.flags = short_of(g, arm.held) << HELD_BITS
+    out.look = ic_mesh.arm_look(arm_end(at, arm.src), arm_end(at, arm.tgt), !arm.held.is_empty())
+    if arm.t < 0 { return out }
+    // What it holds changes in the middle of the cycle and shows by itself.
+    out.look = ic_mesh.arm_look(arm_end(at, arm.src), arm_end(at, arm.tgt), false) | ((g.clock + 128 - arm.t.to_u64()) & 127).to_u32() << ARM_BEGAN
+    out.flags = 1 | out.flags
+    out.spin = 20.0 / ARM_TICKS
+    out.phase = arm.t.to_f64() / ARM_TICKS
+    if g.scene.get(id) is .Some(old) && old.look == out.look && old.flags == out.flags { out.phase = old.phase }
+    out
+}
+
+fn arm_end(at: ic_work.Place, end: Option<ic_work.Pos>) -> [i32; 3] {
+    let .Some(p) = end else { return [0, 0, 0] }
+    [(p.x - at.pos.x).to_i32(), (p.y - at.pos.y).to_i32(), (p.z - at.pos.z).to_i32()]
+}
+
+fn store_look(g: Game, i: u64, at: ic_work.Place, p: ic_scene.Prop) -> ic_scene.Prop {
+    let out = p
+    let kind = g.work.t.machines[at.kind.to_u64()].kind
+    if kind == "PAD" {
+        out.look = g.work.pad_drones.lookup(ic_work.CellKey { dim: at.dim, x: at.pos.x, y: at.pos.y, z: at.pos.z }) ?? 0
+        for d in g.work.drones { if d.dim == at.dim && d.pad == at.pos { out.flags = PAD_AWAITS } }
+    } else if kind == "DOCK" {
+        for b in g.work.bots { if b.dim == at.dim && b.berth == .Some(at.pos) && charges(g, at) { out.flags = ic_mesh.MF_ENGINE } }
+    } else {
+        let (_, full) = g.work.containers[i].look(g.work.t)
+        // A single piece already shows.
+        out.look = if full == 0.0 { 0 } else { std.num.max((full * 15.0).to_u32(), 1) }
+    }
+    out
+}
+
+/// Only asked while a robot belongs to the dock.
+fn charges(g: Game, at: ic_work.Place) -> bool { if g.work.look(at.dim, at.pos) is .Some(state) { state.contains("charging=true") } else { false } }
+
+// ---- goods one can see ----
+
+const HELD_BITS: u32 = 4
+/// Props without a model: the client draws the item that `flags` names. On a belt `look` is how many lie there, and from bit 2 its slope;
+/// in a bin how full it is.
+const TRAY_ITEM: str = "tray_item"
+const BIN_ITEM: str = "bin_item"
+/// Blocks from which goods are too small to matter.
+const GOODS_FAR: f64 = 32.0
+/// The first bytes of their numbers, beside those of the areas: one for each tray a belt can have, and one for a bin.
+const TRAY_KIND: u8 = 32
+const MOST_TRAYS: u64 = 8
+const BIN_KIND: u8 = 40
+
+/// `first` is the number of the tray in front, `at` where it was, `count` how many there were.
+@derive(Copy)
+pub struct TrayMark { first: u64, at: f64, count: u64 }
+
+fn short_of(g: Game, s: ic_work.Stack) -> u32 { if s.is_empty() { 0 } else { content.canonical_fold_id28(g.work.t.items.hashes[s.id.to_u64()]) } }
+
+fn goods_id(at: ic_work.Place, kind: u8) -> u64 { ic_scene.block_prop_id(kind, at.dim, at.pos.x, at.pos.y, at.pos.z) }
+
+/// Every tray keeps its number until it leaves the belt, so that none slides back when the one in front goes.
+fn show_trays(mut g: Game, i: u64, at: ic_work.Place) {
+    let key = work_prop_id(at)
+    let count = std.num.min(g.work.belts[i].items.len(), MOST_TRAYS)
+    let old = g.trays.lookup(key) ?? TrayMark { first: 0, at: 0.0, count: 0 }
+    if count == 0 && old.count == 0 { return }
+    let front = if count > 0 { g.work.belts[i].items[0].at } else { 0.0 }
+    // They only go forward: a front one further back is another one.
+    let first = if old.count > 0 && (count == 0 || front < old.at - 0.01) { old.first + 1 } else { old.first }
+    let slope = g.work.belts[i].slope
+    let d = ic_work.dir_vec(at.face)
+    for k in 0..count {
+        let tray = g.work.belts[i].items[k]
+        let up = if slope == ic_work.SLOPE_FLAT { 0.0 } else if slope == ic_work.SLOPE_UP { tray.at } else { 1.0 - tray.at }
+        let along = tray.at - 0.5
+        g.scene.put(goods_id(at, TRAY_KIND + ((first + k) % MOST_TRAYS).to_u8()), ic_scene.Prop { model: ic_scene.model_key(TRAY_ITEM),
+            look: std.num.min(tray.stack.count, 3) | slope.to_u32() << 2, flags: short_of(g, tray.stack), dim: at.dim, far: GOODS_FAR,
+            x: at.pos.x.to_f64() + 0.5 + d.x.to_f64() * along, y: at.pos.y.to_f64() + 0.33125 + up, z: at.pos.z.to_f64() + 0.5 + d.z.to_f64() * along,
+            yaw: at.face.to_f64() / 4.0 + 0.5 })
+    }
+    for k in count..MOST_TRAYS { g.scene.remove(goods_id(at, TRAY_KIND + ((first + k) % MOST_TRAYS).to_u8())) }
+    g.trays.insert(key, TrayMark { first: first, at: front, count: count })
+}
+
+fn show_stock(mut g: Game, i: u64, at: ic_work.Place) {
+    if g.work.t.machines[at.kind.to_u64()].kind != "" { return }
+    let (item, full) = g.work.containers[i].look(g.work.t)
+    if item == 0 {
+        g.scene.remove(goods_id(at, BIN_KIND))
+        return
+    }
+    g.scene.put(goods_id(at, BIN_KIND), ic_scene.Prop { model: ic_scene.model_key(BIN_ITEM), look: (full * 15.0).to_u32(), flags: content.canonical_fold_id28(g.work.t.items.hashes[item.to_u64()]),
+        dim: at.dim, far: GOODS_FAR, x: at.pos.x.to_f64() + 0.5, y: at.pos.y.to_f64(), z: at.pos.z.to_f64() + 0.5, yaw: at.face.to_f64() / 4.0 + 0.5 })
+}
+
+/// Before one of them is taken down.
+fn goods_gone(mut g: Game, c: ic_work.Cell) {
+    let at = g.work.place_of(c)
+    if c.role == .Store { g.scene.remove(goods_id(at, BIN_KIND)) }
+    if c.role != .Belt { return }
+    for k in 0..MOST_TRAYS { g.scene.remove(goods_id(at, TRAY_KIND + k.to_u8())) }
+    let _ = g.trays.remove(work_prop_id(at))
+}
+
+// ---- on the player's screen ----
+
+/// More than this at once nobody tells apart.
+const MOST_GOODS: u64 = 600
+/// Pixels from the bin's middle, where parts lie on the heap.
+const HEAP: [(f32, f32); 9] = [(-3.5, -3.0), (0.5, -1.5), (4.5, -2.5), (-2.0, 2.0), (3.0, 2.5), (-3.5, 6.0), (1.0, 6.0), (4.5, 5.5), (-0.5, 0.5)]
+
+/// Everything on belts, in bins and in the hands of arms in sight, added to the one list of items a frame draws.
+fn goods_draw(stage: ic_scene.Stage, now: f64, mut out: Vec<marrow.WorldItemInstance>) needs { marrow.Gpu } {
+    let tray = ic_scene.model_key(TRAY_ITEM)
+    let bin = ic_scene.model_key(BIN_ITEM)
+    let arm = ic_scene.model_key("robot_arm")
+    let eye = marrow.Gpu.camera_pose()
+    for i in 0..stage.len() {
+        if out.len() >= MOST_GOODS { return }
+        let model = stage.model(i)
+        if model != tray && model != bin && model != arm { continue }
+        let p = stage.at(i, now)
+        if p.model == tray {
+            let slope = (p.look >> 2) & 3
+            let way = anim.quat_mul(turned(1, (0.0 - p.yaw * 360.0).to_f32()), turned(0, if slope == 1 { -45.0 } else if slope == 2 { 45.0 } else { 0.0 }))
+            let n = p.look & 3
+            for k in 0..n {
+                let side = if n == 1 { 0.0f32 } else { (k.to_f32() - (n - 1).to_f32() * 0.5f32) * 3.4f32 }
+                lay_item(p, way, [side, k.to_f32() * 0.5f32 + 1.2f32, (k % 2).to_f32() * 1.2f32], 0.5f32, k.to_f32() * 20.0f32 + 90.0f32, mut out)
+            }
+        } else if p.model == bin {
+            let way = turned(1, (0.0 - p.yaw * 360.0).to_f32())
+            let full = p.look.to_f32() / 15.0f32
+            for k in 0..std.num.min(2 + (full * 7.0f32).to_u64(), 9) { lay_item(p, way, [HEAP[k].0, 4.6f32 + full * 8.2f32, HEAP[k].1], 0.55f32, k.to_f32() * 47.0f32, mut out) }
+            let at = in_world(way, [0.0f32, 5.5f32 / 16.0f32, 8.35f32 / 16.0f32])
+            out.push(ic_host.item_at(p.flags.to_u64() << 32, 0, [p.x + at[0].to_f64(), p.y + at[1].to_f64(), p.z + at[2].to_f64()], [way.x, way.y, way.z, way.w], [0.42f32, 0.42f32, 0.42f32]))
+        } else if p.model == arm && p.flags >> HELD_BITS != 0 && (p.x - eye.x) * (p.x - eye.x) + (p.z - eye.z) * (p.z - eye.z) < GOODS_FAR * GOODS_FAR {
+            out.push(ic_host.item_at((p.flags >> HELD_BITS).to_u64() << 32, 0, ic_mesh.arm_grip(p, now), [0.0f32, 0.0f32, 0.0f32, 1.0f32], [0.62f32, 0.62f32, 0.62f32]))
+        }
+    }
+}
+
+/// One item flat on its side, at pixels from a prop and turned by `around` degrees.
+fn lay_item(p: ic_scene.Prop, way: anim.Quat, spot: [f32; 3], size: f32, around: f32, mut out: Vec<marrow.WorldItemInstance>) {
+    let at = in_world(way, [spot[0] / 16.0f32, spot[1] / 16.0f32, spot[2] / 16.0f32])
+    let q = anim.quat_mul(anim.quat_mul(way, turned(1, around)), turned(0, 90.0f32))
+    out.push(ic_host.item_at(p.flags.to_u64() << 32, 0, [p.x + at[0].to_f64(), p.y + at[1].to_f64(), p.z + at[2].to_f64()], [q.x, q.y, q.z, q.w], [size, size, size]))
+}

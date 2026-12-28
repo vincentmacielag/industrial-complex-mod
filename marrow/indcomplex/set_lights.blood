@@ -1,0 +1,119 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Street lamps and lit windows that somebody set down. Like those of the map they go on and off with the hour, need no power and cost
+// nothing. A lamp grows its whole post, and whoever breaks a part of it brings all of it down.
+
+/// Foot, three poles and the head.
+const LAMP_HIGH: i32 = 5
+/// So many of them are looked at in a tick.
+const SET_LOOKS: u64 = 16
+/// Which way the arm points for each way a player looks: toward them.
+const ARM_SIDES: [str; 4] = ["north", "east", "south", "west"]
+
+@derive(Copy, Eq)
+enum PostPart { Foot, Pole, Head }
+
+@derive(Copy, Eq, bind.Pack)
+pub struct SetLight { dim: i32, x: i32, y: i32, z: i32 }
+
+pub struct SetLights { all: Vec<SetLight>, next: u64 }
+
+pub fn SetLights.new() -> SetLights { SetLights { all: [], next: 0 } }
+
+pub fn SetLights.add(mut s: SetLights, l: SetLight) { if !s.all.contains(l) { s.all.push(l) } }
+
+/// Looks at some of them, and forgets those that are gone.
+fn SetLights.turn(mut s: SetLights) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for _i in 0..std.num.min(s.all.len(), SET_LOOKS) {
+        if s.next >= s.all.len() { s.next = 0 }
+        if s.all.is_empty() { return }
+        let l = s.all[s.next]
+        s.next += 1
+        if !ic_host.is_loaded(l.dim, l.x, l.z) { continue }
+        let name = ic_host.block_name(l.dim, l.x, l.y, l.z)
+        let shine = ic_site.shine_of(name)
+        if shine == .Never {
+            s.next -= 1
+            let _ = s.all.swap_remove(s.next) ?? return
+            continue
+        }
+        let tod = ic_host.time_of_day(l.dim) ?? continue
+        let (x, y, z) = (l.x.to_i64(), l.y.to_i64(), l.z.to_i64())
+        let lit = if shine == .Window { ic_site.window_on(tod, x, y, z) } else { ic_site.lamp_on(tod, x, z) }
+        if name.contains("lit=true") == lit { continue }
+        // a block changed beside a missing chunk makes the whole game wait for it
+        if [(-16i32, 0i32), (16i32, 0i32), (0i32, -16i32), (0i32, 16i32)].all({ d => ic_host.is_loaded(l.dim, l.x + d.0, l.z + d.1) }) {
+            let _ = ic_host.set_state(l.dim, l.x, l.y, l.z, "lit", if lit { "true" } else { "false" })
+        }
+    }
+}
+
+fn post_part(dim: i32, x: i32, y: i32, z: i32) -> Option<PostPart> needs { marrow.WorldRead } {
+    let name = ic_host.block_name(dim, x, y, z)
+    if !name.starts_with("indcomplex:street_lamp[") { return .None }
+    .Some(if name.contains("part_base=head") { .Head } else if name.contains("part_base=pole") { .Pole } else { .Foot })
+}
+
+fn post_state(side: str, lit: bool, part: str) -> u32 needs { marrow.WorldRead } {
+    ic_host.state_like("indcomplex:street_lamp[facing=$side,lit=$lit,part_base=$part]") ?? 0
+}
+
+/// A player set a lamp or a window down.
+fn light_set(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.player_id == 0 { return }
+    if ev.block_hash == content.id_hash("indcomplex", "lit_window") || ev.block_hash == content.id_hash("indcomplex", "lit_window_pane") {
+        g.realty.lights.add(SetLight { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z })
+        return
+    }
+    if ev.block_hash != content.id_hash("indcomplex", "street_lamp") { return }
+    // Our own blocks may come by here again while the post grows.
+    let here = post_part(ev.dim, ev.x, ev.y, ev.z)
+    if here == .Some(.Pole) || here == .Some(.Head) || post_part(ev.dim, ev.x, ev.y + 1, ev.z) == .Some(.Pole) { return }
+    let high = 1i32
+    while high < LAMP_HIGH {
+        let m = ic_host.matter(ic_host.get_block(ev.dim, ev.x, ev.y + high, ev.z))
+        if !m.air && !m.loose { break }
+        high += 1
+    }
+    // Under a low roof there is no lamp at all, and under one a little higher a post without its head.
+    if high < 3 {
+        ic_host.set_block(ev.dim, ev.x, ev.y, ev.z, 0)
+        return
+    }
+    let side = ARM_SIDES[face_of(ev.player_id).to_u64()]
+    let lit = ic_site.lamp_on(ic_host.time_of_day(ev.dim) ?? 6000, ev.x.to_i64(), ev.z.to_i64())
+    for i in 1i32..high {
+        let head = i == LAMP_HIGH - 1
+        ic_host.put_state(ev.dim, ev.x, ev.y + i, ev.z, post_state(side, head && lit, if head { "head" } else { "pole" }))
+    }
+    ic_host.put_state(ev.dim, ev.x, ev.y, ev.z, post_state(side, false, "base"))
+    if high == LAMP_HIGH { g.realty.lights.add(SetLight { dim: ev.dim, x: ev.x, y: ev.y + LAMP_HIGH - 1, z: ev.z }) }
+}
+
+/// With one part of a lamp goes the rest, those of the map too. The foot gives the lamp back, whichever part was hit.
+fn post_falls(ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let hit = post_part(ev.dim, ev.x, ev.y, ev.z)
+    let known = hit is .Some(_) || ev.block_hash == content.id_hash("indcomplex", "street_lamp")
+    // What a blast took is told without its name.
+    if !known && ev.flags & ic_host.FLAG_GONE == 0 { return }
+    let (found, foot) = (known, false)
+    let y = ev.y - 1
+    while !foot {
+        let part = post_part(ev.dim, ev.x, y, ev.z)
+        if part is .None || part == .Some(.Head) { break }
+        ic_host.set_block(ev.dim, ev.x, y, ev.z, 0)
+        found = true
+        foot = part == .Some(.Foot)
+        y -= 1
+    }
+    y = ev.y + 1
+    loop {
+        let part = post_part(ev.dim, ev.x, y, ev.z)
+        if part is .None || part == .Some(.Foot) { break }
+        ic_host.set_block(ev.dim, ev.x, y, ev.z, 0)
+        found = true
+        y += 1
+    }
+    let own = if hit is .Some(part) { part == .Foot } else { found && !foot }
+    if foot || own && ev.flags & ic_host.FLAG_CREATIVE == 0 { ic_host.drop_item(ev.dim, ev.x, ev.y, ev.z, content.id_hash("indcomplex", "street_lamp"), 1) }
+}

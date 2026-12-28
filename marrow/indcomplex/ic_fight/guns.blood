@@ -1,0 +1,418 @@
+namespace ic_fight
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+pub const FIRE_NONE: u8 = 0u8
+pub const FIRE_COOLDOWN: u8 = 1u8
+pub const FIRE_RELOADING: u8 = 2u8
+pub const FIRE_SPIN: u8 = 3u8
+pub const FIRE_EMPTY: u8 = 4u8
+pub const FIRE_SHOT: u8 = 5u8
+pub const FIRE_GRENADE: u8 = 6u8
+
+@derive(Copy)
+pub struct FireInput {
+    pub eye: Vec3
+    pub look: Vec3
+    pub root_vehicle: u64
+}
+
+@derive(Copy)
+pub struct ShotEntity {
+    pub id: u64
+    pub y: f64
+    pub min_x: f64
+    pub min_y: f64
+    pub min_z: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub max_z: f64
+    pub eye_height: f64
+    pub pick_radius: f64
+    pub living: bool
+    pub vehicle: bool
+    pub spectator: bool
+    pub pickable: bool
+    pub root_vehicle: u64
+}
+
+@derive(Copy)
+pub struct HitRecord {
+    pub id: u64
+    pub damage: f32
+    pub head: bool
+    pub kill: bool
+    pub at: Vec3
+}
+
+@derive(Copy)
+pub struct FireOutcome {
+    pub kind: u8
+    pub fired: bool
+    pub mag_after: i32
+    pub cooldown_until: i64
+    pub kick: f32
+    pub yaw_kick: f32
+    pub sound_pitch: f32
+    pub suppressed: bool
+    pub any_hit: bool
+    pub head: bool
+    pub kill: bool
+    pub shot_kick: f32
+    pub shot_yaw: f32
+    pub shot_flag: bool
+    pub send_kick: bool
+    pub launch40: bool
+    pub spin_after: i64
+}
+
+@derive(Copy)
+pub struct Ray {
+    pub dir: Vec3
+    pub end: Vec3
+    /// It ended in a block, and hit nobody on the way.
+    pub block: bool
+}
+
+@derive(Copy)
+pub struct RayCandidate {
+    pub dist_sq: f64
+    pub entity_index: u64
+    pub px: f64
+    pub py: f64
+    pub pz: f64
+}
+
+pub fn round_f32_i32(v: f32) -> i32 {
+    std.f32.floor(v + 0.5f32).to_i32()
+}
+
+pub fn gun_capacity(tables: Tables, gun: Gun, ext_mag: bool) -> i32 {
+    if ext_mag {
+        round_f32_i32(gun.mag.to_f32() * tables.rules.ext_mag_factor)
+    } else {
+        gun.mag
+    }
+}
+
+pub fn Fight.fire(mut fight: Fight, player: u64, now: i64, ads: bool, input: FireInput, entities: [ShotEntity], clip: (Vec3, Vec3) -> BlockHit, hurt: (u64, f32, bool) -> bool, mut hits: Vec<HitRecord>) -> FireOutcome {
+    hits.clear()
+    fight.rays.clear()
+    let player_index = fight.player_slot(player)
+    let held = fight.players[player_index].held
+    let result = FireOutcome {
+        kind: FIRE_NONE,
+        fired: false,
+        mag_after: held.mag,
+        cooldown_until: 0,
+        kick: 0.0f32,
+        yaw_kick: 0.0f32,
+        sound_pitch: 0.0f32,
+        suppressed: false,
+        any_hit: false,
+        head: false,
+        kill: false,
+        shot_kick: 0.0f32,
+        shot_yaw: 0.0f32,
+        shot_flag: false,
+        send_kick: false,
+        launch40: false,
+        spin_after: fight.players[player_index].spin,
+    }
+    if held.gun < 0 || held.gun.to_u64() >= fight.t.guns.len() { return result }
+    let gun_index = held.gun.to_u64()
+    let gun = fight.t.guns[gun_index]
+    let rules = fight.t.rules
+    let existing_end = fight.players[player_index].cooldown_until[gun_index]
+    result.cooldown_until = existing_end
+    if existing_end > now {
+        result.kind = FIRE_COOLDOWN
+        return result
+    }
+    if fight.players[player_index].reload_active {
+        result.kind = FIRE_RELOADING
+        return result
+    }
+    if gun.is_minigun {
+        let spun = fight.minigun_spun(player, now)
+        result.spin_after = fight.players[player_index].spin
+        if !spun {
+            result.kind = FIRE_SPIN
+            return result
+        }
+    }
+    let mag = held.mag
+    if mag <= 0 {
+        let end = now + rules.empty_cooldown
+        fight.players[player_index].cooldown_until[gun_index] = end
+        result.kind = FIRE_EMPTY
+        result.cooldown_until = end
+        result.shot_flag = true
+        return result
+    }
+    let after_mag = mag - 1
+    if gun.is_grenade {
+        let end = now + gun.delay
+        fight.players[player_index].held.mag = after_mag
+        fight.players[player_index].cooldown_until[gun_index] = end
+        result.kind = FIRE_GRENADE
+        result.fired = true
+        result.mag_after = after_mag
+        result.cooldown_until = end
+        result.kick = gun.kick * rules.kick_packet_factor
+        result.send_kick = true
+        result.shot_kick = gun.kick
+        result.sound_pitch = gun.sound_pitch
+        result.launch40 = true
+        return result
+    }
+    let supp = held.muzzle == ATT_SUPPRESSOR
+    let spread_mul = if ads { rules.spread_ads } else { 1.0f32 }
+    if !ads && held.under == ATT_LASER_MODULE {
+        spread_mul = spread_mul * rules.laser_hip_spread
+    }
+    let spread = gun.spread * spread_mul
+    if !ads && gun.hip_override {
+        spread = gun.hip_override_value
+    }
+    if !ads {
+        spread = spread + gun.hip_add
+    }
+    let dmg_mul = if supp { rules.supp_damage } else { 1.0f32 }
+    let rng = LegacyRng { seed: fight.players[player_index].rng_seed }
+    let any_hit = false
+    let any_head = false
+    let any_kill = false
+    for _pellet in 0..gun.pellets {
+        let seed = rng.next_long()
+        let dir = input.look
+        if spread > 0.0f32 {
+            let gauss = Gaussian.new(seed.to_i64())
+            let gauss_x = gauss.next() * spread.to_f64()
+            let gauss_y = gauss.next() * spread.to_f64()
+            let gauss_z = gauss.next() * spread.to_f64()
+            dir = vec_norm(vec_add3(input.look, gauss_x, gauss_y, gauss_z))
+        }
+        let end = vec_add(input.eye, vec_scale(dir, gun.range))
+        let block = clip(input.eye, end)
+        let stop = if block.hit { block_hit_pos(block) } else { end }
+        let box = ClipBox {
+            min_x: (if input.eye.x < stop.x { input.eye.x } else { stop.x }) - rules.candidate_inflate,
+            min_y: (if input.eye.y < stop.y { input.eye.y } else { stop.y }) - rules.candidate_inflate,
+            min_z: (if input.eye.z < stop.z { input.eye.z } else { stop.z }) - rules.candidate_inflate,
+            max_x: (if input.eye.x > stop.x { input.eye.x } else { stop.x }) + rules.candidate_inflate,
+            max_y: (if input.eye.y > stop.y { input.eye.y } else { stop.y }) + rules.candidate_inflate,
+            max_z: (if input.eye.z > stop.z { input.eye.z } else { stop.z }) + rules.candidate_inflate,
+        }
+        let cands: Vec<RayCandidate> = []
+        for index in 0..entities.len() {
+            let entity = entities[index]
+            if entity.spectator || !entity.pickable { continue }
+            if input.root_vehicle != 0 && entity.root_vehicle == input.root_vehicle { continue }
+            if entity.max_x < box.min_x || entity.min_x > box.max_x || entity.max_y < box.min_y || entity.min_y > box.max_y
+                || entity.max_z < box.min_z || entity.min_z > box.max_z {
+                continue
+            }
+            let base_pick = if entity.pick_radius > rules.min_pick_radius { entity.pick_radius } else { rules.min_pick_radius }
+            let inflate = base_pick + rules.bbox_pick_extra
+            let ebox = ClipBox {
+                min_x: entity.min_x - inflate, min_y: entity.min_y - inflate, min_z: entity.min_z - inflate,
+                max_x: entity.max_x + inflate, max_y: entity.max_y + inflate, max_z: entity.max_z + inflate,
+            }
+            let hit_t = aabb_clip(ebox, input.eye, stop)
+            if hit_t.hit {
+                let point = clip_point_at(input.eye, stop, hit_t.t)
+                let dist_sq = vec_dist_sqr(input.eye, point)
+                let cand = RayCandidate { dist_sq: dist_sq, entity_index: index, px: point.x, py: point.y, pz: point.z }
+                cands.push(cand)
+            }
+        }
+        for sort_i in 1..cands.len() {
+            let sort_j = sort_i
+            while sort_j > 0 && cands[sort_j - 1].dist_sq > cands[sort_j].dist_sq {
+                let swap = cands[sort_j]
+                cands[sort_j] = cands[sort_j - 1]
+                cands[sort_j - 1] = swap
+                sort_j -= 1
+            }
+        }
+        let through: u32 = 0
+        let tracer_end = stop
+        for ci in 0..cands.len() {
+            let cand = cands[ci]
+            let entity = entities[cand.entity_index]
+            let dist = ic_core.sqrt(cand.dist_sq)
+            let t = clamp_f64((dist - gun.range * rules.falloff_start_frac) / (gun.range * rules.falloff_span_frac), 0.0, 1.0)
+            let slope = if gun.long_falloff { rules.falloff_long_slope } else { rules.falloff_short_slope }
+            let falloff = (1.0 - slope * t).to_f32()
+            let head = entity.living && cand.py >= entity.y + entity.eye_height - rules.head_height_sub
+            let head_mul = if head { rules.headshot } else { 1.0f32 }
+            let vehicle_mul = if gun.amr && entity.vehicle { 3.0f32 } else { 1.0f32 }
+            let dmg = gun.damage * dmg_mul * falloff * head_mul * vehicle_mul
+            let alive_after = hurt(entity.id, dmg, head)
+            let killed = entity.living && !alive_after
+            hits.push(HitRecord { id: entity.id, damage: dmg, head: head, kill: killed, at: vec3(cand.px, cand.py, cand.pz) })
+            any_hit = true
+            if head { any_head = true }
+            if killed { any_kill = true }
+            through += 1
+            if through >= gun.pierce {
+                tracer_end = vec_add(input.eye, vec_scale(dir, dist))
+                break
+            }
+        }
+        fight.rays.push(Ray { dir: dir, end: tracer_end, block: block.hit && through == 0 })
+    }
+    let base_pitch = gun.sound_pitch * (if supp { rules.sound_supp_pitch } else { 1.0f32 })
+    let sound_pitch = base_pitch + rng.next_float() * rules.sound_pitch_rand
+    let kick_mul = 1.0f32
+    if held.muzzle == ATT_COMPENSATOR { kick_mul = kick_mul * rules.kick_compensator }
+    if held.under == ATT_VERTICAL_GRIP { kick_mul = kick_mul * rules.kick_grip }
+    if ads { kick_mul = kick_mul * rules.kick_ads }
+    let kick = gun.kick * kick_mul
+    let yaw_kick = (rng.next_float() - 0.5f32) * kick * rules.kick_yaw_half
+    let end_cd = now + gun.delay
+    fight.players[player_index].rng_seed = rng.seed
+    fight.players[player_index].held.mag = after_mag
+    fight.players[player_index].cooldown_until[gun_index] = end_cd
+    result.kind = FIRE_SHOT
+    result.fired = true
+    result.mag_after = after_mag
+    result.cooldown_until = end_cd
+    result.kick = kick * rules.kick_packet_factor
+    result.yaw_kick = yaw_kick
+    result.sound_pitch = sound_pitch
+    result.suppressed = supp
+    result.any_hit = any_hit
+    result.head = any_head
+    result.kill = any_kill
+    result.shot_kick = kick
+    result.shot_yaw = yaw_kick
+    result.shot_flag = supp
+    result.send_kick = true
+    result
+}
+
+pub fn Fight.minigun_spun(mut fight: Fight, player: u64, now: i64) -> bool {
+    let index = fight.player_slot(player)
+    let max = fight.t.rules.minigun_spin_max
+    if fight.players[index].spin_tick != now {
+        let next = fight.players[index].spin + 1
+        fight.players[index].spin = if next < max { next } else { max }
+        fight.players[index].spin_tick = now
+    }
+    fight.players[index].spin >= fight.t.rules.minigun_spin_needed
+}
+
+pub fn Fight.minigun_tick(mut fight: Fight, now: i64) {
+    let rules = fight.t.rules
+    for index in 0..fight.players.len() {
+        if fight.players[index].spin <= 0 { continue }
+        if now - fight.players[index].spin_tick > rules.minigun_stale_ticks {
+            let next = fight.players[index].spin - rules.minigun_spin_decay
+            if next > 0 {
+                fight.players[index].spin = next
+            } else {
+                fight.players[index].spin = 0
+                fight.players[index].spin_tick = 0
+            }
+        }
+    }
+}
+
+pub struct ReloadStart {
+    pub started: bool
+    pub message: str
+    pub ticks: i64
+}
+
+@derive(Copy)
+pub struct ReloadTick {
+    pub active: bool
+    pub kind: u8
+    pub took: i64
+    pub reload_fx: i64
+    pub gun: i32
+}
+
+pub fn Fight.start_reload(mut fight: Fight, player: u64, now: i64, ammo_counts: [u32]) -> ReloadStart {
+    let player_index = fight.player_slot(player)
+    let held = fight.players[player_index].held
+    if held.gun < 0 || held.gun.to_u64() >= fight.t.guns.len() { return ReloadStart { started: false, message: "", ticks: 0 } }
+    if fight.players[player_index].reload_active { return ReloadStart { started: false, message: "", ticks: 0 } }
+    let gun_index = held.gun.to_u64()
+    let gun = fight.t.guns[gun_index]
+    let cap = gun_capacity(fight.t, gun, held.ext_mag)
+    if held.mag >= cap {
+        return ReloadStart { started: false, message: fight.t.message("reload_full"), ticks: 0 }
+    }
+    let ammo_total: u64 = 0
+    for i in 0..ammo_counts.len() { ammo_total += ammo_counts[i].to_u64() }
+    if !held.creative && ammo_total == 0 {
+        let text = fight.t.message("reload_no_ammo_prefix")
+        text.push(fight.t.ammo_name(gun))
+        text.push(fight.t.message("reload_no_ammo_suffix"))
+        return ReloadStart { started: false, message: text, ticks: 0 }
+    }
+    let ticks = gun.reload
+    if held.ext_mag { ticks += fight.t.rules.ext_reload_add }
+    fight.players[player_index].reload_active = true
+    fight.players[player_index].reload_slot = held.slot
+    fight.players[player_index].reload_end = now + ticks
+    fight.players[player_index].reload_gun = held.gun
+    fight.players[player_index].cooldown_until[gun_index] = now + ticks
+    ReloadStart { started: true, message: "", ticks: ticks }
+}
+
+pub fn Fight.reload_tick(mut fight: Fight, player: u64, now: i64, online: bool, mut ammo_counts: Vec<u32>) -> ReloadTick {
+    let player_index = 0
+    let found = false
+    for index in 0..fight.players.len() {
+        if fight.players[index].id == player {
+            player_index = index
+            found = true
+        }
+    }
+    if !found {
+        return ReloadTick { active: false, kind: 0, took: 0, reload_fx: -1, gun: -1 }
+    }
+    if !fight.players[player_index].reload_active {
+        return ReloadTick { active: false, kind: 0, took: 0, reload_fx: -1, gun: -1 }
+    }
+    if !online {
+        fight.players[player_index].reload_active = false
+        return ReloadTick { active: false, kind: 3, took: 0, reload_fx: -1, gun: fight.players[player_index].reload_gun }
+    }
+    let held = fight.players[player_index].held
+    let same = held.slot == fight.players[player_index].reload_slot && held.gun == fight.players[player_index].reload_gun
+    if !same {
+        let old_gun = fight.players[player_index].reload_gun
+        if old_gun >= 0 && old_gun.to_u64() < fight.t.guns.len() {
+            fight.players[player_index].cooldown_until[old_gun.to_u64()] = 0
+        }
+        fight.players[player_index].reload_active = false
+        return ReloadTick { active: true, kind: 2, took: 0, reload_fx: 0, gun: old_gun }
+    }
+    if now >= fight.players[player_index].reload_end {
+        let gun = fight.t.guns[held.gun.to_u64()]
+        let cap = gun_capacity(fight.t, gun, held.ext_mag)
+        let need = cap - held.mag
+        let took: i64 = 0
+        if held.creative {
+            took = need.to_i64()
+        } else {
+            for c in 0..ammo_counts.len() {
+                if took >= need.to_i64() { break }
+                let available = ammo_counts[c].to_i64()
+                let take = if need.to_i64() - took < available { need.to_i64() - took } else { available }
+                if take > 0 {
+                    ammo_counts[c] = (available - take).to_u32()
+                    took += take
+                }
+            }
+        }
+        let new_mag = held.mag + took.to_i32()
+        fight.players[player_index].held.mag = new_mag
+        fight.players[player_index].reload_active = false
+        return ReloadTick { active: true, kind: 1, took: took, reload_fx: -1, gun: held.gun }
+    }
+    ReloadTick { active: true, kind: 0, took: 0, reload_fx: -1, gun: held.gun }
+}

@@ -1,0 +1,1388 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Money: the market terminal, its apps on the tablet, banknotes, export docks and the shop counters players set up. The rules and the
+// screens are ic_market's; here goods leave and enter players' hands.
+
+/// The last five are the test blocks of the research branches, in their order.
+const MARKET_BLOCKS: [str; 10] = ["market_terminal", "shop_counter", "export_dock", "records_cabinet", "research_desk", "materials_tester", "cutting_rig",
+    "propulsion_cell", "plasma_cell", "vacuum_chamber"]
+// An open market screen is worked out again this often when nothing was clicked.
+const PAGE_TICKS: i64 = 20
+const GREET_TICKS: i64 = 20
+const VISIT_TICKS: i64 = 200
+// The look at every machine is spread over this many ticks at most, with this many machines in one tick at least.
+const ROUND_TICKS: u64 = 150
+const ROUND_LEAST: u64 = 64
+const VISIT_REACH: i64 = 48
+const HANDS: u64 = 36
+// Somebody who carries goods hears the way there this often.
+const WAY_TICKS: i64 = 100
+/// Who audits a company at its Records Cabinet is no area's; see `Folk.show`.
+const AUDIT_CAST: u8 = 103
+/// The shipment a crate to carry belongs to.
+const KEY_LOAD: str = "indcomplex:shipment"
+const OFF_HAND: u16 = 40
+
+/// Where a shop counter stands.
+@derive(Copy, bind.Pack)
+pub struct Counter { pub shop: u64, pub dim: i32, pub x: i32, pub y: i32, pub z: i32 }
+
+/// Whose machine stands here; a place without a machine means nothing any more.
+@derive(Copy, bind.Pack)
+pub struct Owned {
+    pub owner: u64, pub dim: i32, pub x: i64, pub y: i64, pub z: i64
+    /// Parts it has made that are counted for its owner already.
+    pub made: i64 = 0
+    /// Cycles whose experience is given already, and who opened its screen last.
+    pub cycles: u32 = 0
+    pub operator: u64 = 0
+}
+
+/// What a machine that stands here was bought for, which goes back on its item: it sells for no more than that.
+@derive(Copy, bind.Pack)
+pub struct Stamp { pub dim: i32, pub x: i64, pub y: i64, pub z: i64, pub paid: u32 }
+
+/// The name on a trophy that stands here.
+@derive(bind.Pack)
+pub struct TrophyName { pub dim: i32, pub x: i32, pub y: i32, pub z: i32, pub name: str }
+
+/// The market screen of one player: what they picked, and the page as last worked out.
+struct Stall { player: u32, look: ic_market.Look, page: Option<ic_ui.Page>, view: View, until: i64, opens: Vec<View> = [] }
+
+/// A look at every machine that is under way, see `market_round`: the next one, where it ends, and what is counted so far.
+/// `lost` says that a machine went meanwhile.
+struct Round { on: bool = false, lost: bool = false, next: u64 = 0, end: u64 = 0, estates: Vec<ic_market.Estate> = [], kinds: Vec<(u64, u64)> = [] }
+
+pub struct Trade {
+    pub market: ic_market.Market
+    pub counters: Vec<Counter>
+    pub owned: Vec<Owned>
+    round: Round
+    /// Every owner with each kind of machine they have, and how long `owned` was when that was right.
+    kinds: Vec<(u64, u64)>
+    kinds_of: Option<u64>
+    yards: Yards
+    pub stamps: Vec<Stamp>
+    /// The names on trophies that stand somewhere.
+    pub plates: Vec<TrophyName>
+    pub raising: Vec<Raise>
+    /// Every item we can name: ours, and the game's own that have a price.
+    names: Vec<str>
+    piles: Vec<u32>
+    /// The brands, and the numbers items carry for them.
+    brands: Vec<(i32, str)>
+    by_bits: Map<u64, u64>
+    /// The accounts of the players who are here.
+    accounts: Map<u32, u64>
+    /// Those who were told what their staff did while they were away.
+    greeted: Vec<u64>
+    stalls: Vec<Stall>
+    rng: ic_core.Rng
+    /// The towns, ports and loading yards of the nation map are known to the market.
+    placed: bool
+}
+
+/// `work` tells the order board which machine makes what.
+pub fn Trade.new(work: ic_work.Tables) -> Trade {
+    let t = Trade { market: ic_market.Market.new(ic_market.Tables.load_text(market_table)), counters: [], owned: [], round: Round {}, kinds: [], kinds_of: .None, yards: Yards.new(), stamps: [], plates: [], raising: [], names: [], piles: [], brands: [],
+        by_bits: Map.new(), accounts: Map.new(), greeted: [], stalls: [], rng: ic_core.Rng.new(1), placed: false }
+    t.market.works = ic_market.Works.of(t.market.p, makers_of(work, t.market))
+    for b in work.brands { if b.id != "" { t.brands.push((ic_host.brand_mark(b.id), b.id.clone())) } }
+    let items = ic_core.Table.parse(items_tsv())
+    for r in 0..items.len() {
+        t.learn(items.text(r, 0).to_owned(), items.int(r, items.col("stack")).to_u32())
+        t.market.names.insert(items.text(r, 0).to_owned(), items.text(r, items.col("name")).to_owned())
+    }
+    for i in 0..t.market.p.goods.len() {
+        if t.market.p.goods[i].vanilla_item() { t.learn(t.market.p.goods[i].id.clone(), t.market.p.goods[i].stack.to_u32()) }
+    }
+    t
+}
+
+/// The machine tables as the order board reads them, in the same order.
+fn makers_of(t: ic_work.Tables, market: ic_market.Market) -> Vec<ic_market.Maker> {
+    let out: Vec<ic_market.Maker> = []
+    for m in 0..t.machines.len() {
+        let def = t.machines[m]
+        let jobs: Vec<ic_market.MakeJob> = []
+        for j in def.jobs {
+            if !ic_work.sizing_fits(t, m.to_u32(), j) { continue }
+            let job = t.jobs[j.to_u64()]
+            let inputs: Vec<str> = []
+            let sum: i64 = 0
+            let priced = true
+            for i in job.inputs {
+                if i.alts.len() > 0 { inputs.push(t.items.ids[i.alts[0].to_u64()].clone()) }
+                let least: i64 = 0
+                for alt in i.alts {
+                    let price = market.base(t.items.ids[alt.to_u64()])
+                    if price > 0 && (least == 0 || price < least) { least = price }
+                }
+                if least == 0 { priced = false }
+                sum += least * i.count.to_i64()
+            }
+            jobs.push(ic_market.MakeJob { item: t.items.ids[job.output.to_u64()].clone(), inputs: inputs, each: if priced { sum.to_f64() / job.out_count.to_f64() } else { 0.0 } })
+        }
+        out.push(ic_market.Maker { name: def.display.clone(), kind: def.kind.clone(), price: def.price, jobs: jobs })
+    }
+    out
+}
+
+fn Trade.learn(mut t: Trade, id: str, pile: u32) {
+    for k in item_bits(id) { t.by_bits.insert(k, t.names.len()) }
+    t.names.push(id.clone())
+    t.piles.push(std.num.max(1, pile))
+}
+
+/// Both forms in which the game names an item, see `items_by_hash`.
+fn item_bits(id: str) -> [u64; 2] {
+    let h = ic_ui.item_id(ic_market.item_key(id))
+    [h, content.canonical_fold_id28(h).to_u64() << 32]
+}
+
+fn market_blocks() -> Vec<u64> {
+    let out: Vec<u64> = []
+    for b in MARKET_BLOCKS { out.push(content.id_hash("indcomplex", b)) }
+    out.push(content.id_hash("indcomplex", PROJECT_BOARD))
+    for t in ic_market.TROPHIES { out.push(content.id_hash("indcomplex", t)) }
+    out
+}
+
+// ---- stacks ----
+
+/// Our name for what the game calls `bits`, "" for a stranger.
+fn Trade.name_of(t: Trade, bits: u64) -> str { match t.by_bits.lookup(bits) { .Some(n) => t.names[n].clone(), .None => "" } }
+
+fn Trade.brand_of(t: Trade, mark: i32) -> str {
+    for b in t.brands { if b.0 == mark { return b.1.clone() } }
+    ""
+}
+
+fn Trade.piece_of(t: Trade, m: ic_host.Marks) -> ic_market.Piece {
+    ic_market.Piece { brand: t.brand_of(m.brand), damage: (m.wear & 0x7FFF).to_i64(), own: m.wear & ic_ui.OWN_CHIPS != 0, grade: m.grade.to_i64(), inspected: m.inspected, paid: m.paid.to_i64(),
+        build: if m.build == 0 { 0 } else { std.num.max(1, m.paid.to_i64()) }, parts: if m.used > 2 { m.used.to_i64() } else { m.build.to_i64() }, used: m.used != 0, army: m.used == 2 }
+}
+
+fn marks_of(p: ic_market.Piece) -> ic_host.Marks {
+    ic_host.Marks { grade: p.grade.to_i8(), inspected: p.inspected, wear: p.damage.to_u16() | (if p.own { ic_ui.OWN_CHIPS } else { 0 }), paid: p.paid.to_u32(), brand: ic_host.brand_mark(p.brand), build: if p.used { 0 } else { p.parts.to_u32() }, used: if p.army { 2 } else if p.used { std.num.max(1, p.parts).to_u8() } else { 0 } }
+}
+
+/// The same for goods in one of our machines or stores.
+fn goods_piece(st: ic_work.Stack) -> ic_market.Piece {
+    ic_market.Piece { damage: (st.wear & 0x7FFF).to_i64(), own: st.wear & ic_ui.OWN_CHIPS != 0, grade: st.grade.to_i64(), inspected: st.inspected }
+}
+
+/// What is written on a stack of these goods. A machine of a brand is called by it wherever it lies; every way it is handed
+/// out goes through here, so equal ones are the same item.
+fn Trade.meta_of(t: Trade, item: str, m: ic_host.Marks) -> u32 needs { marrow.WorldWrite } {
+    ic_host.marks_write(m, if m.brand == 0 { "" } else { t.market.branded_name(item, t.brand_of(m.brand)) }) ?? 0
+}
+
+/// What the player carries, as the market sees it.
+fn Trade.held(t: Trade, player: u32) -> Vec<ic_market.Held> needs { marrow.WorldRead } {
+    let out: Vec<ic_market.Held> = []
+    for s in 0..HANDS {
+        if t.held_at(player, s) is .Some(h) { out.push(h) }
+    }
+    out
+}
+
+fn Trade.held_at(t: Trade, player: u32, s: u64) -> Option<ic_market.Held> needs { marrow.WorldRead } {
+    let h = ic_host.player_stack_get(player, s.to_u16())
+    if h.count == 0 { return .None }
+    let n = t.by_bits.lookup(h.bits)?
+    if t.names[n] == ic_market.PARCEL {
+        let load = (ic_host.item_word(h.meta, KEY_LOAD) ?? 0).to_u64()
+        return .Some(ic_market.Held { slot: s, item: t.names[n].clone(), count: h.count.to_i64(), piece: ic_market.Piece { load: load }, plain: true })
+    }
+    let (marks, plain) = ic_host.marks_read(h.meta)
+    let piece = t.piece_of(marks)
+    if t.names[n].starts_with("minecraft:") && t.piles[n] == 1 { piece.damage = ic_host.damage_of(player, s.to_u16()).to_i64() }
+    if !plain {
+        piece.extra = ic_host.meta_text(h.meta) ?? ""
+        if piece.extra != "" { piece.named = ic_host.stack_title(player, s.to_u16()) }
+    }
+    .Some(ic_market.Held { slot: s, item: t.names[n].clone(), count: h.count.to_i64(), piece: piece, plain: plain })
+}
+
+/// All a player has on them: also what they wear and what is in the off hand.
+fn Trade.on_body(t: Trade, player: u32) -> Vec<ic_market.Held> needs { marrow.WorldRead } {
+    let out = t.held(player)
+    for s in HANDS..OFF_HAND.to_u64() + 1 { if t.held_at(player, s) is .Some(h) { out.push(h) } }
+    out
+}
+
+fn take_stack(player: u32, slot: u64, count: i64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let h = ic_host.player_stack_get(player, slot.to_u16())
+    if count < 1 || h.count.to_i64() < count { return false }
+    let left = some_of(h, h.count - count.to_u32())
+    ic_host.set_player_stack_meta(player, slot.to_u16(), left.bits, left.count, left.meta)
+}
+
+/// Crates of a shipment, each with its number, what is in it and where it goes.
+fn Trade.give_parcels(t: Trade, player: u32, gift: ic_market.Gift) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let bits = item_bits(gift.item)[0]
+    for k in 0..gift.count {
+        let meta = ic_host.about_meta(t.market.parcel_text(gift.piece.load, k + 1), KEY_LOAD, gift.piece.load.to_i32())
+        hand_back(player, ic_host.StackInfo { bits: bits, count: 1, meta: meta })
+    }
+}
+
+/// What is written on a stack of this gift, and whether it lies only on stacks with just the same.
+fn Trade.gift_meta(t: Trade, gift: ic_market.Gift) -> (u32, bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if gift.piece.extra != "" && ic_host.meta_from(gift.piece.extra) is .Some(m) { return (m, true) }
+    let meta = t.meta_of(gift.item, marks_of(gift.piece))
+    if gift.about == "" && gift.piece.named == "" { return (meta, false) }
+    if gift.about != "" { meta = ic_host.meta_with_lines(meta, gift.about) }
+    (if gift.piece.named == "" { meta } else { ic_host.meta_titled(meta, gift.piece.named) }, true)
+}
+
+/// Puts goods into the player's hands; what has no room falls at their feet.
+fn Trade.give(t: Trade, player: u32, gift: ic_market.Gift) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if gift.piece.load != 0 {
+        t.give_parcels(player, gift)
+        return
+    }
+    let left = t.fill_hands(player, gift).to_u32()
+    if left == 0 { return }
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    let bits = item_bits(gift.item)[0]
+    let meta = t.gift_meta(gift).0
+    let most = match t.by_bits.lookup(bits) { .Some(n) => t.piles[n], .None => 64 }
+    while left > 0 {
+        let pile = std.num.min(left, most)
+        drop_held(dim, std.f64.floor(x).to_i32(), std.f64.floor(y).to_i32(), std.f64.floor(z).to_i32(), ic_host.StackInfo { bits: bits, count: pile, meta: meta })
+        left -= pile
+    }
+}
+
+/// Puts goods into the player's hands, onto equal stacks first, and says how many had no room.
+fn Trade.fill_hands(t: Trade, player: u32, gift: ic_market.Gift) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let bits = item_bits(gift.item)
+    let .Some(n) = t.by_bits.lookup(bits[0]) else { return 0 }
+    let marks = marks_of(gift.piece)
+    let (meta, just) = t.gift_meta(gift)
+    let left = gift.count.to_u32()
+    for onto in [true, false] {
+        for s in 0..HANDS {
+            let there = ic_host.player_stack_get(player, s.to_u16())
+            if left == 0 || (there.count > 0) != onto || there.count >= t.piles[n] { continue }
+            let same = if just { there.meta == meta } else { ic_host.marks_read(there.meta) == (marks, true) }
+            if onto && (t.by_bits.lookup(there.bits) != .Some(n) || !same) { continue }
+            let more = std.num.min(left, t.piles[n] - there.count)
+            let now = if onto { ic_host.StackInfo { count: there.count + more, ..there } } else { ic_host.StackInfo { bits: bits[0], count: more, meta: meta } }
+            if ic_host.set_player_stack_meta(player, s.to_u16(), now.bits, now.count, now.meta) { left -= more }
+        }
+    }
+    left.to_i64()
+}
+
+// ---- who is here ----
+
+/// The player's account, opened on their first visit with a tablet to go with it; 0 while the game does not know them.
+fn Trade.account(mut t: Trade, player: u32) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    // 0 is nobody, such as a command that places a block; the game would take it for the player at this computer.
+    if player == 0 { return 0 }
+    if t.accounts.lookup(player) is .Some(key) { return key }
+    let key = ic_host.account_key(player)
+    if key == 0 { return 0 }
+    t.accounts.insert(player, key)
+    if !t.market.here.contains(key) { t.market.here.push(key) }
+    let fresh = !t.market.has_player(key)
+    let _ = t.market.ensure_account(key, ic_host.player_name(player), t.market.now / 24000)
+    if fresh {
+        // The first player of a world decides what its contract board offers.
+        if t.market.seed == 0 { t.market.seed = (key & 0xFFFF_FFFF).to_i64() }
+        t.give(player, ic_market.Gift { item: "tablet", count: 1, piece: ic_market.Piece {} })
+        let _ = ic_host.tell(player, "Welcome! You start with ${ic_core.money(t.market.personal_balance(key))}. Right-click with the tablet, or type /guide for the first steps.")
+    }
+    key
+}
+
+fn Trade.tell_news(mut t: Trade, player: u32, key: u64) needs { marrow.WorldWrite } {
+    let any = false
+    for m in t.market.acct.inbox {
+        if m.p != key { continue }
+        if (if m.link == "" { ic_host.tell(player, m.msg) } else { tell_link(player, m.msg, m.link, m.run, m.after) }) { any = true }
+    }
+    if any { t.market.acct.inbox = t.market.acct.inbox.filter { m => m.p != key } }
+}
+
+fn Trade.leave(mut t: Trade, player: u32) {
+    if t.accounts.remove(player) is .Some(key) {
+        t.greeted.retain({ k => k != key })
+        t.market.here = t.market.here.filter { k => k != key }
+    }
+    t.stalls = t.stalls.filter { s => s.player != player }
+}
+
+// ---- screens ----
+
+fn Trade.stall(mut t: Trade, player: u32) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..t.stalls.len() { if t.stalls[i].player == player { return i } }
+    let key = t.account(player)
+    t.stalls.push(Stall { player: player, look: ic_market.Look.new(key), page: .None, view: View { area: .Market }, until: 0 })
+    t.stalls.len() - 1
+}
+
+/// Opens the market online, from the tablet or a terminal.
+fn market_view(mut g: Game, player: u32, v: View) -> View needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = g.trade.stall(player)
+    g.trade.stalls[i].look.desk = ic_market.Desk {}
+    g.trade.stalls[i].page = .None
+    v
+}
+
+/// Opens the counter of a company for a player who just clicked its clerk or, for a nation's shop ("ostrand_food"), its
+/// keeper: prices in person, 8 % less for the nation's citizens. False when there is no such company; a refusal is told
+/// to the player and counts as true. Whoever calls has checked the opening hours.
+pub fn clerk_counter(mut g: Game, player: u32, company: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    counter_for(mut g, player, company, [])
+}
+
+/// The same for a nation's trader at an open stall. `goods` is what lies on it, as in "steel,tools"; "" is general goods.
+/// The first trade of a day raises their standing with the nation.
+pub fn stall_counter(mut g: Game, player: u32, nation: str, goods: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.lands.t.nations.row(nation) is .None { return false }
+    let _ = g.lands.realm.open_market_trade(g.lands.t, g.trade.account(player), nation, market_day(g))
+    counter_for(mut g, player, nation, (if goods == "" { "general" } else { goods }).split(","))
+}
+
+fn counter_for(mut g: Game, player: u32, company: str, stall: Vec<str>) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let row = g.trade.market.co_index(company)
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return false }
+    let key = g.trade.account(player)
+    if row < 0 || key == 0 { return false }
+    let no = ""
+    if g.lands.realm.stars(key) > 0 { no = "${g.trade.market.p.co_name[row.to_u64()]} refuses to deal with you while you are wanted." }
+    for i in 0..g.lands.t.nations.len() {
+        let nation = g.lands.t.nations.text(i, 0).to_owned()
+        if !company.starts_with("${nation}_") { continue }
+        let foe = g.lands.realm.sanctioned(g.lands.t, key, nation)
+        if g.lands.realm.standing(g.lands.t, key, nation) < -60 { no = "The shopkeeper won't serve you." }
+        else if foe != "" { no = "Sanctions: ${g.trade.market.nation_name(nation)} won't serve friends of ${g.trade.market.nation_name(foe)}." }
+    }
+    if no != "" {
+        let _ = ic_host.tell(player, no)
+        return true
+    }
+    let home = g.lands.realm.citizen_of(key)
+    let ours = home != "" && (company == home || company.starts_with("${home}_"))
+    let desk = ic_market.Desk { company: company.clone(), person: true, stall: stall.clone(), favour: if ours { 0.92 } else { 1.0 } }
+    market_counter(mut g, player, desk, dim, whole(x).to_i32(), whole(y).to_i32(), whole(z).to_i32())
+}
+
+/// Opens the counter of a company for a player who stands before its clerk at x, y, z. Other areas call `clerk_counter` or `stall_counter`.
+fn market_counter(mut g: Game, player: u32, desk: ic_market.Desk, dim: i32, x: i32, y: i32, z: i32) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.trade.market.meet(g.trade.account(player), desk.company)
+    let tab = match g.trade.market.kind_of(desk.company) {
+        "ISSUER" | "RIVAL" | "FACTION" => if desk.stall.len() > 0 || desk.house() { ic_market.TAB_BUY } else { ic_market.TAB_ORDERS },
+        "SERVICE" => ic_market.TAB_BANK,
+        _ => ic_market.TAB_BUY,
+    }
+    if !g.open(player, View { area: .Market, kind: ic_market.APP_MARKET, tab: tab, dim: dim, x: x, y: y, z: z }) { return false }
+    // Every other way into the market is online, so opening it forgot the desk.
+    let i = g.trade.stall(player)
+    g.trade.stalls[i].look.desk = desk.clone()
+    g.trade.stalls[i].page = .None
+    g.show(g.session(player))
+    true
+}
+
+fn market_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = g.trade.stall(player)
+    let now = g.trade.market.now
+    if g.trade.stalls[i].page is .None || g.trade.stalls[i].view != v || now >= g.trade.stalls[i].until {
+        let held = goods_near(g, player, if v.tab == ic_market.TAB_SHIPPING { crates_near(g, player) } else { [] })
+        if v.tab == ic_market.TAB_ORDERS { market_tools(mut g, i) }
+        market_papers(mut g, i, player)
+        if v.tab == ic_market.TAB_COMPANY { company_facts(mut g, i, "") }
+        if v.tab == ic_market.TAB_COMPANY && g.trade.stalls[i].look.view == ic_market.V_GROUP { loose_needs(mut g, i, player) }
+        if v.tab == ic_market.TAB_COMPANY && g.trade.stalls[i].look.view == ic_market.V_ORDERS { firm_desk(mut g, g.trade.stalls[i].look.player) }
+        g.trade.stalls[i].page = g.trade.market.page(mut g.trade.stalls[i].look, v.kind, v.id, v.tab, held, now)
+        if v.kind == ic_market.APP_MARKET && v.tab == ic_market.TAB_PROGRESS && g.trade.stalls[i].look.sheet == ic_market.SHEET_CREW {
+            let .Some(p) = g.trade.stalls[i].page.clone() else { return .None }
+            ic_people.page_crew(g.folk.people.t, near_workers(g, g.trade.stalls[i].look.player), g.folk.now, mut p)
+            g.trade.stalls[i].page = .Some(p)
+        }
+        g.trade.stalls[i].view = v
+        g.trade.stalls[i].until = now + PAGE_TICKS
+    }
+    g.trade.stalls[i].page.clone()
+}
+
+/// Who works for a player, can learn and is in a loaded place.
+fn near_workers(g: Game, key: u64) -> Vec<ic_people.Worker> needs { marrow.WorldRead } {
+    let out: Vec<ic_people.Worker> = []
+    for workers in g.folk.people.workers.workers {
+        for w in workers {
+            if w.owner != key || !ic_people.trainable(w.role) { continue }
+            let .Some(at) = g.folk.crowd.find(w.post.id) else { continue }
+            let b = g.folk.crowd.bodies[at]
+            if ic_host.is_loaded(b.dim, std.f64.floor(b.x).to_i32(), std.f64.floor(b.z).to_i32()) { out.push(w.clone()) }
+        }
+    }
+    out
+}
+
+/// Which machines the player may use: their own, and those of everyone they share a company with.
+fn market_tools(mut g: Game, stall: u64) {
+    let key = g.trade.stalls[stall].look.player
+    if g.trade.kinds_of != .Some(g.trade.owned.len()) {
+        let kinds: Vec<(u64, u64)> = []
+        for o in g.trade.owned { if machine_kind(g, o) is .Some(kind) { kind_add(mut kinds, o.owner, kind) } }
+        g.trade.kinds = kinds
+        g.trade.kinds_of = .Some(g.trade.owned.len())
+    }
+    let mine: Vec<u64> = []
+    let all: Vec<u64> = []
+    for k in g.trade.kinds {
+        if !all.contains(k.1) { all.push(k.1) }
+        if !mine.contains(k.1) && (k.0 == key || g.trade.market.together(k.0, key)) { mine.push(k.1) }
+    }
+    g.trade.market.set_makeable(all)
+    g.trade.market.set_tools(mut g.trade.stalls[stall].look, move mine)
+}
+
+fn kind_add(mut kinds: Vec<(u64, u64)>, owner: u64, kind: u64) { if !kinds.contains((owner, kind)) { kinds.push((owner, kind)) } }
+
+fn machine_at(g: Game, o: Owned) -> Option<u64> {
+    let pos = ic_work.Pos.new(o.x, o.y, o.z)
+    let .Some(cell) = g.work.cell_at(o.dim, pos) else { return .None }
+    if cell.role != .Machine || g.work.machines[cell.idx].pos != pos { return .None }
+    .Some(cell.idx)
+}
+
+fn machine_kind(g: Game, o: Owned) -> Option<u64> {
+    let .Some(m) = machine_at(g, o) else { return .None }
+    .Some(g.work.machines[m].kind.to_u64())
+}
+
+/// A machine belongs to whoever put it down, or to the first who used one that nobody did.
+pub fn market_owns(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let new = Owned { owner: 0, dim: ev.dim, x: ev.x.to_i64(), y: ev.y.to_i64(), z: ev.z.to_i64() }
+    if machine_kind(g, new) is .None { return }
+    for o in g.trade.owned { if o.dim == new.dim && o.x == new.x && o.y == new.y && o.z == new.z { return } }
+    new.owner = g.trade.account(ev.player_id)
+    if new.owner != 0 { g.trade.owned.push(new) }
+}
+
+fn machine_here(g: Game, ev: ic_host.Event) -> Option<ic_work.Place> { machine_on(g, ev.dim, [ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64()]) }
+
+/// The machine or furnace any block of which is at this place.
+fn machine_on(g: Game, dim: i32, at: [i64; 3]) -> Option<ic_work.Place> {
+    let .Some(c) = g.work.cell_at(dim, ic_work.Pos.new(at[0], at[1], at[2])) else { return .None }
+    if c.role != .Machine && c.role != .Smelter { return .None }
+    .Some(g.work.place_of(c))
+}
+
+fn stamp_at(t: Trade, at: ic_work.Place) -> Option<u64> {
+    for i in 0..t.stamps.len() {
+        let s = t.stamps[i]
+        if s.dim == at.dim && s.x == at.pos.x && s.y == at.pos.y && s.z == at.pos.z { return .Some(i) }
+    }
+    .None
+}
+
+/// What the tooltip of a machine says of its brand, for each brand by its `ic_host.brand_mark`: what it is about, and what it is
+/// best and worst at.
+fn brand_tips() -> Vec<(i32, str, str)> {
+    let b = ic_core.Table.parse(market_table("machines/brands.tsv"))
+    let out: Vec<(i32, str, str)> = []
+    for r in 0..b.len() {
+        if b.text(r, 0) != "" { out.push((ic_host.brand_mark(b.text(r, 0)), b.text(r, b.col("line")).to_owned(), "${b.text(r, b.col("best_at"))}. ${b.text(r, b.col("weak_at"))}")) }
+    }
+    out
+}
+
+/// Keeps the price and the brand on a machine just put down. It is still in the hand that places it.
+fn market_stamps(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead } {
+    let .Some(at) = machine_here(g, ev) else { return }
+    if stamp_at(g.trade, at) is .Some(old) { let _ = g.trade.stamps.swap_remove(old) ?? return }
+    let hash = g.kinds[at.kind.to_u64()].hash
+    for slot in [ic_host.selected_slot(ev.player_id), OFF_HAND] {
+        let h = ic_host.player_stack_get(ev.player_id, slot)
+        if h.count == 0 || g.trade.name_of(h.bits) == "" || g.trade.name_of(h.bits) != g.trade.name_of(hash) { continue }
+        stamp_machine(mut g, at, ic_host.marks_read(h.meta).0)
+        return
+    }
+}
+
+/// The machine that stands here is the one these marks were on.
+fn stamp_machine(mut g: Game, at: ic_work.Place, marks: ic_host.Marks) {
+    if machine_row(g, at) is .Some(m) {
+        g.work.machines[m].brand = g.work.t.brand(g.trade.brand_of(marks.brand))
+        if marks.build != 0 { g.work.machines[m].set_build(g.work.t, ic_work.build_spec(g.work.t, marks.build)) }
+    }
+    if marks.paid > 0 { g.trade.stamps.push(Stamp { dim: at.dim, x: at.pos.x, y: at.pos.y, z: at.pos.z, paid: marks.paid }) }
+}
+
+/// The machine in the work area's list; smelters have no brand.
+fn machine_row(g: Game, at: ic_work.Place) -> Option<u64> {
+    let c = g.work.cell_at(at.dim, at.pos)?
+    if c.role == .Machine { .Some(c.idx) } else { .None }
+}
+
+/// The item of the machine that is about to be broken here, with its price and brand on it; nothing where the game gives it back.
+fn machine_back(mut g: Game, ev: ic_host.Event) -> ic_host.StackInfo needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(at) = machine_here(g, ev) else { return ic_host.StackInfo {} }
+    let paid: u32 = 0
+    if stamp_at(g.trade, at) is .Some(i) {
+        paid = g.trade.stamps[i].paid
+        let _ = g.trade.stamps.swap_remove(i) ?? return ic_host.StackInfo {}
+    }
+    if ev.flags & ic_host.FLAG_CREATIVE != 0 { return ic_host.StackInfo {} }
+    // A break the game tells of when it is final drops the block that was hit, which is the machine itself only at its own place.
+    let own = at.pos == ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    if own && ev.hook != 0 && ev.flags & ic_host.FLAG_COMMITTED != 0 { return ic_host.StackInfo {} }
+    let (brand, build) = match machine_row(g, at) {
+        .Some(m) => (ic_host.brand_mark(g.work.t.brands[g.work.machines[m].brand.to_u64()].id), ic_work.build_mark(g.work.t, g.work.machines[m].build)),
+        .None => (0i32, 0u32),
+    }
+    let bits = g.kinds[at.kind.to_u64()].hash
+    ic_host.StackInfo { bits: bits, count: 1, meta: g.trade.meta_of(g.trade.name_of(bits), ic_host.Marks { paid: paid, brand: brand, build: build }) }
+}
+
+/// Puts together what lies on the build bench and gives it to the player. It never sells for more than its parts list for.
+fn bench_done(mut g: Game, player: u32, bench: u64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    match g.work.assemble(bench) {
+        .Err(why) => why,
+        .Ok((kind, spec)) => {
+            let def = g.work.t.machines[kind.to_u64()]
+            let worth: i64 = 0
+            for (id, n) in ic_work.build_needs(g.work.t, kind, spec) { if g.trade.market.good(id) is .Some(at) { worth += g.trade.market.p.goods[at].base * n.to_i64() } }
+            let paid = std.num.clamp(worth, 1, def.price).to_u32()
+            let meta = ic_host.marks_write(ic_host.Marks { paid: paid, build: ic_work.build_mark(g.work.t, spec) }) ?? 0
+            let name = def.display.clone()
+            hand_over(mut g, player, ic_host.StackInfo { bits: g.kinds[kind.to_u64()].hash, count: 1, meta: meta })
+            "Built a ${name}. Place it like any machine."
+        }
+    }
+}
+
+/// The machine is gone, and with it who owned it. A look that is under way keeps its place in the list.
+fn market_forgets(mut g: Game) {
+    let kept: Vec<Owned> = []
+    let gone: Vec<str> = []
+    let (next, end, read) = (g.trade.round.next, g.trade.round.end, g.trade.yards.read)
+    for i in 0..g.trade.owned.len() {
+        let o = g.trade.owned[i]
+        if machine_kind(g, o) is .Some(_) {
+            kept.push(o)
+            continue
+        }
+        gone.push(o.key())
+        if i < next { g.trade.round.next -= 1 }
+        if i < end { g.trade.round.end -= 1 }
+        if i < read { g.trade.yards.drop(o) }
+    }
+    if kept.len() == g.trade.owned.len() { return }
+    // office: what was queued for it goes with it
+    for p in mut g.folk.people.commerce.owners { p.machines.retain({ m => !gone.contains(m.key) }) }
+    g.trade.owned = kept
+    g.trade.round.lost = true
+    g.trade.kinds_of = .None
+}
+
+/// What the player has of this: found, or added now.
+fn estate(mut all: Vec<ic_market.Estate>, owner: u64) -> u64 {
+    for i in 0..all.len() { if all[i].u == owner { return i } }
+    all.push(ic_market.Estate { u: owner })
+    all.len() - 1
+}
+
+/// The size of a lot as company levels see it: 0 garage to 7 aerospace plant.
+fn lot_rank(kind: str) -> i64 {
+    match kind { "garage" => 0, "shop" | "office" => 1, "factory" => 3, "complex" => 4, "test_site" => 5, "hangar" => 6, "aerospace" | "drydock" => 7, _ => 2 }
+}
+
+/// Begins or goes on with the look at every machine: counts what each player owns for their company level and the parts made since the
+/// last look, and gives each machine what research and skill are worth. It takes `most` machines at a time, and the new counts are
+/// there when all are done. What is put down meanwhile waits for the next look, so a machine set down again does not count twice.
+fn market_round(mut g: Game, most: u64) {
+    if !g.trade.round.on { g.trade.round = Round { on: true, end: g.trade.owned.len() } }
+    let last = std.num.min(g.trade.round.next + most, g.trade.round.end)
+    let known = g.trade.market.facts.len() > 0 || g.trade.market.careers.len() > 0
+    for i in g.trade.round.next..last {
+        let o = g.trade.owned[i]
+        let .Some(m) = machine_at(g, o) else { continue }
+        let kind = g.work.machines[m].kind.to_u64()
+        kind_add(mut g.trade.round.kinds, o.owner, kind)
+        let e = estate(mut g.trade.round.estates, o.owner)
+        g.trade.round.estates[e].machines += 1
+        if g.work.t.machines[kind].tier >= 2 { g.trade.round.estates[e].tier2 += 1 }
+        let lab = lab_of(g.work.t.machines[kind].id)
+        g.trade.round.estates[e].labs = g.trade.round.estates[e].labs | lab
+        market_taught(mut g, i, m)
+        if known { machine_perks(mut g, o, m) }
+        let made = g.work.machines[m].parts_made
+        if made == o.made { continue }
+        g.trade.owned[i].made = made
+        if made < o.made { continue }
+        g.trade.market.fact_share(o.owner, "parts", made - o.made)
+        if made_grade_a(g.work, m) && g.trade.market.fact_best(o.owner, "made_a") == 0 { g.trade.market.fact_share(o.owner, "made_a", 1) }
+    }
+    g.trade.round.next = last
+    if last < g.trade.round.end { return }
+    for d in 0..g.realty.land.deeds.len() {
+        let e = estate(mut g.trade.round.estates, g.realty.land.deeds[d].owner.key)
+        g.trade.round.estates[e].land = true
+        if g.realty.land.lot(g.realty.land.deeds[d]) is .Some(lot) {
+            let tier = g.realty.land.lots[lot].tier
+            let rank = if tier >= 0 { tier } else { lot_rank(g.realty.land.lots[lot].kind) }
+            g.trade.round.estates[e].lot = std.num.max(g.trade.round.estates[e].lot, rank)
+        }
+    }
+    for i in 0..g.cosmos.space.site.pieces.len() {
+        if g.cosmos.space.site.pieces[i].kind != .Mount { continue }
+        // A mount of a company is one of everybody in it.
+        for key in g.trade.market.here { if belongs(g.trade.market, g.cosmos.space.site.pieces[i].owner, key) { pads_of(mut g.trade.round.estates, key) } }
+    }
+    if known {
+        for i in 0..g.work.smelters.len() {
+            let who = g.work.placer(g.work.smelters[i].dim, g.work.smelters[i].pos)
+            if who == 0 { continue }
+            for r in g.work.t.smelts {
+                if r.research == "" || g.work.smelters[i].researched.contains(r.research) || !g.trade.market.knows_node(who, r.research) { continue }
+                g.work.smelters[i].researched.push(r.research.clone())
+            }
+        }
+    }
+    g.trade.market.estates = std.mem.replace(mut g.trade.round.estates, [])
+    if !g.trade.round.lost && g.trade.round.end == g.trade.owned.len() {
+        g.trade.kinds = std.mem.replace(mut g.trade.round.kinds, [])
+        g.trade.kinds_of = .Some(g.trade.owned.len())
+    }
+    g.trade.round.on = false
+}
+
+/// What research and skill give this machine of whoever placed it.
+fn machine_perks(mut g: Game, o: Owned, m: u64) {
+    let job = g.work.machines[m].job_of(g.work.t).to_u64()
+    let tier = g.work.t.machines[g.work.machines[m].kind.to_u64()].tier.to_i64()
+    let kind = if job < g.work.t.jobs.len() { g.work.t.jobs[job].kind.clone() } else { "" }
+    let who = if kind == "" { 0 } else if o.operator == 0 { o.owner } else { o.operator }
+    g.work.machines[m].perk = g.trade.market.machine_perk(o.owner, who, kind, tier, g.work.machines[m].crew)
+    g.work.machines[m].skill = g.trade.market.skill_level(who, ic_market.skill_of(kind)).to_u8()
+}
+
+/// What the cycles since the last look taught the owner and the operator.
+fn market_taught(mut g: Game, i: u64, m: u64) {
+    let o = g.trade.owned[i]
+    let ran = g.work.machines[m].cycle_no
+    if ran == o.cycles { return }
+    g.trade.owned[i].cycles = ran
+    let job = g.work.machines[m].job_of(g.work.t)
+    if ran < o.cycles || job.to_u64() >= g.work.t.jobs.len() { return }
+    let tier = g.work.t.machines[g.work.machines[m].kind.to_u64()].tier.to_i64()
+    let tended = has_worker(g, m)
+    let def = g.work.t.jobs[job.to_u64()]
+    // From the 20th of a kind on nothing is learned.
+    for _n in 0..std.num.min(20, ran - o.cycles) { g.trade.market.cycle_made(o.owner, o.operator, def.id, def.kind, def.ticks.to_i64(), tier, tended) }
+}
+
+/// Is a machinist hired for this machine?
+fn has_worker(g: Game, m: u64) -> bool {
+    for workers in g.folk.people.workers.workers {
+        for w in workers { if w.has_machine && machine_of(g, ic_people.machine_block(w, w.post.hired_at.dim)) == .Some(m) { return true } }
+    }
+    false
+}
+
+/// A desktop machine belongs to nobody: what it made counts for the nearest player within 16 blocks.
+fn market_printed(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for at in std.mem.replace(mut g.work.printed, []) {
+        let near: i64 = 16 * 16 + 1
+        let who: u32 = 0
+        for i in 0..c.count {
+            let (dx, dy, dz) = (c.xs[i] - at.pos.x, c.ys[i] - at.pos.y, c.zs[i] - at.pos.z)
+            let far = dx * dx + dy * dy + dz * dz
+            if c.dims[i] == at.dim && far < near {
+                near = far
+                who = c.ids[i]
+            }
+        }
+        g.trade.market.printed(g.trade.account(who))
+    }
+}
+
+/// Whoever opens a machine's screen is its operator from then on.
+fn market_operator(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(at) = machine_here(g, ev) else { return }
+    for i in 0..g.trade.owned.len() {
+        let o = g.trade.owned[i]
+        if o.dim == at.dim && o.x == at.pos.x && o.y == at.pos.y && o.z == at.pos.z { g.trade.owned[i].operator = g.trade.account(ev.player_id) }
+    }
+}
+
+/// The machines a company mark asks for.
+fn lab_of(id: str) -> i64 {
+    match id { "quality_lab" => ic_market.LAB_CMM, "five_axis_mill" | "five_axis_small" | "five_axis_large" => ic_market.LAB_FIVE,
+        "pharma_clean_room" => ic_market.LAB_CLEAN, "robot_weld_cell" => ic_market.LAB_WELD, _ => 0 }
+}
+
+/// Parts measured in a quality lab count for whoever owns it.
+fn market_inspected(mut g: Game) {
+    if g.work.inspected.len() == 0 { return }
+    for x in std.mem.replace(mut g.work.inspected, []) {
+        for i in 0..g.trade.owned.len() {
+            let o = g.trade.owned[i]
+            if o.dim != x.dim || o.x != x.pos.x || o.y != x.pos.y || o.z != x.pos.z { continue }
+            g.trade.market.inspected(o.owner, g.work.t.items.ids[x.stack.id.to_u64()].clone(), x.stack.grade.to_i64(), x.stack.count.to_i64())
+        }
+    }
+}
+
+fn pads_of(mut all: Vec<ic_market.Estate>, key: u64) {
+    let e = estate(mut all, key)
+    all[e].pad = true
+}
+
+/// Does a finished part of grade A lie in this machine?
+fn made_grade_a(w: ic_work.Work, m: u64) -> bool {
+    let job = w.machines[m].job
+    if job == 0 { return false }
+    let output = w.t.jobs[(job - 1).to_u64()].output
+    for s in w.machines[m].slots { if s.id == output && s.count > 0 && s.grade == 0 { return true } }
+    false
+}
+
+/// Something at this shop counter changed: everyone who looks at it sees it at once.
+fn Trade.look_again(mut t: Trade, shop: i64) {
+    for s in mut t.stalls { if s.view.kind == ic_market.APP_SHOP && s.view.id == shop { s.page = .None } }
+}
+
+fn act_with(mut t: Trade, mut w: ic_work.Work, i: u64, v: View, act: ic_ui.Action, player: u32, crates: Vec<ic_work.Cell>, held: Vec<ic_market.Held>,
+    mut gifts: Vec<ic_market.Gift>) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = t.market.now
+    // An order taken for an account is sent and paid with that one, whatever the player pays with now.
+    let id = if act.a <= 0 { 0u64 } else if act.verb == ic_market.DO_DELIVER && v.tab == ic_market.TAB_ORDERS { act.a.to_u64() }
+        else if act.verb == ic_market.DO_SHIP && v.tab == ic_market.TAB_SHIPPING && act.a % 2 == 1 { act.a.to_u64() / 2 } else { 0 }
+    let account = w.contract_account(id)
+    let paying = t.market.biz.pay_as.clone()
+    if account != "" { t.market.pay_with(t.stalls[i].look.player, account) }
+    let said = t.market.act(mut t.stalls[i].look, v.kind, v.id, v.tab, act, held, now, mut gifts) { slot, n =>
+        if slot < CRATE_SLOTS { take_stack(player, slot, n) } else { crate_gives(mut w, crates[slot / CRATE_SLOTS - 1], slot % CRATE_SLOTS, n) }
+    }
+    if account != "" {
+        t.market.biz.pay_as = paying
+        t.market.ship_payee(id, account)
+    }
+    said
+}
+
+fn market_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let i = g.trade.stall(player)
+    market_papers(mut g, i, player)
+    if act.verb == ic_market.DO_GUARD { return hire_at_home(mut g, player) }
+    if act.verb == ic_market.DO_ROBOTS && v.tab == ic_market.TAB_ORDERS {
+        g.trade.stalls[i].page = .None
+        return take_by_hand(mut g, g.trade.account(player), act.a)
+    }
+    if act.verb == ic_market.DO_CLOSE && holds_oil(g, g.trade.account(player)) { return "The business still holds an oil plot. Sell it, or move it back to yourself, at the Realty desk first." }
+    if g.trade.stalls[i].look.desk.person && g.trade.stalls[i].look.spot.wanted { return "Wanted: the shops here refuse to deal with you." }
+    if act.verb == ic_market.DO_BIG_START && v.tab == ic_market.TAB_PROGRESS {
+        g.trade.stalls[i].page = .None
+        return site_start(mut g, player, std.num.max(0, act.a).to_u64())
+    }
+    if (act.verb == ic_market.DO_CREW_COURSE || act.verb == ic_market.DO_CREW_LEAD) && v.tab == ic_market.TAB_PROGRESS {
+        g.trade.stalls[i].page = .None
+        if !near_workers(g, g.trade.account(player)).any({ w => w.post.id.to_i64() == act.a }) { return "That worker is not yours or not loaded." }
+        return people_do(mut g, act.a.to_u32(), if act.verb == ic_market.DO_CREW_LEAD { ic_people.DO_FOREMAN } else { ic_people.DO_COURSE })
+    }
+    if act.verb == ic_market.DO_SALE_BUY || act.verb == ic_market.DO_SALE { company_facts(mut g, i, if act.verb == ic_market.DO_SALE { "" } else { "b${act.a}" }) }
+    if act.verb == ic_market.DO_CLOSE {
+        watch_companies(mut g)
+        let no = company_closes(g, i)
+        if no != "" { return no }
+    }
+    if act.verb == ic_market.DO_LOOSE && act.a >= 0 {
+        if act.a.to_u64() < g.trade.stalls[i].opens.len() { g.go(player, g.trade.stalls[i].opens[act.a.to_u64()]) }
+        return ""
+    }
+    if act.verb == ic_market.DO_DEAL_STEP && v.tab == ic_market.TAB_COMPANY {
+        g.trade.stalls[i].page = .None
+        return deal_step(mut g, player, i, act)
+    }
+    if act.verb == ic_market.DO_OFFER_MAKE || act.verb == ic_market.DO_OFFER_STOP {
+        g.trade.stalls[i].page = .None
+        return firm_press(mut g, g.trade.stalls[i].look.player, act)
+    }
+    if act.verb == ic_market.DO_FILL && act.a >= 0 {
+        let key = g.trade.stalls[i].look.player
+        let .Some(at) = g.trade.market.selected(key) else { return "" }
+        let hands = g.trade.held(player)
+        let back: Vec<ic_market.Gift> = []
+        let said = firm_fill(mut g.trade, mut g.work, key, at, act.a / 10, (act.a % 10).to_u64(), player, hands, mut back)
+        for gift in back { g.trade.give(player, gift) }
+        g.trade.stalls[i].page = .None
+        return said
+    }
+    let sites = g.trade.market.bigs.map { b => b.board }
+    let crates = if v.tab == ic_market.TAB_SHIPPING { crates_near(g, player) } else { [] }
+    let held = goods_near(g, player, crates)
+    let gifts: Vec<ic_market.Gift> = []
+    let said = act_with(mut g.trade, mut g.work, i, v, act, player, crates, held, mut gifts)
+    if act.verb == ic_market.DO_BID && v.tab == ic_market.TAB_ORDERS && said.starts_with("Sealed bid") { bid_booked(mut g, g.trade.stalls[i].look.player, act.a) }
+    if act.verb == ic_market.DO_SHIP && !crates.is_empty() { repaint(mut g) }
+    if act.verb == ic_market.DO_BUY || act.verb == ic_market.DO_CATALOG_BUY || act.verb == ic_market.DO_TAKE_LISTING { gifts = fly_in(mut g, player, gifts) }
+    if act.verb == ic_market.DO_COLLECT { hand_delivery(mut g, player, gifts) } else { for gift in gifts { g.trade.give(player, gift) } }
+    if sites.len() > g.trade.market.bigs.len() {
+        for at in sites { if !g.trade.market.bigs.any({ b => b.board.x == at.x && b.board.y == at.y && b.board.z == at.z }) { site_gone(mut g, at) } }
+    }
+    g.trade.stalls[i].page = .None
+    if v.kind == ic_market.APP_SHOP { g.trade.look_again(v.id) }
+    if act.verb == ic_market.DO_CLOSE { watch_companies(mut g) }
+    // The pen on the paper.
+    if (said.starts_with("Signed") || said.ends_with(" is open for business.")) && ic_host.server_player_pose(player) is .Some((dim, x, y, z, _yaw)) { ic_host.noise("minecraft:ui.cartography_table.take_result", dim, x, y, z, 0.9, 1.3) }
+    said
+}
+
+/// Hands over, collects, cancels or has robots make an order inside a group. Goods in the shipping crate count too.
+fn deal_step(mut g: Game, player: u32, stall: u64, act: ic_ui.Action) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let id = std.num.max(act.a, 0).to_u64()
+    if act.b == ic_market.STEP_CANCEL { return g.trade.market.deal_cancel(key, id) }
+    if act.b == ic_market.STEP_ROBOTS {
+        let .Some(i) = g.trade.market.deal_at(id) else { return "That order is gone." }
+        let d = g.trade.market.deals[i].clone()
+        if d.by != key || d.goods.len() > 0 { return "That order is not open for you." }
+        if g.work.order_at(d.robots) is .Some(o) && !g.work.orders[o].over() { return "Your robots are already on it." }
+        if g.work.order_new(key, g.work.t.items.map.lookup(d.item) ?? 0, d.qty) != "" {
+            return "Your robots cannot make this yet. Make it on a machine yourself, or set up a tending robot first."
+        }
+        g.trade.market.deals[i].robots = g.work.order_next
+        return "Your robots will put it in the shipping crate. Then press Hand over."
+    }
+    let gifts: Vec<ic_market.Gift> = []
+    let said = ""
+    if act.b == ic_market.STEP_COLLECT { said = g.trade.market.deal_collect(g.trade.stalls[stall].look, id, mut gifts) } else {
+        let held = g.trade.held(player)
+        let cell: Option<ic_work.Cell> = .None
+        if g.work.leaves_by(key) is .Some(at) && ic_host.is_loaded(at.dim, at.pos().x.to_i32(), at.pos().z.to_i32()) { cell = g.work.cell_at(at.dim, at.pos()) }
+        if cell is .Some(c) { crate_holds(g, c, CRATE_SLOTS, mut held) }
+        said = deal_paid(mut g.trade.market, mut g.work, cell, player, key, id, held, mut gifts)
+        if said == "" { said = "Handed over and paid. Press Collect to take the goods." }
+    }
+    for gift in gifts { g.trade.give(player, gift) }
+    said
+}
+
+fn deal_paid(mut m: ic_market.Market, mut w: ic_work.Work, cell: Option<ic_work.Cell>, player: u32, key: u64, id: u64, held: Vec<ic_market.Held>, mut gifts: Vec<ic_market.Gift>) -> str
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let day = m.now / DAY
+    m.deal_hand(key, id, held, day, mut gifts) { slot, n =>
+        if slot < CRATE_SLOTS { take_stack(player, slot, n) } else if cell is .Some(c) { crate_gives(mut w, c, slot - CRATE_SLOTS, n) } else { false }
+    }
+}
+
+// ---- blocks and items ----
+
+fn counter_at(t: Trade, ev: ic_host.Event) -> Option<u64> {
+    for i in 0..t.counters.len() {
+        let c = t.counters[i]
+        if c.dim == ev.dim && c.x == ev.x && c.y == ev.y && c.z == ev.z { return .Some(i) }
+    }
+    .None
+}
+
+fn is_counter(hash: u64) -> bool { hash == content.id_hash("indcomplex", MARKET_BLOCKS[1]) }
+
+fn is_cabinet(hash: u64) -> bool { hash == content.id_hash("indcomplex", MARKET_BLOCKS[3]) }
+fn is_desk(hash: u64) -> bool { hash == content.id_hash("indcomplex", MARKET_BLOCKS[4]) }
+/// The research branch this test block belongs to.
+fn test_block(hash: u64) -> Option<u64> {
+    for i in 5..MARKET_BLOCKS.len() { if hash == content.id_hash("indcomplex", MARKET_BLOCKS[i]) { return .Some(i - 5) } }
+    .None
+}
+fn is_dock(hash: u64) -> bool { hash == content.id_hash("indcomplex", MARKET_BLOCKS[2]) }
+fn place_in(ev: ic_host.Event) -> ic_work.Pos { ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64()) }
+
+fn is_trophy(hash: u64) -> bool { ic_market.TROPHIES.to_vec().any({ t => hash == content.id_hash("indcomplex", t) }) }
+
+fn plate_at(t: Trade, ev: ic_host.Event) -> Option<u64> {
+    for i in 0..t.plates.len() { if t.plates[i].x == ev.x && t.plates[i].z == ev.z && t.plates[i].y == ev.y && t.plates[i].dim == ev.dim { return .Some(i) } }
+    .None
+}
+
+/// Its name goes from the item in the hand to the block.
+fn trophy_put(mut t: Trade, ev: ic_host.Event) needs { marrow.WorldRead } {
+    if plate_at(t, ev) is .Some(old) { let _ = t.plates.swap_remove(old) ?? return }
+    let name = ic_host.stack_title(ev.player_id, if ev.flags & ic_host.FLAG_OFFHAND != 0 { OFF_HAND } else { ic_host.selected_slot(ev.player_id) })
+    if name != "" { t.plates.push(TrophyName { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z, name: name }) }
+}
+
+/// Taking a trophy down gives it back with its name. True when it was one with a name.
+fn trophy_broken(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if !is_trophy(ev.block_hash) { return false }
+    let .Some(i) = plate_at(g.trade, ev) else { return false }
+    let plate = g.trade.plates.swap_remove(i) ?? return false
+    // What can no longer be stopped drops the bare item by itself.
+    if ev.flags & ic_host.FLAG_COMMITTED != 0 { return false }
+    ic_host.cancel()
+    ic_host.set_block(ev.dim, ev.x, ev.y, ev.z, 0)
+    if ev.flags & ic_host.FLAG_CREATIVE == 0 { for t in ic_market.TROPHIES { if ev.block_hash == content.id_hash("indcomplex", t) { drop_gifts(g.trade, ev, [ic_market.Gift { item: t.clone(), count: 1, piece: ic_market.Piece { named: plate.name.clone() } }]) } } }
+    true
+}
+
+fn market_place(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if is_trophy(ev.block_hash) { return trophy_put(mut g.trade, ev) }
+    if is_dock(ev.block_hash) { g.work.dock_owned(ev.dim, place_in(ev), g.trade.account(ev.player_id)) }
+    if is_cabinet(ev.block_hash) { g.trade.market.cabinet_put(ev.dim.to_i64(), ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64(), g.trade.account(ev.player_id)) }
+    if !is_counter(ev.block_hash) || !counter_claim(mut g, ev) { return }
+    let .Some(i) = counter_at(g.trade, ev) else { return }
+    let owner = g.trade.market.shop_display(g.trade.market.shop_at(g.trade.counters[i].shop).to_u64())
+    let _ = ic_host.tell(ev.player_id, "Shop counter placed for $owner. Right-click it to stock items and set prices.")
+}
+
+/// A counter nobody runs yet becomes the player's; false when there is nothing to take or nobody to take it.
+fn counter_claim(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(ev.player_id)
+    if key == 0 || counter_at(g.trade, ev) is .Some(_) { return false }
+    let shop = g.trade.market.place_shop(key, g.trade.market.player_name(key))
+    g.trade.counters.push(Counter { shop: shop, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z })
+    true
+}
+
+/// The block itself is the game's to remove and drop; its stock comes out here.
+fn market_break(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if is_desk(ev.block_hash) { for s in mut g.trade.stalls {
+        if s.look.bench_dim == ev.dim && s.look.bench_x == ev.x.to_i64() && s.look.bench_z == ev.z.to_i64() { s.look.bench = false }
+    } }
+    g.work.dock_gone(ev.dim, place_in(ev))
+    let gifts: Vec<ic_market.Gift> = []
+    g.trade.market.cabinet_gone(ev.dim.to_i64(), ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64(), mut gifts)
+    if gifts.len() > 0 { return drop_gifts(g.trade, ev, gifts) }
+    let .Some(i) = counter_at(g.trade, ev) else { return }
+    g.trade.market.shop_gone(g.trade.counters[i].shop, mut gifts)
+    g.trade.look_again(g.trade.counters[i].shop.to_i64())
+    let _ = g.trade.counters.swap_remove(i) ?? return
+    drop_gifts(g.trade, ev, gifts)
+}
+
+fn drop_gifts(t: Trade, ev: ic_host.Event, gifts: Vec<ic_market.Gift>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for gift in gifts {
+        let bits = item_bits(gift.item)[0]
+        let pile = t.piles[t.by_bits.lookup(bits) ?? 0].to_i64()
+        let meta = t.gift_meta(gift).0
+        let left = gift.count
+        while left > 0 {
+            drop_held(ev.dim, ev.x, ev.y, ev.z, ic_host.StackInfo { bits: bits, count: std.num.min(left, pile).to_u32(), meta: meta })
+            left -= pile
+        }
+    }
+}
+
+pub fn dock_spot(dim: i32, x: i32, y: i32, z: i32) -> ic_market.DockAt { ic_market.DockAt { dim: dim, x: x, y: y, z: z } }
+
+/// How the market names the place of a block that tests parts.
+fn bench_key(dim: i32, x: i32, y: i32, z: i32) -> i64 {
+    (std.hash.xxh64("$dim $x $y $z", 0) >> 1).to_i64()
+}
+
+/// Loads the dock from the player's hands.
+fn dock_use(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let gifts: Vec<ic_market.Gift> = []
+    let held = g.trade.held(ev.player_id)
+    let said = g.trade.market.dock_load(g.trade.account(ev.player_id), dock_spot(ev.dim, ev.x, ev.y, ev.z), held, g.trade.market.now, mut gifts) {
+        slot, n => take_stack(ev.player_id, slot, n)
+    }
+    for gift in gifts { g.trade.give(ev.player_id, gift) }
+    ic_host.say_bar(ev.player_id, said)
+}
+
+/// A part that fits is used for a test; else the projects open. A desk is where they are started.
+fn bench_use(mut g: Game, ev: ic_host.Event, v: View) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(ev.player_id)
+    let block = test_block(ev.block_hash)
+    if block is .Some(b) {
+        let said = ""
+        let slot = ic_host.selected_slot(ev.player_id).to_u64()
+        for h in g.trade.held(ev.player_id) {
+            if h.slot == slot { said = g.trade.market.lab_test(key, bench_key(ev.dim, ev.x, ev.y, ev.z), b, h) { s, n => take_stack(ev.player_id, s, n) } }
+        }
+        if said != "" {
+            let _ = ic_host.tell(ev.player_id, said)
+            return .None
+        }
+        let _ = ic_host.tell(ev.player_id, ic_market.test_block_use(b))
+    }
+    let out = market_view(mut g, ev.player_id, View { tab: ic_market.TAB_PROGRESS, ..v })
+    let i = g.trade.stall(ev.player_id)
+    g.trade.stalls[i].look.sheet = 3
+    if block is .None {
+        g.trade.stalls[i].look.bench = true
+        g.trade.stalls[i].look.bench_dim = ev.dim
+        g.trade.stalls[i].look.bench_x = ev.x.to_i64()
+        g.trade.stalls[i].look.bench_z = ev.z.to_i64()
+    }
+    .Some(out)
+}
+
+/// A gauge or graded part in the hand goes into a drawer; else the marks open.
+fn cabinet_use(mut g: Game, ev: ic_host.Event, v: View) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(ev.player_id)
+    let (dim, x, y, z) = (ev.dim.to_i64(), ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    g.trade.market.cabinet_put(dim, x, y, z, key)
+    let said = if g.trade.market.cabinet_mine(key, dim, x, y, z) { "" } else { "That is not your cabinet." }
+    let slot = ic_host.selected_slot(ev.player_id).to_u64()
+    for h in g.trade.held(ev.player_id) {
+        if h.slot == slot && said == "" { said = g.trade.market.drawer_put(key, dim, x, y, z, h) { s, n => take_stack(ev.player_id, s, n) } }
+    }
+    if said != "" {
+        let _ = ic_host.tell(ev.player_id, said)
+        return .None
+    }
+    let out = market_view(mut g, ev.player_id, View { tab: ic_market.TAB_PROGRESS, ..v })
+    let i = g.trade.stall(ev.player_id)
+    g.trade.stalls[i].look.sheet = 2
+    .Some(out)
+}
+
+fn market_use(mut g: Game, ev: ic_host.Event) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.trade.account(ev.player_id) == 0 { return .None }
+    if is_dock(ev.block_hash) {
+        g.work.dock_owned(ev.dim, place_in(ev), g.trade.account(ev.player_id))
+        dock_use(mut g, ev)
+        return .None
+    }
+    if is_trophy(ev.block_hash) {
+        let name = ""
+        for t in ic_market.TROPHIES { if ev.block_hash == content.id_hash("indcomplex", t) { name = g.trade.market.item_name(t) } }
+        if plate_at(g.trade, ev) is .Some(i) { name = g.trade.plates[i].name.clone() }
+        ic_host.say_bar(ev.player_id, name)
+        return .None
+    }
+    let v = View { area: .Market, kind: ic_market.APP_MARKET, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+    if is_cabinet(ev.block_hash) { return cabinet_use(mut g, ev, v) }
+    if is_desk(ev.block_hash) || test_block(ev.block_hash) is .Some(_) { return bench_use(mut g, ev, v) }
+    if is_project_board(ev.block_hash) {
+        let out = market_view(mut g, ev.player_id, View { tab: ic_market.TAB_PROGRESS, ..v })
+        let i = g.trade.stall(ev.player_id)
+        g.trade.stalls[i].look.sheet = 6
+        return .Some(out)
+    }
+    if !is_counter(ev.block_hash) { return .Some(market_view(mut g, ev.player_id, v)) }
+    // One that came from /setblock had no player to place it: whoever uses it first runs it.
+    let _ = counter_claim(mut g, ev)
+    let .Some(i) = counter_at(g.trade, ev) else { return .None }
+    let shop = g.trade.counters[i].shop.to_i64()
+    counter_lands(mut g)
+    .Some(market_view(mut g, ev.player_id, View { kind: ic_market.APP_SHOP, id: shop, ..v }))
+}
+
+fn market_apps(mut out: Vec<App>) {
+    let online = View { area: .Market, kind: ic_market.APP_MARKET, anchored: false }
+    out.push(App { order: 20, label: "Market", item: "indcomplex:market_terminal", color: 0xB7791FFF, badge: 0, view: online })
+    out.push(App { order: 30, label: "Bank", item: "indcomplex:banknote_100", color: 0x15803DFF, badge: 0, view: View { tab: ic_market.TAB_BANK, ..online } })
+    out.push(App { order: 21, label: "Shipping", item: "indcomplex:shipping_parcel", color: 0x2563EBFF, badge: 0, view: View { tab: ic_market.TAB_SHIPPING, ..online } })
+    out.push(App { order: 22, label: "Progress", item: "indcomplex:trophy_gold", color: 0xCA8A04FF, badge: 0, view: View { tab: ic_market.TAB_PROGRESS, ..online } })
+    out.push(App { order: 37, label: "Licences", item: "minecraft:paper", color: 0x475569FF, badge: 0, view: View { tab: ic_market.TAB_LICENCES, ..online } })
+    out.push(App { order: 35, label: "Shares", item: "minecraft:emerald", color: 0x7C3AEDFF, badge: 0, view: View { tab: ic_market.TAB_SHARES, ..online } })
+}
+
+/// Tells the market which counters stand on the land of a company.
+fn counter_lands(mut g: Game) {
+    g.trade.market.shop_land = []
+    for c in g.trade.counters {
+        if c.dim != 0 { continue }
+        if g.realty.land.at(c.x.to_i64(), c.z.to_i64()) is .Owned { deed } && g.realty.land.deeds[deed].company != "" {
+            g.trade.market.shop_land.push((c.shop, g.realty.land.deeds[deed].company.clone()))
+        }
+    }
+}
+
+/// A right click with banknotes puts them into the account.
+fn market_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let player = ev.player_id
+    let .Some(n) = g.trade.by_bits.lookup(ev.item_hash) else { return false }
+    let item = g.trade.names[n].clone()
+    let note = g.trade.market.note_value(item)
+    if note == 0 || g.trade.account(player) == 0 { return false }
+    for slot in [ic_host.selected_slot(player), OFF_HAND] {
+        let h = ic_host.player_stack_get(player, slot)
+        if h.count == 0 || g.trade.by_bits.lookup(h.bits) != .Some(n) || !take_stack(player, slot.to_u64(), h.count.to_i64()) { continue }
+        let _ = ic_host.tell(player, g.trade.market.deposit_notes(g.trade.account(player), note, h.count.to_i64(), g.trade.market.now / 24000))
+        return true
+    }
+    false
+}
+
+// ---- nations ----
+
+/// The nation this place belongs to, "" for none. The nation map knows best, where the world was made from it.
+fn nation_at(mut g: Game, dim: i32, x: i64, z: i64) -> str {
+    if dim != 0 { return "" }
+    let land = if g.realty.open { g.realty.map.nation(x, z) } else { "" }
+    g.lands.realm.territory_at_map(g.lands.t, x, z, 0, 0, ic_realm.TerritoryMap { has_town: false, map_mode: g.realty.open }) { _x, _z => land.clone() }
+}
+
+/// A place as the market wants it for what this account ships from there.
+fn spot_at(g: Game, key: u64, dim: i32, x: i64, z: i64) -> ic_market.Spot {
+    ic_market.Spot { dim: dim, x: x, z: z, pad: match g.pad_for(key, x, z) { .Some(p) => .Some((p.x, p.y, p.z)), .None => .None }, drone: g.work.pads_ready(key, dim, ic_work.Pos.new(x, 64, z)),
+        land: if dim == 0 { land_mass_at(g.realty.map, x, z) } else { 0 }, wanted: g.lands.realm.stars(key) > 0, jailed: g.lands.realm.jail_of(key) is .Some(_) }
+}
+
+/// Their own Comms Satellite carries their online orders, so shipping costs nothing.
+fn has_comms(g: Game, key: u64) -> bool { g.combat.rules.perk_has(key, "comms") }
+
+/// What the market has to know of a player before their page is built: where they are, and who they are to the nations.
+fn market_papers(mut g: Game, stall: u64, player: u32) needs { marrow.WorldRead } {
+    let key = g.trade.stalls[stall].look.player
+    let here = stand_of(player)
+    let spot = spot_at(g, key, here.dim, here.x, here.z)
+    spot.free = here.free
+    g.trade.stalls[stall].look.spot = spot
+    g.trade.stalls[stall].look.desk.comms = has_comms(g, key)
+    let pass = ic_market.Passport { here: nation_at(mut g, spot.dim, spot.x, spot.z), citizen: g.lands.realm.citizen_of(key), wanted: spot.wanted }
+    for i in 0..g.trade.market.t.nations.len() { pass.standing.push(g.lands.realm.standing(g.lands.t, key, g.trade.market.t.nations.text(i, 0).to_owned())) }
+    g.trade.stalls[stall].look.pass = pass
+}
+
+/// Sets the machine back when it was just set to guns or ammunition without the licence of the land it stands on.
+/// `was` is the job it had. Gives what to tell the player, or "".
+pub fn licence_stops(mut g: Game, player: u32, dim: i32, at: ic_work.Pos, machine: u64, was: u32) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let job = g.work.machines[machine].job
+    if job == was || job == 0 { return "" }
+    let item = g.work.t.items.ids[g.work.t.jobs[(job - 1).to_u64()].output.to_u64()].clone()
+    let (need, has) = (g.trade.market.job_rep(item), g.trade.market.rep(g.trade.account(player)))
+    if has < need {
+        g.work.machines[machine].job = was
+        return "Locked: needs $need reputation (${g.trade.market.tier_name(need)} or better). You have $has."
+    }
+    if g.trade.market.licence_kind_for(item) == "" { return "" }
+    let nation = nation_at(mut g, dim, at.x, at.z)
+    let why = g.trade.market.job_refusal(g.trade.account(player), item, nation)
+    if why != "" { g.work.machines[machine].job = was }
+    why
+}
+
+/// Land masses that bridges join count as one for trucks (the original's nations_map/highways.json).
+const BRIDGED: [(i64, i64); 18] = [(80, 27), (161, 120), (164, 120), (160, 125), (139, 125), (163, 125), (106, 72), (108, 72), (84, 63), (85, 63),
+    (222, 72), (79, 72), (228, 6), (39, 6), (44, 3), (22, 3), (86, 72), (101, 72)]
+
+/// The number that land masses joined by bridges share. `Stop.land` and `Spot.land` are always such a number.
+pub fn road_group(landmass: i64) -> i64 {
+    for b in BRIDGED { if b.0 == landmass { return b.1 } }
+    landmass
+}
+
+/// The land mass of the spawn town, which has all the land around it this near to the middle of the map.
+const MAIN_LAND: i64 = 27
+const MAIN_NEAR: i64 = 1000
+
+/// The land mass a place belongs to: that of the nearest site, as the original has it for shipping (Links.land). 0 without a map.
+fn land_mass_at(map: ic_site.NatMap, x: i64, z: i64) -> i64 {
+    if map.sites.is_empty() { return 0 }
+    if x * x + z * z < MAIN_NEAR * MAIN_NEAR { return road_group(MAIN_LAND) }
+    let far = i64.MAX
+    let land: i64 = 0
+    for s in map.sites {
+        let (dx, dz) = (s.x - x, s.z - z)
+        if dx * dx + dz * dz >= far { continue }
+        far = dx * dx + dz * dz
+        land = s.landmass
+    }
+    road_group(land)
+}
+
+/// Tells the market of the depot, the capitals, ports and loading yards of the nation map, once.
+fn market_places(mut g: Game) {
+    // an ordinary world has its places all at once, when the plan stands
+    if g.trade.placed || !g.has_towns() || !g.realty.open && !g.lands.realm.planning.done || g.realty.map.sites.len() == 0 { return }
+    g.trade.placed = true
+    // What is bought comes from the plaza of the spawn town.
+    if g.town_middle() is .Some(m) { g.trade.market.know_stop(ic_market.Stop { kind: "town", name: SPAWN_TOWN, x: m.0, z: m.2 + 10, land: land_mass_at(g.realty.map, m.0, m.2 + 10) }) }
+    for i in 0..g.realty.map.sites.len() {
+        let s = g.realty.map.sites[i]
+        if s.kind != "capital" && s.kind != "town" { continue }
+        let gates = g.realty.map.gates(s)
+        if gates.len() == 0 { continue }
+        let land = road_group(s.landmass)
+        g.trade.market.know_stop(ic_market.Stop { kind: "yard", name: "${gates[0].side} gate of ${s.name}", nation: s.nation.clone(), x: gates[0].x, z: gates[0].z, land: land })
+    }
+    for i in 0..g.realty.map.sites.len() {
+        let s = g.realty.map.sites[i]
+        // The desert has no capital: its one city is where its companies are.
+        if s.kind == "capital" || s.kind == "insurgent_city" { g.trade.market.know_stop(ic_market.Stop { kind: "capital", name: s.name.clone(), nation: s.nation.clone(), x: s.x, z: s.z, land: road_group(s.landmass) }) }
+        if s.harbour is .Some(h) { g.trade.market.know_stop(ic_market.Stop { kind: "port", name: "${s.name} (${s.id})", nation: s.nation.clone(), x: h.0, z: h.1 }) }
+    }
+    if g.realty.open { g.trade.market.know_stop(ic_market.Stop { kind: "port", name: "Port of Valemont", nation: "valemont", x: 1468, z: -1052 }) }
+}
+
+// ---- shipping ----
+
+/// Where the player stands, and nothing else; `spot_at` knows the rest.
+fn stand_of(player: u32) -> ic_market.Spot needs { marrow.WorldRead } {
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return ic_market.Spot { dim: -1 } }
+    let free: i64 = 0
+    for s in 0..HANDS { if ic_host.player_stack_get(player, s.to_u16()).count == 0 { free += 1 } }
+    ic_market.Spot { dim: dim, x: std.f64.floor(x).to_i64(), y: std.f64.floor(y + 0.01).to_i64(), z: std.f64.floor(z).to_i64(), free: free }
+}
+
+/// Goods a player carries for a shipment change hands where they stand.
+fn parcels_walk(mut g: Game, player: u32, key: u64) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let held = g.trade.held(player)
+    let gifts: Vec<ic_market.Gift> = []
+    let now = g.trade.market.now
+    let said = g.trade.market.ship_walk(key, stand_of(player), held, now, mut gifts) { slot, n => take_stack(player, slot, n) }
+    hand_delivery(mut g, player, gifts)
+    if said != "" && now % WAY_TICKS == 0 { ic_host.say_bar(player, said) }
+}
+
+/// What was delivered goes into the player's hands. What has no room there is set down in a crate beside them, because
+/// things on the ground are soon gone.
+fn hand_delivery(mut g: Game, player: u32, gifts: Vec<ic_market.Gift>) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let rest: Vec<ic_market.Gift> = []
+    let n: i64 = 0
+    let here = stand_of(player)
+    for gift in gifts {
+        if gift.piece.load != 0 || here.dim != SEA_DIM {
+            g.trade.give(player, gift)
+            continue
+        }
+        let left = g.trade.fill_hands(player, gift)
+        if left == 0 { continue }
+        rest.push(ic_market.Gift { item: gift.item.clone(), count: left, piece: gift.piece.clone() })
+        n += left
+    }
+    if n == 0 { return }
+    if crates_down(mut g, player, ic_sea.Pos { x: here.x, y: here.y, z: here.z }, rest) is .Some(at) {
+        let _ = ic_host.tell(player, "§e[Shipping] Your inventory is full: $n items are in a crate at ${at.x}, ${at.y}, ${at.z}.")
+    }
+}
+
+// ---- time ----
+
+/// Rings where a player stands: a till, or for `win` the jingle of something won.
+fn ring(player: u32, win: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    ic_host.noise(if win { "indcomplex:contract_win" } else { "indcomplex:cash_register" }, dim, x, y, z, 0.7, 1.0)
+}
+
+/// Rings what the market asked for: a till at once, a jingle together with the line it belongs to.
+fn market_rings(mut g: Game, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let told = g.trade.market.now % GREET_TICKS == 0
+    let later: Vec<ic_market.Chime> = []
+    for c in std.mem.replace(mut g.trade.market.chimes, []) {
+        if c.win && !told {
+            later.push(c)
+            continue
+        }
+        for player in players { if g.trade.accounts.lookup(player) == .Some(c.player) { ring(player, c.win) } }
+    }
+    g.trade.market.chimes = later
+}
+
+/// The lines above the hotbar whose turn it is.
+fn market_bars(mut g: Game, players: [u32]) needs { marrow.WorldWrite } {
+    let now = g.trade.market.now
+    for b in g.trade.market.bars {
+        if b.at != now { continue }
+        for player in players { if g.trade.accounts.lookup(player) == .Some(b.player) { ic_host.say_bar(player, b.text) } }
+    }
+    g.trade.market.bars.retain({ b => b.at + ic_market.BAR_TICKS > now })
+}
+
+/// An auditor stands in front of every cabinet they are looking at.
+fn show_auditors(mut g: Game) needs { marrow.WorldRead } {
+    let parts: Vec<ic_people.Part> = []
+    for a in g.trade.market.marks.audits {
+        let (dim, x, y, z) = (a.dim.to_i32(), a.x.to_i32(), a.y.to_i32(), a.z.to_i32())
+        if a.ends <= 0 || !ic_host.is_loaded(dim, x, z) { continue }
+        let step = facing_step(ic_host.get_state(dim, x, y, z, "facing") ?? "north")
+        let at = ic_people.block(dim, x + step[0], y, z + step[1])
+        let key = ((a.x + 0x8000_0000).to_u64() << 32) | (a.z + 0x8000_0000).to_u64()
+        if parts.any({ p => p.key == key }) { continue }
+        parts.push(ic_people.Part { key: key, name: g.folk.new_name(AUDIT_CAST, key), line: g.folk.line_of("auditor", "harrowgate_standards"), look: "civilian", from: at, safe: true, order: ic_people.Order { role: ic_people.STEADY, place: at, goal: .Stand, speed: 0.1 } })
+    }
+    g.folk.cast.show(mut g.folk.crowd, AUDIT_CAST, parts, g.folk.now)
+}
+
+fn market_tick(mut g: Game, c: Crowd, players: [u32]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    g.trade.market.now += 1
+    g.trade.market.wall_ms = g.wall_ms
+    let now = g.trade.market.now
+    if now % GREET_TICKS == 0 {
+        for player in players {
+            let key = g.trade.account(player)
+            if key == 0 { continue }
+            g.trade.tell_news(player, key)
+            if g.trade.market.carries(key) { parcels_walk(mut g, player, key) }
+        }
+    }
+    if g.trade.market.chimes.len() > 0 { market_rings(mut g, players) }
+    if g.trade.market.bars.len() > 0 { market_bars(mut g, players) }
+    if now % GREET_TICKS == 1 { show_auditors(mut g) }
+    for s in std.mem.replace(mut g.trade.market.arms_sold, []) {
+        g.camp.war.contract_sold(s.player, s.nation, s.company, s.value, mut g.lands.realm, g.lands.t, market_day(g))
+    }
+    if now % VISIT_TICKS == 41 && players.len() > 0 {
+        market_places(mut g)
+        counter_lands(mut g)
+        g.trade.round = Round { on: true, end: g.trade.owned.len() }
+    }
+    if g.trade.round.on { market_round(mut g, std.num.max(ROUND_LEAST, g.trade.round.end / ROUND_TICKS + 1)) }
+    if now % GREET_TICKS == 1 {
+        g.trade.market.stands.clear()
+        if g.trade.market.haul.haulers.len() > 0 {
+            for i in 0..c.count { if g.trade.accounts.lookup(c.ids[i]) is .Some(key) { g.trade.market.stands.push(ic_market.Stand { u: key, x: c.xs[i], z: c.zs[i] }) } }
+        }
+        g.trade.market.jailed.clear()
+        for key in g.trade.market.here { if g.lands.realm.jail_of(key) is .Some(_) { g.trade.market.jailed.push(key) } }
+    }
+    if g.trade.market.bigs.len() > 0 { sites_tick(mut g) }
+    market_inspected(mut g)
+    if g.work.printed.len() > 0 { market_printed(mut g, c) }
+    // The board of a world is laid out for its first player, not for an empty server.
+    if g.trade.market.seed != 0 { g.trade.market.tick(now) } else { g.trade.market.ship_on(now) }
+    bids_told(mut g)
+    if now % GREET_TICKS == 1 { minded_shipments(mut g) }
+    if now % VISIT_TICKS == 0 {
+        for j in 0..g.trade.counters.len() {
+            let k = g.trade.counters[j]
+            let near = false
+            for i in 0..c.count {
+                let dx = c.xs[i] - k.x.to_i64()
+                let dy = c.ys[i] - k.y.to_i64()
+                let dz = c.zs[i] - k.z.to_i64()
+                if c.dims[i] == k.dim && dx * dx + dy * dy + dz * dz <= VISIT_REACH * VISIT_REACH { near = true }
+            }
+            let shop = g.trade.market.shop_at(k.shop)
+            if near && shop >= 0 { let _ = g.trade.market.counter_visit(shop.to_u64(), now, mut g.trade.rng) }
+        }
+    }
+}
+
+fn market_save(g: Game) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(ic_market.SAVE_VERSION).finish()
+    // Room for a full market at once: growing step by step copies all of it again and again.
+    out.reserve(100_000 + g.trade.owned.len() * 40)
+    g.trade.market.save(mut out)
+    bind.Pack.pack(g.trade.counters, mut out.items)
+    bind.Pack.pack(g.trade.owned, mut out.items)
+    bind.Pack.pack(g.trade.stamps, mut out.items)
+    bind.Pack.pack(g.trade.plates, mut out.items)
+    out
+}
+
+fn market_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let saved = ic_core.SaveReader.new(move data, ic_market.SAVE_VERSION)?
+    let raw = saved.rest()
+    let bytes: [u8] = raw
+    // Into a market of its own, so that a damaged save changes nothing.
+    let t = Trade.new(g.work.t)
+    try {
+        let r = bind.reader(bytes)?
+        t.market.load(bytes, mut r)?
+        t.counters = bind.Pack.unpack(bytes, mut r)?
+        t.owned = bind.Pack.unpack(bytes, mut r)?
+        t.stamps = bind.Pack.unpack(bytes, mut r)?
+        t.plates = bind.Pack.unpack(bytes, mut r)?
+        bind.finished(bytes, r)?
+    } catch {
+        _ => fail .Short
+    }
+    g.trade = t
+}

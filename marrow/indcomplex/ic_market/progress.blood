@@ -1,0 +1,247 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Company levels and goals. A level never drops and locks nothing; a goal is reached once, kept for good, and each has a
+// free trophy. What was done so often is counted in `Market.facts`; what somebody owns comes from the game as an `Estate`.
+
+pub const TAB_PROGRESS: u32 = 9
+pub const DO_TROPHY: u32 = 82
+
+const PROGRESS_TICKS: i64 = 200
+const LEVEL_NAMES: [str; 6] = ["", "Home Shop", "Workshop", "Factory", "Aerospace Maker", "Space Company"]
+/// Dollars delivered on orders that each level needs.
+const LEVEL_MONEY: [i64; 6] = [0, 0, 20000, 200000, 1000000, 3000000]
+pub const TROPHIES: [str; 4] = ["trophy_bronze", "trophy_silver", "trophy_gold", "trophy_platinum"]
+
+/// What a player has standing in the world; never saved, the game keeps it up to date.
+@derive(Copy)
+pub struct Estate {
+    pub u: u64
+    pub machines: i64 = 0
+    /// Machines of tier 2 and up.
+    pub tier2: i64 = 0
+    /// Rank of their biggest lot, -1 without one.
+    pub lot: i64 = -1
+    pub land: bool = false
+    pub pad: bool = false
+    /// Machines a company mark asks for, see marks.blood.
+    pub labs: i64 = 0
+}
+
+/// Name, trophy, hint, what is counted, and how much of it. A goal's place in this table is its bit in the facts "goals" and "trophies": add new ones at the end only.
+priv const GOALS: [(str, u64, str, str, i64); 24] = [
+    ("First part", 0, "Make one part on a machine", "parts", 1),
+    ("First desktop job", 0, "Finish a job on a desktop CNC", "prints", 1),
+    ("First order", 0, "Deliver one order", "orders", 1),
+    ("A place of your own", 0, "Own a lot or a land claim", "land", 1),
+    ("$10k in the bank", 0, "Have $10,000", "cash", 10000),
+    ("100 parts", 1, "Make 100 parts", "parts", 100),
+    ("10 orders", 1, "Deliver 10 orders", "orders", 10),
+    ("$100k in the bank", 1, "Have $100,000", "cash", 100000),
+    ("A grade", 1, "Make an A grade part", "made_a", 1),
+    ("Licensed", 1, "Buy a licence", "licence", 1),
+    ("In business", 1, "Join or found a company", "company", 1),
+    ("Workshop", 1, "Reach company level 2", "level", 2),
+    ("Regular supplier", 1, "Become a Regular with a customer", "regular", 1),
+    ("Certified", 1, "Deliver a certified order", "certified", 1),
+    ("1,000 parts", 2, "Make 1,000 parts", "parts", 1000),
+    ("50 orders", 2, "Deliver 50 orders", "orders", 50),
+    ("A million", 2, "Have $1,000,000", "cash", 1000000),
+    ("Factory", 2, "Reach company level 3", "level", 3),
+    ("Aerospace Maker", 2, "Reach company level 4", "level", 4),
+    ("Deal kept", 2, "Finish a standing deal with a regular customer", "deal", 1),
+    ("To orbit", 3, "Deliver an order by rocket to orbit", "orbit", 1),
+    ("Space Company", 3, "Reach company level 5", "level", 5),
+    ("200 orders", 3, "Deliver 200 orders", "orders", 200),
+    ("Ten million", 3, "Have $10,000,000", "cash", 10000000),
+]
+
+/// Everything the player and the people of their selected company have standing, together.
+priv fn estate_of(market: Market, player: u64) -> Estate {
+    let all = Estate { u: player }
+    let firm = market.selected(player)
+    for e in market.estates {
+        let ours = e.u == player
+        if firm is .Some(at) && !ours { ours = market.biz.list[at].role(e.u) >= 0 }
+        if !ours { continue }
+        all.machines += e.machines
+        all.tier2 += e.tier2
+        all.lot = std.num.max(all.lot, e.lot)
+        all.land = all.land || e.land
+        all.pad = all.pad || e.pad
+        all.labs = all.labs | e.labs
+    }
+    all
+}
+
+pub fn Market.level(market: Market, player: u64) -> i64 { std.num.max(1, market.fact_best(player, "level")) }
+
+/// What level 2 to 5 asks for beside the money, need by need: whether it is met. Two needs at most.
+priv fn level_met(market: Market, player: u64, has: Estate, level: i64, nth: u64) -> bool {
+    if level == 2 { return nth > 0 || has.tier2 >= 1 }
+    if level == 3 { return if nth == 0 { has.machines >= 8 } else { has.lot >= 2 } }
+    if level == 4 { return if nth == 0 { has.lot >= 4 } else { market.fact_best(player, "mark_flight") > 0 } }
+    nth > 0 || has.pad
+}
+
+priv fn level_need(has: Estate, level: i64, nth: u64) -> str {
+    if level == 2 { return if nth == 0 { "A machine of tier 2 or higher (CNC)" } else { "" } }
+    if level == 3 { return if nth == 0 { "${std.num.min(has.machines, 8)} of 8 machines" } else { "A workshop lot or bigger" } }
+    if level == 4 { return if nth == 0 { "An Industrial Complex lot or bigger" } else { "The Flight Mark" } }
+    if nth == 0 { "Your own launch mount" } else { "" }
+}
+
+/// How far the player is with one kind of count.
+priv fn goal_count(market: Market, player: u64, kind: str) -> i64 {
+    if kind == "cash" { return market.personal_balance(player) }
+    if kind == "level" { return market.level(player) }
+    if kind == "land" { return if estate_of(market, player).land { 1 } else { 0 } }
+    if kind == "company" { return if market.selected(player).is_some() { 1 } else { 0 } }
+    if kind == "licence" {
+        for l in market.lic.licences { if l.u == player { return 1 } }
+        return 0
+    }
+    market.fact_best(player, kind)
+}
+
+/// Raises the level the shop has earned and marks goals that are reached. Costs nothing but looking while nothing is new.
+pub fn Market.progress(mut market: Market, player: u64) {
+    let has = estate_of(market, player)
+    let money = market.fact_best(player, "money")
+    let was = market.level(player)
+    let level = was
+    while level < 5 && money >= LEVEL_MONEY[(level + 1).to_u64()] && level_met(market, player, has, level + 1, 0) && level_met(market, player, has, level + 1, 1) { level += 1 }
+    if level > was { level_up(mut market, player, level) }
+    let got = market.fact(player, "goals")
+    let bit: i64 = 1
+    for g in GOALS {
+        if (got & bit) == 0 && goal_count(market, player, g.3) >= g.4 {
+            market.fact_add(player, "goals", bit)
+            market.tell_bar(player, "Goal done: ${g.0}. Claim the trophy in the Progress app.")
+            if g.1 == 3 { tell_all(mut market, "[Progress] ${market.player_name(player)} reached: ${g.0}.") }
+        }
+        bit = bit * 2
+    }
+}
+
+/// For operators: counts as much as delivered on orders as company level `level` asks for. What else a level needs stays
+/// to be done, and the answer names it.
+pub fn Market.deliver_up_to(mut market: Market, player: u64, level: i64) -> str {
+    if level < 2 || level > 5 { return "A company level from 2 to 5, please." }
+    let name = market.player_name(player)
+    let was = market.level(player)
+    if was >= level { return "$name has company level $was already, and a level never drops." }
+    let short = LEVEL_MONEY[level.to_u64()] - market.fact_best(player, "money")
+    if short > 0 { market.fact_share(player, "money", short) }
+    market.progress(player)
+    let now = market.level(player)
+    let said = "$name has company level $now (${LEVEL_NAMES[now.to_u64()]}), with ${ic_core.money(market.fact_best(player, "money"))} delivered."
+    if now >= level { return said }
+    let has = estate_of(market, player)
+    let missing: Vec<str> = []
+    for nth in 0u64..2 { if !level_met(market, player, has, now + 1, nth) { missing.push(level_need(has, now + 1, nth)) } }
+    "$said Level ${now + 1} still needs: ${std.text.join(missing, ", ")}."
+}
+
+/// Everybody of the company has the level from now on, also when they leave it.
+priv fn level_up(mut market: Market, player: u64, level: i64) {
+    for u in crew(market, player) {
+        let old = market.fact(u, "level")
+        if old < level { market.fact_add(u, "level", level - old) }
+    }
+    tell_all(mut market, "[Progress] ${market.player_name(player)}'s shop is now a ${LEVEL_NAMES[level.to_u64()]} (company level $level).")
+}
+
+priv fn tell_all(mut market: Market, line: str) {
+    let who = market.here.clone()
+    for u in who { market.tell(u, line) }
+}
+
+priv const PROGRESS_VIEWS: [str; 8] = ["Level and goals", "Customers", "Marks", "Research", "Skills", "Rivals", "Projects", "Crew"]
+/// The view the game fills in itself, with who works for the player, and its two buttons: `a` is the worker.
+pub const SHEET_CREW: u64 = 7
+pub const DO_CREW_COURSE: u32 = 124
+pub const DO_CREW_LEAD: u32 = 125
+
+priv fn act_progress(mut market: Market, mut look: Look, act: ic_ui.Action, held: Vec<Held>, now: i64, mut gifts: Vec<Gift>, take: (u64, i64) -> bool) -> str {
+    if act.verb == DO_TROPHY { return market.claim_trophy(look.player, act.a, mut gifts) }
+    if act.a < 0 { return "" }
+    let a = act.a.to_u64()
+    if act.verb == DO_PROGRESS_VIEW && a < PROGRESS_VIEWS.len() { look.sheet = a }
+    if act.verb == DO_CAREER_TROPHY { return career_trophy(market, look.player, a, held, mut gifts) }
+    if act.verb == DO_RIVAL_BUY { return market.rival_buy(look.player, a, act.b, now / 24000) }
+    if act.verb == DO_BIG_GIVE { return market.big_give(look.player, a, held, take) }
+    if act.verb == DO_BIG_CANCEL { return market.big_cancel(look.player, a, now / 24000) }
+    if act.verb == DO_BIG_HELPER { return big_helper(mut market, look.player, a, act.b) }
+    if act.verb == DO_REGULAR { return market.regular_answer(look.player, a, act.b == 1, now) }
+    if act.verb == DO_REGULAR_CANCEL { return market.regular_cancel(look.player, a, now) }
+    if act.verb == DO_APPLY && a < MARKS.len() { return market.mark_apply(look, MARKS[a].id, now / 24000) }
+    if act.verb == DO_AUDIT && a < MARKS.len() { return market.mark_audit(look, MARKS[a].id, now) }
+    if act.verb == DO_NODE && a < NODES.len() { look.node = a }
+    if act.verb == DO_START && a < NODES.len() { return market.project_start(look, NODES[a].id, now / 24000) }
+    if act.verb == DO_GIVE_PARTS && a < NODES.len() { return market.project_give(look.player, NODES[a].id, held, take) }
+    if act.verb == DO_STOP && a < NODES.len() { return market.project_stop(look.player, NODES[a].id, now / 24000, mut gifts) }
+    if act.verb == DO_DRAWER { return drawer_take(mut market, look, act, mut gifts) }
+    if act.verb == DO_DRAWER_PUT { return drawer_add(mut market, look, act.a, held, take) }
+    ""
+}
+
+/// Hands out the trophy of goal `n`, once per player.
+pub fn Market.claim_trophy(mut market: Market, player: u64, n: i64, mut gifts: Vec<Gift>) -> str {
+    if n < 0 || n.to_u64() >= GOALS.len() { return "" }
+    let bit: i64 = 1
+    for _i in 0..n { bit = bit * 2 }
+    if (market.fact(player, "goals") & bit) == 0 { return "You have not done that goal yet." }
+    if (market.fact(player, "trophies") & bit) != 0 { return "You already claimed that trophy." }
+    market.fact_add(player, "trophies", bit)
+    gifts.push(Gift { item: TROPHIES[GOALS[n.to_u64()].1].clone(), count: 1, piece: Piece { named: "${GOALS[n.to_u64()].0} - ${market.player_name(player)}" } })
+    "Trophy claimed: ${GOALS[n.to_u64()].0}."
+}
+
+priv fn page_progress(mut market: Market, look: Look, held: Vec<Held>, mut p: ic_ui.Page) {
+    let player = look.player
+    market.progress(player)
+    for i in 0..PROGRESS_VIEWS.len() { choice(mut p, DO_PROGRESS_VIEW, i.to_i64(), 0, PROGRESS_VIEWS[i], look.sheet == i) }
+    if look.sheet == 1 { return page_regulars(market, look, market.now, mut p) }
+    if look.sheet == 2 { return page_marks(market, look, held, mut p) }
+    if look.sheet == 3 { return page_research(market, look, held, mut p) }
+    if look.sheet == 4 { return page_skills(market, player, mut p) }
+    if look.sheet == 5 { return page_rivals(market, player, mut p) }
+    if look.sheet == 6 { return page_bigs(market, player, held, mut p) }
+    if look.sheet == SHEET_CREW { return }
+    let level = market.level(player)
+    let money = market.fact_best(player, "money")
+    p.widgets.push(.Split { shares: [1, 1] })
+    p.heading("Company level $level: ${LEVEL_NAMES[level.to_u64()]}")
+    p.row("Delivered on orders", ic_core.money(money), .Good)
+    p.row("Orders", "${market.fact_best(player, "orders")}", .Plain)
+    p.row("Parts made", "${market.fact_best(player, "parts")}", .Plain)
+    if level < 5 {
+        let need = LEVEL_MONEY[(level + 1).to_u64()]
+        let has = estate_of(market, player)
+        p.heading("Next: ${LEVEL_NAMES[(level + 1).to_u64()]}")
+        p.bar("Dollars on orders", std.num.min(money, need), need, .Accent)
+        for nth in 0u64..2 {
+            let text = level_need(has, level + 1, nth)
+            if text == "" { continue }
+            let met = level_met(market, player, has, level + 1, nth)
+            p.row(text, if met { "done" } else { "missing" }, if met { .Good } else { .Muted })
+        }
+    }
+    p.text("A level never drops, and everybody in the company has it. It locks nothing.", .Muted)
+    p.widgets.push(.Next)
+    p.heading("Goals")
+    trophy_button(market, player, TROPHY_LOAN, mut p)
+    let got = market.fact(player, "goals")
+    let claimed = market.fact(player, "trophies")
+    let lines: Vec<ic_ui.Line> = []
+    let bit: i64 = 1
+    for i in 0..GOALS.len() {
+        let g = GOALS[i]
+        let done = (got & bit) != 0
+        if done && (claimed & bit) == 0 { p.button(DO_TROPHY, i.to_i64(), 0, "Claim trophy: ${g.0}") }
+        lines.push(ic_ui.Line { a: 0, cells: [g.0.clone(), if done { "done" } else { g.2.clone() }], item: icon(TROPHIES[g.1]), tone: if done { .Good } else { .Muted } })
+        bit = bit * 2
+    }
+    p.widgets.push(.List { verb: 0, heads: ["Goal", ""], widths: [4, 6], lines: lines, show: 10 })
+    p.widgets.push(.End)
+}

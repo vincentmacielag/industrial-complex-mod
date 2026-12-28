@@ -1,0 +1,89 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The market's accounts for the other areas: who may use one, what it can spend, and moving what was booked.
+// An account is "p:" and a player's number, or "b:" and a company's id.
+
+/// The account a player pays with now.
+fn Trade.pays_with(t: Trade, key: u64) -> str {
+    if t.market.payer(key) is .Some(at) { "b:${t.market.biz.list[at].id}" } else { "p:${key}" }
+}
+
+fn Trade.company(t: Trade, account: str) -> Option<u64> {
+    if account.starts_with("b:") { t.market.biz_find(account[2..account.len()].clone()) } else { .None }
+}
+
+/// The player's place in the account's company, OWNER for their own account, -1 for a stranger.
+fn Trade.rank(t: Trade, account: str, key: u64) -> i64 {
+    if key == 0 { return -1 }
+    if t.company(account) is .Some(at) { return t.market.biz.list[at].role(key) }
+    if account == "p:${key}" { ic_market.OWNER } else { -1 }
+}
+
+/// What a partner may spend of the company's money at a time, 0 = any amount.
+fn Trade.limit(t: Trade, account: str, key: u64) -> i64 {
+    let at = t.company(account) ?? return 0
+    for m in t.market.biz.list[at].members { if m.u == key && m.role == ic_market.PARTNER { return m.limit } }
+    0
+}
+
+/// What the account can pay in one go when this player asks; its owner when `key` is 0.
+fn Trade.purse(t: Trade, account: str, key: u64) -> i64 {
+    let .Some(at) = t.company(account) else { return t.market.personal_balance(t.market.account_owner(account)) }
+    let (has, most) = (t.market.biz.list[at].balance, t.limit(account, key))
+    if most > 0 { std.num.min(has, most) } else { has }
+}
+
+/// Moves money the other area has already checked with `purse`. Quiet money leaves no line in the account's history.
+fn Trade.post(mut t: Trade, account: str, key: u64, amount: i64, why: str, quiet: bool) {
+    let day = t.market.now / 24000
+    let owner = t.market.account_owner(account)
+    let who = if key == 0 { owner } else { key }
+    if t.company(account) is .Some(at) {
+        let log = if quiet { t.market.biz.list[at].log.clone() } else { [] }
+        if amount < 0 { let _ = t.market.biz_spend(at, who, -amount, why, day) } else { t.market.biz_income(at, who, amount, why, day) }
+        if quiet { t.market.biz.list[at].log = log }
+    } else if owner != 0 {
+        let hist = if quiet { t.market.acct.hist.clone() } else { [] }
+        if amount < 0 { t.market.add_personal(owner, amount, why, day) } else { t.market.pay(owner, amount, why, day) }
+        if quiet { t.market.acct.hist = hist }
+    }
+}
+
+/// The account's owner if they are in the game, else a partner who is, 0 for nobody: then its people are away.
+fn Trade.boss(t: Trade, account: str) -> u64 {
+    let best: u64 = 0
+    for player in t.accounts.keys_view() {
+        let key = t.accounts.lookup(player) ?? 0
+        let rank = t.rank(account, key)
+        if rank == ic_market.OWNER { return key }
+        if rank == ic_market.PARTNER { best = key }
+    }
+    best
+}
+
+/// Brings what ic_work knows of its accounts up to date.
+fn work_purses(mut g: Game) {
+    for i in 0..g.work.balances.len() {
+        let who = g.work.balances.keys_view()[i].clone()
+        let has = g.trade.purse(who, 0)
+        g.work.balances.insert(who, has)
+    }
+}
+
+/// Books in the market what ic_work earned and spent. `key` is the player who did it, 0 when it went by itself.
+fn work_books(mut g: Game, key: u64) {
+    if g.work.booked.len() == 0 { return }
+    for b in std.mem.replace(mut g.work.booked, []) {
+        let away = key == 0 && g.trade.boss(b.who) == 0
+        // A deposit comes back: it is neither a cost nor earned.
+        if away && !b.why.starts_with("Haul deposit") {
+            g.trade.market.away_count(b.who, b.amount, g.trade.market.now / 72000)
+            if !b.why.starts_with("Wages") { g.work.away_money(b.who, b.amount) }
+        }
+        g.trade.post(b.who, key, b.amount, b.why, away || b.why == "Crude pipeline")
+        if b.place != "" { g.trade.market.take(b.place, b.amount, g.trade.market.now / DAY) }
+    }
+}
+fn host_servers(mut w: ic_work.Work, t: Trade) needs { marrow.WorldRead } {
+    ic_work.hosting_tick(mut w, { who => t.boss(who) != 0 }, { dim, p => ic_host.is_loaded(dim, p.x.to_i32(), p.z.to_i32()) })
+}

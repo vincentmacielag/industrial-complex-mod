@@ -1,0 +1,254 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Talks with residents: what they say, the leads an informant sells, the street trader and the street buyer. What they sell
+// and pay is ic_people's; here are the rumours of all areas, the money and the goods.
+
+const TALK_BLOCKS: f64 = 8.0
+const OIL_BLOCKS: i64 = 600
+const TIP_X: str = "indcomplex:tip_x"
+const TIP_Z: str = "indcomplex:tip_z"
+const TIP_OIL: str = "indcomplex:tip_oil"
+
+/// Whole vanilla items a street buyer may want; ours the market can name.
+fn street_items() -> Vec<str> {
+    let out: Vec<str> = ["brick", "bricks", "glass", "wheat", "carrot", "potato", "stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks", "chiseled_stone_bricks"]
+    for c in ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"] { out.push("${c}_concrete") }
+    for w in ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo", "crimson", "warped"] { out.push("${w}_planks") }
+    for m in ["wooden", "stone", "iron", "golden", "diamond", "netherite"] { for kind in ["hoe", "axe", "shovel"] { out.push("${m}_${kind}") } }
+    out
+}
+
+/// Starts a talk; `.None` with those who do not talk or are closed.
+fn talk_to(mut g: Game, player: u32, id: u32) -> Option<View> needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = resident_at(g.folk, id.to_i64()) else { return .None }
+    let role = g.folk.people.role_of(i)
+    if ic_people.role_armed(g.folk.people.t, role) { return .None }
+    let time = g.folk.town.day_time
+    if (role == "trader" || role == "buyer") && !ic_people.is_open(g.folk.people.t, "shop", ic_core.tod(time), false) {
+        say_closed(g, player, g.folk.people.names[i])
+        return .None
+    }
+    let style = ic_people.biome_style(ic_host.biome_name(0, g.folk.people.home_x[i].to_i32(), g.folk.people.home_y[i].to_i32(), g.folk.people.home_z[i].to_i32()))
+    let talk = ic_people.Talk { who: id.to_i64(), said: ic_people.opening(g.folk.people.t, role, id.to_i64(), g.folk.day, small_talk(mut g, player, i, style, 0)), leads: [], free: [], style: style }
+    if tells(role) {
+        let offers: Vec<ic_people.Rumor> = []
+        for r in rumors_near(mut g, player, i) { if r.price == 0 { talk.free.push(r.text.clone()) } else if role == "informant" { offers.push(r.clone()) } }
+        // three of all, others every day
+        let rng = ic_core.Rng.new(id.to_i64() * 13 + g.folk.day)
+        while talk.leads.len() < 3 && !offers.is_empty() {
+            let k = rng.next_int(offers.len())
+            talk.leads.push(offers[k].clone())
+            let _ = offers.try_remove(k)
+        }
+    }
+    g.folk.talks.insert(player, talk)
+    .Some(View { area: .People, kind: KIND_RESIDENT, id: id.to_i64(), anchored: false })
+}
+
+fn tells(role: str) -> bool { role == "gossip" || role == "bartender" || role == "informant" }
+
+fn resident_at(f: Folk, id: i64) -> Option<u64> {
+    for i in 0..f.people.len() { if f.people.ids[i] == id && f.people.alive[i] { return .Some(i) } }
+    .None
+}
+
+/// A line about the place, the hour, the weather, and what their nation and the police think of the player.
+fn small_talk(mut g: Game, player: u32, i: u64, style: str, again: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let id = g.folk.people.ids[i]
+    let nation = g.folk.people.nations[i].clone()
+    let (_time, rain, thunder) = ic_host.sky() ?? (0, false, false)
+    ic_people.flavor_line(g.folk.people.t, ic_people.FlavorInput { id: id + again, nation: nation.clone(), role: g.folk.people.role_of(i), group: g.folk.people.groups[i].clone(),
+        day_time: g.folk.town.day_time, style: style.clone(), thundering: thunder, raining: rain,
+        wanted: g.lands.realm.stars(key) > 0, standing: if nation == "" { 0 } else { g.lands.realm.standing(g.lands.t, key, nation) } })
+}
+
+// ---- rumours ----
+
+fn nation_called(g: Game, id: str) -> str { ic_realm.nation_name(g.lands.t, id) }
+
+fn capital_text(g: Game, s: ic_site.NatSite) -> str { "The ${nation_called(g, s.nation)} capital lies near ${s.x}, ${s.z}." }
+
+/// `oil` is twice the blocks to the field, and one more for a rich one.
+fn oil_text(oil: i64) -> str {
+    "They say the ground is soaked with oil about ${oil / 2} blocks out, a ${if oil % 2 == 1 { "rich" } else { "fair" }} field. A pumpjack would pay for itself."
+}
+
+fn region_text(g: Game, id: str, x: i64, z: i64) -> str {
+    let name = ic_realm.region_name(g.lands.t, id)
+    "$name is at $x, $z. $name ${ic_realm.region_rumor_text(g.lands.t, id)}."
+}
+
+/// What people round a resident's home can tell this player.
+fn rumors_near(mut g: Game, player: u32, i: u64) -> Vec<ic_people.Rumor> needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let (x, z) = (g.folk.people.home_x[i], g.folk.people.home_z[i])
+    let out: Vec<ic_people.Rumor> = []
+    // the nations
+    for s in g.realty.map.sites {
+        if s.kind != "capital" || g.folk.rng.next_int(3) != 0 { continue }
+        out.push(ic_people.Rumor { text: capital_text(g, s), x: s.x, z: s.z, price: 200 })
+        break
+    }
+    out.push(ic_people.Rumor { text: "Red Mesa pays top dollar for ammunition, no questions asked." })
+    if g.lands.realm.at_war() { out.push(ic_people.Rumor { text: "${nation_called(g, g.lands.realm.war_a)} and ${nation_called(g, g.lands.realm.war_b)} are at war." }) }
+    // the oil
+    let d = ic_work.nearest_deposit(g.work.t, mut g.work.oil, g.work.seed, x, z, OIL_BLOCKS, { t, ox, oz => biome_worth(t, ox, oz, (x, z)) })
+    if d.exists && d.peak >= 0.45 {
+        let far = ic_core.hypot((d.x - x).to_f64(), (d.z - z).to_f64()).to_i64()
+        let oil = far * 2 + if ic_work.oil_label(d.peak) == "rich" { 1 } else { 0 }
+        out.push(ic_people.Rumor { text: oil_text(oil), x: d.x, z: d.z, price: 150, oil: oil })
+    }
+    // markets and works the player has not found: one for free, two for money
+    let count = g.lands.realm.regions.places.len()
+    let found: Vec<u64> = []
+    for _try in 0..24u64 {
+        if found.len() == 3 || count == 0 { break }
+        let k = g.folk.rng.next_int(count)
+        let p = g.lands.realm.regions.places[k]
+        if found.contains(k) || ic_realm.region_name(g.lands.t, p.id) == "" || g.lands.realm.region_knows(key, p.id, p.x, p.z) { continue }
+        found.push(k)
+        if found.len() == 1 {
+            out.push(ic_people.Rumor { text: "They say ${ic_realm.region_name(g.lands.t, p.id)} ${ic_realm.region_rumor_text(g.lands.t, p.id)}." })
+            continue
+        }
+        let extra = (ic_people.java_string_hash(p.id) >> 3) % 450
+        out.push(ic_people.Rumor { text: region_text(g, p.id, p.x, p.z), x: p.x, z: p.z, price: 150 + extra.abs() })
+    }
+    for r in underworld_rumors(mut g, player, x, g.folk.people.home_y[i], z) { out.push(r.clone()) }
+    out
+}
+
+// ---- what the player asks for ----
+
+fn talk_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = resident_at(g.folk, v.id) else { return .None }
+    let .Some(talk) = g.folk.talks.lookup(player) else { return .None }
+    if talk.who != v.id { return .None }
+    let has = g.trade.market.balance(g.trade.account(player))
+    let look = look_of_person(g.folk, v.id.to_u32())
+    .Some(ic_people.page_talk(g.folk.people.t, g.folk.people.names[i], g.folk.people.role_of(i), look, talk, g.folk.day, has))
+}
+
+/// Whoever is on the page follows the mouse with head and body.
+fn face_draw(mut p: ic_mesh.Portrait, s: ic_ui.Screen) needs { marrow.Ui, marrow.Input } {
+    p.want = .None
+    let .Some((look, b)) = s.person() else { return }
+    let m = ic_host.mouse()
+    let (x, y) = (b.x + b.w * 0.5, b.y + b.h * 0.5)
+    p.want = .Some((look, std.f32.atan2(m.x - x, 40.0) * 20.0, std.f32.atan2(m.y - y, 40.0) * 20.0))
+    if p.picture == 0 || p.look != look { return }
+    let (w, h) = (ic_mesh.PORTRAIT_W.to_f32() * 0.5, ic_mesh.PORTRAIT_H.to_f32() * 0.5)
+    ic_host.clip(s.body)
+    ic_host.picture_draw(p.picture, ic_host.box(x - w * 0.5, y - h * 0.5, w, h), (0.0, 0.0, 1.0, 1.0), 0xFFFFFFFF)
+    ic_host.unclip()
+}
+
+fn talk_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = resident_at(g.folk, v.id) else { return "" }
+    let .Some(talk) = g.folk.talks.lookup(player) else { return "" }
+    let key = g.trade.account(player)
+    if talk.who != v.id || key == 0 { return "" }
+    let .Some((dim, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { return "" }
+    let .Some(at) = g.folk.crowd.find(v.id.to_u32()) else { return "" }
+    let b = g.folk.crowd.bodies[at]
+    if dim != b.dim || (b.x - x) * (b.x - x) + (b.z - z) * (b.z - z) > TALK_BLOCKS * TALK_BLOCKS { return "They are too far away to hear you." }
+    let role = g.folk.people.role_of(i)
+    let day = g.trade.market.now / 24000
+    let now = talk.clone()
+    if act.verb == ic_people.DO_ASK && role != "trader" && role != "buyer" {
+        let again = g.folk.rng.next_int(9)
+        now.said = if tells(role) { talk.free[again % talk.free.len()].clone() } else { small_talk(mut g, player, i, talk.style, 1 + again.to_i64()) }
+    } else if act.verb == ic_people.DO_PRICES && role == "buyer" {
+        now.said = ic_people.buyer_prices(v.id)
+    } else if act.verb == ic_people.DO_STREET_SELL && role == "buyer" {
+        now.said = sell_street(mut g, player, key, ic_people.buyer_kind(v.id), day)
+    } else if act.verb == ic_people.DO_STREET_BUY && role == "trader" {
+        // a page from yesterday sells nothing
+        if act.a < 0 || act.a > 3 || act.b != g.folk.day { return "The stock has changed. Take another look." }
+        let o = ic_people.street_offers(g.folk.day, v.id)[act.a.to_u64()]
+        let .Some(slot) = room_for(player, item_bits(o.item)[0], o.count.to_u32()) else { return "You have no room for it." }
+        if !g.trade.market.charge(key, o.price, "trader", day) { return "Not enough money." }
+        let h = ic_host.player_stack_get(player, slot)
+        let _ = ic_host.set_player_stack_meta(player, slot, if h.count > 0 { h.bits } else { item_bits(o.item)[0] }, h.count + o.count.to_u32(), 0)
+        now.said = "Pleasure doing business."
+    } else if act.verb == ic_people.DO_LEAD && role == "informant" {
+        if act.a < 0 || act.a.to_u64() >= talk.leads.len() { return "" }
+        let lead = talk.leads[act.a.to_u64()].clone()
+        let .Some(slot) = room_for(player, 0, 1) else { return "You have no room for the note." }
+        let price = ic_people.lead_price(lead.price)
+        if !g.trade.market.charge(key, price, "rumor", day) {
+            now.said = "Come back when you can cover it. I don't do credit."
+        } else {
+            let note = ic_host.StackInfo { bits: content.id_hash("indcomplex", "tip_note"), count: 1, meta: 0 }
+            let _ = ic_host.set_item_words(player, slot, note, [(TIP_X, lead.x.to_i32()), (TIP_Z, lead.z.to_i32()), (TIP_OIL, lead.oil.to_i32())])
+            ledger_lead_bought(mut g, player, lead.x, lead.z)
+            let _ = now.leads.try_remove(act.a.to_u64())
+            now.said = "${lead.text}  (Hold the tip note: it points the way.)"
+        }
+    } else { return "" }
+    g.folk.talks.insert(player, now)
+    ""
+}
+
+/// A slot with nothing in it, or with some of the same plain item and room for `count` more.
+fn room_for(player: u32, bits: u64, count: u32) -> Option<u16> needs { marrow.WorldRead } {
+    for s in 0..HANDS.to_u16() {
+        let h = ic_host.player_stack_get(player, s)
+        if bits != 0 && count > 1 && h.count > 0 && h.count + count <= 64 && h.meta == 0 && (h.bits == bits || h.bits == content.canonical_fold_id28(bits).to_u64() << 32) { return .Some(s) }
+    }
+    for s in 0..HANDS.to_u16() { if ic_host.player_stack_get(player, s).count == 0 { return .Some(s) } }
+    .None
+}
+
+fn sell_street(mut g: Game, player: u32, key: u64, kind: i64, day: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let total: i64 = 0
+    let count: i64 = 0
+    for s in 0..HANDS.to_u16() {
+        let h = ic_host.player_stack_get(player, s)
+        if h.count == 0 { continue }
+        let name = g.folk.street.lookup(h.bits) ?? g.trade.name_of(h.bits)
+        if name == "" { continue }
+        let pays = ic_people.buyer_pays(kind, name)
+        if pays == 0 { continue }
+        // never more than the shops leave room for
+        let piece = g.trade.piece_of(ic_host.marks_read(h.meta).0)
+        let cap = std.f64.floor(g.trade.market.price_cap(name, piece, day) + 0.000001)
+        if cap < pays.to_f64() { pays = cap.to_i64() }
+        if pays <= 0 || !ic_host.set_player_stack_meta(player, s, 0, 0, 0) { continue }
+        total += pays * h.count.to_i64()
+        count += h.count.to_i64()
+    }
+    if total == 0 { return "You've got nothing I want." }
+    g.trade.market.deposit(key, total, "buyer", day, ic_host.player_name(player))
+    "Took $count items for ${ic_core.money(total)}. Deposited to your account."
+}
+
+// ---- tip notes ----
+
+/// Twice a second, whoever holds a tip note reads which way to go.
+fn tip_notes(g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let note = item_bits("tip_note")
+    for i in 0..c.count {
+        for slot in [ic_host.selected_slot(c.ids[i]), OFF_HAND] {
+            let h = ic_host.player_stack_get(c.ids[i], slot)
+            if h.count == 0 || h.bits != note[0] && h.bits != note[1] { continue }
+            let .Some(x) = ic_host.item_word(h.meta, TIP_X) else { continue }
+            let .Some(z) = ic_host.item_word(h.meta, TIP_Z) else { continue }
+            let .Some((_dim, px, _py, pz, yaw)) = ic_host.server_player_pose(c.ids[i]) else { continue }
+            let way = ic_people.tip_way(x.to_f64() + 0.5 - px, z.to_f64() + 0.5 - pz, yaw.to_f64())
+            let _ = ic_host.hint(c.ids[i], "Tip: ${ic_people.shorten(tip_text(g, x.to_i64(), z.to_i64(), (ic_host.item_word(h.meta, TIP_OIL) ?? -1).to_i64()), 120)}  $way")
+            break
+        }
+    }
+}
+
+/// The note keeps the place, and of oil what was said of the field; everything else follows from what lies there.
+fn tip_text(g: Game, x: i64, z: i64, oil: i64) -> str {
+    if oil >= 0 { return oil_text(oil) }
+    let ledger = ledger_tip_text(g, x, z)
+    if ledger != "" { return ledger }
+    for p in g.lands.realm.regions.places { if p.x == x && p.z == z { return region_text(g, p.id, x, z) } }
+    for s in g.realty.map.sites { if s.x == x && s.z == z && s.kind == "capital" { return capital_text(g, s) } }
+    ""
+}

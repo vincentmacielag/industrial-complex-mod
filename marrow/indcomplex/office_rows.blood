@@ -1,0 +1,418 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What a player owns, for "My Businesses": the rows of work each area has for one of their accounts, and the
+// places on the map. An area tells its own in `area_duties` and `area_places`.
+
+/// One row with the page it opens, where on the map it belongs, if anywhere, and what its buttons do.
+pub struct Chore { pub duty: ic_ui.Duty, pub view: Option<View> = .None, pub at: Option<(i64, i64)> = .None, pub does: Vec<Press> = [] }
+
+/// What a button of a row does, for the row's account.
+pub enum Press {
+    Buy(MountBuy)
+    /// A job of the Staff page.
+    Seat { account: str, role: u8 }
+    Load { account: str, vehicle: u32, load: ic_sea.Load, pay: i64 }
+    /// A cargo hand by role, and one by number.
+    Hand { account: str, role: str }
+    Dismiss { account: str, hand: u32, role: str }
+    Miner { pad: i64, hire: bool }
+}
+
+/// The words of the button, whether it asks once more, and what must still be so when the click arrives.
+fn Press.face(x: Press) -> (str, bool, i64) {
+    match x {
+        .Buy(b) => ("Buy for ${ic_core.money(b.price)} (paid by ${if b.account.starts_with("b:") { "the company" } else { "you" }})", true, b.price),
+        .Seat { role, .. } => ("Hire ${ic_work.seat_of(role).0}", false, role.to_i64()),
+        .Load { pay, .. } => ("Accept load", false, pay),
+        .Hand { role, .. } => ("Hire $role", false, 0i64),
+        .Dismiss { hand, role, .. } => ("Fire $role", true, hand.to_i64()),
+        .Miner { pad, hire } => (if hire { "Hire miner" } else { "Fire miner" }, !hire, if hire { pad } else { -1 - pad }),
+    }
+}
+
+fn press_row(mut g: Game, player: u32, x: Press) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let click = ic_ui.Action { screen: 0, verb: ic_work.DO_HIRE_STAFF, a: 1 }
+    match x {
+        .Buy(b) => launch_buy(mut g, key, b),
+        // Whoever is no longer in the company would hire for themselves.
+        .Seat { account, .. } if g.trade.rank(account, key) < ic_market.PARTNER => "Only the owner or a partner can do that.",
+        .Seat { account, role } => staff_act(mut g, key, View { area: .Work, kind: APP_STAFF, id: g.trade.account_id(key, account), anchored: false }, ic_ui.Action { a: role.to_i64(), ..click }),
+        .Load { account, vehicle, load, .. } => {
+            let a = g.waters.company.book(mut g.trade.market, account, key, vehicle, load, false)
+            fleet_says(mut g, a)
+        },
+        .Hand { account, role } => {
+            let a = g.waters.company.hire(g.trade.market, account, key, role)
+            fleet_says(mut g, a)
+        },
+        .Dismiss { account, hand, .. } => {
+            let a = g.waters.company.fire(g.trade.market, account, key, hand)
+            fleet_says(mut g, a)
+        },
+        .Miner { pad, hire } => mines_act(mut g, player, View { area: .Energy, kind: PLOT, id: pad, anchored: false }, ic_ui.Action { verb: if hire { ic_energy.HIRE } else { ic_energy.DISMISS }, ..click }, (0, 0)),
+    }
+}
+
+/// The desks of the fleet show at once what was done from elsewhere.
+fn fleet_says(mut g: Game, a: ic_sea.Answer) -> str {
+    for c in mut g.waters.counters { c.page = .None }
+    a.says.clone()
+}
+
+/// Something a launch mount lacks, at the price shown.
+pub struct MountBuy { pub account: str, pub mount: ic_space.Pos, pub title: str, pub price: i64 }
+
+/// A shop, a piece of land or a site. `till` is what its takings are counted under, "" when nobody counts them.
+pub struct Holding {
+    pub key: str
+    pub kind: str
+    pub name: str
+    pub account: str
+    pub area: ic_site.Area
+    /// Ground that other places may stand on.
+    pub land: bool = false
+    pub shop: u64 = 0
+    pub till: str = ""
+}
+
+const MAX_PLACES: u64 = 120
+const MAX_OFFERS: u64 = 12
+const BOOK_LINES: u64 = 15
+
+fn far(area: Area, kind: u32, id: i64, tab: u32) -> Option<View> { .Some(View { area: area, kind: kind, id: id, tab: tab, anchored: false }) }
+fn market_far(tab: u32) -> Option<View> { far(.Market, ic_market.APP_MARKET, 0, tab) }
+
+/// Where the account stands among those of the player: 0 for their own.
+fn Trade.account_id(t: Trade, key: u64, account: str) -> i64 {
+    let all = t.market.companies_of(key)
+    for i in 0..all.len() { if account == "b:${t.market.biz.list[all[i]].id}" { return i.to_i64() + 1 } }
+    0
+}
+
+fn Trade.account_name(t: Trade, account: str) -> str { if t.company(account) is .Some(at) { t.market.biz.list[at].name.clone() } else { "Myself" } }
+
+// ---- rows ----
+
+fn work_duties(mut g: Game, key: u64, account: str, mut out: Vec<Chore>) needs { marrow.WorldRead } {
+    let has = g.trade.purse(account, 0)
+    g.work.balances.insert(account.clone(), has)
+    let id = g.trade.account_id(key, account)
+    for d in g.work.order_duties(account) { out.push(Chore { duty: d.clone(), view: far(.Work, APP_SHOP, 0, 1) }) }
+    if account == g.trade.pays_with(key) { offer_duties(g, key, mut out) }
+    lab_duty(g, key, account, mut out)
+    for d in g.work.supply_duties(account) { out.push(Chore { duty: d.clone(), view: far(.Work, APP_STAFF, id, 1) }) }
+    for d in g.work.staff_duties(account) { out.push(Chore { duty: d.clone(), view: far(.Work, APP_STAFF, id, if d.tab == ic_ui.OF_MONEY { 2 } else { 0 }) }) }
+    for s in g.work.sites({ dim, p => ic_host.is_loaded(dim, p.x.to_i32(), p.z.to_i32()) }) {
+        if s.owner != account { continue }
+        let at = g.work.nodes[s.console.to_u64()].at.pos
+        let desk = View { area: .Work, x: at.x.to_i32(), y: at.y.to_i32(), z: at.z.to_i32(), anchored: false }
+        for d in g.work.site_duties(s) { out.push(Chore { duty: d.clone(), view: .Some(desk), at: .Some((at.x, at.z)) }) }
+    }
+    for i in 0..g.work.oil.plots.len() {
+        if g.work.oil.plots[i].owner != account { continue }
+        let row = g.work.plot_row(i)
+        for d in g.work.plot_duties(i) {
+            let tab: u32 = if d.tab == ic_ui.OF_NEEDS || d.tab == ic_ui.OF_MOVES { 1 } else if d.tab == ic_ui.OF_STAFF { 3 } else { 0 }
+            out.push(Chore { duty: d.clone(), view: .Some(View { tab: tab, ..plot_view(row) }), at: .Some(plot_area(g.work.t, row).middle()) })
+        }
+    }
+}
+
+/// Jobs on offer that the player's robots could take now. They are taken for the account the player pays with.
+fn offer_duties(g: Game, key: u64, mut out: Vec<Chore>) {
+    let shown: u64 = 0
+    for k in offered(g) {
+        let c = g.trade.market.board.contracts[k]
+        if no_offer(g, key, c) != "" { continue }
+        let pay = if c.kind == 1 { "${ic_core.money(c.budget)} quick sale: no bidding, paid when it is delivered." } else { "Up to ${ic_core.money(c.budget)}. The lowest bid wins." }
+        out.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "Orders", title: "${c.qty}x ${g.trade.market.item_name(c.item)}", detail: "$pay ${(c.close_at - g.trade.market.now) / 1200} min left.", stir: .Offer }, view: far(.Work, APP_SHOP, 0, 3) })
+        shown += 1
+        if shown == MAX_OFFERS { return }
+    }
+}
+
+fn plot_area(t: ic_work.Tables, row: u64) -> ic_site.Area {
+    let r = ic_work.plot_rect(t, row, "box")
+    ic_site.Area { x0: r[0], z0: r[1], x1: r[2], z1: r[3] }
+}
+
+fn market_duties(mut g: Game, player: u32, key: u64, account: str, mut out: Vec<Chore>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.trade.market.now
+    let own = account == "p:$key"
+    for c in g.trade.market.board.contracts {
+        let bid = if c.state == 0 { g.trade.market.bid_amount(c.id, key) } else { 0 }
+        let who = if c.state == 1 { c.winner } else if bid > 0 { key } else { 0 }
+        if who == 0 { continue }
+        let taken = g.work.contract_account(c.id)
+        if (if taken == "" { "p:$who" } else { taken }) != account || g.work.orders.any({ o => o.contract == c.id && !o.over() }) { continue }
+        let detail = if bid > 0 { "Bid ${ic_core.money(bid)} placed, closes in ${std.num.max(c.close_at - now, 0) / 1200} min. The lowest bid wins." }
+            else { "Won at ${ic_core.money(c.win_bid)}, deliver within ${std.num.max(c.deliver_by - now, 0) / 1200} min." }
+        out.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "Orders", title: "${c.qty}x ${g.trade.market.item_name(c.item)}", detail: detail, stir: if bid > 0 { .Rest } else { .Idle } }, view: market_far(ic_market.TAB_ORDERS) })
+    }
+    if account == g.trade.pays_with(key) {
+        let i = g.trade.stall(player)
+        market_tools(mut g, i)
+        for d in g.trade.market.client_duties(g.trade.stalls[i].look, now) { out.push(Chore { duty: d.clone(), view: market_far(ic_market.TAB_ORDERS) }) }
+    }
+    let book: Vec<str> = []
+    if g.trade.company(account) is .Some(at) {
+        for d in g.trade.market.firm_duties(at, now / DAY) { out.push(Chore { duty: d.clone(), view: market_far(ic_market.TAB_COMPANY) }) }
+        let n = g.trade.market.biz.list[at].log.len()
+        for k in 0..std.num.min(n, BOOK_LINES) { book.push(g.trade.market.biz.list[at].log[n - 1 - k].clone()) }
+    } else {
+        let owed = g.trade.market.loan(key).owed
+        if owed > 0 { out.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_MONEY, head: "Bank", title: "You owe the bank ${ic_core.money(owed)}" }, view: market_far(ic_market.TAB_BANK) }) }
+        let k = g.trade.market.acct.hist.len()
+        while k > 0 && book.len() < BOOK_LINES {
+            k -= 1
+            if g.trade.market.acct.hist[k].p == key { book.push(g.trade.market.acct.hist[k].line.clone()) }
+        }
+    }
+    for line in book { out.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_MONEY, head: "Account", title: line.clone() }, view: market_far(if own { ic_market.TAB_BANK } else { ic_market.TAB_COMPANY }) }) }
+    for d in g.trade.market.move_duties(key, if own { "" } else { account[2..account.len()] }, own, now) { out.push(Chore { duty: d.clone(), view: market_far(ic_market.TAB_SHIPPING) }) }
+}
+
+/// Workers are hired by a person, never by a company.
+fn people_duties(g: Game, key: u64, account: str, mut out: Vec<Chore>) {
+    if account != "p:$key" { return }
+    let book = g.folk.people.workers
+    for slot in 0..book.owners.len() {
+        if book.owners[slot] != key { continue }
+        for w in book.workers[slot] {
+            let at = if w.has_machine { (w.machine.x, w.machine.z) } else { (w.post.hired_at.x.to_i64(), w.post.hired_at.z.to_i64()) }
+            let wage = ic_people.worker_wage(g.folk.people.t, w.role) * ic_people.wage_mult(w.training)
+            out.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_STAFF, head: "Crew", title: "${w.name}, ${ic_people.title_case(w.role)}", detail: "${ic_core.money(wage)} a day. ${w.order_status}", stir: .Going },
+                view: far(.People, KIND_WORKER, w.post.id.to_i64(), 0), at: if w.post.hired_at.dim == 0 { .Some(at) } else { .None } })
+        }
+    }
+}
+
+fn space_far(kind: u32, tab: u32, p: ic_space.Pos) -> Option<View> {
+    .Some(View { area: .Space, kind: kind, tab: tab, x: p.x.to_i32(), y: p.y.to_i32(), z: p.z.to_i32(), anchored: false })
+}
+
+fn space_duties(g: Game, key: u64, account: str, mut out: Vec<Chore>) needs { marrow.WorldRead } {
+    let space = g.cosmos.space
+    let desk: Option<ic_space.Pos> = .None
+    for piece in space.site.pieces { if piece.kind == .Console && piece.owner == account { desk = .Some(piece.pos) } }
+    let mounts = space.mounts(account)
+    let hired = hired_for(g, account)
+    for (d, at) in space.duties(g.cosmos.catalog, account, hired, space.ledger.used(person_of(g.trade.market, account), g.wall_ms), g.cosmos.now) {
+        // The mount's own page, or the flight console's: the crew's tab, where a mount is given back to it, or the jobs.
+        let view: Option<View> = if at is .Some(p) && mounts.contains(p) && !space.crews.held.contains(p) { space_far(0, space.first_tab(p, account), p) }
+            else if desk is .Some(p) { space_far(2, if d.tab == ic_ui.OF_NEEDS || at is .Some(_) { 5 } else { 1 }, p) } else { .None }
+        out.push(Chore { duty: d.clone(), view: view, at: match at { .Some(p) => .Some((p.x, p.z)), .None => .None } })
+    }
+    if mounts.is_empty() { return }
+    for (role, short) in [(ic_work.LAUNCH_DIRECTOR, 1 - hired.directors), (ic_work.PAD_CREW, ic_space.PAD_NEEDED - hired.pad), (ic_work.FLIGHT_CONTROLLER, 1 - hired.controllers)] {
+        if short <= 0 { continue }
+        let (title, wage) = ic_work.seat_of(role)
+        out.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_NEEDS, head: "Space", title: "$short $title", detail: "${ic_core.money(wage)} a game day each. Without the whole crew the launch work stays with you.",
+            alert: if hired.any() { "The launch crew is not complete." } else { "" } }, view: far(.Work, APP_STAFF, g.trade.account_id(key, account), 0),
+            does: [.Seat { account: account.clone(), role: role }] })
+    }
+    for m in mounts {
+        let place = "Launch Mount at ${m.x}, ${m.z}"
+        let (lacks, wrong) = launch_lacks(g, key, account, m)
+        let row = Chore { duty: ic_ui.Duty { tab: ic_ui.OF_NEEDS, head: "Space", title: place.clone(), detail: wrong.clone(), alert: wrong.clone() }, view: space_far(0, space.first_tab(m, account), m), at: .Some((m.x, m.z)) }
+        if wrong != "" { out.push(row.clone()) }
+        for l in lacks {
+            let c = row.clone()
+            c.duty.title = l.title.clone()
+            c.duty.alert = ""
+            c.duty.detail = if l.price == 0 { "Not sold by order: make it and put it in a chest by the $place." }
+                else if l.step.task is .Supply { "${ic_core.money(l.price)} from the pad crew's suppliers, into the chests by the $place." } else { "${ic_core.money(l.price)} from Atlas Aerospace. $place." }
+            if l.price > 0 { c.does.push(.Buy(MountBuy { account: account.clone(), mount: m, title: l.title.clone(), price: l.price })) }
+            out.push(c)
+        }
+    }
+}
+
+/// The plots at mines and quarries; the rest is on their own page.
+fn mine_duties(g: Game, account: str, mut out: Vec<Chore>) {
+    for p in g.grid.mines.plots {
+        if p.account != account { continue }
+        let pad = g.grid.mines.t.pads[p.pad]
+        let name = g.grid.mines.t.mines[pad.mine].name
+        let why = p.halt.text()
+        let rows: [ic_ui.Duty; 2] = [
+            ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "Mines and quarries", title: "$name: ${p.crew.miners} miners, ${p.crew.robots} robots", detail: if why == "" { "working" } else { why.clone() },
+                alert: if why == "" { "" } else { "A mine has stopped: $why." }, stir: if why == "" && p.crew.miners + p.crew.robots > 0 { .Going } else { .Rest } },
+            ic_ui.Duty { tab: ic_ui.OF_STAFF, head: "Mines and quarries", title: "Miners at $name: ${p.crew.miners}", detail: "Paid per game day of work.", stir: if p.crew.miners > 0 { .Going } else { .Rest } },
+        ]
+        let does: Vec<Press> = []
+        if p.crew.miners < ic_people.MAX_MINERS { does.push(.Miner { pad: p.pad.to_i64(), hire: true }) }
+        if p.crew.miners > 0 { does.push(.Miner { pad: p.pad.to_i64(), hire: false }) }
+        for d in rows { out.push(Chore { duty: d.clone(), view: far(.Energy, PLOT, p.pad.to_i64(), 0), at: .Some(pad.area.middle()), does: does.clone() }) }
+    }
+}
+
+/// Sites with a facility or a sorter: the land owner's, and for a company those where it runs a building. The owner's sorters
+/// stand among their crew already.
+fn estate_duties(mut g: Game, key: u64, account: str, mut out: Vec<Chore>) needs { marrow.WorldRead } {
+    let own = account == "p:$key"
+    let wage = ic_people.worker_wage(g.folk.people.t, "sorter")
+    // A parcel becomes a site when it is first asked for.
+    if own { for d in 0..g.realty.land.deeds.len() { if g.realty.land.deeds[d].owner.key == key { let _ = g.estate.book.site_of(g.realty.land, d) } } }
+    for i in 0..g.estate.book.sites.len() {
+        let s = g.estate.book.sites[i]
+        let deeds = s.deeds(g.realty.land)
+        if deeds.is_empty() { continue }
+        let deed = g.realty.land.deeds[deeds[0]]
+        let halls = site_halls(g, i)
+        if own && deed.owner.key != key || !own && !halls.any({ k => "b:${s.runner(g.build.firms.jobs[k].id)}" == account }) { continue }
+        let crew = sorters_of(g, i)
+        if halls.is_empty() && crew.is_empty() { continue }
+        let name = if s.name != "" { s.name.clone() } else if own { "Your plot" } else { "Shared plot" }
+        let (x, z) = deed.area.middle()
+        let rows: Vec<(u32, str, str, ic_ui.Stir)> = [(ic_ui.OF_JOBS, name.clone(), "${halls.len()} facilities, ${crew.len()} sorters",
+            if ic_host.is_loaded(0, x.to_i32(), z.to_i32()) && crew.any({ at => !g.folk.people.workers.workers[at.0][at.1].paused }) { .Going } else { .Rest })]
+        if crew.is_empty() { rows.push((ic_ui.OF_NEEDS, name.clone(), "No sorter: nothing is moved between its chests and machines.", .Rest)) }
+        if own { rows.push((ic_ui.OF_STAFF, name.clone(), "Sorter, ${ic_core.money(wage)} per game day, ${crew.len()} of ${ic_work.SORTERS_MOST}", .Rest)) }
+        else { for at in crew {
+            let w = g.folk.people.workers.workers[at.0][at.1]
+            rows.push((ic_ui.OF_STAFF, w.name.clone(), w.order_status.clone(), .Going))
+        } }
+        rows.push((ic_ui.OF_MONEY, name.clone(), "${crew.len()} sorters, ${ic_core.money(wage * crew.len().to_i64())} per game day, paid by the land owner", .Rest))
+        for r in rows {
+            out.push(Chore { duty: ic_ui.Duty { tab: r.0, head: "Plots and sorters", title: r.1.clone(), detail: r.2.clone(), stir: r.3 },
+                view: if own { .Some(estate_view(deed.id.to_i64())) } else { .None }, at: .Some((x, z)) })
+        }
+    }
+}
+
+/// What a company does first that has nothing yet.
+fn start_tip(kind: str) -> str {
+    match kind {
+        "shipping" => "Take a load under Shipping on the tablet while paying as this company. It then shows here.",
+        "space" => "Put down a Launch Mount and its site pieces (sold by Hartmann Machine Tools) on this company's land. Then hire the launch crew here.",
+        "" => "Win an order, buy an oil plot or put up data center racks while paying as this company. Each adds its own section here.",
+        _ => "Get the machines that make the company orders, a tending robot and a shipping crate, then hire a manager on the Staff page.",
+    }
+}
+
+/// Every row of one account, those under the same heading together.
+fn chores_of(mut g: Game, player: u32, key: u64, account: str) -> Vec<Chore> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let all: Vec<Chore> = []
+    if g.trade.rank(account, key) < ic_market.EMPLOYEE { return all }
+    for a in AREAS { area_duties(mut g, a, player, key, account, mut all) }
+    // Hired people may look.
+    if g.trade.rank(account, key) < ic_market.PARTNER { for c in mut all { c.does = [] } }
+    if g.trade.company(account) is .Some(at) && !g.trade.market.biz.list[at].holding && !all.any({ c => c.duty.tab != ic_ui.OF_MONEY && c.duty.head != "Office" && c.duty.head != "Company orders" }) {
+        all.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "How to start", title: "How to start", detail: start_tip(g.trade.market.biz.list[at].kind) } })
+    }
+    let heads: Vec<str> = []
+    for c in all { if !heads.contains(c.duty.head) { heads.push(c.duty.head.clone()) } }
+    let out: Vec<Chore> = []
+    for h in heads { for c in all { if c.duty.head == h { out.push(c.clone()) } } }
+    out
+}
+
+// ---- places ----
+
+fn site_places(g: Game, player: u32, key: u64, mut out: Vec<Holding>) needs { marrow.WorldRead } {
+    let who = who_is(g, player, key)
+    let land = g.realty.land
+    for d in land.deeds {
+        // An oil plot is in the list as the refinery it is.
+        if !d.shared_with(who) || oil_of(g.work, d) is .Some(_) { continue }
+        let kind = match land.lot(d) { .Some(i) => if land.lots[i].kind == "drydock" { "Dock" } else { "Business lot" }, .None => "Land" }
+        out.push(Holding { key: "c:${d.id}", kind: kind, name: if d.sign != "" { d.sign.clone() } else { land.title(d) }, area: d.area, land: true,
+            account: if d.company != "" { "b:${d.company}" } else { "p:${d.owner.key}" } })
+    }
+}
+
+fn work_places(g: Game, key: u64, mut out: Vec<Holding>) {
+    for i in 0..g.work.oil.plots.len() {
+        let s = g.work.oil.plots[i]
+        if g.trade.rank(s.owner, key) < ic_market.EMPLOYEE { continue }
+        out.push(Holding { key: "r:${s.id}", kind: "Refinery", name: g.work.plot_name(i), account: s.owner.clone(), area: plot_area(g.work.t, g.work.plot_row(i)), till: "oil:${s.id}" })
+    }
+    for s in g.work.sites({ _dim, _p => true }) {
+        if g.trade.rank(s.owner, key) < ic_market.EMPLOYEE { continue }
+        let c = g.work.claims[s.lot.to_u64()]
+        out.push(Holding { key: "d:${c.key}", kind: "Data center", name: "", account: s.owner.clone(), area: ic_site.Area { x0: c.x0, z0: c.z0, x1: c.x1, z1: c.z1 } })
+    }
+}
+
+/// Town power of the account's land and the generators that stand on it.
+fn power_duties(g: Game, account: str, mut out: Vec<Chore>) {
+    let page = far(.Energy, TOWN_POWER, 0, 0)
+    let (bill, any) = (0i64, false)
+    for c in g.work.claims {
+        if c.owner != account { continue }
+        any = true
+        let (power, fee) = (g.work.town_power(c.key), ic_work.claim_fee(c))
+        let at: Option<(i64, i64)> = .Some(((c.x0 + c.x1) / 2, (c.z0 + c.z1) / 2))
+        if power.ordered { bill += fee }
+        // Without free days left it runs on the day that is paid.
+        let left = std.num.max(power.free, 1)
+        let state = if power.on { "Town power on, $left ${if left == 1 { "day" } else { "days" }} left." } else { "Town power off." }
+        out.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "Power", title: c.name.clone(), detail: "$state ${ic_core.money(fee)} a day${if power.ordered { ", ordered." } else { "." }}" }, view: page, at: at })
+        if !power.on && !g.work.is_self_powered(0, ic_work.Pos.new(c.x0, 64, c.z0)) { out.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_NEEDS, head: "Power", title: "${c.name} has no town power", detail: "${ic_core.money(fee)} a day.", alert: "A property has no town power." }, view: page, at: at }) }
+        for n in g.work.gens {
+            if n.dim != 0 || n.pos.x < c.x0 || n.pos.x > c.x1 || n.pos.z < c.z0 || n.pos.z > c.z1 { continue }
+            out.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "Power", title: "Generator at ${n.pos.x}, ${n.pos.z}", detail: if n.running { "Running." } else { "Stopped: it needs fuel or a switch." } }, at: .Some((n.pos.x, n.pos.z)) })
+        }
+    }
+    if any { out.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_MONEY, head: "Power", title: "Town power bill ${ic_core.money(bill)} a day", detail: "Charged to the owner of the land, as in the Town power app." }, view: page }) }
+}
+
+/// The lab machines a player put down themselves, and the lots they had tested.
+fn lab_duty(g: Game, key: u64, account: str, mut out: Vec<Chore>) {
+    if account != "p:$key" { return }
+    let (machines, clean) = (0i64, 0i64)
+    for m in g.work.machines {
+        let def = g.work.t.machines[m.kind.to_u64()]
+        if def.kind != "PHARMALAB" || g.work.owner_at(m.dim, m.pos) != key { continue }
+        machines += 1
+        if m.near && (!def.clean || m.clean) { clean += 1 }
+    }
+    let released = g.labs.lab.lots.lots.count({ l => l.owner == key && l.state == .Released })
+    if machines > 0 { out.push(Chore { duty: ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "Orders", title: "Medicine lab: $machines machines", detail: "$clean meet the clean rule where the area is loaded. $released released lots. A lot is released when the QC lab machine has run its release job." } }) }
+}
+
+fn mine_places(g: Game, key: u64, mut out: Vec<Holding>) {
+    for p in g.grid.mines.plots {
+        if g.trade.rank(p.account, key) < ic_market.EMPLOYEE { continue }
+        let pad = g.grid.mines.t.pads[p.pad]
+        out.push(Holding { key: "m:${pad.id}", kind: "Mine", name: g.grid.mines.t.mines[pad.mine].name.clone(), account: p.account.clone(), area: pad.area, till: "mine:${pad.id}" })
+    }
+}
+
+fn shop_places(g: Game, key: u64, mut out: Vec<Holding>) {
+    for c in g.trade.counters {
+        let at = g.trade.market.shop_at(c.shop)
+        if at < 0 { continue }
+        let shop = g.trade.market.shops.shops[at.to_u64()]
+        let account = if shop.biz != "" && g.trade.market.biz_find(shop.biz) is .Some(_) { "b:${shop.biz}" } else { "p:${shop.owner}" }
+        if g.trade.rank(account, key) < ic_market.EMPLOYEE { continue }
+        let (x, z) = (c.x.to_i64(), c.z.to_i64())
+        out.push(Holding { key: "s:${c.shop}", kind: "Shop", name: g.trade.market.shop_display(at.to_u64()), account: account, area: ic_site.Area { x0: x, z0: z, x1: x, z1: z }, shop: c.shop, till: "shop:${c.shop}" })
+    }
+}
+
+/// Everything the player owns or may use. What stands on their land gives the land its kind; a shop stays a place of its own.
+fn holdings(g: Game, player: u32, key: u64) -> Vec<Holding> needs { marrow.WorldRead } {
+    let all: Vec<Holding> = []
+    for a in AREAS { area_places(g, a, player, key, mut all) }
+    let out: Vec<Holding> = []
+    for p in all { if p.land { out.push(p.clone()) } }
+    for p in all {
+        if p.land { continue }
+        let (x, z) = p.area.middle()
+        let on: Option<u64> = .None
+        if p.shop == 0 { for i in 0..out.len() { if out[i].land && out[i].area.has(x, z) { on = .Some(i) } } }
+        if on is .Some(i) {
+            out[i].kind = p.kind.clone()
+            out[i].account = p.account.clone()
+            out[i].till = p.till.clone()
+        } else { out.push(p.clone()) }
+    }
+    for i in 0..out.len() {
+        let (x, z) = out[i].area.middle()
+        if out[i].name == "" { out[i].name = "${out[i].kind} at $x, $z" }
+    }
+    if out.len() > MAX_PLACES { out.slice(0, MAX_PLACES) } else { out }
+}

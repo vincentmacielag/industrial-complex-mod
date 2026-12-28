@@ -1,0 +1,140 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The standard ports at the coasts of an ordinary world: copies of one on the nations map, where the original's structure stands for a
+// seed (ic_sea.port_shore). A coast is decided when a player comes near it, or when a harbor master asks what other ports there are.
+
+/// The origin of the port that is copied; it looks south.
+const PORT_FROM: (i64, i64) = (3000, 11214)
+/// A harbor master asks about the coasts this far off, in the original's order, so many squares of the grid round each spot.
+const HUNT_AT: [(i64, i64); 4] = [(600, 0), (-600, 0), (0, 600), (0, -600)]
+const HUNT_RINGS: i64 = 48
+/// Squares in a tick; most have no sea and cost next to nothing.
+const HUNT_CELLS: u64 = 8
+
+/// What a harbor master still asks about: `spot` counts the squares of a ring.
+struct PortHunt { desk: ic_sea.Pos, way: u64, ring: i64, spot: i64, met_home: bool }
+
+pub struct WildPorts {
+    kind: ic_site.Strewn
+    /// Spots near players nobody has decided about.
+    tries: Vec<(i64, i64)>
+    decided: Map<(i64, i64), Option<ic_sea.Layout>>
+    /// The heights looked at for the one that is being decided.
+    floors: Map<(i64, i64), i64>
+    hunts: Vec<PortHunt>
+}
+
+pub fn WildPorts.new(kinds: [ic_site.Strewn]) -> WildPorts {
+    WildPorts { kind: kinds[kinds.find_index({ k => k.kind == "port" }) ?? 0].clone(), tries: [], decided: Map.new(), floors: Map.new(), hunts: [] }
+}
+
+/// The copy that stands nearest to this place. Copies move by whole chunks; this one rather lies too far inland, where its water is
+/// dug, than out at sea.
+fn WildPorts.twin(w: WildPorts, l: ic_sea.Layout) -> ic_site.Twin {
+    let to = l.at((-8, 0, 0))
+    let t = ic_site.Twin.new("port", [w.kind.land], w.kind.y, PORT_FROM, (to.x, to.z), l.origin.y, l.sea.number().to_i64())
+    t.wild = true
+    if w.kind.basin is .Some(b) { t.basin = .Some(t.over(b)) }
+    t
+}
+
+/// The port at a spot of the grid, which stands from then on; .Some(.None) when there is none, .None while land has still to be looked at.
+fn port_at_spot(mut g: Game, x: i64, z: i64, until: u64) -> Option<Option<ic_sea.Layout>> needs { marrow.Core, marrow.Data, marrow.WorldRead } {
+    if g.towns.ports.decided.lookup((x, z)) is .Some(known) { return .Some(known) }
+    let biomes = g.towns.biomes(ic_sea.seaward(x, z))
+    let found: Option<ic_sea.Layout> = .None
+    loop {
+        match try ic_sea.port_shore(g.towns.ports.floors, g.towns.sea, x, z, biomes) {
+            .Ok(l) => {
+                found = l
+                break
+            },
+            .Err(.Column { x: cx, z: cz }) => {
+                let .Some(heights) = g.towns.look([(cx, cz)], until) else { return .None }
+                let _ = g.towns.heights.remove((cx, cz))
+                g.towns.ports.floors.insert((cx, cz), heights[0])
+            },
+        }
+    }
+    g.towns.ports.floors.clear()
+    let here: Option<ic_sea.Layout> = match found { .Some(l) => stand_port(mut g, l), .None => .None }
+    g.towns.ports.decided.insert((x, z), here)
+    .Some(here)
+}
+
+/// Puts the port among the copies, unless it is there from an earlier run; none where the biome is wrong or the land is taken.
+fn stand_port(mut g: Game, l: ic_sea.Layout) -> Option<ic_sea.Layout> needs { marrow.Data, marrow.WorldRead } {
+    let biome = g.towns.biomes([(l.origin.x, l.origin.z)])
+    if !g.towns.ports.kind.likes(biome[0]) { return .None }
+    let twin = g.towns.ports.twin(l)
+    let (x, y, z) = twin.here(PORT_FROM.0, l.origin.y - twin.up, PORT_FROM.1)
+    if !g.built.twins.any({ t => t.name == twin.name && t.boxes == twin.boxes }) {
+        if !g.has_land(twin.boxes[0]) { return .None }
+        g.built.twins.push(twin)
+        g.built.call_up(g.built.twins.len() - 1)
+    }
+    .Some(ic_sea.Layout { origin: ic_sea.Pos { x: x, y: y, z: z }, sea: l.sea })
+}
+
+/// Somebody used the desk of this port: once, it asks about the coasts round it. The nations map has its ports already.
+fn port_asks(mut g: Game, port: u64) {
+    let p = g.waters.sea.ports[port].pos
+    if g.realty.open || g.waters.sea.ports[port].searched || g.towns.ports.hunts.any({ h => h.desk == p }) { return }
+    g.towns.ports.hunts.push(PortHunt { desk: p, way: 0, ring: 0, spot: 0, met_home: false })
+}
+
+fn wild_ports_tick(mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead } {
+    if g.clock % 20 == 13 {
+        for w in g.folk.watchers {
+            if w.dim != 0 { continue }
+            for (x, z, _turn) in g.towns.ports.kind.tries(g.lands.realm.planning.seed, (0, 0), w.x.to_i64(), w.z.to_i64(), STREWN_NEAR) {
+                if !g.towns.ports.decided.contains((x, z)) && !g.towns.ports.tries.contains((x, z)) { g.towns.ports.tries.push((x, z)) }
+            }
+        }
+    }
+    if g.towns.ports.tries.is_empty() && g.towns.ports.hunts.is_empty() || !g.land_turn() { return }
+    let until = ic_host.now_ns() + PLAN_NS
+    // One is decided to its end before the next begins, for they share the heights.
+    if g.towns.ports.floors.is_empty() && !g.towns.ports.tries.is_empty() || g.towns.ports.hunts.is_empty() {
+        let (x, z) = g.towns.ports.tries[0]
+        if port_at_spot(mut g, x, z, until) is .Some(_) { let _ = try g.towns.ports.tries.remove(0) }
+        return
+    }
+    for _i in 0..HUNT_CELLS { if !hunt_goes_on(mut g, until) { return } }
+}
+
+/// Looks at one more square for the first harbor master who asks; false when that is enough for this tick.
+fn hunt_goes_on(mut g: Game, until: u64) -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead } {
+    let h = g.towns.ports.hunts[0].clone()
+    if h.way == HUNT_AT.len() {
+        if g.waters.sea.nearest(h.desk, ic_sea.SAME_PORT) is .Some(i) { g.waters.sea.ports[i].searched = true }
+        let _ = try g.towns.ports.hunts.remove(0)
+        return false
+    }
+    let (side, wide) = (h.ring * 2 + 1, g.towns.ports.kind.wide())
+    let (i, k) = (h.spot / side - h.ring, h.spot % side - h.ring)
+    let (x, z) = (h.desk.x + HUNT_AT[h.way].0, h.desk.z + HUNT_AT[h.way].1)
+    let (cx, cz) = ((std.i64.div_floor(x, wide) + i) * wide + wide / 2, (std.i64.div_floor(z, wide) + k) * wide + wide / 2)
+    let met = false
+    for (tx, tz, _turn) in g.towns.ports.kind.tries(g.lands.realm.planning.seed, (0, 0), cx, cz, wide / 2) {
+        let .Some(there) = port_at_spot(mut g, tx, tz, until) else { return false }
+        let .Some(l) = there else { continue }
+        if ic_sea.flat(l.origin, h.desk) <= ic_sea.SAME_PORT {
+            // as in the original, the first coast where it finds itself has no other for it
+            met = !h.met_home
+            h.met_home = true
+        } else if !g.waters.sea.ports.any({ p => p.layout == .Some(l) }) {
+            let _ = g.waters.sea.register(l, false)
+            met = true
+        }
+    }
+    // only the squares on the edge of a ring are new
+    h.spot += if i.abs() < h.ring && k == -h.ring { h.ring * 2 } else { 1 }
+    if h.spot >= side * side {
+        h.ring += 1
+        h.spot = 0
+    }
+    if met || h.ring > HUNT_RINGS { h = PortHunt { way: h.way + 1, ring: 0, spot: 0, ..h } }
+    g.towns.ports.hunts[0] = h
+    true
+}

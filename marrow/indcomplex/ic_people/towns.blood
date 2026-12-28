@@ -1,0 +1,321 @@
+namespace ic_people
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Everybody the original put on its map, from data/people/towns.tsv, by squares of the map. Nobody of a square exists
+// until a player comes near it, and all of them go when the last player has left. Townsfolk are residents, with a day
+// of their own; staff and guards stay at their post.
+
+pub struct Townsman {
+    pub resident: bool
+    /// A guard of a place, not somebody of a company.
+    pub guard: bool = false
+    /// A nation's trader or quartermaster; `group` is stall, shop or desk.
+    pub trader: bool = false
+    /// At the counter in front of a company's building, which is open at any hour.
+    pub counter: bool = false
+    /// What an open stall sells: steel,tools
+    pub goods: str = ""
+    pub at: Block
+    pub yaw: f32
+    pub role: str
+    pub company: str
+    pub name: str
+    pub skin: str
+    pub group: str
+    pub nation: str
+    pub home: Block
+}
+
+pub struct TownList {
+    pub rows: Vec<Townsman>
+    /// Where a bartender serves a table, the places people go to at noon and in the evening.
+    pub bars: Vec<Place>
+    squares: Map<i64, u64>
+    living: Vec<Vec<u32>>
+    /// Who places people themselves, and for each row a bit of every one of them that has that person, see `leave_out`.
+    placers: Vec<str>
+    placed: Vec<u64>
+    pub airports: Vec<Airport>
+}
+
+/// The clerks of an airport, who are there only while it is open.
+pub struct Airport { pub id: str, open: bool, rows: Vec<u32>, low: Block, high: Block }
+
+/// In `placed`: the airport is closed.
+const SHUT: u64 = 1u64 << 63
+
+/// A place whose people an area puts there itself: whoever of the list has the role ("" for everybody) and their post in the
+/// box, both corners included.
+pub struct Placed { pub role: str = "", pub low: Block, pub high: Block }
+
+/// Residents of the map have this number plus their row, so they are the same person each time a player comes by.
+pub const MAP_IDS: u32 = 1073741824
+/// Of whoever does not come from the map.
+pub const NO_ROW: u32 = 4294967295
+
+const SQUARE: i32 = 64
+const OPEN_BLOCKS: i32 = 112
+const SHUT_BLOCKS: i32 = 160
+
+pub fn square_of(x: i32, z: i32) -> i64 { square_key(x >> 6, z >> 6) }
+
+fn square_key(sx: i32, sz: i32) -> i64 { sx.to_i64() * 65536 + sz.to_i64() }
+
+pub fn TownList.new() -> TownList { TownList { rows: [], bars: [], squares: Map.new(), living: [], placers: [], placed: [], airports: [] } }
+
+/// By where they live, so that nobody belongs to two squares.
+fn TownList.add(mut list: TownList, move man: Townsman) {
+    let key = square_of(man.home.x, man.home.z)
+    let at_square = list.squares.lookup(key) ?? list.living.len()
+    if at_square == list.living.len() {
+        list.squares.insert(key, at_square)
+        list.living.push([])
+    }
+    list.living[at_square].push(list.rows.len().to_u32())
+    list.rows.push(move man)
+    list.placed.push(0)
+}
+
+/// The people of one more place, where it stands now; whoever is in the list already keeps their row.
+pub fn TownList.settle(mut list: TownList, map: TownList, t: ic_site.Twin) {
+    let first = list.rows.len()
+    for i in 0..map.rows.len() {
+        // no airport is open in an ordinary world
+        if map.placed[i] & SHUT != 0 { continue }
+        let home = moved_block(t, map.rows[i].home)
+        if !t.has(home.x.to_i64(), home.z.to_i64()) { continue }
+        let man = map.rows[i].clone()
+        list.add(Townsman { at: moved_block(t, man.at), home: home, yaw: t.yaw(man.yaw.to_f64()).to_f32(), ..man.clone() })
+    }
+    list.find_bars(first)
+}
+
+fn moved_block(t: ic_site.Twin, b: Block) -> Block {
+    let (x, y, z) = t.here(b.x.to_i64(), b.y.to_i64(), b.z.to_i64())
+    block(b.dim, x.to_i32(), y.to_i32(), z.to_i32())
+}
+
+pub fn TownList.parse(t: ic_core.Table) -> TownList {
+    let list = TownList.new()
+    list.put_in(t, false)
+    list.find_bars(0)
+    list
+}
+
+/// The original's bar is the seat right beside its bartender. For those from this row on.
+fn TownList.find_bars(mut list: TownList, first: u64) {
+    let servers: Vec<Block> = []
+    for b in list.rows[first..list.rows.len()] { if b.role == "bartender" { servers.push(b.home) } }
+    for a in list.rows[first..list.rows.len()] {
+        if a.role != "gossip" || a.group != "bar" { continue }
+        for b in servers {
+            if block_dist_sqr(a.home, b) <= 2.0 {
+                list.bars.push(place(a.home.x.to_i64(), a.home.y.to_i64(), a.home.z.to_i64()))
+                break
+            }
+        }
+    }
+}
+
+/// Adds a table of people behind those who are there: rows are saved, so nobody's may change.
+pub fn TownList.put_in(mut list: TownList, t: ic_core.Table, counters: bool) {
+    for i in 0..t.len() { list.put(t, i, counters) }
+}
+
+fn TownList.put(mut list: TownList, t: ic_core.Table, i: u64, counters: bool) {
+    let goods = t.col("goods")
+    let trader = t.text(i, 4) == "faction_soldier"
+    // a trader strolls a little; their post is behind the counter
+    let from: u64 = if trader { 11 } else { 0 }
+    let at = block(0, t.int(i, from).to_i32(), t.int(i, from + 1).to_i32(), t.int(i, from + 2).to_i32())
+    let man = Townsman { resident: t.text(i, 4) == "town_npc", guard: t.text(i, 4) == "security_guard", trader: trader, counter: counters, goods: if goods < std.u64.MAX { t.text(i, goods).to_owned() } else { "" }, at: at, yaw: t.num(i, 3).to_f32(), role: t.text(i, 5).to_owned(), company: t.text(i, 6).to_owned(),
+        name: t.text(i, 7).to_owned(), skin: t.text(i, 8).to_owned(), group: t.text(i, 9).to_owned(), nation: t.text(i, 10).to_owned(),
+        home: block(0, t.int(i, 11).to_i32(), t.int(i, 12).to_i32(), t.int(i, 13).to_i32()) }
+    list.add(move man)
+}
+
+/// The clerks of the airports, all closed until `airport_is` says otherwise. Whoever is in the list already is not doubled.
+pub fn TownList.put_airports(mut list: TownList, t: ic_core.Table) {
+    let ids = t.col("airport")
+    for i in 0..t.len() {
+        let at = block(0, t.int(i, 0).to_i32(), t.int(i, 1).to_i32(), t.int(i, 2).to_i32())
+        let row = list.somebody(at, t.text(i, 6)) ?? list.rows.len().to_u32()
+        if row.to_u64() == list.rows.len() { list.put(t, i, false) }
+        list.placed[row.to_u64()] += SHUT
+        let k: u64 = 0
+        while k < list.airports.len() && list.airports[k].id != t.text(i, ids) { k += 1 }
+        if k == list.airports.len() { list.airports.push(Airport { id: t.text(i, ids).to_owned(), open: false, rows: [], low: at, high: at }) }
+        list.airports[k].rows.push(row)
+        let (low, high) = (list.airports[k].low, list.airports[k].high)
+        list.airports[k].low = block(0, std.num.min(low.x, at.x), low.y, std.num.min(low.z, at.z))
+        list.airports[k].high = block(0, std.num.max(high.x, at.x), high.y, std.num.max(high.z, at.z))
+    }
+}
+
+fn TownList.somebody(list: TownList, at: Block, company: str) -> Option<u32> {
+    let s = list.squares.lookup(square_of(at.x, at.z))?
+    for row in list.living[s] { if list.rows[row.to_u64()].company == company && same_block(list.rows[row.to_u64()].at, at) { return .Some(row) } }
+    .None
+}
+
+/// The row of somebody of another list, or of this one, by all that tells them from others: name, work, post and home.
+pub fn TownList.row_of(list: TownList, man: Townsman) -> Option<u32> {
+    let s = list.squares.lookup(square_of(man.home.x, man.home.z))?
+    for row in list.living[s] {
+        let o = list.rows[row.to_u64()]
+        if same_block(o.home, man.home) && same_block(o.at, man.at) && o.name == man.name && o.role == man.role && o.company == man.company { return .Some(row) }
+    }
+    .None
+}
+
+/// Whether somebody is near enough to see who is at the airport.
+pub fn Airport.near(a: Airport, watchers: [Watcher]) -> bool {
+    for w in watchers {
+        if w.dim == 0 && w.x > (a.low.x - SHUT_BLOCKS).to_f64() && w.x < (a.high.x + SHUT_BLOCKS).to_f64() && w.z > (a.low.z - SHUT_BLOCKS).to_f64() && w.z < (a.high.z + SHUT_BLOCKS).to_f64() { return true }
+    }
+    false
+}
+
+/// Opens or closes an airport; true when that is news.
+pub fn TownList.airport_is(mut list: TownList, k: u64, open: bool) -> bool {
+    if list.airports[k].open == open { return false }
+    list.airports[k].open = open
+    for n in 0..list.airports[k].rows.len() {
+        let row = list.airports[k].rows[n].to_u64()
+        if open { list.placed[row] -= SHUT } else { list.placed[row] += SHUT }
+    }
+    true
+}
+
+/// The people of the towns, then the clerks in front of the company buildings (tools/firm_clerks.py) and those of the airports.
+pub fn whole_map(towns: ic_core.Table, firm_clerks: ic_core.Table, airport_clerks: ic_core.Table) -> TownList {
+    let list = TownList.parse(towns)
+    list.put_in(firm_clerks, true)
+    list.put_airports(airport_clerks)
+    list
+}
+
+/// Who lives in a square, without those another area puts there.
+pub fn TownList.square(list: TownList, key: i64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let .Some(i) = list.squares.lookup(key) else { return out }
+    for row in list.living[i] { if list.placed[row.to_u64()] == 0 { out.push(row) } }
+    out
+}
+
+/// The rows of all who live within `reach` blocks of a column, along x and along z.
+pub fn TownList.homes_near(list: TownList, x: i64, z: i64, reach: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for sx in ((x - reach) >> 6).to_i32()..((x + reach) >> 6).to_i32() + 1 {
+        for sz in ((z - reach) >> 6).to_i32()..((z + reach) >> 6).to_i32() + 1 {
+            let .Some(at) = list.squares.lookup(square_key(sx, sz)) else { continue }
+            for row in list.living[at] {
+                let h = list.rows[row.to_u64()].home
+                if (h.x.to_i64() - x).abs() <= reach && (h.z.to_i64() - z).abs() <= reach { out.push(row.to_u64()) }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// From now on `who` puts the people of these places there itself, and no others. Says how many of the list that are.
+pub fn TownList.leave_out(mut list: TownList, who: str, places: Vec<Placed>) -> u64 {
+    let n: u32 = 0
+    while n.to_u64() < list.placers.len() && list.placers[n.to_u64()] != who { n += 1 }
+    if n.to_u64() == list.placers.len() { list.placers.push(who.clone()) }
+    let bit = 1u64 << n
+    for i in 0..list.placed.len() { if list.placed[i] & bit != 0 { list.placed[i] -= bit } }
+    let count: u64 = 0
+    for p in places {
+        for sx in (p.low.x >> 6)..(p.high.x >> 6) + 1 {
+            for sz in (p.low.z >> 6)..(p.high.z >> 6) + 1 {
+                let .Some(at) = list.squares.lookup(square_key(sx, sz)) else { continue }
+                for k in 0..list.living[at].len() {
+                    let row = list.living[at][k].to_u64()
+                    let h = list.rows[row].home
+                    if h.x < p.low.x || h.x > p.high.x || h.y < p.low.y || h.y > p.high.y || h.z < p.low.z || h.z > p.high.z { continue }
+                    if p.role != "" && list.rows[row].role != p.role || list.placed[row] & bit != 0 { continue }
+                    list.placed[row] += bit
+                    count += 1
+                }
+            }
+        }
+    }
+    count
+}
+
+fn square_gap(sx: i32, sz: i32, x: i32, z: i32) -> i32 {
+    let dx = std.num.max(std.num.max(sx * SQUARE - x, x - (sx * SQUARE + SQUARE - 1)), 0)
+    let dz = std.num.max(std.num.max(sz * SQUARE - z, z - (sz * SQUARE + SQUARE - 1)), 0)
+    std.num.max(dx, dz)
+}
+
+/// Adds the squares with people that came near one of the players to `open`, and says how many.
+pub fn TownList.come_near(list: TownList, mut open: Vec<i64>, watchers: [Watcher]) -> u64 {
+    let before = open.len()
+    if list.rows.len() == 0 { return 0 }
+    for w in watchers {
+        if w.dim != 0 { continue }
+        let (x, z) = (std.f64.floor(w.x).to_i32(), std.f64.floor(w.z).to_i32())
+        for sx in ((x - OPEN_BLOCKS) >> 6)..((x + OPEN_BLOCKS) >> 6) + 1 {
+            for sz in ((z - OPEN_BLOCKS) >> 6)..((z + OPEN_BLOCKS) >> 6) + 1 {
+                let key = square_key(sx, sz)
+                if list.squares.contains(key) && !open.contains(key) { open.push(key) }
+            }
+        }
+    }
+    open.len() - before
+}
+
+/// True when no player is near a square any more.
+pub fn square_left(key: i64, watchers: [Watcher]) -> bool {
+    let sx = (key + 32768) >> 16
+    let sz = key - sx * 65536
+    for w in watchers {
+        if w.dim == 0 && square_gap(sx.to_i32(), sz.to_i32(), std.f64.floor(w.x).to_i32(), std.f64.floor(w.z).to_i32()) <= SHUT_BLOCKS { return false }
+    }
+    true
+}
+
+const STAYS: [str; 8] = ["bank", "casino", "property", "shop", "gate", "hq", "port", "town"]
+/// A guard of a place that stays is replaced after ten minutes, casino staff after twelve.
+const GUARD_BACK: i64 = 12000
+const CASINO_BACK: i64 = 14400
+pub const NEVER: i64 = 9223372036854775807
+
+/// How long the original leaves the place of somebody who died empty: a nation's trader never comes back, and its other staff
+/// cannot be hurt at all.
+pub fn Townsman.back_after(man: Townsman) -> i64 {
+    if man.guard { 
+        for post in STAYS { if post == man.group { return GUARD_BACK } }
+        return NEVER
+    }
+    if man.company == "golden_spindle" { CASINO_BACK } else { NEVER }
+}
+
+pub fn Townsman.safe(man: Townsman) -> bool { !man.guard && !man.trader && man.company != "golden_spindle" }
+
+/// The small line over somebody of a company, as the original words it.
+pub fn staff_line(t: Tables, role: str, company: str) -> str {
+    let firm = t.company_names.lookup(company) ?? ""
+    if role == "guard" || role == "soldier" { return if firm == "" { title_case(role) } else { "$firm - ${title_case(role)}" } }
+    if role == "union" && firm != "" { return "$firm staff" }
+    if ["machinist", "loader", "hauler", "salesperson"].any({ r => r == role }) { return if firm == "" { title_case(role) } else { "${title_case(role)} - $firm" } }
+    firm
+}
+
+/// Takes a resident off the books: they left with the last player, and come back as they were.
+pub fn People.move_away(mut p: People, i: u64) {
+    let _ = p.ids.try_remove(i)
+    let _ = p.role_ids.try_remove(i)
+    let _ = p.names.try_remove(i)
+    let _ = p.skins.try_remove(i)
+    let _ = p.groups.try_remove(i)
+    let _ = p.nations.try_remove(i)
+    let _ = p.home_x.try_remove(i)
+    let _ = p.home_y.try_remove(i)
+    let _ = p.home_z.try_remove(i)
+    let _ = p.alive.try_remove(i)
+    let _ = p.dead_at.try_remove(i)
+    let _ = p.rows.try_remove(i)
+}

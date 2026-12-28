@@ -1,0 +1,98 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The armed people of the Black Ledger's places: they warn a stranger off, then go for them, blade in hand. Members are
+// let through until they hit one of them. When they warn and when they attack is ic_people's `guard_tick`.
+
+const THUG_LOOK: i64 = 10
+const THUG_REACH: f64 = 2.2
+const THUG_HURT: f32 = 9.0
+const THUG_REST: i64 = 20
+/// Ticks until somebody else takes the place of one who died, while a player is around.
+const LEDGER_BACK: i64 = 6000
+
+/// One of them who has an eye on somebody.
+struct Thug { id: u32, warned: i64 = 0, last: i64 = 0, provoked: bool = false, foe: u32 = 0, rested: i64 = 0 }
+
+/// The armed ones among the staff of a front and of a hideout, by their place in the plan.
+const FRONT_ARMED: [u64; 3] = [6, 7, 8]
+const DEN_ARMED: [u64; 5] = [0, 1, 2, 3, 6]
+
+/// Whether this number in the cast is one of the Ledger's armed people.
+fn thug_key(g: Game, key: u64) -> bool {
+    if key < STAFF_KEYS || key >= PIECE_KEYS { return false }
+    let (post, i) = (key % POSTS_A_SITE.to_u64(), g.folk.people.network.loc_index(((key - STAFF_KEYS) / POSTS_A_SITE.to_u64()).to_i64()))
+    if i < 0 { return false }
+    if g.folk.people.network.locs[i.to_u64()].kind == "front" { FRONT_ARMED.any({ p => p == post }) } else { DEN_ARMED.any({ p => p == post }) }
+}
+
+/// The name without what they are.
+fn first_name(name: str) -> str { name.split(" \u{B7} ")[0].clone() }
+
+/// A hit on one of the Ledger's own staff by a player; false when it is somebody else.
+fn thug_struck(mut g: Game, m: u64, player: u32) -> bool {
+    let key = g.folk.cast.members[m].key
+    if g.folk.cast.members[m].area != HIDEOUT_CAST || key < STAFF_KEYS || key >= PIECE_KEYS { return false }
+    if player == 0 || !thug_key(g, key) { return true }
+    let i = thug_of(mut g, g.folk.cast.members[m].id)
+    g.builders.contacts.thugs[i].provoked = true
+    g.builders.contacts.thugs[i].foe = player
+    true
+}
+
+fn thug_of(mut g: Game, id: u32) -> u64 {
+    for i in 0..g.builders.contacts.thugs.len() { if g.builders.contacts.thugs[i].id == id { return i } }
+    g.builders.contacts.thugs.push(Thug { id: id })
+    g.builders.contacts.thugs.len() - 1
+}
+
+/// Twice a second: whom they warn, whom they follow and whom they hit.
+fn thugs_look(mut g: Game, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.builders.contacts.turns.is_empty() { return }
+    let now = g.lands.realm.now
+    for m in 0..g.folk.cast.members.len() {
+        let (key, id) = (g.folk.cast.members[m].key, g.folk.cast.members[m].id)
+        if g.folk.cast.members[m].area != HIDEOUT_CAST || !thug_key(g, key) { continue }
+        let .Some(b) = g.folk.crowd.find(id) else { continue }
+        let at = body_at(g.folk.crowd.bodies[b])
+        let near: u32 = 0
+        let least = 225.0
+        let target_far = 1.0e9
+        let i = thug_of(mut g, id)
+        let t = g.builders.contacts.thugs[i]
+        for player in players {
+            let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { continue }
+            if dim != 0 || !ic_host.plays_along(player) || g.trade.account(player) == 0 { continue }
+            let far = ic_fight.vec_dist_sqr(at, ic_fight.vec3(x, y, z))
+            if player == t.foe { target_far = far }
+            if far < least { near = player; least = far }
+        }
+        let member = near != 0 && g.lands.realm.ledger_rep(g.trade.account(near)) >= ic_realm.MEMBER_REP
+        let out = ic_people.guard_tick(g.folk.people.t, ic_people.GuardInput { player_present: near != 0, player_dist_sqr: least.to_i64(), member: member, provoked: t.provoked,
+            warn_ticks: t.warned, last_warn: t.last, target_in: if t.foe == 0 { "none" } else if t.foe == near { "near" } else { "other" },
+            target_dist_sqr: target_far.to_i64(), npc_name: first_name(g.folk.cast.members[m].name) })
+        if out.chat != "" { let _ = ic_host.tell(near, out.chat) }
+        let foe = if out.target_out == "none" { 0 } else if out.target_out == "near" { near } else { t.foe }
+        t.warned = out.warn_ticks
+        t.last = if out.warn_ticks == 0 { 0 } else { out.last_warn }
+        if foe != 0 && ic_host.server_player_pose(foe) is .Some((dim, x, y, z, _yaw)) && dim == 0 {
+            let order = ic_people.Order { role: ic_people.STEADY, place: ic_people.block(0, std.f64.floor(x).to_i32(), std.f64.floor(y).to_i32(), std.f64.floor(z).to_i32()), goal: .Guard, speed: ic_people.walk_speed(0.25, 1.15) }
+            let _ = g.folk.crowd.give(id, order, g.folk.now)
+            if now >= t.rested && ic_fight.vec_dist_sqr(at, ic_fight.vec3(x, y, z)) < THUG_REACH * THUG_REACH {
+                t.rested = now + THUG_REST
+                g.desk.blows.push(Blow { player: foe, kind: "minecraft:mob_attack", amount: THUG_HURT, from: .Nobody, who: g.folk.cast.members[m].name.clone() })
+            }
+        }
+        t.foe = foe
+        g.builders.contacts.thugs[i] = t
+    }
+    // Those who left with the last player, or died, are forgotten.
+    g.builders.contacts.thugs = g.builders.contacts.thugs.filter { t => g.folk.cast.find(t.id) is .Some(_) }
+}
+
+/// Where one of them is to be while he is after somebody; the cast would send him home.
+fn thug_order(g: Game, key: u64, home: ic_people.Order) -> ic_people.Order {
+    let .Some(id) = g.folk.cast.id_of(HIDEOUT_CAST, key) else { return home }
+    if !g.builders.contacts.thugs.any({ t => t.id == id && t.foe != 0 }) { return home }
+    let .Some(b) = g.folk.crowd.find(id) else { return home }
+    g.folk.crowd.bodies[b].order
+}

@@ -1,0 +1,321 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Walking on ships. Everything is solved in the ship's own frame (x to its left, y up from the keel, z to the bow), so a deck
+// stays solid and flat while the ship sails and turns: decks, rails, containers and houses, steps, ladders on both sides,
+// the gangway, and a hull that pushes swimmers away. Whoever stands on it goes and turns with it.
+
+const RAIL_HIGH: f64 = 0.9
+const RAIL_THICK: f64 = 0.3
+const SLICE: f64 = 2.0
+/// The hull is drawn a little wider than it stops people.
+const SOLID_PART: f64 = 0.985
+/// What one walks up without a jump.
+const STEP_UP: f64 = 0.65
+const GANG_Z: f64 = 4.0
+const GANG_RUN: f64 = 0.45
+/// The quay lies this high above the water.
+const QUAY_HIGH: f64 = 1.0
+/// A player's half width and height.
+const WIDE: f64 = 0.3
+const TALL: f64 = 1.8
+
+/// How many containers lie on each other in the five bays of the container ship, from its right to its left.
+const STACKS: [[f64; 4]; 5] = [[3.0, 3.0, 3.0, 3.0], [3.0, 2.0, 2.0, 2.0], [4.0, 4.0, 4.0, 3.0], [3.0, 2.0, 2.0, 2.0], [4.0, 4.0, 4.0, 3.0]]
+const BAYS: [f64; 5] = [-68.0, -28.0, 12.0, 52.0, 92.0]
+const COLUMNS: [f64; 4] = [-28.5, -9.5, 9.5, 28.5]
+
+/// The size of a pixel of the freighter's model, and its deck in them.
+const FREIGHT_PX: f64 = 0.21875
+const FREIGHT_DECK: f64 = 28.8
+
+@derive(Copy)
+enum Shape { None, Container, Freighter, War { class: WarClass } }
+
+/// What there is to stand on or bump into, as (x, y, z) to (x, y, z).
+pub struct Deck {
+    hull: Shape
+    /// Half its length, and its highest box.
+    pub long: f64
+    pub high: f64
+    boxes: Vec<[f64; 6]>
+    ladders: [f64; 2]
+}
+
+fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = within((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Half the width of the hull there, and how high its deck lies.
+fn Shape.section(h: Shape, z: f64) -> (f64, f64) {
+    match h {
+        .None => (0.0, 0.0),
+        .Container => (half_width(z), (36.0 + 8.0 * smooth(100.0, 130.0, z / ALONG)) * ACROSS),
+        .Freighter => {
+            let p = z / FREIGHT_PX
+            let px = if p < -96.0 { 24.0 + 8.0 * (p + 112.0) / 16.0 } else if p <= 58.0 { 32.0 } else {
+                std.f64.max(1.2, 32.0 * ic_core.pow(1.0 - ic_core.pow(std.f64.min(1.0, (p - 58.0) / 54.0), 1.8), 0.55))
+            }
+            (px * FREIGHT_PX, (FREIGHT_DECK + 9.0 * smooth(72.0, 98.0, p)) * FREIGHT_PX)
+        },
+        .War { class } => class.section(z),
+    }
+}
+
+fn Deck.new(hull: Shape, long: f64, ladders: [f64; 2]) -> Deck { Deck { hull: hull, long: long, high: 0.0, boxes: [], ladders: ladders } }
+
+/// No ship at all.
+pub fn no_deck() -> Deck { Deck.new(.None, 0.0, [0.0, 0.0]) }
+
+fn Deck.add(mut d: Deck, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) {
+    d.boxes.push([x0, y0, z0, x1, y1, z1])
+    d.high = std.f64.max(d.high, y1)
+}
+
+/// The hull in slices with a rail on both sides; `gang` is the side of the gangway, where the rail is open: 1 left, -1 right, 0 none.
+fn Deck.add_hull(mut d: Deck, gang: f64) {
+    let z = -d.long
+    while z < d.long - 0.001 {
+        let end = std.f64.min(z + SLICE, d.long)
+        let (half, mid) = d.hull.section((z + end) * 0.5)
+        let (_w, start) = d.hull.section(z)
+        let (h, t) = (half * SOLID_PART, std.f64.min(mid, start))
+        d.add(-h, 0.0, z, h, t, end)
+        let open = end > GANG_Z - 1.5 && z < GANG_Z + 1.5
+        // A rail is nothing to reach the top of: it does not count for the height.
+        if !(open && gang < 0.0) { d.boxes.push([-h, t, z, -h + RAIL_THICK, t + RAIL_HIGH, end]) }
+        if !(open && gang > 0.0) { d.boxes.push([h - RAIL_THICK, t, z, h, t + RAIL_HIGH, end]) }
+        z += SLICE
+    }
+}
+
+/// The container ship. `gang` as above; a hold that was broken open has fewer containers.
+pub fn container_deck(gang: f64, looted: bool) -> Deck {
+    let d = Deck.new(.Container, LONG, [-20.0, 22.0])
+    d.add_hull(gang)
+    for bay in 0..BAYS.len() {
+        for col in 0..COLUMNS.len() {
+            let n = STACKS[bay][col]
+            if looted { n = std.f64.max(1.0, std.f64.floor(n * 0.55 + 0.5)) }
+            let (x, z) = (COLUMNS[col] * ACROSS, BAYS[bay])
+            d.add(x - 9.0 * ACROSS, SHIP_DECK, (z - 19.0) * ALONG, x + 9.0 * ACROSS, SHIP_DECK + n * 13.9 * ACROSS, (z + 19.0) * ALONG)
+        }
+    }
+    let house: [[f64; 5]; 3] = [[40.0, 0.0, 18.0, -152.0, -112.0], [36.0, 18.0, 36.0, -150.0, -116.0], [32.0, 36.0, 52.0, -148.0, -120.0]]
+    for b in house { d.add(-b[0] * ACROSS, SHIP_DECK + b[1] * ACROSS, b[3] * ALONG, b[0] * ACROSS, SHIP_DECK + b[2] * ACROSS, b[4] * ALONG) }
+    if gang == 0.0 { return d }
+    // A landing as high as the deck, then steps down to the quay.
+    let (quay, from) = (CONTAINER_SHIP.draft + QUAY_HIGH, half_width(GANG_Z) * SOLID_PART - 0.4)
+    let n = std.f64.max(2.0, std.f64.ceil((SHIP_DECK - quay) / 0.5))
+    let i: f64 = 0.0
+    while i <= n {
+        let (x0, x1) = (from + i * GANG_RUN, from + (i + 1.0) * GANG_RUN)
+        d.boxes.push([if gang > 0.0 { x0 } else { -x1 }, 0.0, GANG_Z - 1.2, if gang > 0.0 { x1 } else { -x0 }, SHIP_DECK - i * (SHIP_DECK - quay) / n, GANG_Z + 1.2])
+        i += 1.0
+    }
+    d
+}
+
+/// A cargo freighter with so many stacks on it.
+pub fn freighter_deck(stacks: u64) -> Deck {
+    let px = FREIGHT_PX
+    let d = Deck.new(.Freighter, 112.0 * px, [-9.0, 9.0])
+    d.add_hull(0.0)
+    let deck = FREIGHT_DECK * px
+    let hatches: [(f64, f64); 2] = [(-60.0, -8.0), (2.0, 54.0)]
+    for h in hatches { d.add(-24.0 * px, deck, h.0 * px, 24.0 * px, deck + 4.5 * px, h.1 * px) }
+    let spots: [(f64, f64); 4] = [(-11.5, -34.0), (11.5, -34.0), (-11.5, 28.0), (11.5, 28.0)]
+    for i in 0..std.num.min(stacks, spots.len()) {
+        let (x, z) = spots[i]
+        d.add((x - 9.0) * px, deck + 4.5 * px, (z - 20.0) * px, (x + 9.0) * px, deck + 47.0 * px, (z + 20.0) * px)
+    }
+    d.add(-27.0 * px, deck, -104.0 * px, 27.0 * px, deck + 16.0 * px, -64.0 * px)
+    d.add(-23.0 * px, deck + 16.0 * px, -102.0 * px, 23.0 * px, deck + 46.0 * px, -70.0 * px)
+    d
+}
+
+/// A warship, a patrol boat or a gunboat.
+pub fn war_deck(c: WarClass, id: str) -> Deck {
+    let d = Deck.new(.War { class: c }, c.long * 0.5, [-0.12 * c.long, 0.12 * c.long])
+    d.add_hull(0.0)
+    let above: Vec<[f64; 6]> = []
+    c.on_deck(id, mut above)
+    for b in above { d.add(b[0], b[1], b[2], b[3], b[4], b[5]) }
+    d
+}
+
+pub fn Deck.count(d: Deck) -> u64 { d.boxes.len() }
+
+fn Deck.half_at(d: Deck, z: f64) -> f64 { d.hull.section(within(z, -d.long, d.long)).0 * SOLID_PART }
+fn Deck.top_at(d: Deck, z: f64) -> f64 { d.hull.section(within(z, -d.long, d.long)).1 }
+
+/// Moves somebody's feet out of what is solid. True when they end up standing on something. `was_y` is how high they were
+/// before, `rises` how fast they go up.
+fn Deck.resolve(d: Deck, mut p: [f64; 3], was_y: f64, rises: f64) -> bool {
+    let stands = false
+    for _pass in 0..3 {
+        let any = false
+        for b in d.boxes {
+            if p[0] + WIDE <= b[0] || p[0] - WIDE >= b[3] || p[2] + WIDE <= b[2] || p[2] - WIDE >= b[5] { continue }
+            if p[1] >= b[4] {
+                if p[1] - b[4] < 0.03 && rises <= 0.1 { stands = true }
+                continue
+            }
+            if p[1] + TALL <= b[1] { continue }
+            any = true
+            if b[4] - p[1] <= STEP_UP && (rises <= 0.3 || was_y >= b[4] - 0.06) {
+                p[1] = b[4]
+                stands = true
+                continue
+            }
+            // Out over the nearest side.
+            let (left, right, back, fore) = (p[0] + WIDE - b[0], b[3] - (p[0] - WIDE), p[2] + WIDE - b[2], b[5] - (p[2] - WIDE))
+            let least = std.f64.min(std.f64.min(left, right), std.f64.min(back, fore))
+            if least == left { p[0] -= left } else if least == right { p[0] += right } else if least == back { p[2] -= back } else { p[2] += fore }
+        }
+        if !any { break }
+    }
+    stands
+}
+
+/// What somebody does on a ladder.
+@derive(Copy, Eq)
+enum Climb { Off, Up, Down, Hang }
+
+fn Deck.climb(d: Deck, p: [f64; 3], s: Stick) -> Climb {
+    for z in d.ladders {
+        if std.f64.abs(p[2] - z) > 0.9 { continue }
+        let (half, side) = (d.half_at(z), std.f64.abs(p[0]))
+        if side < half - 0.3 || side > half + 2.5 { continue }
+        if p[1] < (if s.wet { -4.0 } else { 0.3 }) || p[1] > d.top_at(z) + RAIL_HIGH + 0.7 { continue }
+        if s.fwd > 0.1 { return .Up }
+        if s.sneak { return if p[1] > 0.35 { .Down } else { .Off } }
+        return if s.wet { .Off } else { .Hang }
+    }
+    .Off
+}
+
+// ---- the player on it ----
+
+/// What the player holds down: forward and left from -1 to 1, where they look in degrees, and whether they are in the water.
+@derive(Copy)
+pub struct Stick { pub fwd: f64 = 0.0, pub left: f64 = 0.0, pub jump: bool = false, pub sneak: bool = false, pub sprint: bool = false, pub wet: bool = false, pub yaw: f64 = 0.0 }
+
+/// Where a ship is.
+@derive(Copy)
+pub struct Afloat { pub x: f64, pub y: f64, pub z: f64, pub yaw: f32 }
+
+/// Somebody near a ship or on it. The game knows no ground up there, so their walk, jump and fall are ours, with its numbers.
+@derive(Copy)
+pub struct Walker {
+    pub aboard: bool = false
+    stands: bool = false
+    /// Where the ship was, and how high above its keel they were.
+    was: Afloat
+    y: f64 = 0.0
+    /// Their own speed over the deck, in the world's directions.
+    vx: f64 = 0.0
+    vy: f64 = 0.0
+    vz: f64 = 0.0
+}
+
+/// Where the ship headed when they last took a step on it.
+pub fn Walker.heading(w: Walker) -> f32 { w.was.yaw }
+
+pub fn Walker.new() -> Walker { Walker { was: Afloat { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0f32 } } }
+
+const GRAVITY: f64 = 0.08
+const GROUND_DRAG: f64 = 0.546
+const AIR_DRAG: f64 = 0.91
+
+/// The speed one tick of the keys adds, on the ground or in the air, as the game reckons it.
+pub fn Stick.push(s: Stick, ground: bool) -> (f64, f64) {
+    let pace = if ground { if s.sprint { 0.13 } else { 0.1 } } else if s.sprint { 0.026 } else { 0.02 }
+    let (f, l) = (s.fwd * 0.98, s.left * 0.98)
+    if s.sneak {
+        f *= 0.3
+        l *= 0.3
+    }
+    let long = ic_core.hypot(f, l)
+    if long > 1.0 {
+        f /= long
+        l /= long
+    }
+    let r = s.yaw / DEGREES
+    let (c, n) = (ic_core.cos(r), ic_core.sin(r))
+    (pace * (l * c - f * n), pace * (f * c + l * n))
+}
+
+/// Where they have to be after this tick, with the ship at `now`; `.None` when the ship has no say. `at` is where they are, `went` how they came there.
+pub fn Walker.step(mut w: Walker, d: Deck, now: Afloat, at: (f64, f64, f64), went: (f64, f64, f64), s: Stick) -> Option<(f64, f64, f64)> {
+    if w.aboard { return .Some(w.walk(d, now, at, s)) }
+    let (lx, ly, lz) = deck_to_local(now.x, now.y, now.z, now.yaw, at.0, at.1, at.2)
+    if std.f64.abs(lz) > d.long + 3.0 || std.f64.abs(lx) > d.hull.section(within(lz, -d.long, d.long)).0 + 3.0 || ly > d.high + 6.0 || ly < -8.0 { return .None }
+    let p: [f64; 3] = [lx, ly, lz]
+    let stands = d.resolve(mut p, ly - went.1, went.1)
+    let climbs = d.climbed(mut p, s)
+    w.was = now
+    w.y = p[1]
+    if stands || climbs {
+        w.aboard = true
+        w.stands = stands
+        w.vx = went.0 * GROUND_DRAG
+        w.vz = went.2 * GROUND_DRAG
+        w.vy = 0.0
+    } else if p[0] == lx && p[1] == ly && p[2] == lz { return .None }
+    .Some(deck_to_world(now.x, now.y, now.z, now.yaw, p[0], p[1], p[2]))
+}
+
+/// One tick on a ladder; true when they hold on to one.
+fn Deck.climbed(d: Deck, mut p: [f64; 3], s: Stick) -> bool {
+    let how = d.climb(p, s)
+    if how == .Off { return false }
+    if how == .Up { p[1] += 0.2 } else if how == .Down { p[1] -= 0.18 }
+    let top = d.top_at(p[2])
+    if how == .Up && p[1] >= top + RAIL_HIGH {
+        // Over the rail.
+        p[0] = (if p[0] < 0.0 { -1.0 } else { 1.0 }) * (d.half_at(p[2]) - 0.75)
+        p[1] = top
+    }
+    let _ = d.resolve(mut p, p[1], 0.0)
+    true
+}
+
+fn Walker.walk(mut w: Walker, d: Deck, now: Afloat, at: (f64, f64, f64), s: Stick) -> (f64, f64, f64) {
+    let (sx, sy, sz) = deck_to_local(w.was.x, w.was.y, w.was.z, w.was.yaw, at.0, at.1, at.2)
+    let ground = w.stands
+    let (px, pz) = s.push(ground)
+    w.vx += px
+    w.vz += pz
+    if ground && s.jump {
+        w.vy = 0.42
+        if s.sprint {
+            w.vx -= ic_core.sin(s.yaw / DEGREES) * 0.2
+            w.vz += ic_core.cos(s.yaw / DEGREES) * 0.2
+        }
+    }
+    let (dx, _dy, dz) = deck_to_local(0.0, 0.0, 0.0, now.yaw, w.vx, 0.0, w.vz)
+    let p: [f64; 3] = [sx + dx, sy + w.vy, sz + dz]
+    let stands = d.resolve(mut p, w.y, w.vy)
+    let climbs = d.climbed(mut p, s)
+    // A wall takes the speed that did not get anywhere.
+    let (gx, gz) = (p[0] - sx, p[2] - sz)
+    let (wx, _wy, wz) = deck_to_world(0.0, 0.0, 0.0, now.yaw, gx, 0.0, gz)
+    let shoved = ic_core.hypot(gx, gz) > 0.7
+    let drag = if climbs { 0.3 } else if ground { GROUND_DRAG } else { AIR_DRAG }
+    w.vx = if shoved { 0.0 } else { wx * drag }
+    w.vz = if shoved { 0.0 } else { wz * drag }
+    w.vy = if stands || climbs { 0.0 } else { (w.vy - GRAVITY) * 0.98 }
+    let over = std.f64.abs(p[0]) <= d.half_at(p[2]) + 0.5 && std.f64.abs(p[2]) <= d.long + 0.5
+    w.aboard = climbs || stands || over && p[1] > d.top_at(p[2]) - 0.05 && p[1] < d.high + 8.0
+    w.stands = stands
+    w.was = now
+    w.y = p[1]
+    deck_to_world(now.x, now.y, now.z, now.yaw, p[0], p[1], p[2])
+}
+
+/// Whether the server lets somebody float there: just over a deck, or on its gangway.
+pub fn over_deck(ship: Afloat, half: f64, long: f64, deck: f64, x: f64, y: f64, z: f64) -> bool {
+    let (lx, ly, lz) = deck_to_local(ship.x, ship.y, ship.z, ship.yaw, x, y, z)
+    std.f64.abs(lx) <= half + 5.0 && std.f64.abs(lz) <= long + 1.0 && ly >= -0.5 && ly <= deck + 30.0
+}

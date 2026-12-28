@@ -1,0 +1,599 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The server's half: every area's state, who has which screen open, and what players ask for.
+
+pub const SCREEN_ID: u16 = 1301
+/// A day of the game, in ticks.
+const DAY: i64 = 24000
+const REACH: f64 = 8.0
+// Open screens are looked at again this often; between that, only after something the player did.
+const LOOK_TICKS: u64 = 4
+const SAID_TICKS: u64 = 60
+const MAX_PENDING: u64 = 32
+const MAX_BACK: u64 = 16
+// More than this waits for the next tick, so that arriving somewhere full does not choke the line.
+const MAX_SCENE_PACKETS: u64 = 4
+
+@derive(Copy)
+/// `model` is 0 when a block shows itself. `turn` is added to the way it faces: a machine's model looks north, any other one south.
+pub struct BlockRef { pub hash: u64, pub def: u32, pub model: u32, pub turn: f64 }
+
+pub struct Session {
+    pub player: u32
+    pub view: Option<View>
+    /// The screens this one was reached through, the first one first.
+    pub back: Vec<View>
+    /// Counts the screens this player opened, so a click on an earlier one is known as such.
+    pub screen: u32
+    /// Goes up with everything the player did; a click made on an older state is refused.
+    pub rev: u32
+    pub sent: Vec<u8>
+    pub said: str
+    pub said_until: u64
+    pub pending: Vec<(u32, ic_ui.Action)>
+    /// An action still on its way in several packets, and the only verb that may bring a long text.
+    pub parts: ic_ui.Parts
+    pub code_verb: u32
+}
+
+pub struct Game {
+    pub work: ic_work.Work
+    pub combat: Combat
+    pub folk: Folk
+    /// What stands and moves in the world and is drawn by us; any area puts its props here.
+    pub scene: ic_scene.Scene
+    pub trade: Trade
+    pub cosmos: Cosmos
+    pub garage: Garage
+    pub tablet: Tablet
+    pub lands: Lands
+    pub desk: CrimeDesk
+    pub realty: Realty
+    pub camp: Camp
+    pub grid: PowerGrid
+    pub waters: Waters
+    pub build: Builds
+    pub estate: Estate
+    pub campus: Campus
+    pub labs: Labs
+    pub built: MapBuild
+    pub towns: Towns
+    /// Machines that came with the map and are shown now; not saved.
+    pub map_machines: Vec<MapMachine>
+    pub rails: Rails
+    pub coasters: Coasters
+    pub laps: LapBook
+    pub settings: ic_core.Settings
+    /// What was wrong with their file when it was last read.
+    pub settings_said: str
+    pub streets: Streets
+    pub freight: Freight
+    pub regions: Regions
+    pub offices: Offices
+    pub gunmen: Gunmen
+    pub captured: Captured
+    pub builders: SiteRaiser
+    pub maps: Maps
+    pub hoppers: Hoppers
+    /// Item numbers of ic_work by the game's hash.
+    pub item_of: Map<u64, u32>
+    /// Whether the items of the game itself are among them yet.
+    pub items_known: bool
+    pub kinds: Vec<BlockRef>
+    /// What was last shown on each belt, by the belt's prop.
+    pub trays: Map<u64, TrayMark>
+    pub part: BlockRef
+    /// Blocks to draw once their chunk is loaded, by dimension and chunk.
+    pub unpainted: Map<(i32, ic_work.Chunk), Set<ic_work.Pos>>
+    /// The builders of oil plots.
+    pub oil_crew: OilCrew
+    pub oil_land: OilLand
+    /// The chunks kept awake for work without a player near, once they are loaded.
+    pub awake: Map<ic_work.Chunk, bool>
+    pub block_area: Map<u64, Area>
+    /// Every block of ours by its hash.
+    pub own_blocks: Map<u64, str>
+    pub sessions: Vec<Session>
+    pub clock: u64
+    /// Milliseconds of the real clock, which runs on while the game stands still.
+    pub wall_ms: i64
+    pub files: Vec<SaveFile>
+    /// Something every player must be told once, and who has been.
+    pub notice: str
+    pub told: Vec<u32>
+    /// Whether the block being placed was refused.
+    pub refused: bool
+}
+
+pub fn Game.new() -> Game {
+    let blocks = ic_core.Table.parse(blocks_tsv())
+    let work = ic_work.Work.new(load_embedded_tables([]), 1)
+    let kinds: Vec<BlockRef> = []
+    for m in work.t.machines { kinds.push(block_ref(blocks, m.id)) }
+    let files: Vec<SaveFile> = []
+    for a in AREAS { files.push(SaveFile.new(a)) }
+    let trade = Trade.new(work.t)
+    let cosmos = Cosmos.new(trade.market)
+    let lands = Lands.new(blocks)
+    let waters = Waters.new(lands.t.nations)
+    let garage = Garage.new()
+    let laps = LapBook.new(garage.m.t)
+    // One field a line, so that two branches can each add one.
+    let g = Game {
+        work: work,
+        trade: move trade,
+        garage: move garage,
+        tablet: Tablet.new(),
+        cosmos: move cosmos,
+        lands: move lands,
+        desk: CrimeDesk.new(),
+        realty: Realty.new(),
+        camp: Camp.new(),
+        grid: PowerGrid.new(),
+        waters: move waters,
+        build: Builds.new(),
+        estate: Estate.new(),
+        campus: Campus.new(),
+        built: MapBuild.new(),
+        towns: Towns.new(),
+        map_machines: [],
+        labs: Labs.new(),
+        rails: Rails.new(),
+        coasters: Coasters.new(),
+        laps: move laps,
+        settings: ic_core.Settings.new(),
+        settings_said: "",
+        streets: Streets.new(),
+        freight: Freight.new(),
+        regions: Regions.new(ic_realm.Tables.read(realm_table)),
+        offices: Offices.new(),
+        gunmen: Gunmen.new(),
+        wall_ms: 0,
+        folk: Folk.new(ic_people.People.new(people_tables())),
+        scene: ic_scene.Scene.new(),
+        item_of: items_by_hash(work.t),
+        items_known: false,
+        kinds: kinds,
+        trays: Map.new(),
+        part: block_ref(blocks, "machine_part"),
+        unpainted: Map.new(),
+        oil_crew: OilCrew.new(),
+        oil_land: OilLand.new(),
+        awake: Map.new(),
+        block_area: Map.new(),
+        own_blocks: own_block_names(blocks),
+        captured: Captured.new(),
+        builders: SiteRaiser.new(),
+        maps: Maps.new(),
+        hoppers: Hoppers.new(),
+        combat: Combat.new(),
+        sessions: [],
+        clock: 0,
+        files: files,
+        notice: "",
+        told: [],
+        refused: false,
+    }
+    // Diamond and netherite pickaxes work in a mine, and no market has them.
+    for k in 0..g.grid.mines.t.tools.len() {
+        let id = g.grid.mines.t.tools[k].item.clone()
+        if g.trade.name_of(item_bits(id)[0]) != "" { continue }
+        g.trade.learn(id, 1)
+        g.trade.market.names.insert(id.clone(), ic_work.nice_nation(id.replace("minecraft:", "")))
+    }
+    g.realty.land.add_lots(energy_table("energy/mine_lots.tsv"))
+    yard_lots(g.waters.sea.docks, mut g.realty.land)
+    g.realty.land.oil = oil_areas(g.work.t)
+    for a in AREAS { for b in area_blocks(g, a) { g.block_area.insert(b, a) } }
+    g
+}
+
+/// What a player dug. The world may already hold air there, and the event's own number is no state for blocks of ours.
+fn dug_state(g: Game, ev: ic_host.Event) -> u32 needs { marrow.WorldRead } {
+    let here = marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z)
+    if here != 0 && here != ic_host.BLOCK_MISSING { return here }
+    match g.own_blocks.lookup(ev.block_hash) {
+        .Some(id) => ic_host.state_id("indcomplex:$id") ?? 0,
+        .None => ev.block_state_id,
+    }
+}
+
+fn own_block_names(t: ic_core.Table) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    let id = t.col("id")
+    for r in 0..t.len() { out.insert(content.id_hash("indcomplex", t.text(r, id)), t.text(r, id).to_owned()) }
+    out
+}
+
+fn block_ref(t: ic_core.Table, id: str) -> BlockRef {
+    let n = ic_mesh.model_number(id)
+    BlockRef { hash: content.id_hash("indcomplex", id), def: sorted_block_index(t, id), model: if n is .Some(_) { ic_scene.model_key(id) } else { 0 },
+        turn: if n is .Some(i) && i >= ic_mesh.MACHINE_COUNT { 0.5 } else { 0.0 } }
+}
+
+// ---- screens ----
+
+pub fn Game.session(mut g: Game, player: u32) -> u64 {
+    for i in 0..g.sessions.len() { if g.sessions[i].player == player { return i } }
+    g.sessions.push(Session { player: player, view: .None, back: [], screen: 0, rev: 0, sent: [], said: "", said_until: 0, pending: [], parts: ic_ui.Parts.new(), code_verb: 0 })
+    g.sessions.len() - 1
+}
+
+/// Shows `v` to the player, in place of whatever screen of ours they had open.
+pub fn Game.open(mut g: Game, player: u32, v: View) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let i = g.session(player)
+    if !ic_host.open_screen(player, SCREEN_ID, v.dim, v.x, v.y, v.z) { return false }
+    let to = area_enter(mut g, player, v)
+    g.sessions[i].view = .Some(to)
+    g.sessions[i].back = []
+    g.sessions[i].screen += 1
+    g.sessions[i].rev += 1
+    g.sessions[i].sent = []
+    g.sessions[i].said = ""
+    g.sessions[i].pending = []
+    g.show(i)
+    true
+}
+
+/// Shows `v` in place of what the player looks at; Back brings them here again.
+pub fn Game.go(mut g: Game, player: u32, v: View) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = g.session(player)
+    let .Some(from) = g.sessions[i].view else { return }
+    put_away(mut g, player, from)
+    if g.sessions[i].back.len() < MAX_BACK { g.sessions[i].back.push(from) }
+    let to = area_enter(mut g, player, v)
+    g.sessions[i].view = .Some(to)
+}
+
+/// From `v` to what the player looked at before.
+fn Game.step_back(mut g: Game, player: u32, v: View) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = g.session(player)
+    let n = g.sessions[i].back.len()
+    if n == 0 { return }
+    put_away(mut g, player, v)
+    g.sessions[i].view = .Some(g.sessions[i].back[n - 1])
+    g.sessions[i].back = g.sessions[i].back.slice(0, n - 1)
+}
+
+/// The same screen, about something else; not a step for Back.
+pub fn Game.turn(mut g: Game, player: u32, v: View) {
+    let i = g.session(player)
+    if g.sessions[i].view is .Some(_) { g.sessions[i].view = .Some(v) }
+}
+
+pub fn Game.close(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(v) = g.sessions[i].view else { return }
+    let player = g.sessions[i].player
+    put_away(mut g, player, v)
+    g.sessions[i].view = .None
+    g.sessions[i].rev += 1
+    g.sessions[i].sent = []
+    g.sessions[i].pending = []
+    send_parts(player, CH_VIEW, ic_ui.encode_frame(ic_ui.Frame { screen: g.sessions[i].screen, rev: g.sessions[i].rev, page: .None }))
+    let _ = ic_host.close_screen(player)
+}
+
+fn in_reach(player: u32, v: View) -> bool needs { marrow.WorldRead } {
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return false }
+    if !v.anchored { return true }
+    let dx = x - v.x.to_f64() - 0.5
+    let dy = y - v.y.to_f64() - 0.5
+    let dz = z - v.z.to_f64() - 0.5
+    dim == v.dim && dx * dx + dy * dy + dz * dz <= REACH * REACH
+}
+
+/// The player's page as it is now, `.None` when what it was about is gone.
+pub fn Game.page(mut g: Game, i: u64) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(v) = g.sessions[i].view else { return .None }
+    let player = g.sessions[i].player
+    let .Some(page) = area_page(mut g, player, v) else { return .None }
+    page.back = g.sessions[i].back.len() > 0
+    page.help = help_topic(g, v) != ""
+    if g.clock < g.sessions[i].said_until { page.note = g.sessions[i].said.clone() }
+    page.held = look_of(g, ic_host.player_stack_get(player, CARRIED.to_u16()))
+    if page.shows_inventory() {
+        page.slots = []
+        for s in 0..OWN_SLOTS { page.slots.push(look_of(g, ic_host.player_stack_get(player, s.to_u16()))) }
+    }
+    .Some(page)
+}
+
+/// Sends the player's page when it is not what they already see.
+fn Game.show(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(seen) = g.page(i) else {
+        g.close(i)
+        return
+    }
+    seen.labels = labels_of(g, seen)
+    g.sessions[i].code_verb = seen.code_verb()
+    let raw = ic_ui.encode_frame(ic_ui.Frame { screen: g.sessions[i].screen, rev: g.sessions[i].rev, page: .Some(move seen) })
+    if raw != g.sessions[i].sent {
+        send_parts(g.sessions[i].player, CH_VIEW, raw)
+        g.sessions[i].sent = raw
+    }
+}
+
+fn send_parts(player: u32, channel: str, raw: Vec<u8>) needs { marrow.Net } {
+    let to = ic_host.channel_hash(channel)
+    for k in 0..ic_ui.part_count(raw.len()) { let _ = ic_host.send_player(player, to, ic_ui.part(raw, k)) }
+}
+
+/// The pick in a lock moves every tick.
+fn Game.show_locks(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for i in 0..g.sessions.len() {
+        if g.sessions[i].view is .Some(v) { if v.area == .Realm && v.kind == REALM_LOCK { g.show(i) } }
+    }
+}
+
+fn Game.show_all(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for i in 0..g.sessions.len() {
+        if g.sessions[i].view is .Some(v) { if in_reach(g.sessions[i].player, v) { g.show(i) } else { g.close(i) } }
+    }
+}
+
+// ---- what players do ----
+
+/// One packet of an action; the last one brings the whole of it.
+pub fn Game.hear(mut g: Game, player: u32, packet: [u8]) -> bool {
+    let i = g.session(player)
+    if packet.len() > 1 && packet[1].to_u64() > ic_ui.part_count(ic_ui.MAX_CODE + ic_ui.MAX_TEXT) { return false }
+    let .Some(raw) = g.sessions[i].parts.take(packet) else { return true }
+    let .Some((rev, act)) = ic_ui.decode_action(raw) else { return false }
+    g.queue_action(player, rev, act)
+    true
+}
+
+pub fn Game.queue_action(mut g: Game, player: u32, rev: u32, act: ic_ui.Action) {
+    let i = g.session(player)
+    if g.sessions[i].pending.len() < MAX_PENDING { g.sessions[i].pending.push((rev, act.clone())) }
+}
+
+/// Does one thing a player asked for on their open screen. The player, the screen, the state it was
+/// clicked in and the distance are all checked here, never taken from the packet.
+pub fn Game.apply_action(mut g: Game, player: u32, rev: u32, act: ic_ui.Action) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let i = g.session(player)
+    let .Some(v) = g.sessions[i].view else { return false }
+    if act.screen != g.sessions[i].screen { return false }
+    // Closing is always right, however old the state it was clicked in.
+    if act.verb == ic_ui.VERB_CLOSE {
+        g.close(i)
+        return true
+    }
+    if rev != g.sessions[i].rev || !in_reach(player, v) { return false }
+    if act.text.len() > ic_ui.MAX_TEXT && act.verb != g.sessions[i].code_verb && !brings_files(v, g.sessions[i].code_verb, act.verb) { return false }
+    // A store of the shipping company gives a whole stack for a click, so nothing goes onto the cursor.
+    if act.verb == ic_ui.VERB_SLOT && v.area != .Sea {
+        click_slot(mut g, player, v, act.a, act.b)
+    } else if act.verb == ic_ui.VERB_TAB {
+        if act.a >= 0 && act.a < 64 { g.sessions[i].view = .Some(View { tab: act.a.to_u32(), ..v }) }
+    } else if act.verb == ic_ui.VERB_BACK {
+        g.step_back(player, v)
+    } else if act.verb == ic_ui.VERB_HELP {
+        let topic = help_topic(g, v)
+        if topic != "" {
+            let to = guide_at(mut g, player, topic)
+            g.go(player, to)
+        }
+    } else {
+        g.sessions[i].said = area_act(mut g, player, v, act)
+        g.sessions[i].said_until = g.clock + SAID_TICKS
+    }
+    g.sessions[i].rev += 1
+    g.show(i)
+    true
+}
+
+fn Game.answer(mut g: Game) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for i in 0..g.sessions.len() {
+        if g.sessions[i].pending.len() == 0 { continue }
+        let player = g.sessions[i].player
+        let asked = g.sessions[i].pending.clone()
+        g.sessions[i].pending = []
+        for p in asked { let _ = g.apply_action(player, p.0, p.1) }
+    }
+}
+
+/// The game itself gives the stack on the cursor back when a player leaves.
+/// Throws the dice of every area anew once all is loaded, or each start would bring the same again. The roads and the
+/// shipping company see to their own.
+fn Game.shake(mut g: Game, seed: i64) {
+    let dice = ic_core.Rng.new(seed)
+    g.lands.rng = ic_core.Rng.new(dice.next_long())
+    g.camp.war.rng = ic_core.Rng.new(dice.next_long())
+    g.trade.rng = ic_core.Rng.new(dice.next_long())
+    g.garage.rng = ic_core.Rng.new(dice.next_long())
+    g.folk.rng = ic_core.Rng.new(dice.next_long())
+    g.regions.rng = ic_core.Rng.new(dice.next_long())
+    g.realty.rng = ic_core.Rng.new(dice.next_long())
+    g.labs.rng = ic_core.Rng.new(dice.next_long())
+    g.waters.navy.fleet.rng = ic_core.Rng.new(dice.next_long())
+    g.combat.police.rng = ic_core.Rng.new(dice.next_long())
+    g.combat.guards.rng = ic_core.Rng.new(dice.next_long())
+    g.combat.guards.noise = ic_fight.Gaussian.new(dice.next_long())
+    g.combat.posts.work.rng = ic_fight.LegacyRng.from_i64(dice.next_long())
+    g.combat.luck = dice.next_int(1000000000).to_i64()
+}
+
+pub fn Game.leave(mut g: Game, player: u32) {
+    g.combat.leave(player)
+    g.scene.forget(player)
+    war_leave(mut g, player)
+    crime_leave(mut g, player)
+    realm_leave(mut g, player)
+    space_leave(mut g, player)
+    g.trade.leave(player)
+    g.garage.forget(player)
+    g.garage.key_names.retain { n => n.0 != player }
+    g.folk.names.forget(player)
+    site_leave(mut g, player)
+    energy_leave(mut g, player)
+    estate_leave(mut g, player)
+    lab_leave(mut g, player)
+    rail_leave(mut g, player)
+    maps_leave(mut g, player)
+    g.offices.sheets.retain({ s => s.player != player })
+    for i in 0..g.sessions.len() {
+        if g.sessions[i].player == player {
+            let _ = g.sessions.swap_remove(i) ?? return
+            return
+        }
+    }
+}
+
+// ---- blocks ----
+
+/// Takes the block being placed back: what stood there returns, and the item stays in the hand.
+fn refuse(mut g: Game) needs { marrow.Core } {
+    ic_host.cancel()
+    g.refused = true
+}
+
+pub fn Game.place(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if cell_refused(mut g, ev) || land_refused(mut g, ev) || company_refused(g, ev) || show_refused(mut g, ev) || oil_keeps_off(g, ev, ev.block_hash) { return true }
+    depot_sees(mut g, ev, true)
+    g.folk.block_changed(ev.dim, ev.x, ev.y, ev.z)
+    g.work.placed_at(ev.dim, ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64()))
+    g.work.maybe_chests.push((ev.dim, ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64()), .Some(g.trade.account(ev.player_id))))
+    land_chest(mut g, ev)
+    g.refused = false
+    if g.block_area.lookup(ev.block_hash) is .Some(a) { area_place(mut g, a, ev) }
+    // Nobody owns what never stood, and no step is paid for it.
+    if g.refused { return false }
+    walls_placed(mut g, ev)
+    town_built(mut g, ev)
+    market_owns(mut g, ev)
+    box_put(mut g, ev)
+    market_stamps(mut g, ev)
+    tablet_used(mut g, ev.player_id, ev.block_hash)
+    watch_doors(mut g, ev)
+    lies_as_looked(ev)
+    light_set(mut g, ev)
+    false
+}
+
+pub fn Game.break_block(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    // What a blast took is gone already: nobody can be refused it, and its area has to hear of it.
+    let gone = ev.flags & ic_host.FLAG_GONE != 0
+    if !gone && (cell_refused(mut g, ev) || land_refused(mut g, ev) || company_refused(g, ev) || shed_refused(g, ev) || oil_stands(mut g, ev)) || map_machine_click(mut g, ev, true) {
+        ic_host.cancel()
+        return true
+    }
+    if !gone && war_keeps(g, ev) { return true }
+    // By the time it is reported the block may already be air, so without a name every area is asked.
+    let known = g.block_area.lookup(ev.block_hash)
+    if !gone && g.moon_forbids(ev, true) {
+        ic_host.cancel()
+        return true
+    }
+    g.folk.block_changed(ev.dim, ev.x, ev.y, ev.z)
+    stores_looted(mut g, ev)
+    if case_broken(mut g, ev) || town_broken(mut g, ev) || trophy_broken(mut g, ev) { return true }
+    walls_touched(mut g, ev)
+    g.work.chest_gone(ev.dim, ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64()))
+    let back = machine_back(mut g, ev)
+    lamps_fall(mut g, ev)
+    post_falls(ev)
+    for a in AREAS {
+        if (known is .None || known == .Some(a)) && area_break(mut g, a, ev) {
+            market_forgets(mut g)
+            if back.count > 0 {
+                // Ours comes out in place of the game's, which knows no price.
+                ic_host.cancel()
+                drop_held(ev.dim, ev.x, ev.y, ev.z, back)
+            }
+            g.show_all()
+            return true
+        }
+    }
+    let state = dug_state(g, ev)
+    mine_dug(mut g, ev.dim, ev.x, ev.y, ev.z, state)
+    ore_teaches(mut g, ev, state)
+    hammer_dug(mut g, ev, state)
+    strip_falls(ev)
+    drill_bites(ev)
+    false
+}
+
+pub fn Game.use_block(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if remote_click(mut g, ev) { return true }
+    // a breaching charge goes on a door instead of opening it
+    if plant_charge(mut g, ev) { return true }
+    if !land_open_to_all(ev) && land_refused(mut g, ev) || map_machine_click(mut g, ev, false) { return true }
+    if war_key(mut g, ev) || war_opens(mut g, ev) { return true }
+    if ev.face != ic_host.FACE_AIR && oil_keeps_off(g, ev, ev.item_hash) { return true }
+    if sorter_click(mut g, ev) { return true }
+    // a contract or a clipboard used on a chest does not open the chest
+    if people_item(mut g, ev) { return true }
+    if robot_click(mut g, ev) || crate_switch(mut g, ev) || door_click(mut g, ev) || lab_click(mut g, ev) || shed_rack(g, ev) || unit_click(mut g, ev) { return true }
+    desert_sees(mut g, ev)
+    depot_sees(mut g, ev, false)
+    box_use(mut g, ev)
+    if ev.face != ic_host.FACE_AIR && !g.block_area.contains(ev.block_hash) { g.work.maybe_chests.push((ev.dim, ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64()), .None)) }
+    let .Some(a) = g.block_area.lookup(ev.block_hash) else { return false }
+    let (done, view) = area_use(mut g, a, ev)
+    market_owns(mut g, ev)
+    if view is .Some(v) && v.area == .Work { market_operator(mut g, ev) }
+    if view is .Some(v) { g.open(ev.player_id, v) } else { done }
+}
+
+pub fn Game.use_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if !ev.is_use() { return false }
+    if g.stays_on_earth(ev) { return true }
+    tablet_used(mut g, ev.player_id, ev.item_hash)
+    if remote_click(mut g, ev) { return true }
+    for a in AREAS { if area_item(mut g, a, ev) { return true } }
+    false
+}
+
+// ---- time ----
+
+/// Tells the player what appeared, moved or went around them since the last tick.
+fn Game.show_scene(mut g: Game, player: u32) needs { marrow.WorldRead, marrow.Net } {
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    let channel = ic_host.channel_hash(CH_SCENE)
+    for _i in 0..MAX_SCENE_PACKETS {
+        if !g.scene.packet(player, g.clock, dim, x, y, z) { return }
+        if !ic_host.send_player(player, channel, g.scene.out) {
+            g.scene.forget(player)
+            return
+        }
+    }
+}
+
+pub fn Game.tick(mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.clock += 1
+    g.hoppers_book()
+    g.garage.learn_numbers()
+    g.garage.learn_colors(g.trade.market)
+    g.answer()
+    let ids: [u32; 1024] = [0; 1024]
+    let n = ic_host.player_list(mut ids).to_u64()
+    if g.notice.len() > 0 { g.tell_notice(ids[0..n]) }
+    let c = Crowd { count: 0, ids: ids, dims: [0; 1024], xs: [0; 1024], ys: [0; 1024], zs: [0; 1024] }
+    let met: u64 = 0
+    for id in ids[0..n] {
+        if ic_host.standing(id) is .Some(r) {
+            c.ids[c.count] = id
+            c.dims[c.count] = r.dim
+            c.xs[c.count] = cell(r.x)
+            c.ys[c.count] = cell(r.y)
+            c.zs[c.count] = cell(r.z)
+            c.count += 1
+            met = g.garage.meet(met, r)
+        }
+    }
+    g.garage.riders.truncate(met)
+    for a in AREAS { area_tick(mut g, a, c) }
+    hoppers_tick(mut g, c)
+    g.garage.tick_benches(g.scene, c, g.clock)
+    while g.garage.told < g.garage.bodiless.len() {
+        ic_host.warn("no table has a body or vehicle called ${g.garage.bodiless[g.garage.told]}: there is none, or a pickup truck in its place")
+        g.garage.told += 1
+    }
+    for id in ids[0..n] { g.show_scene(id) }
+    if g.clock % LOOK_TICKS == 0 { g.show_all() } else if g.lands.picks.len() > 0 { g.show_locks() }
+}
+
+pub fn Game.tell_notice(mut g: Game, players: [u32]) needs { marrow.WorldWrite } {
+    for id in players { if !g.told.contains(id) && ic_host.tell(id, g.notice) { g.told.push(id) } }
+}

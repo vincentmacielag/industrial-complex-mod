@@ -1,0 +1,208 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Roads between places. Each is planned whole from the land as it was made, so nothing that stands there changes its way; then
+// it is laid chunk by chunk, wherever the land is loaded.
+
+const CHUNKS_A_LOOK: u64 = 8
+const HIGHWAY_FILL: i64 = 14
+const HIGHWAY_CLEAR: i64 = 4
+/// A road lies no lower than the ground of its own column, if that is at most so much higher.
+const HIGHWAY_RAISE: i64 = 3
+
+/// A road that was planned, and the chunks of it that lie. `left` counts the others.
+struct LaidWay { id: u32, road: ic_rail.Highway, chunks: Vec<(i32, i32)>, laid: Vec<bool>, left: u64 }
+
+/// The chunk that is being laid.
+struct HighwayWork { way: u64, chunk: u64, squares: Vec<ic_rail.RoadSquare>, next: u64 }
+
+struct AskedWay { id: u32, from: ic_rail.RoadGate, to: ic_rail.RoadGate }
+
+pub struct Highways {
+    /// Roads without a plan yet. The first one's is under way.
+    asked: Vec<AskedWay>
+    plan: Option<ic_rail.RoadPlan>
+    ways: Vec<LaidWay>
+    /// Chunks still to be laid, of all roads.
+    left: u64
+    /// The road and the chunk of it that was looked at last.
+    look: (u64, u64)
+    work: Option<HighwayWork>
+}
+
+pub fn Highways.new() -> Highways { Highways { asked: [], plan: .None, ways: [], left: 0, look: (0, 0), work: .None } }
+
+/// Wants a road, unless it is known already. `id` is the same in every session.
+fn Highways.ask(mut h: Highways, id: u32, from: ic_rail.RoadGate, to: ic_rail.RoadGate) {
+    if !h.asked.any({ a => a.id == id }) && !h.ways.any({ w => w.id == id }) { h.asked.push(AskedWay { id: id, from: from, to: to }) }
+}
+
+fn Highways.take(mut h: Highways, move w: LaidWay) {
+    h.left += w.left
+    h.ways.push(w)
+}
+
+fn LaidWay.new(id: u32, move road: ic_rail.Highway) -> LaidWay {
+    let chunks = road.chunks()
+    let n = chunks.len()
+    LaidWay { id: id, road: road, chunks: chunks, laid: Vec.filled<bool>(n, false), left: n }
+}
+
+layer Terrain.Made: ic_rail.Terrain needs { marrow.WorldRead } {
+    fn height(x: i64, z: i64) -> i64 { ic_host.made_height(0, x.to_i32(), z.to_i32()).to_i64() }
+}
+
+fn highways_tick(mut g: Game, crowd: Crowd) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if crowd.count == 0 { return }
+    if !g.estate.highways.asked.is_empty() { plan_on(mut g) } else if g.estate.highways.left > 0 && g.clock % 2 == 0 { lay_highway(mut g) }
+}
+
+/// Goes on with the first plan for as long as a railway line may, when it is its turn to look at the land.
+fn plan_on(mut g: Game) needs { marrow.Core, marrow.WorldRead } {
+    if !g.land_turn() { return }
+    if std.mem.take(mut g.estate.highways.plan) is .Some(taken) {
+        let plan = taken
+        let begun = ic_host.clock_ns()
+        for _ in 0..LAND_LOOKS {
+            if provide { Terrain.Made } { plan.step(1) } is .Some(road) {
+                let first = g.estate.highways.asked.remove(0) ?? return
+                g.estate.highways.take(LaidWay.new(first.id, road))
+                return
+            }
+            if ic_host.clock_ns() - begun >= LAND_NS { break }
+        }
+        g.estate.highways.plan = .Some(plan)
+        return
+    }
+    let kept: Vec<ic_rail.Tract> = []
+    for a in g.realty.land.ground_of_others(u64.MAX) { kept.push(tract_of(a)) }
+    for j in g.build.firms.jobs { kept.push(tract_of(j.area)) }
+    let (from, to) = (g.estate.highways.asked[0].from, g.estate.highways.asked[0].to)
+    g.estate.highways.plan = .Some(ic_rail.RoadPlan.new(from, to, ic_host.sea_level(0).to_i64(), kept))
+}
+
+/// Finds a chunk to lay among the next few, where the land around it is loaded too: trees and fences reach over the edge.
+fn Highways.next_work(mut h: Highways) -> Option<HighwayWork> needs { marrow.WorldRead } {
+    for _ in 0..CHUNKS_A_LOOK {
+        h.look.1 += 1
+        let (i, k) = h.look
+        if h.ways[i].left == 0 || k >= h.ways[i].chunks.len() {
+            i = (i + 1) % h.ways.len()
+            k = 0
+            h.look = (i, k)
+        }
+        let (cx, cz) = h.ways[i].chunks[k]
+        if h.ways[i].laid[k] || !is_amid(cx, cz) { continue }
+        return .Some(HighwayWork { way: i, chunk: k, squares: h.squares(i, k), next: 0 })
+    }
+    .None
+}
+
+/// What a road lays in one of its chunks. Where two meet the ground is the first one's, and no bank lies on either.
+fn Highways.squares(h: Highways, way: u64, chunk: u64) -> Vec<ic_rail.RoadSquare> {
+    let at = h.ways[way].chunks[chunk]
+    let mine = h.ways[way].road.squares(at.0, at.1)
+    for o in 0..h.ways.len() {
+        if o == way || !h.ways[o].chunks.contains(at) { continue }
+        let taken: Set<(i64, i64)> = Set.new()
+        for s in h.ways[o].road.squares(at.0, at.1) { if s.carries() { let _ = taken.insert((s.x, s.z)) } }
+        mine = mine.filter { s => o > way && s.carries() || !taken.contains((s.x, s.z)) }
+    }
+    mine
+}
+
+fn lay_highway(mut g: Game) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.estate.highways.work is .None { g.estate.highways.work = g.estate.highways.next_work() }
+    let .Some(taken) = std.mem.take(mut g.estate.highways.work) else { return }
+    let w = taken
+    let (i, k) = (w.way, w.chunk)
+    // what lies already is met again and left as it is
+    let (cx, cz) = g.estate.highways.ways[i].chunks[k]
+    if !is_amid(cx, cz) { return }
+    let end = std.num.min(w.squares.len(), w.next + COLUMNS_A_STEP)
+    for n in w.next..end { lay_square(g.realty.land, w.squares[n], mut g.campus.sense) }
+    if end < w.squares.len() {
+        w.next = end
+        g.estate.highways.work = .Some(w)
+        return
+    }
+    for s in w.squares { if s.is_rail() { join_block(ic_build.Place { x: s.x, y: s.y() + 1, z: s.z }) } }
+    g.estate.highways.ways[i].laid[k] = true
+    g.estate.highways.ways[i].left -= 1
+    g.estate.highways.left -= 1
+    if g.estate.highways.ways[i].left == 0 {
+        let _ = g.streets.roads.add(ic_rail.HIGHWAY, "", "road ${g.estate.highways.ways[i].id}", 3.0, g.estate.highways.ways[i].road.points())
+    }
+}
+
+/// One column of a road. Bought land and what somebody built are left alone.
+fn lay_square(land: ic_site.Land, s: ic_rail.RoadSquare, mut known: ic_build.Sense) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let (x, z, y) = (s.x, s.z, s.y())
+    if land.deeds.any({ d => d.area.has(x, z) }) { return }
+    if s.part == .Bank { if is_log(x, crew_ground(x, z), z) { return } } else if !clear_wild_trees(x, z, mut known) { return }
+    let .Some(bed) = road_bed(mut known, x, z, y) else { return }
+    if s.part == .Lamp {
+        if bed.wet { return }
+        for up in 1i64..4 { put_road(x, bed.surface + up, z, if up == 3 { "minecraft:lantern" } else { "minecraft:spruce_fence" }) }
+        return
+    }
+    if s.part == .Bank {
+        // of the ground it lies on
+        if !bed.wet && bed.surface < y && y - bed.surface <= HIGHWAY_FILL {
+            lay_pile(RoadPile { y: y, top: ic_host.block_name(0, x.to_i32(), bed.surface.to_i32(), z.to_i32()), fill: HIGHWAY_FILL, clear: 2 }, bed, x, z)
+        }
+        return
+    }
+    if s.part == .Road {
+        let raised = bed.surface > y && bed.surface - y <= HIGHWAY_RAISE
+        if raised {
+            y = bed.surface
+            bed.ground = y
+        }
+        lay_pile(RoadPile { y: y, top: s.block(raised), fill: HIGHWAY_FILL, clear: HIGHWAY_CLEAR }, bed, x, z)
+        return
+    }
+    lay_pile(RoadPile { y: y, top: s.block(false), over: if s.is_rail() { "minecraft:spruce_fence" } else { "" },
+        pier: if s.part == .Pier { "minecraft:stripped_spruce_log" } else { "" }, clear: HIGHWAY_CLEAR }, bed, x, z)
+}
+
+fn is_log(x: i64, y: i64, z: i64) -> bool needs { marrow.WorldRead } { ic_host.block_name(0, x.to_i32(), y.to_i32(), z.to_i32()).contains("_log") }
+
+/// Takes the trees over a column away whole; false when the wood is somebody's. A single log on natural ground fell there.
+fn clear_wild_trees(x: i64, z: i64, mut known: ic_build.Sense) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    for _ in 0..3 {
+        let y = crew_ground(x, z)
+        if !is_log(x, y, z) { return true }
+        let tree = provide { Ground.Site } { ic_build.wild_tree(ic_build.Place { x: x, y: y, z: z }, mut known) }
+        if tree.is_empty() {
+            let under = ic_host.get_block(0, x.to_i32(), y.to_i32() - 1, z.to_i32())
+            return under != 0 && grew_there(mut known, under) && !is_log(x, y - 1, z)
+        }
+        for p in tree { ic_host.set_block(0, p.x.to_i32(), p.y.to_i32(), p.z.to_i32(), 0) }
+    }
+    false
+}
+
+// ---- saves ----
+
+/// The roads as they were planned: land that was sold since must not move them.
+fn Highways.save(h: Highways, mut w: ic_core.SaveWriter) {
+    w.u32(h.ways.len().to_u32())
+    for o in h.ways {
+        w.u32(o.id)
+        o.road.save(mut w)
+        for done in o.laid { w.u8(if done { 1 } else { 0 }) }
+    }
+}
+
+fn Highways.load(mut r: ic_core.SaveReader) -> Highways fails { ic_core.SaveError } {
+    let h = Highways.new()
+    for _i in 0..r.u32()? {
+        let w = LaidWay.new(r.u32()?, ic_rail.Highway.load(mut r)?)
+        for k in 0..w.laid.len() { if r.u8()? == 1 {
+            w.laid[k] = true
+            w.left -= 1
+        } }
+        h.take(w)
+    }
+    h
+}

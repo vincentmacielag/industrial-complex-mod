@@ -1,0 +1,390 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Ports and what sails. The rules and the screens are ic_sea's; the ships players steer are the garage's, trade is the
+// market's. Here a harbor master's desk meets both, and the container ship meets the water and whoever watches.
+
+const HARBOR_DESK: str = "harbor_master"
+const EXPORT_DOCK: str = "export_dock"
+const FREIGHTER: str = "cargo_freighter"
+/// Ships that go by themselves sail in the overworld only.
+const SEA_DIM: i32 = 0
+/// Decks lie at sea level, so desks of generated ports stand one above.
+const DESK_LEVEL: i32 = 64
+/// A freighter this near to a desk lies at its pier.
+const PIER: f64 = 45.0
+/// Somebody this near to the berth sees the ship come; with nobody within `SHIP_LOST` its visit ends out of sight.
+const SHIP_SEEN: i64 = 200
+const SHIP_LOST: i64 = 320
+const SHIP_FAR: f64 = 512.0
+const SHIP_MODEL: str = "container_ship"
+const RIG_MODEL: str = "crane_rig"
+
+pub struct Waters {
+    pub sea: ic_sea.Sea
+    /// Chunks that stand and were not looked at yet; `Game.build_map` adds them.
+    pub fresh: Vec<(i32, i32)>
+    /// Whether the block states met so far are a harbor master's desk.
+    desks: Map<u32, bool>
+    /// Ships whose cranes are at work.
+    rigged: Vec<u64>
+    /// The hull a dock's cells were last looked up for, and their block states.
+    cells: Vec<(Option<u64>, Vec<u32>)>
+    /// Welders are to be seen somewhere.
+    crew: bool
+    pub navy: Navy
+    pub company: ic_sea.Cargo
+    counters: Vec<DeskSeat>
+    /// Players who hold the trigger of a boat's gun, and the guns fired so far.
+    gunners: Vec<u32>
+    guns: Vec<BoatGun>
+    /// Spots looked at for a port, one for each player, and the one search that runs, with whose it is.
+    surveys: Vec<ic_sea.Survey>
+    route: Option<ic_sea.SeaRoute>
+    searcher: u64
+    /// Trucks, ships and planes to be seen at the places.
+    stands: Stands
+    ferry: Ferries
+    scenes: ParcelScenes
+    /// Who is breaking open the hold of a container ship.
+    forcing: Vec<Forcing>
+}
+
+pub fn Waters.new(nations: ic_core.Table) -> Waters {
+    let sea = ic_sea.Sea.new()
+    let cells: Vec<(Option<u64>, Vec<u32>)> = sea.docks.map { _d => (.None, []) }
+    Waters { sea: sea, fresh: [], desks: Map.new(), rigged: [], cells: cells, crew: false, navy: Navy.new(nations), company: ic_sea.Cargo.new(ic_sea.Atlas.none(), 0), counters: [], gunners: [], guns: [], surveys: [], route: .None, searcher: 0, stands: Stands.new(), ferry: Ferries.new(), scenes: ParcelScenes.new(), forcing: [] }
+}
+
+fn sea_blocks() -> Vec<u64> { [our(HARBOR_DESK), our(SHIP_BOARD), our(DISPATCH_DESK), our(LOADING_BAY), our(PORT_OFFICE), our(TICKETS)] }
+
+fn is_block(dim: i32, p: ic_sea.Pos, id: str) -> bool needs { marrow.WorldRead } {
+    ic_host.is_loaded(dim, p.x.to_i32(), p.z.to_i32()) && ic_host.block_name(dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32()).starts_with("$NS:$id")
+}
+
+// ---- which ports there are ----
+
+/// A desk stands here: when an export dock stands where a standard port has it, that is the port it belongs to.
+fn port_seen(mut g: Game, desk: ic_sea.Pos) needs { marrow.WorldRead } {
+    for side in ic_sea.SIDES {
+        let layout = ic_sea.layout_from(desk, ic_sea.DESK, side)
+        if is_block(SEA_DIM, layout.at(ic_sea.DOCK), EXPORT_DOCK) {
+            let _ = g.waters.sea.register(layout, g.realty.open)
+            return
+        }
+    }
+}
+
+/// Looks for a harbor master's desk in chunks that came, one layer of each.
+fn find_ports(mut g: Game) needs { marrow.WorldRead } {
+    let layer: [u32; 256] = [0; 256]
+    for _i in 0..LOOKS {
+        if g.waters.fresh.is_empty() { return }
+        let (cx, cz) = g.waters.fresh.pop() ?? (0, 0)
+        if !ic_host.get_blocks(SEA_DIM, cx * 16, DESK_LEVEL, cz * 16, 16, 1, mut layer) { continue }
+        for k in 0..256 {
+            if layer[k] == 0 { continue }
+            let (x, z) = (cx * 16 + (k % 16).to_i32(), cz * 16 + (k / 16).to_i32())
+            if g.waters.is_desk(layer[k], x, z) { port_seen(mut g, ic_sea.Pos { x: x.to_i64(), y: DESK_LEVEL.to_i64(), z: z.to_i64() }) }
+        }
+    }
+}
+
+/// Whether this state, which stands at (x, z), is a harbor master's desk.
+fn Waters.is_desk(mut w: Waters, state: u32, x: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    if w.desks.lookup(state) is .Some(known) { return known }
+    let desk = ic_host.block_name(SEA_DIM, x, DESK_LEVEL, z).starts_with("$NS:$HARBOR_DESK")
+    w.desks.insert(state, desk)
+    desk
+}
+
+// ---- the container ship ----
+
+/// How near the nearest player is to a place on the map, squared; `i64.MAX` when nobody is in that world.
+fn nearest_eyes(c: Crowd, x: f64, z: f64) -> i64 {
+    let best = i64.MAX
+    for p in 0..c.count {
+        if c.dims[p] != SEA_DIM { continue }
+        let (dx, dz) = (c.xs[p] - cell(x), c.zs[p] - cell(z))
+        best = std.num.min(best, dx * dx + dz * dz)
+    }
+    best
+}
+
+/// The ship takes along what was loaded at the export docks here.
+fn ship_leaves(mut g: Game, port: ic_sea.Layout) {
+    let dock = port.at(ic_sea.DOCK)
+    g.trade.market.contract_ship_departed(dock_spot(SEA_DIM, dock.x.to_i32(), dock.y.to_i32(), dock.z.to_i32()), g.trade.market.now)
+}
+
+fn send_ships(mut g: Game, c: Crowd, time_of_day: i64) needs { marrow.WorldRead } {
+    for i in g.waters.sea.ships_due(time_of_day) { send_ship(mut g, c, i) }
+}
+
+fn send_ship(mut g: Game, c: Crowd, i: u64) needs { marrow.WorldRead } {
+    let .Some(port) = g.waters.sea.ports[i].layout else { return }
+    let (x, z) = port.berth()
+    // With nobody there to see it the visit is over at once.
+    if nearest_eyes(c, x, z) >= SHIP_SEEN * SHIP_SEEN || !ic_host.is_loaded(SEA_DIM, cell(x).to_i32(), cell(z).to_i32()) {
+        ship_leaves(mut g, port)
+        return
+    }
+    let top = g.garage.terrain.surface(SEA_DIM, x, port.origin.y.to_f64(), z)
+    let _ = g.waters.sea.send(i, (if top == top { top } else { port.origin.y.to_f64() - 0.11 }) - ic_sea.CONTAINER_SHIP.draft)
+}
+
+fn ship_prop(id: u64) -> u64 { ic_scene.prop_id(Area.Sea.number(), id * 4) }
+
+fn sail_ships(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i: u64 = 0
+    while i < g.waters.sea.visits.len() {
+        let step = g.waters.sea.visits[i].step()
+        let v = g.waters.sea.visits[i]
+        let lost = v.life % 20 == 0 && nearest_eyes(c, v.x, v.z) > SHIP_LOST * SHIP_LOST
+        if step == .Leaves {
+            ic_host.noise("indcomplex:ship_horn", SEA_DIM, v.x, v.y, v.z, 4.0, 0.55, .Neutral)
+            ship_leaves(mut g, v.port)
+        } else if lost && v.owes() {
+            ship_leaves(mut g, v.port)
+        }
+        work_cranes(mut g, v, step != .Gone && !lost)
+        touch_ship(mut g, v, step != .Gone && !lost)
+        if step == .Gone || lost {
+            g.scene.remove(ship_prop(v.id))
+            let _ = g.waters.sea.visits.swap_remove(i) ?? return
+            continue
+        }
+        if v.life % 10 == 1 {
+            let at = v.samples()
+            let water: [f64; 3] = [0.0; 3]
+            for k in 0..3 { water[k] = g.garage.terrain.surface(SEA_DIM, at[k].0, v.y + ic_sea.CONTAINER_SHIP.draft, at[k].1) }
+            let keel = ic_sea.keel_in(water, ic_sea.CONTAINER_SHIP.draft)
+            // Out of the water it stays as high as it was.
+            if keel == keel { g.waters.sea.visits[i].keel = keel }
+        }
+        g.scene.put(ship_prop(v.id), ic_scene.Prop { model: ic_scene.model_key(SHIP_MODEL), look: (v.id % 8).to_u32(), flags: v.flags(), x: v.x, y: v.y, z: v.z, yaw: v.yaw.to_f64() / 360.0, far: SHIP_FAR })
+        i += 1
+    }
+}
+
+/// The cranes' trolleys run while the ship lies there; one round is `phase` 0 to 1 and goes on by itself.
+fn work_cranes(mut g: Game, v: ic_sea.Visit, there: bool) needs { marrow.WorldWrite } {
+    let round: Option<f64> = if there { v.crane() } else { .None }
+    let up = g.waters.rigged.contains(v.id)
+    if round is .None && !up { return }
+    for k in 0..ic_sea.CRANES.len() {
+        let id = ship_prop(v.id) + 1 + k
+        let p = v.port.at((0, ic_sea.CRANES[k], ic_sea.BOOM_HIGH))
+        let (x, y, z) = (p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5)
+        if round is .Some(phase) {
+            if !up {
+                g.scene.put(id, ic_scene.Prop { model: ic_scene.model_key(RIG_MODEL), x: x, y: y, z: z, yaw: v.port.sea.yaw().to_f64() / 360.0,
+                    phase: phase, spin: 20.0 / ic_sea.CRANE_CYCLE.to_f64(), far: SHIP_FAR })
+            }
+            if v.clanks() { ic_host.noise("minecraft:block.anvil.place", SEA_DIM, x, y - 6.0, z, 0.7, 0.5, .Neutral) }
+        } else {
+            g.scene.remove(id)
+        }
+    }
+    if round is .Some(_) { if !up { g.waters.rigged.push(v.id) } } else { g.waters.rigged.retain({ id => id != v.id }) }
+}
+
+fn sea_tick(mut g: Game, c: Crowd) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    find_ports(mut g)
+    if g.clock % 40 == 7 && ic_host.world_time(SEA_DIM) is .Some((age, clock)) {
+        g.waters.sea.days.update(clock, age)
+        send_ships(mut g, c, clock % DAY)
+    }
+    sail_ships(mut g, c)
+    if !g.waters.forcing.is_empty() { force_holds(mut g) }
+    yards_tick(mut g, c)
+    if g.clock % 10 == 5 { yard_managers(mut g) }
+    man_ships(mut g)
+    if g.clock % 4 == 1 { keep_aboard(mut g) }
+    if !g.waters.gunners.is_empty() { fire_ship_guns(mut g, c) }
+    navy_tick(mut g, c)
+    if g.clock % 20 == 11 { company_tick(mut g) }
+    places_tick(mut g, c)
+    ferry_tick(mut g, c)
+    crates_tick(mut g, c)
+    if !g.waters.scenes.list.is_empty() { parcels_seen(mut g, c) }
+    if g.waters.route.is_some() { search_route(mut g) }
+    if g.clock % 100 == 51 && !g.waters.company.ports.is_empty() { ports_tick(mut g) }
+    if g.clock % 100 == 53 { bays_gone(mut g) }
+}
+
+// ---- the harbor master's desk ----
+
+fn desk_pos(v: View) -> ic_sea.Pos { ic_sea.Pos { x: v.x.to_i64(), y: v.y.to_i64(), z: v.z.to_i64() } }
+
+fn sea_use(mut g: Game, ev: ic_host.Event) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(ev.player_id)
+    if ev.block_hash == our(DISPATCH_DESK) { return .Some(View { area: .Sea, kind: COMPANY_VIEW, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }) }
+    if key == 0 { return .None }
+    if ev.block_hash == our(PORT_OFFICE) { return port_office_use(mut g, ev, key) }
+    if ev.dim != SEA_DIM { return .None }
+    if ev.block_hash == our(TICKETS) { return tickets_at(ev.dim, ev.x, ev.y, ev.z) }
+    if ev.block_hash == our(LOADING_BAY) {
+        bay_use(mut g, ev, key)
+        return .None
+    }
+    if ev.block_hash == our(SHIP_BOARD) { return yard_use(mut g, ev, key) }
+    let v = View { area: .Sea, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+    port_seen(mut g, desk_pos(v))
+    let port = g.waters.sea.port_at(desk_pos(v))
+    port_asks(mut g, port)
+    .Some(v)
+}
+
+/// Every freighter at the pier of a desk, the nearest first.
+fn pier_ships(g: Game, desk: ic_sea.Pos) -> Vec<u64> {
+    let kind = g.garage.m.t.profile_id(FREIGHTER)
+    let half = g.garage.m.t.width[kind.to_u64()] / 2.0 + PIER
+    let (x, y, z) = (desk.x.to_f64(), desk.y.to_f64(), desk.z.to_f64())
+    let found: Vec<(f64, u64)> = []
+    for i in 0..g.garage.m.len() {
+        let v = g.garage.m.v[i]
+        if v.profile != kind || v.dim != SEA_DIM || v.x < x - half || v.x > x + 1.0 + half || v.z < z - half || v.z > z + 1.0 + half || v.y < y - PIER - 3.0 || v.y > y + 1.0 + PIER { continue }
+        found.push(((v.x - x) * (v.x - x) + (v.y - y) * (v.y - y) + (v.z - z) * (v.z - z), i))
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    found.map { f => f.1 }
+}
+
+/// What lies at the pier for this player's job, or for a new one.
+fn pier_of(mut g: Game, key: u64, ships: Vec<u64>) -> ic_sea.Pier {
+    let pier = ic_sea.Pier {}
+    // All freight goods lie 64 to a stack, so any of them measures the room of empty slots.
+    let mine = ships.filter { i => g.ship_open_to(i, key) }
+    if mine.len() > 0 { pier.room = .Some(hold_room(g.garage.m.v[mine[0]].extra.cargo, [0, 0])) }
+    pier.stranger = mine.is_empty() && !ships.is_empty()
+    let .Some(k) = g.waters.sea.job_of(key) else { return pier }
+    let item = g.waters.sea.jobs[k].item.clone()
+    for i in ships { if g.garage.m.v[i].uid == g.waters.sea.jobs[k].ship { pier.there = .Some(hold_count(g.garage.m.v[i].extra.cargo, item_bits(item))) } }
+    if g.trade.market.good(item) is .Some(at) { pier.list = std.f64.max(g.trade.market.p.goods[at].worth(), g.trade.market.p.goods[at].base.to_f64()) }
+    let day = g.trade.market.now / DAY
+    pier.shop = g.trade.market.cheapest_supplier(item, day)
+    pier
+}
+
+fn sea_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if v.kind == YARD_VIEW { return yard_page(g, player, key, v) }
+    if v.kind == COMPANY_VIEW { return company_page(mut g, player, key, v) }
+    if v.kind == OFFICE_VIEW { return port_office_page(g, key, v) }
+    if v.kind == YARDS_VIEW { return yards_page(g, key) }
+    if v.kind == FERRY_VIEW { return ferry_page(g, player, key, v) }
+    let desk = desk_pos(v)
+    let .Some(port) = g.waters.sea.nearest(desk, ic_sea.SAME_PORT) else { return .None }
+    if key == 0 || !is_block(v.dim, desk, HARBOR_DESK) { return .None }
+    let ships = pier_ships(g, desk)
+    let pier = pier_of(mut g, key, ships)
+    // The room for the job looked at counts stacks of the same goods too.
+    let picked = v.id.to_u64()
+    let mine = ships.filter { i => g.ship_open_to(i, key) }
+    if mine.len() > 0 && g.waters.sea.job_of(key) is .None {
+        let offers = g.waters.sea.offers(port)
+        if picked < offers.len() { pier.room = .Some(hold_room(g.garage.m.v[mine[0]].extra.cargo, item_bits(offers[picked].item))) }
+    }
+    let market = g.trade.market
+    .Some(g.waters.sea.page_port(port, desk, key, picked, pier, { id => market.item_name(id) }))
+}
+
+fn sea_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if v.kind == YARD_VIEW { return yard_act(mut g, player, key, v, act) }
+    if v.kind == COMPANY_VIEW { return company_act(mut g, player, key, v, act) }
+    if v.kind == OFFICE_VIEW { return port_office_act(mut g, player, key, v, act) }
+    if v.kind == YARDS_VIEW { return yards_act(mut g, player, key, act) }
+    if v.kind == FERRY_VIEW { return ferry_act(mut g, player, key, v, act) }
+    let desk = desk_pos(v)
+    let .Some(port) = g.waters.sea.nearest(desk, ic_sea.SAME_PORT) else { return "" }
+    if key == 0 || !is_block(v.dim, desk, HARBOR_DESK) { return "" }
+    match act.verb {
+        ic_sea.DO_PICK => {
+            if act.a >= 0 { g.turn(player, View { id: act.a, ..v }) }
+            ""
+        },
+        ic_sea.DO_LOAD => load_freight(mut g, key, desk, port, act),
+        ic_sea.DO_DELIVER => deliver_freight(mut g, player, key, desk),
+        ic_sea.DO_CANCEL => cancel_freight(mut g, key, desk, act),
+        _ => "",
+    }
+}
+
+fn desk_noise(desk: ic_sea.Pos, name: str, volume: f64, pitch: f64) needs { marrow.WorldWrite } {
+    ic_host.noise(name, SEA_DIM, desk.x.to_f64() + 0.5, desk.y.to_f64() + 0.5, desk.z.to_f64() + 0.5, volume, pitch)
+}
+
+fn load_freight(mut g: Game, key: u64, desk: ic_sea.Pos, port: u64, act: ic_ui.Action) -> str needs { marrow.WorldWrite } {
+    let offers = g.waters.sea.offers(port)
+    if act.b != g.waters.sea.days.day || act.a < 0 || act.a.to_u64() >= offers.len() { return "The jobs have changed since: look again." }
+    let offer = offers[act.a.to_u64()]
+    let item = item_bits(offer.item)
+    let all = pier_ships(g, desk)
+    let ships = all.filter { i => g.ship_open_to(i, key) }
+    if ships.is_empty() && !all.is_empty() && g.waters.sea.job_of(key) is .None { return ic_sea.STRANGER }
+    let room: Option<i64> = if ships.len() == 0 { .None } else { .Some(hold_room(g.garage.m.v[ships[0]].extra.cargo, item)) }
+    let why = g.waters.sea.refuses(key, offer, room)
+    if why != "" { return why }
+    hold_put(mut g.garage.m.v[ships[0]].extra.cargo, item, offer.count)
+    g.waters.sea.accept(key, port, offer, g.garage.m.v[ships[0]].uid)
+    desk_noise(desk, "minecraft:block.barrel.close", 1.0, 0.8)
+    "Loaded ${offer.count}x ${g.trade.market.item_name(offer.item)} onto your freighter. Deliver to ${offer.dest_name} (${offer.dest.x}, ${offer.dest.z}) for ${ic_core.money(offer.reward)}."
+}
+
+fn deliver_freight(mut g: Game, player: u32, key: u64, desk: ic_sea.Pos) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(k) = g.waters.sea.job_of(key) else { return "" }
+    let (item, count, reward, name) = (item_bits(g.waters.sea.jobs[k].item), g.waters.sea.jobs[k].count, g.waters.sea.jobs[k].reward, g.waters.sea.jobs[k].dest_name.clone())
+    if !g.waters.sea.jobs[k].ends_at(desk) { return "This is not $name." }
+    let ships = pier_ships(g, desk)
+    // The ship the load was put on comes first, so that no other ship's cargo is used while this one has it.
+    let mine = ships.filter { i => g.ship_open_to(i, key) }
+    let ship: Option<u64> = if mine.is_empty() { .None } else { .Some(mine[0]) }
+    for i in ships { if g.garage.m.v[i].uid == g.waters.sea.jobs[k].ship && hold_count(g.garage.m.v[i].extra.cargo, item) >= count { ship = .Some(i) } }
+    let .Some(from) = ship else {
+        if ships.is_empty() { return "Bring your freighter alongside the pier." }
+        return ic_sea.STRANGER
+    }
+    let have = hold_count(g.garage.m.v[from].extra.cargo, item)
+    if have < count { return "Your hold only has $have of $count cargo items." }
+    let _ = hold_take(mut g.garage.m.v[from].extra.cargo, item, count)
+    let _ = g.waters.sea.jobs.swap_remove(k) ?? return ""
+    let day = g.trade.market.now / DAY
+    g.trade.market.deposit(key, reward, "Freight delivery to $name", day, ic_host.player_name(player))
+    desk_noise(desk, "indcomplex:cash_register", 1.0, 1.0)
+    desk_noise(desk, "indcomplex:contract_win", 0.7, 1.0)
+    "Cargo delivered! +${ic_core.money(reward)} paid by the $name harbor master."
+}
+
+fn cancel_freight(mut g: Game, key: u64, desk: ic_sea.Pos, act: ic_ui.Action) -> str {
+    let .Some(k) = g.waters.sea.job_of(key) else { return "" }
+    let ships = pier_ships(g, desk)
+    let pier = pier_of(mut g, key, ships)
+    let quote = ic_sea.cancel_quote(g.waters.sea.jobs[k], pier.there, pier.list, pier.shop)
+    // Only what the player was shown is what they agreed to.
+    if quote.cost != act.a || quote.back != act.b { return quote.text() }
+    let day = g.trade.market.now / DAY
+    if quote.cost > 0 && !g.trade.market.charge(key, quote.cost, "Harbor freight: cargo not returned", day) { return quote.unpaid() }
+    let item = item_bits(g.waters.sea.jobs[k].item)
+    for i in ships { if g.garage.m.v[i].uid == g.waters.sea.jobs[k].ship { let _ = hold_take(mut g.garage.m.v[i].extra.cargo, item, quote.back) } }
+    let _ = g.waters.sea.jobs.swap_remove(k) ?? return ""
+    quote.done()
+}
+
+// ---- save ----
+
+fn sea_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let (sea, company) = ic_sea.load_all(move data, g.waters.company)?
+    for v in g.waters.sea.visits {
+        for k in 0..ic_sea.CRANES.len() + 1 { g.scene.remove(ship_prop(v.id) + k) }
+        for k in 0..ic_sea.TOUCHES { g.scene.remove(touch_prop(v.id, k)) }
+    }
+    g.waters.rigged = []
+    g.waters.sea = sea
+    g.waters.company = company
+    // Places have other numbers now.
+    clear_stands(mut g)
+    g.waters.counters = []
+    g.waters.surveys = []
+    g.waters.route = .None
+}

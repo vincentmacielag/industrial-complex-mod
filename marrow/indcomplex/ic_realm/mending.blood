@@ -1,0 +1,120 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Public buildings put themselves back together. What is blown up or broken in a town, a base or at a police station is
+// remembered with what it held, and comes back a few blocks at a time, lowest first. Where a player built, it stays theirs.
+
+pub const MEND_PASS: u64 = 24
+const MAX_TORN: u64 = 40000
+const MOST_OWN: u64 = 30000
+
+@derive(Copy, Eq)
+pub struct Zone { pub x0: i64, pub y0: i64, pub z0: i64, pub x1: i64, pub y1: i64, pub z1: i64 }
+
+pub fn Zone.around(x: i64, y: i64, z: i64, half: i64, up: i64) -> Zone { Zone { x0: x - half, y0: y - 8, z0: z - half, x1: x + half, y1: y + up, z1: z + half } }
+
+pub fn Zone.has(b: Zone, x: i64, y: i64, z: i64) -> bool { x >= b.x0 && x <= b.x1 && z >= b.z0 && z <= b.z1 && y >= b.y0 && y <= b.y1 }
+
+/// Where the land begins below the lowest zone here; `.None` outside of all.
+pub fn zone_floor(zones: Vec<Zone>, x: i64, y: i64, z: i64) -> Option<i64> {
+    let floor: Option<i64> = .None
+    for b in zones { if b.has(x, y, z) { floor = .Some(std.num.min(b.y0 + 3, floor ?? b.y0 + 3)) } }
+    floor
+}
+
+const BASE_STONE: [str; 6] = ["stone", "granite", "diorite", "andesite", "tuff", "deepslate"]
+const SOIL: [str; 27] = ["dirt", "grass_block", "podzol", "coarse_dirt", "mycelium", "rooted_dirt", "moss_block", "pale_moss_block", "mud",
+    "muddy_mangrove_roots", "sand", "red_sand", "suspicious_sand", "suspicious_gravel", "terracotta", "white_terracotta", "yellow_terracotta",
+    "orange_terracotta", "red_terracotta", "brown_terracotta", "light_gray_terracotta", "gravel", "clay", "sandstone", "red_sandstone", "farmland", "dirt_path"]
+
+fn plain_name(block: str) -> str { if block.starts_with("minecraft:") { block["minecraft:".len()..block.find("[") ?? block.len()].clone() } else { "" } }
+
+/// Ground of a town: it grows back, but whoever digs it up keeps it.
+pub fn town_ground(block: str) -> bool {
+    let name = plain_name(block)
+    name != "" && (BASE_STONE.any({ b => b == name }) || SOIL.any({ b => b == name }))
+}
+
+/// Ore belongs to whoever digs it, and stone deep under the buildings is the land.
+pub fn mends(block: str, y: i64, floor: i64) -> bool {
+    let name = plain_name(block)
+    !block.contains("_ore") && name != "ancient_debris" && (y >= floor || (name != "bedrock" && !BASE_STONE.any({ b => b == name })))
+}
+
+@derive(bind.Pack)
+pub struct Torn {
+    pub at: Spot3
+    name: u32
+    pub due: i64
+    /// What it held, as the game wrote it; empty for most.
+    pub holds: Vec<u8>
+}
+
+@derive(bind.Pack)
+pub struct Mending {
+    /// Block states by their full names, each once.
+    names: Vec<str>
+    torn: Map<i64, Torn>
+    /// Where players put something.
+    placed: Map<i64, bool>
+    /// What is due, the lowest last.
+    wave: Vec<i64>
+}
+
+pub fn Mending.new() -> Mending { Mending { names: [], torn: Map.new(), placed: Map.new(), wave: [] } }
+
+pub fn Mending.len(m: Mending) -> u64 { m.torn.len() }
+
+/// True when the block that goes from here is the town's and will be back.
+pub fn Mending.takes(mut m: Mending, at: Spot3, block: str, holds: [u8], due: i64) -> bool {
+    let key = pack_pos(at.x, at.y, at.z)
+    if m.placed.remove(key) is .Some(_) { return false }
+    if m.torn.lookup(key) is .Some(_) || m.torn.len() >= MAX_TORN { return false }
+    let name = m.names.len()
+    for i in 0..m.names.len() { if m.names[i] == block { name = i } }
+    if name == m.names.len() { m.names.push(block.clone()) }
+    m.torn.insert(key, Torn { at: at, name: name.to_u32(), due: due, holds: holds.to_vec() })
+    true
+}
+
+/// A player builds here: over a gap it is theirs from now on.
+pub fn Mending.built_over(mut m: Mending, at: Spot3) {
+    let key = pack_pos(at.x, at.y, at.z)
+    if m.placed.len() < MOST_OWN { m.placed.insert(key, true) }
+    let _ = m.torn.remove(key)
+}
+
+pub fn Mending.is_placed(m: Mending, at: Spot3) -> bool { m.placed.contains(pack_pos(at.x, at.y, at.z)) }
+
+/// The next few whose time has come.
+pub fn Mending.next(mut m: Mending, now: i64) -> Vec<Torn> {
+    let out: Vec<Torn> = []
+    if m.torn.len() == 0 {
+        m.names.clear()
+        m.wave.clear()
+        return out
+    }
+    if m.wave.is_empty() {
+        let due: Vec<(i64, i64)> = []
+        for key in m.torn.keys_view() { if m.torn.lookup(key) is .Some(t) && t.due <= now { due.push((t.at.y, key)) } }
+        due.sort_by({ a, b => b.0.cmp(a.0) })
+        for d in due { m.wave.push(d.1) }
+    }
+    while out.len() < MEND_PASS && !m.wave.is_empty() {
+        let key = m.wave.pop() ?? break
+        if m.torn.lookup(key) is .Some(t) && t.due <= now { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn Mending.name(m: Mending, t: Torn) -> str { m.names[t.name.to_u64()].clone() }
+
+pub fn Mending.done(mut m: Mending, t: Torn) { let _ = m.torn.remove(pack_pos(t.at.x, t.at.y, t.at.z)) }
+
+pub fn Mending.later(mut m: Mending, t: Torn, due: i64) { m.torn.insert(pack_pos(t.at.x, t.at.y, t.at.z), Torn { at: t.at, name: t.name, due: due, holds: t.holds.clone() }) }
+
+/// Everything comes back at once, for operators.
+pub fn Mending.hurry(mut m: Mending, now: i64) {
+    let all: Vec<Torn> = []
+    for key in m.torn.keys_view() { if m.torn.lookup(key) is .Some(t) { all.push(t.clone()) } }
+    for t in all { m.later(t, std.num.min(t.due, now)) }
+}

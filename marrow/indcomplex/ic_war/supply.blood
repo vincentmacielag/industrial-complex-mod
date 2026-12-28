@@ -1,0 +1,313 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Ammo dumps, the runners who carry from them to the guns, and guards who walk a round. The caller says where
+// everybody stands and what the guns want, and puts into the guns what a Turn says.
+
+pub const DUMP_ROOM: i64 = 20000
+/// The tier of an ammo runner; the others are guards.
+pub const RUNNER: i64 = 3
+/// Ticks after which somebody who finds no way counts as there.
+const LOST_TICKS: i64 = 400
+/// Ticks a guard stands at each point of a round.
+const POINT_TICKS: i64 = 30
+/// A gun fuller than this is left alone, and one this far from a dump as well.
+const FULL: f64 = 0.9
+const DUMP_REACH: i64 = 96
+
+@derive(bind.Pack)
+pub struct Dump { pub at: Spot, pub owner: u64, pub stock: Vec<(str, i64)> }
+
+/// What a runner is about. Goods in hand are in here, so a save never loses them.
+@derive(Eq, bind.Pack)
+pub enum Errand {
+    Idle
+    Fetch { dump: Spot, gun: Spot }
+    Carry { item: str, count: i64, dump: Spot, gun: Spot }
+    Return { item: str, count: i64, dump: Spot }
+}
+
+/// `room` more of this item fit, and a runner carries `most` at once.
+pub struct Want { pub item: str, pub room: i64, pub most: i64 }
+
+/// A gun that a boss owns, as it is now.
+pub struct Gun { pub at: Spot, pub name: str, pub fill: f64, pub works: bool, pub wants: Vec<Want> }
+
+/// What a dump takes: ammunition, as its name says.
+pub fn is_supply(item: str) -> bool {
+    item.contains("ammo") || ["_shell", "_shells", "_rocket", "_missile", "_round"].any({ end => item.ends_with(end) })
+}
+
+pub fn Dump.total(d: Dump) -> i64 {
+    let n: i64 = 0
+    for s in d.stock { n += s.1 }
+    n
+}
+
+pub fn Dump.has(d: Dump, item: str) -> i64 {
+    for s in d.stock { if s.0 == item { return s.1 } }
+    0
+}
+
+/// How many of these it took.
+pub fn Dump.put(mut d: Dump, item: str, count: i64) -> i64 {
+    let n = std.num.max(0, std.num.min(count, DUMP_ROOM - d.total()))
+    if n == 0 { return 0 }
+    for s in mut d.stock {
+        if s.0 == item {
+            s.1 += n
+            return n
+        }
+    }
+    d.stock.push((item.clone(), n))
+    n
+}
+
+/// How many of these there were to take.
+pub fn Dump.take(mut d: Dump, item: str, count: i64) -> i64 {
+    let n = std.num.max(0, std.num.min(count, d.has(item)))
+    for s in mut d.stock { if s.0 == item { s.1 -= n } }
+    d.stock = d.stock.filter { s => s.1 > 0 }
+    n
+}
+
+pub fn War.dump(w: War, at: Spot) -> Option<u64> {
+    for i in 0..w.book.dumps.len() { if w.book.dumps[i].at == at { return .Some(i) } }
+    .None
+}
+
+/// Whether the boss may open it: it is theirs, or stands on land they own or share.
+pub fn War.dump_open(w: War, d: u64, b: u64) -> bool {
+    let at = w.book.dumps[d].at
+    w.book.dumps[d].owner == w.bosses[b].who.key || w.bosses[b].places.any { p => p.has(at.x, at.z) }
+}
+
+/// A dump was taken down: everything in it falls out, as many as 64 stacks of each kind.
+pub fn War.dump_gone(mut w: War, at: Spot, mut turn: Turn) {
+    let .Some(i) = w.dump(at) else { return }
+    for s in w.book.dumps[i].stock {
+        let left = s.1
+        for _n in 0..64 {
+            if left <= 0 { break }
+            let some = std.num.min(left, stack_of(s.0))
+            turn.drops.push((at, ic_market.Gift { item: s.0.clone(), count: some, piece: ic_market.Piece {} }))
+            left -= some
+        }
+    }
+    w.book.dumps = w.book.dumps.filter { d => d.at != at }
+}
+
+/// Cans and belts lie 16 to a stack, loose rounds 64.
+fn stack_of(item: str) -> i64 { if item.starts_with("ammo_") { 16 } else { 64 } }
+
+/// The most a runner takes along of it.
+pub fn armful(item: str) -> i64 { if stack_of(item) == 16 { 4 } else { 64 } }
+
+// ---- runners ----
+
+/// Where somebody who is here should be: a runner with an errand at its end, a guard on a round at their next point.
+pub fn War.goes(w: War, i: u64) -> Spot {
+    let g = w.book.guards[i]
+    if g.task == .Patrol && g.leg < g.route.len() { return g.route[g.leg] }
+    if g.task is .Crew { gun: .Some(s) } { if w.gun_at(s) is .Some(n) { return w.book.guns[n].stand() } }
+    match g.errand { .Idle => g.post, .Fetch { dump, .. } => dump, .Carry { gun, .. } => gun, .Return { dump, .. } => dump }
+}
+
+/// The emptiest gun that a dump near it has something for, and that dump.
+fn War.errand_for(w: War, b: u64) -> Errand {
+    let best: Errand = .Idle
+    let fill = FULL
+    for g in w.bosses[b].guns {
+        if g.fill >= fill { continue }
+        let near = DUMP_REACH * DUMP_REACH + 1
+        for d in w.book.dumps {
+            let away = far(d.at, g.at) + (d.at.y - g.at.y) * (d.at.y - g.at.y)
+            if d.owner != w.bosses[b].who.key || away >= near || !g.wants.any({ q => q.room > 0 && d.has(q.item) > 0 }) { continue }
+            near = away
+            fill = g.fill
+            best = .Fetch { dump: d.at, gun: g.at }
+        }
+    }
+    best
+}
+
+/// One second of a runner of boss `b` who stands at `at`.
+pub fn War.run(mut w: War, b: u64, i: u64, at: Spot, mut turn: Turn) {
+    let to = w.goes(i)
+    let there = far(at, to) + (at.y - to.y) * (at.y - to.y) < 7
+    if w.book.guards[i].errand is .Idle {
+        w.book.guards[i].walk = 0
+        w.book.guards[i].errand = w.errand_for(b)
+        return
+    }
+    if !there {
+        w.book.guards[i].walk += STEP
+        if w.book.guards[i].walk <= LOST_TICKS { return }
+    }
+    w.book.guards[i].walk = 0
+    let next: Errand = .Idle
+    match w.book.guards[i].errand.clone() {
+        .Idle => {},
+        .Fetch { dump, gun } => {
+            if w.dump(dump) is .Some(d) && w.gun(b, gun) is .Some(n) {
+                for q in w.bosses[b].guns[n].wants {
+                    let got = w.book.dumps[d].take(q.item, std.num.min(q.room, q.most))
+                    if got == 0 { continue }
+                    next = .Carry { item: q.item.clone(), count: got, dump: dump, gun: gun }
+                    break
+                }
+            }
+        },
+        .Carry { item, count, dump, gun } => {
+            let room: i64 = 0
+            if w.gun(b, gun) is .Some(n) {
+                for q in mut w.bosses[b].guns[n].wants {
+                    if q.item != item { continue }
+                    room = std.num.min(q.room, count)
+                    q.room -= room
+                }
+            }
+            if room > 0 {
+                turn.loads.push((gun, item.clone(), room))
+                w.book.guards[i].moved += room
+            }
+            if room < count { next = .Return { item: item.clone(), count: count - room, dump: dump } }
+        },
+        .Return { item, count, dump } => w.set_down(item, count, dump, at, mut turn),
+    }
+    w.book.guards[i].errand = next
+}
+
+fn War.gun(w: War, b: u64, at: Spot) -> Option<u64> {
+    for n in 0..w.bosses[b].guns.len() { if w.bosses[b].guns[n].at == at { return .Some(n) } }
+    .None
+}
+
+/// Back into the dump, and what has no room or no dump any more onto the ground.
+fn War.set_down(mut w: War, item: str, count: i64, dump: Spot, at: Spot, mut turn: Turn) {
+    let left = count
+    if w.dump(dump) is .Some(d) { left -= w.book.dumps[d].put(item, count) }
+    if left > 0 { turn.drops.push((at, ic_market.Gift { item: item.clone(), count: left, piece: ic_market.Piece {} })) }
+}
+
+/// Whoever stops working lets go of what they carry: into the dump, or where they are when they were killed.
+fn War.empty_hands(mut w: War, i: u64, killed: Option<Spot>, mut turn: Turn) {
+    let at = w.book.guards[i].post
+    match w.book.guards[i].errand.clone() {
+        .Carry { item, count, dump, .. } | .Return { item, count, dump } => {
+            if killed is .Some(spot) { turn.drops.push((spot, ic_market.Gift { item: item.clone(), count: count, piece: ic_market.Piece {} })) }
+            else { w.set_down(item, count, dump, at, mut turn) }
+        },
+        _ => {},
+    }
+    w.book.guards[i].errand = .Idle
+    w.book.guards[i].walk = 0
+}
+
+// ---- rounds ----
+
+/// `ticks` more of a guard on a round who stands at `at`.
+pub fn War.walk(mut w: War, i: u64, at: Spot, ticks: i64) {
+    let n = w.book.guards[i].route.len()
+    if w.book.guards[i].task != .Patrol || n < 2 { return }
+    let to = w.goes(i)
+    w.book.guards[i].walk += ticks
+    let there = far(at, to) + (at.y - to.y) * (at.y - to.y) < 7
+    if !there && w.book.guards[i].walk <= LOST_TICKS * 2 { return }
+    if there && w.book.guards[i].walk <= POINT_TICKS { return }
+    w.book.guards[i].walk = 0
+    w.book.guards[i].leg = (w.book.guards[i].leg + 1) % n
+}
+
+/// Sends one guard, or with `id` 0 all who are here, round these points.
+pub fn War.patrol(mut w: War, b: u64, id: u64, route: Vec<Spot>) -> str {
+    let how = "Patrol: carry a Guard Radio with 2 to 8 points clicked on your own land."
+    if route.len() < 2 { return how }
+    for s in route { if !w.bosses[b].places.any({ p => p.has(s.x, s.z) }) { return how } }
+    let .Some(to) = w.ground_of(b, route[0]) else { return how }
+    let p = w.bosses[b].places[to].clone()
+    let done: i64 = 0
+    for i in 0..w.book.guards.len() {
+        let g = w.book.guards[i].clone()
+        if g.owner != w.bosses[b].who.key || (id != 0 && g.id != id) || g.duty is .Due(_) || g.duty is .Hired || g.tier == RUNNER { continue }
+        if !p.has(g.post.x, g.post.z) && w.staff_at(p).len().to_i64() >= w.cap(p) { return "${p.name} is full: no room for another guard there." }
+        w.book.guards[i].post = route[0]
+        w.book.guards[i].route = route.clone()
+        w.book.guards[i].leg = 0
+        w.book.guards[i].walk = 0
+        w.book.guards[i].task = .Patrol
+        done += 1
+    }
+    if done == 0 { "Nobody is there to do it." } else { "${count(done, "guard walks", "guards walk")} a round of ${route.len()} points." }
+}
+
+/// A click on a guard with the Guard Radio in hand: sneaking sends them to a gun; else a round when points were set, or to
+/// follow or to stay.
+pub fn War.radio(mut w: War, mut look: WarLook, b: u64, id: u64, sneaks: bool) -> str {
+    let .Some(i) = w.own_guard(b, id) else { return "They do not work for you." }
+    let name = w.book.guards[i].name.clone()
+    if w.book.guards[i].tier == RUNNER { return "$name: I carry the ammo, I don't stand guard." }
+    let said = if sneaks { w.order(b, id, .Crew { gun: .None }) } else if look.route.len() >= 2 {
+        let said = w.patrol(b, id, look.route)
+        if w.book.guards[i].task == .Patrol { look.route = [] }
+        said
+    } else if w.book.guards[i].task == .Post { w.order(b, id, .Follow) } else { w.order(b, id, .Post) }
+    "$name: $said"
+}
+
+// ---- pages ----
+
+/// What lies in the dump at `at`, `.None` when it is gone or not for this boss.
+pub fn War.page_dump(w: War, b: u64, at: Spot, market: ic_market.Market) -> Option<ic_ui.Page> {
+    let .Some(d) = w.dump(at) else { return .None }
+    if !w.dump_open(d, b) { return .None }
+    let p = ic_ui.Page.new("Ammo dump")
+    let total = w.book.dumps[d].total()
+    p.widgets.push(.Bar { label: "Stored", value: total, max: DUMP_ROOM, tone: .Plain })
+    if total == 0 { p.text("Empty. Store ammo here; runners carry it to your guns.", .Muted) }
+    let lines: Vec<ic_ui.Line> = []
+    for i in 0..w.book.dumps[d].stock.len() {
+        let s = w.book.dumps[d].stock[i]
+        lines.push(ic_ui.Line { a: i.to_i64(), cells: [market.item_name(s.0), "${s.1}", "take ${std.num.min(s.1, stack_of(s.0))}"], tone: .Plain, chosen: false })
+    }
+    if lines.len() > 0 { p.widgets.push(.List { verb: DO_TAKE, heads: ["Ammo", "Stored", ""], widths: [6, 2, 2], lines: lines, show: 9 }) }
+    p.button(DO_STORE, 0, 0, "Store all ammo from inventory")
+    .Some(p)
+}
+
+/// A click on that page.
+pub fn War.click_dump(mut w: War, b: u64, at: Spot, act: ic_ui.Action, held: [ic_market.Held], mut turn: Turn) -> str {
+    let .Some(d) = w.dump(at) else { return "" }
+    if !w.dump_open(d, b) { return "This ammo dump is not yours." }
+    let key = w.bosses[b].who.key
+    if act.verb == DO_STORE {
+        let n: i64 = 0
+        for h in held {
+            if !h.plain || !is_supply(h.item) { continue }
+            let got = w.book.dumps[d].put(h.item, h.count)
+            if got > 0 { turn.takes.push((key, h.slot, got)) }
+            n += got
+        }
+        return if n == 0 { "No ammo to store (or the dump is full)." } else { "Stored $n." }
+    }
+    let i = std.num.max(0, act.a).to_u64()
+    if act.verb != DO_TAKE || i >= w.book.dumps[d].stock.len() { return "" }
+    if w.bosses[b].room < 1 { return "Make room in your inventory first." }
+    let item = w.book.dumps[d].stock[i].0.clone()
+    let n = w.book.dumps[d].take(item, stack_of(item))
+    turn.gifts.push((key, ic_market.Gift { item: item, count: n, piece: ic_market.Piece {} }))
+    ""
+}
+
+/// The Ammo tab of the Security app.
+fn War.ammo_tab(w: War, mut p: ic_ui.Page, b: u64) {
+    let lines: Vec<ic_ui.Line> = []
+    for g in w.bosses[b].guns {
+        lines.push(ic_ui.Line { a: 0, cells: [g.name.clone(), "${g.at.x}, ${g.at.y}, ${g.at.z}", "${round(g.fill * 100.0)}%${if g.works { "" } else { " (offline)" }}"], tone: if g.fill < 0.25 { .Bad } else { .Plain }, chosen: false })
+    }
+    for d in w.book.dumps {
+        if d.owner == w.bosses[b].who.key { lines.push(ic_ui.Line { a: 0, cells: ["Ammo dump", "${d.at.x}, ${d.at.y}, ${d.at.z}", "${d.total()} stored"], tone: .Plain, chosen: false }) }
+    }
+    if lines.len() == 0 { p.text("You have no guns and no ammo dump yet.", .Muted) }
+    else { p.widgets.push(.List { verb: 0, heads: ["What", "Where", "Ammo"], widths: [4, 4, 3], lines: lines, show: 9 }) }
+    p.text("An ammo runner carries from a dump to every gun within 96 blocks of it, the emptiest first.", .Muted)
+}

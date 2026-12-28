@@ -1,0 +1,198 @@
+namespace ic_mesh
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The home planet in the sky of other worlds. It goes with the camera, as the sky does, far enough out that everything
+// else is in front of it: a globe that turns, a shell around it that is dark on the side away from the sun, and a rim of air.
+
+/// Which sky there is above, or below: none of ours, the one of the station, the Moon's.
+pub const SKY_NONE: u8 = 0u8
+pub const SKY_ORBIT: u8 = 1u8
+pub const SKY_MOON: u8 = 2u8
+
+const GLOBE_W: u64 = 1024
+const GLOBE_H: u64 = 512
+/// The part seen from the station again, four times as fine, in two halves of the way around: a picture has 2048 columns at most.
+/// It is painted over the globe a few rows a frame, from the middle outwards.
+const FINE_W: u64 = 2048
+const FINE_H: u64 = 960
+const FINE_UP: f32 = 0.7363108f32
+/// So long may the painting take in one frame.
+const FINE_NS: u64 = 1500000
+const SHADE_W: u64 = 4
+const SHADE_H: u64 = 64
+const GLOBE_RINGS: u64 = 48
+const GLOBE_SIDES: u64 = 96
+/// The numbers of a sky are as small as the original's; this makes blocks of them.
+const SKY_SCALE: f32 = 3.0f32
+/// The rim hangs a little nearer than the edge of the globe, to lie over it.
+const RIM_AT: f32 = 0.9f32
+
+/// `sun` is the angle that the world's `dimension_type` file gives; `tipped` puts the poles north and south.
+@derive(Copy)
+struct SkyLook { at: [f32; 3], radius: f32, sun: f32, turns: f64, tipped: bool }
+
+const ORBIT_SKY: SkyLook = SkyLook { at: [0.0f32, -130.0f32, 0.0f32], radius: 100.0f32, sun: 40.0f32, turns: 0.00127, tipped: true }
+const MOON_SKY: SkyLook = SkyLook { at: [-45.0f32, 62.0f32, -60.0f32], radius: 9.0f32, sun: 300.0f32, turns: 0.00095, tipped: false }
+
+@overflow(wrap)
+priv fn cell(x: i32, y: i32, z: i32) -> f32 {
+    let h = (x.to_u32() * 0x9E3779B1u32) ^ (y.to_u32() * 0x85EBCA77u32) ^ (z.to_u32() * 0xC2B2AE3Du32)
+    h = (h ^ (h >> 15u32)) * 0x2C1B3C6Du32
+    h = (h ^ (h >> 12u32)) * 0x297A2D39u32
+    ((h ^ (h >> 15u32)) & 0xFFFFu32).to_f32() / 65535.0f32
+}
+
+priv fn noise(x: f32, y: f32, z: f32) -> f32 {
+    let (i, j, k) = (std.f32.floor(x), std.f32.floor(y), std.f32.floor(z))
+    let (fx, fy, fz) = (x - i, y - j, z - k)
+    let (a, b, c) = (i.to_i32(), j.to_i32(), k.to_i32())
+    let out: f32 = 0.0f32
+    for dz in 0..2i32 {
+        for dy in 0..2i32 {
+            let row = cell(a, b + dy, c + dz) * (1.0f32 - fx) + cell(a + 1, b + dy, c + dz) * fx
+            out += row * (if dy == 1 { fy } else { 1.0f32 - fy }) * (if dz == 1 { fz } else { 1.0f32 - fz })
+        }
+    }
+    out
+}
+
+/// More than half of it is sea.
+const SHORE: f32 = 0.545f32
+
+/// How high the ground and how thick the cloud is: the broad shapes, which hardly change from one column to the next.
+priv fn broad(x: f32, y: f32, z: f32) -> (f32, f32) {
+    (noise(x * 2.3f32, y * 2.3f32, z * 2.3f32) * 0.55f32 + noise(x * 6.0f32, y * 6.0f32, z * 6.0f32) * 0.25f32,
+        noise(x * 4.0f32 + 9.0f32, y * 8.0f32, z * 4.0f32) * 0.55f32 + noise(x * 12.0f32, y * 18.0f32, z * 12.0f32) * 0.28f32)
+}
+
+/// Sea, land, ice and cloud on a place of the globe, as 0xRRGGBB00. `near` adds what only shows from the station.
+priv fn ground(x: f32, y: f32, z: f32, shape: (f32, f32), near: bool) -> u32 {
+    let land = shape.0 + noise(x * 17.0f32, y * 17.0f32, z * 17.0f32) * 0.13f32 + noise(x * 47.0f32, y * 47.0f32, z * 47.0f32) * 0.07f32
+    let cloud = shape.1 + noise(x * 38.0f32, y * 52.0f32, z * 38.0f32) * 0.17f32
+    if near {
+        let fine = noise(x * 131.0f32, y * 131.0f32, z * 131.0f32) - 0.5f32
+        let finest = noise(x * 330.0f32, y * 330.0f32, z * 330.0f32) - 0.5f32
+        land += fine * 0.05f32 + finest * 0.03f32
+        cloud += (noise(x * 97.0f32, y * 120.0f32, z * 97.0f32) - 0.5f32) * 0.16f32 + finest * 0.07f32
+    }
+    let c = if land < SHORE { blend(0x0B2F5E00u32, 0x2868A800u32, math.clamp01((land - 0.3f32) * 4.0f32)) }
+        else { blend(0x3F6B3500u32, 0x9A8A5800u32, math.clamp01((land - SHORE) * 7.0f32)) }
+    c = blend(c, 0xEDF3F800u32, math.clamp01((y.abs() - 0.82f32) * 12.0f32))
+    blend(c, 0xF4F7FA00u32, math.clamp01((cloud - 0.55f32) * 3.5f32))
+}
+
+/// The whole globe, south at the top, once around from +z over +x.
+pub fn globe_pixels() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(GLOBE_W * GLOBE_H * 4)
+    for row in 0..GLOBE_H {
+        let up = ((row.to_f32() + 0.5f32) / GLOBE_H.to_f32() - 0.5f32) * 3.1415927f32
+        globe_row(up, 0, GLOBE_W, GLOBE_W, false, mut out)
+    }
+    out
+}
+
+/// Pixels `from..to` of `all` around the globe at the angle `up`. The broad shapes are looked up at every eighth.
+priv fn globe_row(up: f32, from: u64, to: u64, all: u64, near: bool, mut out: Vec<u8>) {
+    let (y, flat) = (std.f32.sin(up), std.f32.cos(up))
+    let step = 6.2831853f32 / all.to_f32()
+    let old = (0.0f32, 0.0f32)
+    let next = broad(flat * std.f32.sin(from.to_f32() * step), y, flat * std.f32.cos(from.to_f32() * step))
+    for column in from..to {
+        let part = (column % 8).to_f32() * 0.125f32
+        if column % 8 == 0 {
+            let b = (column + 8).to_f32() * step
+            old = next
+            next = broad(flat * std.f32.sin(b), y, flat * std.f32.cos(b))
+        }
+        let a = (column.to_f32() + 0.5f32) * step
+        let c = ground(flat * std.f32.sin(a), y, flat * std.f32.cos(a), (old.0 + (next.0 - old.0) * part, old.1 + (next.1 - old.1) * part), near)
+        for shift in [24u32, 16u32, 8u32] { out.push(((c >> shift) & 255u32).to_u8()) }
+        out.push(255u8)
+    }
+}
+
+/// The `n`th row to be painted, from the middle outwards, and its pixels in one of the halves.
+pub fn fine_row(n: u64, half: u64, mut out: Vec<u8>) -> u64 {
+    let row = if n % 2 == 0 { FINE_H / 2 + n / 2 } else { FINE_H / 2 - 1 - n / 2 }
+    out.clear()
+    globe_row(((row.to_f32() + 0.5f32) / FINE_H.to_f32() * 2.0f32 - 1.0f32) * FINE_UP, half * FINE_W, (half + 1) * FINE_W, FINE_W * 2, true, mut out)
+    row
+}
+
+/// Left half: the dark, from the side away from the sun to the one under it. Right half: the rim, from outside to inside.
+pub fn shade_pixels() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(SHADE_W * SHADE_H * 4)
+    for row in 0..SHADE_H {
+        let k = (row.to_f32() + 0.5f32) / SHADE_H.to_f32()
+        let dark = 0.86f32 * (1.0f32 - math.clamp01(std.f32.sin((k - 0.5f32) * 3.1415927f32) * 1.6f32 + 0.55f32))
+        let air = if k < 0.5f32 { k * k * 4.0f32 } else { (1.0f32 - k) * (1.0f32 - k) * 4.0f32 }
+        for column in 0..SHADE_W {
+            let c = if column < SHADE_W / 2 { (dark * 255.0f32).to_u32() } else { 0x6FB4FF00u32 | (air * 210.0f32).to_u32() }
+            for shift in [24u32, 16u32, 8u32, 0u32] { out.push(((c >> shift) & 255u32).to_u8()) }
+        }
+    }
+    out
+}
+
+/// Rings around an axis: how far along it, how wide, how far down the picture. `turned` runs along +y, else along +z.
+/// `around` is the part of the way around it covers, from and to.
+priv fn rings_of(rings: [[f32; 3]], turned: bool, column: Option<f32>, around: (f32, f32)) -> Geometry {
+    let g = Geometry { verts: [], indices: [] }
+    for ring in rings {
+        for i in 0..GLOBE_SIDES + 1 {
+            let part = i.to_f32() / GLOBE_SIDES.to_f32()
+            let a = (around.0 + part * (around.1 - around.0)) * 6.2831853f32
+            let (c, s) = (std.f32.cos(a), std.f32.sin(a))
+            let n = if turned { mesh.oct_encode_snorm16(s * ring[1], ring[0], c * ring[1]) } else { mesh.oct_encode_snorm16(0.0f32, 0.0f32, 1.0f32) }
+            let raw: [u8; 32] = [0u8; 32]
+            let _ = mesh.write_vertex32_le(mut raw, 0, mesh.Vertex32 {
+                pos: if turned { [s * ring[1], ring[0], c * ring[1]] } else { [c * ring[1], s * ring[1], ring[0]] }, oct_norm_tan: [n.0, n.1, 0i16, 32767i16],
+                uv: [((column ?? part) * 65535.0f32).to_u16(), (math.clamp01(ring[2]) * 65535.0f32).to_u16()], joints: [0u8; 4], weights: [255u8, 0u8, 0u8, 0u8] })
+            for b in raw { g.verts.push(b) }
+        }
+    }
+    let step = (GLOBE_SIDES + 1).to_u32()
+    for r in 0..(rings.len() - 1).to_u32() {
+        for i in 0..GLOBE_SIDES.to_u32() {
+            let a = r * step + i
+            for k in [a, a + 1u32, a + step + 1u32, a, a + step + 1u32, a + step] { g.indices.push(k) }
+        }
+    }
+    g
+}
+
+/// 0 the globe, 1 and 2 the halves of its finer picture, 3 the shell of night, whose sun is at +y, 4 the rim, which looks along +z.
+pub fn planet_shape(which: u64) -> Geometry {
+    if which == 4 { return rings_of([[0.0f32, 1.07f32, 0.0f32], [0.0f32, 1.0f32, 0.5f32], [0.0f32, 0.9f32, 1.0f32]], false, .Some(0.75f32), (0.0f32, 1.0f32)) }
+    let rings: Vec<[f32; 3]> = []
+    for i in 0..GLOBE_RINGS + 1 {
+        let k = i.to_f32() / GLOBE_RINGS.to_f32()
+        let half = which == 1 || which == 2
+        let up = if half { (k * 2.0f32 - 1.0f32) * FINE_UP } else { (k - 0.5f32) * 3.1415927f32 }
+        rings.push([std.f32.sin(up), if !half && (i == 0 || i == GLOBE_RINGS) { 0.0f32 } else { std.f32.cos(up) }, k])
+    }
+    rings_of(rings, true, if which == 3 { .Some(0.25f32) } else { .None }, if which == 1 { (0.0f32, 0.5f32) } else if which == 2 { (0.5f32, 1.0f32) } else { (0.0f32, 1.0f32) })
+}
+
+/// The planet as it hangs in that sky.
+pub fn draw_planet(meshes: [u32; 5], sky: u8, now: f64, mut items: Vec<DrawItem>) {
+    if sky == SKY_NONE || meshes[0] == 0u32 { return }
+    let look = if sky == SKY_ORBIT { ORBIT_SKY } else { MOON_SKY }
+    let far = std.f32.sqrt(look.at[0] * look.at[0] + look.at[1] * look.at[1] + look.at[2] * look.at[2])
+    let turn = now * look.turns
+    let spin = rotq(1u8, ((turn - std.f64.floor(turn)) * 360.0).to_f32())
+    let globe = DrawItem { mesh: meshes[0], x: look.at[0] * SKY_SCALE, y: look.at[1] * SKY_SCALE, z: look.at[2] * SKY_SCALE,
+        quat_q: if look.tipped { fqmul(rotq(0u8, 90.0f32), spin) } else { spin }, scale: look.radius * SKY_SCALE,
+        tint: 0xFFFFFFFFu32, light_blk: 240u8, light_sky: 240u8, emissive: 0u8, flags: DI_UNSHADED }
+    items.push(globe)
+    // Meshes are drawn in the order they were made in, so the night still falls on this.
+    if sky == SKY_ORBIT { for i in 1..3u64 { items.push(DrawItem { mesh: meshes[i], scale: globe.scale * 1.002f32, flags: DI_UNSHADED | DI_TRANSLUCENT, ..globe }) } }
+    items.push(DrawItem { mesh: meshes[3], quat_q: rotq(2u8, look.sun), scale: globe.scale * 1.004f32, flags: DI_UNSHADED | DI_TRANSLUCENT, ..globe })
+    // What is seen of a ball ends before its middle.
+    let part = look.radius / far
+    let near = (1.0f32 - part * part) * RIM_AT
+    let edge = globe.scale * std.f32.sqrt(1.0f32 - part * part) * RIM_AT
+    let yaw = std.f32.atan2(-look.at[0], -look.at[2]) * 57.29578f32
+    let pitch = std.f32.asin(look.at[1] / far) * 57.29578f32
+    items.push(DrawItem { mesh: meshes[4], x: globe.x * near, y: globe.y * near, z: globe.z * near, quat_q: fqmul(rotq(1u8, yaw), rotq(0u8, pitch)), scale: edge,
+        flags: DI_UNSHADED | DI_TRANSLUCENT, ..globe })
+}

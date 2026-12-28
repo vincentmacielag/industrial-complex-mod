@@ -1,0 +1,261 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What a store holds, the names of chips and medicines, and locked cabinets.
+@derive(bind.Pack)
+pub struct Bin {
+    pub at: Place,
+    pub items: Vec<Stack>,
+    /// How full it was last drawn.
+    pub fill: u8,
+    /// Of a storage workbench: the nine places to craft in, which only its screen reaches.
+    pub grid: Vec<Stack> = []
+}
+
+pub fn Bin.new(at: Place, n: u64) -> Bin {
+    Bin { at: at, items: empty_stacks(n), fill: 0, grid: [] }
+}
+
+/// A backpack is a store that stands nowhere: at its own number in a dimension no game has. The item carries the number.
+pub const BAG_DIM: i32 = -99
+
+pub fn Tables.is_bag(t: Tables, item: u32) -> bool { item > 0 && t.machine_map.lookup(t.items.ids[item.to_u64()]) is .Some(k) && t.machines[k.to_u64()].kind == "BAG" }
+
+/// The number of the backpack `st`, which it gets when it is opened for the first time; `.None` when there are too many.
+pub fn Work.bag(mut w: Work, st: Stack) -> Option<u16> {
+    if st.wear > 0 && w.cell_at(BAG_DIM, Pos.new(st.wear.to_i64(), 0, 0)) is .Some(_) { return .Some(st.wear) }
+    let last: i64 = 0
+    for b in w.containers { if b.at.dim == BAG_DIM { last = std.num.max(last, b.at.pos.x) } }
+    if last >= u16.MAX.to_i64() { return .None }
+    let _ = w.put(Place { kind: w.t.machine(w.t.items.ids[st.id.to_u64()]), pos: Pos.new(last + 1, 0, 0), face: 0, dim: BAG_DIM })
+    .Some((last + 1).to_u16())
+}
+
+/// What it shows from outside: the item it holds most of, and how full it is out of 1.
+pub fn Bin.look(b: Bin, t: Tables) -> (u32, f64) {
+    let fill: f64 = 0.0
+    let best: u32 = 0
+    let most: u32 = 0
+    for stack in b.items {
+        if stack.is_empty() {
+            continue
+        }
+        fill += stack.count.to_f64() / t.items.max_stack[stack.id.to_u64()].to_f64()
+        let sum: u32 = 0
+        for other in b.items {
+            if other.id == stack.id {
+                sum += other.count
+            }
+        }
+        if sum > most {
+            most = sum
+            best = stack.id
+        }
+    }
+    (best, std.num.min(fill / 54.0, 1.0))
+}
+
+/// What a comparator reads from a storage unit, 0 to 15 as from a chest; `.None` for what is no such unit.
+pub fn Work.signal(w: Work, i: u64) -> Option<u8> {
+    let b = w.containers[i]
+    let def = w.t.machines[b.at.kind.to_u64()]
+    if b.at.dim == BAG_DIM || b.items.len() == 0 || def.id == "part_bin" || def.kind.len() > 0 && def.kind != "SHELF" { return .None }
+    let sum: f64 = 0.0
+    for s in b.items { if !s.is_empty() { sum += s.count.to_f64() / std.num.min(w.t.items.max_stack[s.id.to_u64()].to_f64(), 64.0) } }
+    .Some(if sum == 0.0 { 0 } else { 1 + std.f64.floor(sum / b.items.len().to_f64() * 14.0).to_u8() })
+}
+
+pub fn vec_insert(mut stacks: Vec<Stack>, tables: Tables, stack: Stack) -> Stack {
+    if stack.is_empty() {
+        return stack
+    }
+    let limit = tables.items.max_stack[stack.id.to_u64()]
+    let remaining = stack
+    for pass in 0..2 {
+        for i in 0..stacks.len() {
+            if remaining.is_empty() {
+                break
+            }
+            let cur = stacks[i]
+            if pass == 0 && !cur.is_empty() && cur.same(remaining) && cur.count < limit {
+                let n = std.num.min(limit - cur.count, remaining.count)
+                stacks[i] = cur.with_count(cur.count + n)
+                remaining = remaining.with_count(remaining.count - n)
+            } else if pass == 1 && cur.is_empty() {
+                let n = std.num.min(limit, remaining.count)
+                stacks[i] = remaining.with_count(n)
+                remaining = remaining.with_count(remaining.count - n)
+            }
+        }
+    }
+    remaining
+}
+
+fn vec_room(stacks: Vec<Stack>, tables: Tables, stack: Stack) -> u64 {
+    let lim = tables.items.max_stack[stack.id.to_u64()]
+    let n: u64 = 0
+    for c in stacks {
+        if c.is_empty() {
+            n += lim.to_u64()
+        } else if c.same(stack) {
+            n += (lim - c.count).to_u64()
+        }
+    }
+    n
+}
+
+/// How a stack looks on a screen.
+pub fn Tables.shown(t: Tables, s: Stack) -> ic_ui.Stack {
+    if s.is_empty() { return ic_ui.Stack {} }
+    let i = s.id.to_u64()
+    ic_ui.Stack { item: t.items.hashes[i], count: s.count, grade: s.grade, wear: s.wear, max_wear: t.items.ins_dur[i], inspected: s.inspected }
+}
+@derive(Copy, bind.Pack)
+pub struct Cabinet {
+    pub pos: Pos,
+    pub dim: i32,
+    pub kind: u8,
+    pub open: bool,
+    pub due: i64,
+    pub hq: bool,
+}
+
+@derive(bind.Pack)
+pub struct Cut {
+    pub player: str,
+    pub pos: Pos,
+    pub dim: i32,
+    pub start: i64,
+    pub total: i64
+}
+
+pub fn cabinet_cut_ticks(kind: u8, tool: str) -> i64 {
+    if kind == 0 {
+        if tool == "thermal_drill" {
+            60
+        } else if tool == "bolt_cutters" {
+            80
+        } else {
+            -1
+        }
+    } else if kind == 1 {
+        if tool == "thermal_drill" {
+            120
+        } else {
+            -1
+        }
+    } else if kind == 2 {
+        if tool == "thermal_drill" {
+            160
+        } else {
+            -1
+        }
+    } else if kind == 3 {
+        0
+    } else {
+        -1
+    }
+}
+
+pub fn cabinet_need(kind: u8) -> str {
+    if kind == 0 {
+        "bolt cutters or a thermal drill"
+    } else if kind == 1 || kind == 2 {
+        "a thermal drill"
+    } else {
+        "nothing"
+    }
+}
+
+fn add_loot(mut out: Vec<Stack>, tables: Tables, id: str, n: u32) {
+    if n == 0 {
+        return
+    }
+    let iid = tables.item(id)
+    if iid != 0 {
+        out.push(Stack.of(iid, n))
+    }
+}
+
+// Loot pools by cabinet kind: 0 drugs, 1 hot pharma, 2 data, 3 cash; HQ cash varies.
+pub fn cabinet_open(mut w: Work, idx: u64, tables: Tables) -> Vec<Stack> {
+    let c = w.cabinets[idx]
+    c.open = true
+    c.due = w.time + if c.hq {
+        72000
+    } else {
+        36000
+    }
+    w.cabinets[idx] = c
+    w.town_dirty = true
+    let r = ic_core.Rng.new(w.seed + w.time + c.pos.x * 31 + c.pos.z)
+    let out: Vec<Stack> = []
+    if c.kind == 0 {
+        let pool: [str; 7] = ["painkillers", "antidote", "quick_heal", "quick_heal",
+            "adrenaline_shot", "stim_shot", "night_eye_drops"]
+        let n = 3 + r.next_int(3)
+        for _i in 0..n {
+            let pick = pool[r.next_int(7)]
+            add_loot(mut out, tables, pick, 1 + r.next_int(3).to_u32())
+        }
+        if r.next_int(5) == 0 {
+            add_loot(mut out, tables, "trauma_kit", 1)
+        }
+        add_loot(mut out, tables, "hot_rx_stock", 1 + r.next_int(2).to_u32())
+    } else if c.kind == 1 {
+        add_loot(mut out, tables, "hot_pharma", 2 + r.next_int(2).to_u32())
+        add_loot(mut out, tables, "trauma_kit", 1 + r.next_int(2).to_u32())
+        if r.next_int(10) < 3 {
+            add_loot(mut out, tables, "hot_prototype", 1)
+        }
+    } else if c.kind == 2 {
+        add_loot(mut out, tables, "hot_pharma_data", 1 + r.next_int(2).to_u32())
+        if r.next_int(10) < 6 {
+            add_loot(mut out, tables, "hot_prototype", 1)
+        }
+        add_loot(mut out, tables, "cash_bundle", 2000 + r.next_int(4000).to_u32())
+    } else {
+        add_loot(mut out, tables, "cash_bundle", if c.hq {
+            1500
+        } else {
+            400 + r.next_int(1100).to_u32()
+        })
+    }
+    out
+}
+
+pub fn cabinet_minutes_left(w: Work, idx: u64) -> i64 {
+    let c = w.cabinets[idx]
+    if c.due <= w.time {
+        return 1
+    }
+    std.num.max((c.due - w.time + 1199) / 1200, 1)
+}
+
+// Closed cabinets can be looted; opened ones refill only after due time.
+pub fn cabinet_can_loot(w: Work, idx: u64) -> bool {
+    let c = w.cabinets[idx]
+    !c.open || w.time >= c.due
+}
+
+pub fn cabinet_check(mut w: Work, idx: u64) -> bool {
+    if cabinet_can_loot(w, idx) {
+        w.cabinets[idx].open = false
+        true
+    } else {
+        false
+    }
+}
+
+pub fn tick_cabinets(mut w: Work) -> u32 {
+    let n: u32 = 0
+    if w.time % 100 == 31 {
+        for i in 0..w.cabinets.len() {
+            if w.cabinets[i].open && w.time >= w.cabinets[i].due {
+                w.cabinets[i].open = false
+                n += 1
+            }
+        }
+    }
+    n
+}
+

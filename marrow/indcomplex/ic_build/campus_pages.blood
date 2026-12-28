@@ -1,0 +1,355 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The Sites app: the player's build orders, a new one with its plan seen from above, and one order step by step.
+
+pub const NEW_BUILD: u32 = 40
+pub const OPEN_ORDER: u32 = 41
+pub const CLEAR_ORDER: u32 = 42
+pub const PICK_LAND: u32 = 43
+pub const PICK_LAYOUT: u32 = 44
+pub const PICK_FIRM: u32 = 45
+pub const PICK_FRONT: u32 = 46
+pub const PICK_LOOK: u32 = 47
+pub const SURVEY: u32 = 48
+pub const SHOW_GONE: u32 = 49
+pub const TALL: u32 = 50
+pub const CONFIRM: u32 = 51
+pub const PAY: u32 = 52
+pub const PICK_SLOT: u32 = 53
+pub const SKIP: u32 = 54
+pub const DROP: u32 = 55
+pub const LAUNCH_SITE: u32 = 74
+
+const map_side: i64 = 72
+const map_grass: u8 = 0
+const map_road: u8 = 1
+const map_parking: u8 = 2
+const map_power: u8 = 3
+const map_building: u8 = 4
+const map_fence: u8 = 5
+const map_done: u8 = 6
+const map_waiting: u8 = 7
+const map_working: u8 = 8
+const map_nothing: u8 = 9
+const map_colors: [u32; 10] = [0x2E4A2EFF, 0x555555FF, 0x9A9A9AFF, 0xB08A40FF, 0xB8C4D0FF, 0xD0D0D0FF, 0x80D080FF, 0xE0A040FF, 0xE0E060FF, 0x161B22FF]
+
+/// Land the player may build on, or a dock for a headquarters.
+pub struct Plot { pub deed: u64, pub area: ic_site.Area, pub dock: bool = false }
+
+pub fn Plot.name(p: Plot) -> str {
+    let (x, z) = p.area.middle()
+    "${if p.dock { "Dock lot" } else { "Land" }} at $x, $z"
+}
+
+/// What one player is choosing in the app.
+pub struct Draft {
+    pub land: u64 = 0
+    pub what: u64 = 0
+    pub firm: u64 = 0
+    pub front: i64 = 0
+    pub look: u64 = 0
+    /// About the order they look at.
+    pub order: u64 = 0
+    pub gone: bool = false
+    pub tall: bool = false
+    pub slot: u64 = 0
+    /// About equipment: the building, the spot, and whether packages leave their generators out.
+    pub target: i64 = 0
+    pub spot: u64 = 0
+    pub no_generators: bool = false
+}
+
+/// The firms that put up buildings.
+pub fn Book.site_firms(b: Book) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.firms.len() { if b.firms[i].buildings { out.push(i) } }
+    out
+}
+
+/// What is chosen: a layout, or a building of its own.
+pub enum Choice { Whole { layout: u64 }, Single { piece: str } }
+
+pub fn Draft.choice(d: Draft, layouts: Vec<Layout>) -> Choice {
+    let n = d.what % (layouts.len() + SINGLES.len())
+    if n < layouts.len() { .Whole { layout: n } } else { .Single { piece: SINGLES[n - layouts.len()].clone() } }
+}
+
+fn Choice.pieces(c: Choice, layouts: Vec<Layout>) -> Vec<str> {
+    match c {
+        .Whole { layout } => layouts[layout].parts.map { p => p.piece.clone() },
+        .Single { piece } => [piece.clone()],
+    }
+}
+
+/// The number of the chosen look, 0 for the standard one.
+pub fn Draft.look_number(d: Draft, b: Book, layouts: Vec<Layout>) -> i64 {
+    let looks = d.looks(b, layouts)
+    let n = d.look % (looks.len() + 1)
+    if n == 0 { 0 } else { looks[n - 1] }
+}
+
+fn Draft.looks(d: Draft, b: Book, layouts: Vec<Layout>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for id in d.choice(layouts).pieces(layouts) {
+        let .Some(p) = b.piece(id) else { continue }
+        for look in b.pieces[p].looks { if look >= first_look && !out.contains(look) { out.push(look) } }
+    }
+    out.sort()
+    out
+}
+
+/// A picture of `wide` blocks from above.
+struct Drawing { cells: Vec<u8>, markers: Vec<ic_ui.Marker>, wide: i64 }
+
+fn Drawing.new(a: ic_site.Area) -> Drawing {
+    let wide = std.num.max(a.width(), a.depth())
+    let cells: Vec<u8> = []
+    for j in 0..map_side { for i in 0..map_side { cells.push(if i * wide / map_side < a.width() && j * wide / map_side < a.depth() { map_grass } else { map_nothing }) } }
+    Drawing { cells: cells, markers: [], wide: wide }
+}
+
+fn Drawing.fill(mut d: Drawing, r: ic_site.Area, color: u8, name: str) {
+    let (x0, z0) = (std.num.clamp(r.x0 * map_side / d.wide, 0, map_side - 1), std.num.clamp(r.z0 * map_side / d.wide, 0, map_side - 1))
+    let (x1, z1) = (std.num.clamp((r.x1 + 1) * map_side / d.wide - 1, x0, map_side - 1), std.num.clamp((r.z1 + 1) * map_side / d.wide - 1, z0, map_side - 1))
+    for z in z0..z1 + 1 { for x in x0..x1 + 1 { d.cells[(z * map_side + x).to_u64()] = color } }
+    if name == "" { return }
+    d.markers.push(ic_ui.Marker { x: (x0 + x1 + 1).to_f64().to_f32() / 2.0, y: (z0 + z1 + 1).to_f64().to_f32() / 2.0, label: name.clone(), tone: .Plain, a: -1 })
+}
+
+fn Drawing.ring(mut d: Drawing, r: ic_site.Area, color: u8) {
+    d.fill(ic_site.Area { z1: r.z0, ..r }, color, "")
+    d.fill(ic_site.Area { z0: r.z1, ..r }, color, "")
+    d.fill(ic_site.Area { x1: r.x0, ..r }, color, "")
+    d.fill(ic_site.Area { x0: r.x1, ..r }, color, "")
+}
+
+fn Drawing.show(d: Drawing, mut p: ic_ui.Page) {
+    p.widgets.push(.Map { verb: 0, across: map_side.to_u16(), cells: d.cells.clone(), palette: map_colors.to_vec(), markers: d.markers.clone() })
+}
+
+fn paving_color(s: Step) -> u8 { match s { .Road => map_road, .Parking => map_parking, .Power => map_power, _ => map_building } }
+
+// ---- the list ----
+
+/// The orders on the list: open ones first, the newest on top. `sees` tells whose the player sees.
+pub fn listed(orders: Vec<Order>, sees: (Order) -> bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for open in [true, false] {
+        let i = orders.len()
+        while i > 0 {
+            i -= 1
+            if orders[i].is_open() == open && !orders[i].cleared && sees(orders[i]) { out.push(i) }
+        }
+    }
+    out
+}
+
+pub fn Order.title(o: Order, b: Book, layouts: Vec<Layout>) -> str {
+    if index_by(layouts, { l => l.id == o.layout }) is .Some(i) { return layouts[i].label.clone() }
+    for s in o.slots { if s.step == .Building { return b.slot_name(s) } }
+    "Build order"
+}
+
+pub fn sites_page(b: Book, layouts: Vec<Layout>, orders: Vec<Order>, sees: (Order) -> bool, manages: (Order) -> bool) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Sites")
+    p.button(NEW_BUILD, 0, 0, "New build")
+    p.button(EQUIP, 0, 0, "Equipment")
+    p.button(LAUNCH_SITE, 0, 0, "Launch Site")
+    let rows = listed(orders, sees)
+    if rows.is_empty() { p.text("No build orders yet. Press New build to have builders put up a headquarters or a whole site on your land.", .Muted) }
+    for i in rows {
+        let o = orders[i]
+        p.bar("${o.title(b, layouts)} (order ${o.id})", o.percent(), 100, if o.is_open() { .Warn } else { .Good })
+        p.text(o.status(), .Muted)
+        p.button(OPEN_ORDER, o.id.to_i64(), 0, "Open")
+        if !o.is_open() && manages(o) { p.button(CLEAR_ORDER, o.id.to_i64(), 0, "Clear") }
+    }
+    p
+}
+
+// ---- a new order ----
+
+pub fn Draft.act(mut d: Draft, verb: u32, a: i64) {
+    let n = std.num.max(a, 0).to_u64()
+    if verb == PICK_LAND { d.land = n }
+    if verb == PICK_FIRM { d.firm += 1 }
+    if verb == PICK_FRONT { d.front = (d.front + 1) & 3 }
+    if verb == PICK_LOOK { d.look += 1 }
+    if verb == SHOW_GONE { d.gone = !d.gone }
+    if verb == TALL { d.tall = !d.tall }
+    if verb == PICK_SLOT { d.slot = n }
+    if verb == PICK_SPOT { d.spot = n }
+    if verb == GENERATORS { d.no_generators = !d.no_generators }
+    if verb == PICK_TARGET {
+        d.target = a
+        d.spot = 0
+    }
+    if verb == PICK_LAYOUT {
+        d.what = n
+        d.look = 0
+    }
+}
+
+/// A layout from above, its buildings with these names or their own.
+fn Book.sketch(b: Book, l: Layout, front: i64, names: Vec<str>) -> Drawing {
+    let out = Drawing.new(ic_site.Area { x0: 0, z0: 0, x1: l.side - 1, z1: l.side - 1 })
+    for (step, a) in l.paved { out.fill(faced_area(a, l.side, front), paving_color(step), "") }
+    if l.fence { out.ring(ic_site.Area { x0: slope, z0: slope, x1: l.side - 1 - slope, z1: l.side - 1 - slope }, map_fence) }
+    for n in 0..l.parts.len() {
+        let part = l.parts[n]
+        let (wide, deep, _) = b.size(part.piece, 0, 0) ?? (3, 3, 0)
+        let (w, d) = if part.rot & 1 == 1 { (deep, wide) } else { (wide, deep) }
+        let a = ic_site.Area { x0: part.x - w / 2, z0: part.z - d / 2, x1: part.x + w / 2, z1: part.z + d / 2 }
+        let name = if w <= 3 { "" } else if n < names.len() { names[n].clone() } else { part_name(b, part, true) }
+        out.fill(faced_area(a, l.side, front), map_building, name)
+    }
+    out
+}
+
+fn part_name(b: Book, part: Part, has_price: bool) -> str {
+    let mark = if part.decoration { " (decoration)" } else { "" }
+    if is_block(part.piece) { return if has_price { "${block_title(part.piece)}$mark" } else { "${block_title(part.piece)} (not on this server)" } }
+    if b.piece(part.piece) is .Some(i) { "${b.pieces[i].label}$mark" } else { "${part.piece.replace("_", " ")} (not on this server)" }
+}
+
+pub fn Draft.new_page(d: Draft, b: Book, layouts: Vec<Layout>, plots: Vec<Plot>, list_price: (str) -> Option<i64>) -> ic_ui.Page {
+    let p = ic_ui.Page.new("New build")
+    let firms = b.site_firms()
+    if plots.is_empty() {
+        p.text("Builders work on your own deeded land or your own dock lot, and you have neither yet. Buy land first.", .Muted)
+        return p
+    }
+    if firms.is_empty() || layouts.is_empty() {
+        p.text("There are no builder firms or plans on this server.", .Muted)
+        return p
+    }
+    let plot = plots[d.land % plots.len()]
+    let firm = b.firms[firms[d.firm % firms.len()]]
+    let choice = d.choice(layouts)
+    let looks = d.looks(b, layouts)
+    let look = d.look_number(b, layouts)
+    p.widgets.push(.Split { shares: [48, 52] })
+    let lines: Vec<ic_ui.Line> = []
+    let chosen = d.what % (layouts.len() + SINGLES.len())
+    for i in 0..layouts.len() { lines.push(ic_ui.Line { a: i.to_i64(), cells: [layouts[i].label.clone(), "${layouts[i].side} x ${layouts[i].side}"], chosen: i == chosen }) }
+    for i in 0..SINGLES.len() {
+        let .Some(n) = b.piece(SINGLES[i]) else { continue }
+        let (w, z, _) = b.size(SINGLES[i], 0, 0) ?? (0, 0, 0)
+        lines.push(ic_ui.Line { a: (layouts.len() + i).to_i64(), cells: [b.pieces[n].label.clone(), "$w x $z"], chosen: layouts.len() + i == chosen })
+    }
+    p.widgets.push(.List { verb: PICK_LAYOUT, heads: ["What", "Blocks"], widths: [70, 30], lines: lines, show: 8 })
+    p.row(plot.name(), "${plot.area.width()} x ${plot.area.depth()}", .Plain)
+    if plots.len() > 1 { p.button(PICK_LAND, ((d.land + 1) % plots.len()).to_i64(), 0, "Other land") }
+    p.row("Firm", firm.name, .Plain)
+    p.button(PICK_FIRM, 0, 0, "Another firm")
+    p.row("Front faces", FRONTS[(d.front & 3).to_u64()], .Plain)
+    p.button(PICK_FRONT, 0, 0, "Turn")
+    if !looks.is_empty() {
+        p.row("Look", if look == 0 { "Standard" } else { look_names[(look - first_look).to_u64() % look_names.len()] }, .Plain)
+        p.button(PICK_LOOK, 0, 0, "Another look")
+        // of a layout the first building that comes in this look
+        for id in choice.pieces(layouts) {
+            if b.piece(id) is .Some(i) && b.pieces[i].looks.any({ n => if look == 0 { n >= first_look } else { n == look } }) {
+                show_look(mut p, b.pieces[i], look)
+                break
+            }
+        }
+    }
+    p.widgets.push(.Next)
+    let why = ""
+    match choice {
+        .Whole { layout } => {
+            let l = layouts[layout]
+            let base = rounded((l.side * l.side).to_f64() * ground_per_block)
+            let names: Vec<str> = []
+            for part in l.parts {
+                names.push(part_name(b, part, list_price(part.piece) is .Some(_)))
+                if b.piece(part.piece) is .Some(i) { base += b.pieces[i].base[0] }
+            }
+            b.sketch(l, d.front, names).show(mut p)
+            p.text("About ${ic_core.money(rounded(base.to_f64() * firm.mult))}. Needs ${l.side} x ${l.side} blocks. The exact price comes with the survey.", .Plain)
+            p.text(std.text.join(names, ", "), .Muted)
+            if plot.dock || plot.area.width() < l.side || plot.area.depth() < l.side { why = too_small }
+        },
+        .Single { piece } => {
+            let (w, z, _) = b.size(piece, 0, if look == 0 { 0 } else { look }) ?? b.size(piece, 0, 0) ?? (1, 1, 0)
+            let side = std.num.max(w, z) + 8
+            let drawing = Drawing.new(ic_site.Area { x0: 0, z0: 0, x1: side - 1, z1: side - 1 })
+            let at = b.piece(piece) ?? 0
+            drawing.fill(faced_area(ic_site.Area { x0: 4, z0: 4, x1: 3 + w, z1: 3 + z }, side, d.front), map_building, b.pieces[at].label)
+            drawing.show(mut p)
+            p.text("About ${ic_core.money(rounded(b.pieces[at].base[0].to_f64() * firm.mult))} plus site work. It is $w x $z blocks and is built around the spot you stand on.", .Plain)
+        },
+    }
+    if why != "" { p.text(why, .Bad) }
+    p.button_if(SURVEY, 0, 0, "Survey the ground (free)", why)
+    p.widgets.push(.End)
+    p
+}
+
+// ---- one order ----
+
+fn slot_right(s: Slot) -> (str, ic_ui.Tone) {
+    match s.state {
+        .Done => ("done", .Good),
+        .Skipped => ("left out", .Muted),
+        .Waiting => ("waiting", .Warn),
+        .Working => ("${s.percent()}%", .Accent),
+        .Planned => (ic_core.money(s.price), .Plain),
+    }
+}
+
+/// `mine`: may be paid, skipped and confirmed, not only cancelled. `equip` is its first building that takes equipment. `block_name` is a block's name for a player.
+pub fn Draft.order_page(d: Draft, b: Book, layouts: Vec<Layout>, o: Order, mine: bool, equip: Option<i64>, block_name: (str) -> str) -> ic_ui.Page {
+    let p = ic_ui.Page.new("${o.title(b, layouts)} (order ${o.id}, ${o.percent()}%)")
+    p.widgets.push(.Split { shares: [62, 38] })
+    p.text(o.status(), .Warn)
+    if o.note != "" { p.text(o.note, .Bad) }
+    if mine && equip is .Some(key) { p.button(EQUIP, key, 0, "With equipment") }
+    let review = o.phase == .Review
+    if review { p.text("Price ${ic_core.money(o.total)}. ${ic_core.money(o.deposit())} is taken when you confirm; the rest is needed stage by stage.", .Plain) }
+    if o.phase == .Active {
+        p.text("Price ${ic_core.money(o.total)}. Site account ${ic_core.money(o.account)}, spent ${ic_core.money(o.spent)}, still to pay ${ic_core.money(o.still_needed())}.", .Plain)
+    }
+    // what gets removed comes first
+    let gone = review && !d.gone
+    if review { p.button(SHOW_GONE, 0, 0, if gone { "Show the plan of work" } else { "Show what gets removed" }) }
+    if !mine && o.is_open() { p.text("Somebody else ordered this on your land. You can cancel it; unused money goes back to them.", .Muted) }
+    if mine && review {
+        p.button(TALL, 0, 0, "${if d.tall { "[x]" } else { "[ ]" }} Also remove natural blocks above the ground")
+        p.button(CONFIRM, o.id.to_i64(), 0, "Confirm and pay")
+    }
+    if mine && o.phase == .Active {
+        if d.slot < o.slots.len() && o.slots[d.slot].step.is_piece() && !o.slots[d.slot].is_over() { p.button_ask(SKIP, o.id.to_i64(), d.slot.to_i64(), "Skip: ${b.slot_name(o.slots[d.slot])}", "") }
+        p.button_if(PAY, o.id.to_i64(), 0, "Pay next ${ic_core.money(o.next_needed())}", if o.next_needed() > 0 { "" } else { "The next stage is paid for already." })
+        p.button_if(PAY, o.id.to_i64(), -1, "Pay all ${ic_core.money(o.still_needed())}", if o.still_needed() > 0 { "" } else { "The whole order is paid for already." })
+    }
+    if o.phase == .Active { p.button_ask(DROP, o.id.to_i64(), 0, "Cancel order: ${ic_core.money(o.refundable())} back", "") } else if o.is_open() { p.button(DROP, o.id.to_i64(), 0, "Drop this order") }
+    // last, so that a long one never pushes a button off the page
+    let lines: Vec<ic_ui.Line> = []
+    if gone {
+        for r in o.removals {
+            if lines.len() == 60 { break }
+            let more = if r.tall { " (above the ground, only if ticked)" } else { "" }
+            lines.push(ic_ui.Line { a: 0, cells: ["${r.count} x ${block_name(r.block)}$more"], tone: if r.tall { .Warn } else { .Plain } })
+        }
+        if lines.is_empty() { p.text("Nothing gets removed: only empty ground is built on.", .Muted) } else { p.widgets.push(.List { verb: 0, heads: ["Gets removed"], widths: [100], lines: lines, show: 6 }) }
+    } else {
+        for i in 0..o.slots.len() {
+            let (right, tone) = slot_right(o.slots[i])
+            lines.push(ic_ui.Line { a: i.to_i64(), cells: [b.slot_name(o.slots[i]), right], tone: tone, chosen: i == d.slot && o.phase == .Active })
+        }
+        p.widgets.push(.List { verb: if o.phase == .Active { PICK_SLOT } else { 0 }, heads: ["Step", "Price"], widths: [70, 30], lines: lines, show: 6 })
+    }
+    p.widgets.push(.Next)
+    let drawing = Drawing.new(o.area)
+    for s in o.slots {
+        if s.step.stage() < 2 || s.step == .Foundation || s.state == .Skipped { continue }
+        let color = match s.state { .Done => map_done, .Waiting => map_waiting, .Working => map_working, _ => paving_color(s.step) }
+        let r = ic_site.Area { x0: s.area.x0 - o.area.x0, z0: s.area.z0 - o.area.z0, x1: s.area.x1 - o.area.x0, z1: s.area.z1 - o.area.z0 }
+        if s.step == .Fence { drawing.ring(r, if s.state == .Planned { map_fence } else { color }) } else { drawing.fill(r, color, if s.step == .Building { b.slot_name(s) } else { "" }) }
+    }
+    drawing.show(mut p)
+    p.widgets.push(.End)
+    p
+}

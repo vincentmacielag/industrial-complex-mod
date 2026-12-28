@@ -1,0 +1,169 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// How coaster track joins up when a piece is laid: it bends towards its neighbours, climbs to one that lies a block
+// higher, and turns those that have an end free towards itself. The same as the game does with rails.
+
+/// The blocks around a new piece that have a say: five wide and seven high, the new one in the middle.
+pub const PATCH_WIDE: i64 = 5
+pub const PATCH_HIGH: i64 = 7
+
+pub struct Patch { pub x: i64, pub y: i64, pub z: i64, pub pieces: Vec<Piece>, changed: Vec<u64> }
+
+/// `x`, `y`, `z` is the lowest block to the north west; `pieces` go east, then south, then up.
+pub fn Patch.new(x: i64, y: i64, z: i64, move pieces: Vec<Piece>) -> Patch { Patch { x: x, y: y, z: z, pieces: pieces, changed: [] } }
+
+@derive(Copy, Eq)
+struct Spot { x: i64, y: i64, z: i64 }
+
+/// A piece with the two places it leads to.
+@derive(Copy)
+struct Joint { at: Spot, bends: bool, links: [Spot; 3], n: u64 }
+
+fn Patch.index(p: Patch, s: Spot) -> Option<u64> {
+    let (a, b, c) = (s.x - p.x, s.y - p.y, s.z - p.z)
+    if a < 0 || a >= PATCH_WIDE || b < 0 || b >= PATCH_HIGH || c < 0 || c >= PATCH_WIDE { return .None }
+    .Some(((b * PATCH_WIDE + c) * PATCH_WIDE + a).to_u64())
+}
+
+fn Patch.piece(p: Patch, s: Spot) -> Piece { match p.index(s) { .Some(i) => p.pieces[i], .None => Piece {} } }
+
+fn Patch.is_track(p: Patch, x: i64, y: i64, z: i64) -> bool { p.piece(Spot { x: x, y: y, z: z }).is_track() }
+
+fn Patch.put(mut p: Patch, s: Spot, shape: u8) {
+    let .Some(i) = p.index(s) else { return }
+    p.pieces[i] = Piece { shape: shape, ..p.pieces[i] }
+    if !p.changed.contains(i) { p.changed.push(i) }
+}
+
+/// The two ends of a shape as places, in the order the game keeps them.
+fn links_of(s: Spot, shape: u8) -> [Spot; 3] {
+    let (n, e) = (Spot { z: s.z - 1, ..s }, Spot { x: s.x + 1, ..s })
+    let (south, w) = (Spot { z: s.z + 1, ..s }, Spot { x: s.x - 1, ..s })
+    let (a, b) = match shape {
+        0 => (n, south),
+        1 => (w, e),
+        2 => (w, Spot { y: s.y + 1, ..e }),
+        3 => (Spot { y: s.y + 1, ..w }, e),
+        4 => (Spot { y: s.y + 1, ..n }, south),
+        5 => (n, Spot { y: s.y + 1, ..south }),
+        6 => (e, south),
+        7 => (w, south),
+        8 => (w, n),
+        _ => (e, n),
+    }
+    [a, b, b]
+}
+
+fn Patch.joint(p: Patch, s: Spot) -> Joint {
+    let here = p.piece(s)
+    Joint { at: s, bends: here.part == .Track || here.part == .Rail, links: links_of(s, here.shape), n: 2 }
+}
+
+/// The piece at a place, or right above or below it.
+fn Patch.joint_near(p: Patch, s: Spot) -> Option<Joint> {
+    for up in [0i64, 1, -1] {
+        let q = Spot { y: s.y + up, ..s }
+        if p.piece(q).is_track() { return .Some(p.joint(q)) }
+    }
+    .None
+}
+
+fn Joint.leads_to(j: Joint, s: Spot) -> bool {
+    for i in 0..j.n { if j.links[i].x == s.x && j.links[i].z == s.z { return true } }
+    false
+}
+
+/// Lets go of the ends that lead to nothing that leads back.
+fn Patch.settle(p: Patch, mut j: Joint) {
+    let kept: u64 = 0
+    for i in 0..j.n {
+        if p.joint_near(j.links[i]) is .Some(o) && o.leads_to(j.at) {
+            j.links[kept] = o.at
+            kept += 1
+        }
+    }
+    j.n = kept
+}
+
+fn Joint.takes(j: Joint, s: Spot) -> bool { j.leads_to(s) || j.n != 2 }
+
+/// Whether the neighbour on a side would join a piece at `s`.
+fn Patch.wants(p: Patch, side: Spot, s: Spot) -> bool {
+    let .Some(found) = p.joint_near(side) else { return false }
+    let j = found
+    p.settle(mut j)
+    j.takes(s)
+}
+
+/// A level piece climbs to one that lies a block higher at either end.
+fn Patch.climb(p: Patch, s: Spot, flat: u8) -> u8 {
+    let out = flat
+    if flat == 0 {
+        if p.is_track(s.x, s.y + 1, s.z - 1) { out = 4 }
+        if p.is_track(s.x, s.y + 1, s.z + 1) { out = 5 }
+    } else if flat == 1 {
+        if p.is_track(s.x + 1, s.y + 1, s.z) { out = 2 }
+        if p.is_track(s.x - 1, s.y + 1, s.z) { out = 3 }
+    }
+    out
+}
+
+/// Joins up the piece in the middle, which lies as `first` says by itself.
+fn Patch.lay(mut p: Patch, s: Spot, first: u8) {
+    let bends = p.joint(s).bends
+    let n = p.wants(Spot { z: s.z - 1, ..s }, s)
+    let south = p.wants(Spot { z: s.z + 1, ..s }, s)
+    let w = p.wants(Spot { x: s.x - 1, ..s }, s)
+    let e = p.wants(Spot { x: s.x + 1, ..s }, s)
+    let (along_z, along_x) = (n || south, w || e)
+    let shape = if along_z && !along_x { 0 } else if along_x && !along_z { 1 } else { first }
+    if bends && along_z && along_x {
+        // with three or four neighbours the later of these wins
+        if n && w { shape = 8 }
+        if n && e { shape = 9 }
+        if south && w { shape = 7 }
+        if south && e { shape = 6 }
+    }
+    // one that nobody wants to join stays level
+    if along_z || along_x { shape = p.climb(s, shape) }
+    p.put(s, shape)
+    for link in links_of(s, shape)[0..2] {
+        let .Some(found) = p.joint_near(link) else { continue }
+        let j = found
+        p.settle(mut j)
+        if j.takes(s) { p.turn_to(j, s) }
+    }
+}
+
+/// Turns a neighbour so that it leads to `s` as well.
+fn Patch.turn_to(mut p: Patch, j: Joint, s: Spot) {
+    let to = j
+    to.links[to.n] = s
+    to.n += 1
+    let at = j.at
+    let n = to.leads_to(Spot { z: at.z - 1, ..at })
+    let south = to.leads_to(Spot { z: at.z + 1, ..at })
+    let w = to.leads_to(Spot { x: at.x - 1, ..at })
+    let e = to.leads_to(Spot { x: at.x + 1, ..at })
+    let shape: u8 = if w || e { 1 } else { 0 }
+    if j.bends {
+        if south && e && !n && !w { shape = 6 }
+        if south && w && !n && !e { shape = 7 }
+        if n && w && !south && !e { shape = 8 }
+        if n && e && !south && !w { shape = 9 }
+    }
+    p.put(at, p.climb(at, shape))
+}
+
+/// Lays the piece in the middle, along the south or, with `first` 1, along the east. Gives every piece that lies
+/// differently now, the new one first.
+pub fn Patch.join(mut p: Patch, first: u8) -> Vec<(i64, i64, i64, Piece)> {
+    let s = Spot { x: p.x + PATCH_WIDE / 2, y: p.y + PATCH_HIGH / 2, z: p.z + PATCH_WIDE / 2 }
+    p.lay(s, first)
+    let out: Vec<(i64, i64, i64, Piece)> = []
+    for i in p.changed {
+        let k = i.to_i64()
+        out.push((p.x + k % PATCH_WIDE, p.y + k / (PATCH_WIDE * PATCH_WIDE), p.z + k / PATCH_WIDE % PATCH_WIDE, p.pieces[i]))
+    }
+    out
+}

@@ -1,0 +1,485 @@
+namespace ic_people
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Everybody who is out and about, in one table: residents, staff, workers, guards, soldiers, crews. An area gives an
+// order as plain data; one state machine carries every order out. Near players people walk a route block by block,
+// elsewhere they are simply where the order wants them once they had the time to get there.
+
+/// What somebody does at the place of their order.
+@derive(Copy, Eq)
+pub enum Goal {
+    Stand,
+    Stroll,
+    Work,
+    Sit,
+    Sleep,
+    Guard,
+    Carry,
+    Drive,
+    Flee,
+}
+
+@derive(Copy, Eq)
+pub enum Act {
+    /// At the place, doing what the goal says.
+    Doing,
+    /// Wants a route and waits for its turn.
+    Asking,
+    Walking,
+    /// Lets a car pass.
+    Waiting,
+    /// No way there: tries again later.
+    Stuck,
+    /// Nobody is near: gets there by the clock.
+    Away,
+}
+
+/// The role of hired people, who stay at their work whatever happens.
+pub const STEADY: u16 = 65535
+
+@derive(Copy)
+pub struct Order {
+    pub role: u16
+    pub place: Block
+    pub goal: Goal
+    /// Blocks per tick, see `walk_speed`.
+    pub speed: f64
+}
+
+@derive(Copy)
+pub struct Body {
+    pub id: u32
+    pub order: Order
+    pub act: Act
+    pub dim: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub near: bool
+    /// Another area puts them where they are, see `Crowd.fix`.
+    pub fixed: bool = false
+    pub route: u16
+    pub leg: u16
+    pub tries: u8
+    /// When a wait ends, or when somebody far away arrives.
+    pub until: i64
+    pub scared_until: i64
+    /// Their number of looks while they are on the scene, else `UNDRESSED`.
+    pub look: u32
+    /// Turns their legs made, as the scene shows them.
+    pub stride: f64
+}
+
+pub const UNDRESSED: u32 = 0xFFFFFFFF
+
+@derive(Copy)
+pub struct Watcher {
+    pub dim: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(Copy)
+pub struct Car {
+    pub dim: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vz: f64
+}
+
+pub const NEAR_BLOCKS: f64 = 96.0
+const LEAVE_BLOCKS: f64 = 112.0
+const LOOK_AGAIN: u64 = 20
+const CAR_CHECK: u64 = 4
+const STUCK_TICKS: i64 = 100
+const WAIT_TICKS: i64 = 10
+const MAX_TRIES: u8 = 5
+const LOOKS_PER_TICK: u64 = 16
+const NOBODY: u64 = 4294967295
+
+pub struct Crowd {
+    pub bodies: Vec<Body>
+    pub walk: Walk
+    index_of: Map<u32, u64>
+    /// Who waits for a route, a ring of body ids.
+    asking: Vec<u32>
+    ask_head: u64
+    ask_count: u64
+}
+
+/// The most who can wait for a route at once; the others ask again a moment later.
+const ASK_RING: u64 = 4096
+
+pub fn Crowd.new() -> Crowd {
+    Crowd { bodies: [], walk: Walk.new(), index_of: Map.new(), asking: Vec.filled<u32>(ASK_RING, 0),
+        ask_head: 0, ask_count: 0 }
+}
+
+/// Ground speed in blocks per tick of a mob with this movement speed attribute and path speed: what the original's walk at.
+pub fn walk_speed(attribute: f64, modifier: f64) -> f64 {
+    let push = attribute * modifier
+    push * push / (1.0 - 0.6 * 0.91)
+}
+
+pub fn body_block(body: Body) -> Block {
+    block(body.dim, std.f64.floor(body.x).to_i32(), std.f64.floor(body.y + 0.5).to_i32(), std.f64.floor(body.z).to_i32())
+}
+
+fn stand_at(mut body: Body, at: Block) {
+    body.dim = at.dim
+    body.x = at.x.to_f64() + 0.5
+    body.y = at.y.to_f64()
+    body.z = at.z.to_f64() + 0.5
+}
+
+pub fn Crowd.find(crowd: Crowd, id: u32) -> Option<u64> {
+    crowd.index_of.lookup(id)
+}
+
+/// Puts somebody new in the world, already at `at`.
+pub fn Crowd.add(mut crowd: Crowd, id: u32, at: Block, yaw: f32, order: Order) {
+    if crowd.index_of.contains(id) { return }
+    let body = Body { id: id, order: order, act: .Away, dim: at.dim, x: 0.0, y: 0.0, z: 0.0, yaw: yaw, near: false,
+        route: NO_ROUTE.to_u16(), leg: 0, tries: 0, until: 0, scared_until: 0, look: UNDRESSED, stride: 0.0 }
+    stand_at(mut body, at)
+    if at_place(body) { body.act = .Doing }
+    crowd.index_of.insert(id, crowd.bodies.len())
+    crowd.bodies.push(body)
+}
+
+pub fn Crowd.remove(mut crowd: Crowd, id: u32) {
+    let .Some(index) = crowd.index_of.remove(id) else { return }
+    drop_route(mut crowd, index)
+    let last = crowd.bodies.len() - 1
+    if index != last {
+        let moved = crowd.bodies[last]
+        crowd.bodies[index] = moved
+        crowd.index_of.insert(moved.id, index)
+    }
+    let _ = crowd.bodies.try_remove(last)
+}
+
+fn at_place(body: Body) -> bool {
+    let want = body.order.place
+    let dx = body.x - want.x.to_f64() - 0.5
+    let dy = body.y - want.y.to_f64()
+    let dz = body.z - want.z.to_f64() - 0.5
+    body.dim == want.dim && dx * dx + dy * dy + dz * dz < 1.0
+}
+
+fn drop_route(mut crowd: Crowd, index: u64) {
+    let route = crowd.bodies[index].route.to_u64()
+    if route == NO_ROUTE { return }
+    crowd.walk.leave(route)
+    crowd.bodies[index].route = NO_ROUTE.to_u16()
+}
+
+fn ask(mut crowd: Crowd, index: u64, now: i64) {
+    drop_route(mut crowd, index)
+    if crowd.ask_count == ASK_RING {
+        crowd.bodies[index].act = .Stuck
+        crowd.bodies[index].until = now + WAIT_TICKS
+        return
+    }
+    crowd.asking[(crowd.ask_head + crowd.ask_count) % ASK_RING] = crowd.bodies[index].id
+    crowd.ask_count += 1
+    crowd.bodies[index].act = .Asking
+}
+
+// Sets out for the place of the order, on foot or by the clock.
+fn set_out(mut crowd: Crowd, index: u64, now: i64) {
+    let body = crowd.bodies[index]
+    if at_place(body) {
+        drop_route(mut crowd, index)
+        crowd.bodies[index].act = .Doing
+        return
+    }
+    if body.near && body.dim == body.order.place.dim {
+        if body.act != .Asking { ask(mut crowd, index, now) }
+        return
+    }
+    drop_route(mut crowd, index)
+    let blocks = std.f64.sqrt(block_dist_sqr(body_block(body), body.order.place))
+    crowd.bodies[index].act = .Away
+    crowd.bodies[index].until = now + (blocks / body.order.speed).to_i64()
+}
+
+/// Puts somebody exactly there, for the deck of a ship or a cabin in the air, and keeps them from walking until `let_go`.
+/// Call it every tick while the place moves.
+pub fn Crowd.fix(mut crowd: Crowd, id: u32, x: f64, y: f64, z: f64, yaw: f32) -> bool {
+    let .Some(index) = crowd.index_of.lookup(id) else { return false }
+    drop_route(mut crowd, index)
+    let body = crowd.bodies[index]
+    body.x = x
+    body.y = y
+    body.z = z
+    body.yaw = yaw
+    body.act = .Doing
+    body.fixed = true
+    crowd.bodies[index] = body
+    true
+}
+
+/// Somebody built or broke a block: whoever is on a way past it looks for a new one.
+pub fn Crowd.block_changed(mut crowd: Crowd, at: Block, now: i64) {
+    crowd.walk.block_changed(at)
+    for index in 0..crowd.bodies.len() {
+        let body = crowd.bodies[index]
+        if body.act != .Walking && body.act != .Waiting || body.route.to_u64() == NO_ROUTE { continue }
+        if crowd.walk.ended(body.route.to_u64()) { ask(mut crowd, index, now) }
+    }
+}
+
+/// From the next tick on they carry out their last order again.
+pub fn Crowd.let_go(mut crowd: Crowd, id: u32) {
+    let .Some(index) = crowd.index_of.lookup(id) else { return }
+    if !crowd.bodies[index].fixed { return }
+    crowd.bodies[index].fixed = false
+    crowd.bodies[index].tries = 0
+    crowd.bodies[index].until = 0
+    crowd.bodies[index].act = .Stuck
+}
+
+/// Gives an order; somebody `fixed` remembers it for later. The same order again changes nothing, and somebody who runs for their life does not listen.
+pub fn Crowd.give(mut crowd: Crowd, id: u32, order: Order, now: i64) -> bool {
+    let .Some(index) = crowd.index_of.lookup(id) else { return false }
+    let body = crowd.bodies[index]
+    if order.goal != .Flee && now < body.scared_until { return false }
+    let same = same_block(body.order.place, order.place)
+    crowd.bodies[index].order = order
+    if same || body.fixed { return true }
+    crowd.bodies[index].tries = 0
+    set_out(mut crowd, index, now)
+    true
+}
+
+/// A shot, a robbery, an explosion: whoever `brave` does not name by role runs away from it for twenty seconds.
+pub fn Crowd.alarm(mut crowd: Crowd, at: Block, radius: f64, brave: Vec<bool>, now: i64) -> u64 {
+    let scared: u64 = 0
+    for index in 0..crowd.bodies.len() {
+        let body = crowd.bodies[index]
+        if body.dim != at.dim || !body.near || body.fixed { continue }
+        let role = body.order.role.to_u64()
+        if body.order.role == STEADY || role < brave.len() && brave[role] { continue }
+        let dx = body.x - at.x.to_f64()
+        let dy = body.y - at.y.to_f64()
+        let dz = body.z - at.z.to_f64()
+        let blocks = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        if blocks > radius { continue }
+        let away = 24.0 / std.num.max(blocks, 0.5)
+        let here = body_block(body)
+        let far = block(at.dim, here.x + (dx * away).to_i32(), here.y, here.z + (dz * away).to_i32())
+        crowd.bodies[index].scared_until = now + 400
+        let run = Order { role: body.order.role, place: far, goal: .Flee, speed: walk_speed(0.25, 1.3) }
+        let _ = crowd.give(body.id, run, now)
+        scared += 1
+    }
+    scared
+}
+
+fn nearest_sqr(body: Body, watchers: [Watcher]) -> f64 {
+    let best: f64 = 1.0e18
+    for watcher in watchers {
+        if watcher.dim != body.dim { continue }
+        let dx = watcher.x - body.x
+        let dz = watcher.z - body.z
+        best = std.num.min(best, dx * dx + dz * dz)
+    }
+    best
+}
+
+const LANE_SQR: f64 = 2.25
+
+// Whether a car will be where somebody is about to step before they are across its lane.
+fn car_comes(body: Body, next: Block, cars: [Car]) -> bool {
+    let to_x = next.x.to_f64() + 0.5 - body.x
+    let to_z = next.z.to_f64() + 0.5 - body.z
+    let part = 1.5 / std.num.max(std.f64.sqrt(to_x * to_x + to_z * to_z), 1.5)
+    let x = body.x + to_x * part
+    let z = body.z + to_z * part
+    let crossing = std.num.clamp(3.5 / body.order.speed, 20.0, 80.0)
+    for car in cars {
+        if car.dim != body.dim || std.f64.abs(car.y - body.y) > 4.0 { continue }
+        let speed_sqr = car.vx * car.vx + car.vz * car.vz
+        if speed_sqr < 0.0025 { continue }
+        let dx = x - car.x
+        let dz = z - car.z
+        let ahead = std.num.clamp((dx * car.vx + dz * car.vz) / speed_sqr, 0.0, crossing)
+        let miss_x = dx - car.vx * ahead
+        let miss_z = dz - car.vz * ahead
+        if miss_x * miss_x + miss_z * miss_z > LANE_SQR { continue }
+        // somebody already in the way goes on: standing still there would be worse
+        let own_x = body.x - car.x - car.vx * ahead
+        let own_z = body.z - car.z - car.vz * ahead
+        if own_x * own_x + own_z * own_z > LANE_SQR { return true }
+    }
+    false
+}
+
+fn arrived(mut crowd: Crowd, index: u64, now: i64) {
+    let whole = crowd.walk.routes[crowd.bodies[index].route.to_u64()].whole
+    if whole || at_place(crowd.bodies[index]) {
+        drop_route(mut crowd, index)
+        crowd.bodies[index].act = .Doing
+        crowd.bodies[index].tries = 0
+    } else {
+        ask(mut crowd, index, now)
+    }
+}
+
+fn step(mut crowd: Crowd, index: u64, cars: [Car], check_cars: bool, now: i64) {
+    let body = crowd.bodies[index]
+    let route = body.route.to_u64()
+    let next = crowd.walk.point(route, body.leg.to_u64())
+    if check_cars && car_comes(body, next, cars) {
+        crowd.bodies[index].act = .Waiting
+        crowd.bodies[index].until = now + WAIT_TICKS
+        return
+    }
+    let dx = next.x.to_f64() + 0.5 - body.x
+    let dz = next.z.to_f64() + 0.5 - body.z
+    let blocks = std.f64.sqrt(dx * dx + dz * dz)
+    let speed = body.order.speed
+    if blocks <= speed {
+        stand_at(mut body, next)
+        body.leg += 1
+        crowd.bodies[index] = body
+        if body.leg.to_u32() >= crowd.walk.routes[route].len { arrived(mut crowd, index, now) }
+        return
+    }
+    body.x += dx / blocks * speed
+    body.z += dz / blocks * speed
+    // steps go up before the edge and down after it
+    let rise = next.y.to_f64() - body.y
+    if rise > 0.0 && blocks < 0.9 { body.y += std.num.min(rise, 0.25) }
+    if rise < 0.0 && blocks < 0.45 { body.y += std.num.max(rise, -0.4) }
+    crowd.bodies[index] = body
+}
+
+fn turn(mut body: Body, walk: Walk) {
+    let next = walk.point(body.route.to_u64(), body.leg.to_u64())
+    let dx = next.x.to_f64() + 0.5 - body.x
+    let dz = next.z.to_f64() + 0.5 - body.z
+    if dx * dx + dz * dz < 0.01 { return }
+    let want = std.f64.atan2(-dx, dz) * 57.29577951308232
+    let off = want - body.yaw.to_f64()
+    off -= std.f64.floor((off + 180.0) / 360.0) * 360.0
+    let yaw = body.yaw.to_f64() + std.num.clamp(off, -30.0, 30.0)
+    body.yaw = (yaw - std.f64.floor((yaw + 180.0) / 360.0) * 360.0).to_f32()
+}
+
+// Somebody came near a player, or no player is near any more.
+fn look_around(mut crowd: Crowd, index: u64, watchers: [Watcher], now: i64) {
+    let body = crowd.bodies[index]
+    let limit = if body.near { LEAVE_BLOCKS } else { NEAR_BLOCKS }
+    let near = nearest_sqr(body, watchers) < limit * limit
+    if near == body.near { return }
+    crowd.bodies[index].near = near
+    if body.act == .Doing { return }
+    crowd.bodies[index].tries = 0
+    if !near && body.order.goal == .Flee {
+        // nobody sees them any more: they stop where they are
+        drop_route(mut crowd, index)
+        crowd.bodies[index].order.place = body_block(body)
+        crowd.bodies[index].act = .Doing
+        return
+    }
+    if !near && body.act == .Asking { crowd.bodies[index].act = .Stuck }
+    set_out(mut crowd, index, now)
+}
+
+/// One server tick. Routes are made apart from this, see `routes`.
+pub fn Crowd.tick(mut crowd: Crowd, now: i64, watchers: [Watcher], cars: [Car]) {
+    let look = jmod(now, LOOK_AGAIN.to_i64()).to_u64()
+    let check = jmod(now, CAR_CHECK.to_i64()).to_u64()
+    for index in 0..crowd.bodies.len() {
+        if index % LOOK_AGAIN == look { look_around(mut crowd, index, watchers, now) }
+        match crowd.bodies[index].act {
+            .Walking => {
+                step(mut crowd, index, cars, index % CAR_CHECK == check, now)
+                if crowd.bodies[index].act == .Walking { turn(mut crowd.bodies[index], crowd.walk) }
+            },
+            .Waiting => if now >= crowd.bodies[index].until {
+                let body = crowd.bodies[index]
+                if car_comes(body, crowd.walk.point(body.route.to_u64(), body.leg.to_u64()), cars) {
+                    crowd.bodies[index].until = now + WAIT_TICKS
+                } else {
+                    crowd.bodies[index].act = .Walking
+                }
+            },
+            .Stuck => if now >= crowd.bodies[index].until { set_out(mut crowd, index, now) },
+            .Away => if now >= crowd.bodies[index].until {
+                stand_at(mut crowd.bodies[index], crowd.bodies[index].order.place)
+                crowd.bodies[index].act = .Doing
+            },
+            .Doing | .Asking => {},
+        }
+    }
+}
+
+fn follow(mut crowd: Crowd, index: u64, joined: Joined) {
+    crowd.bodies[index].route = joined.route.to_u16()
+    crowd.bodies[index].leg = (joined.leg + 1).to_u16()
+    crowd.bodies[index].act = .Walking
+}
+
+/// Finds routes for whoever waits for one, as many as a tick can pay for. Some: they need blocks that are not there
+/// yet, and nobody searched in this tick. The caller then hands the WINDOW x SLAB_HEIGHT x WINDOW blocks from that corner on to `walk.load`.
+pub fn Crowd.routes(mut crowd: Crowd, now: i64) -> Option<Block> {
+    let before = crowd.walk.places
+    let searched = false
+    let wanted: Option<Block> = .None
+    for _turn in 0..std.num.min(crowd.ask_count, LOOKS_PER_TICK) {
+        let id = crowd.asking[crowd.ask_head]
+        let index = crowd.index_of.lookup(id) ?? NOBODY
+        let most = if index != NOBODY && crowd.bodies[index].order.role == STEADY { STAFF_PLACES } else { TOWN_PLACES }
+        // several short searches, but together never more than one long one
+        if searched && crowd.walk.places - before + most.to_u64() > STAFF_PLACES.to_u64() { return .None }
+        crowd.ask_head = (crowd.ask_head + 1) % ASK_RING
+        crowd.ask_count -= 1
+        if index == NOBODY || crowd.bodies[index].act != .Asking { continue }
+        let from = body_block(crowd.bodies[index])
+        let goal = crowd.bodies[index].order.place
+        if crowd.walk.join(from, goal, now) is .Some(joined) {
+            follow(mut crowd, index, joined)
+            continue
+        }
+        let corner = window_corner(from, goal)
+        if crowd.walk.loaded(corner, now) {
+            search(mut crowd, index, from, goal, most, now)
+            searched = true
+            continue
+        }
+        if wanted is .None { wanted = .Some(corner) }
+        crowd.asking[(crowd.ask_head + crowd.ask_count) % ASK_RING] = id
+        crowd.ask_count += 1
+    }
+    let .Some(corner) = wanted else { return .None }
+    // whoever needs the box that is there comes first
+    if searched { return .None }
+    // a box that is on its way comes first, whoever it is for
+    if crowd.walk.slabs == 0 || crowd.walk.slabs == SLABS { crowd.walk.begin(corner) }
+    let slab = crowd.walk.corner
+    slab.y += (crowd.walk.slabs * SLAB_HEIGHT).to_i32()
+    .Some(slab)
+}
+
+fn search(mut crowd: Crowd, index: u64, from: Block, goal: Block, most: u32, now: i64) {
+    if crowd.walk.search(from, goal, most, now) is .Some(joined) {
+        follow(mut crowd, index, joined)
+        return
+    }
+    if crowd.bodies[index].order.goal == .Flee {
+        // cornered: stays there until it is over
+        crowd.bodies[index].order.place = from
+        crowd.bodies[index].act = .Doing
+        return
+    }
+    let tries = crowd.bodies[index].tries
+    crowd.bodies[index].act = .Stuck
+    crowd.bodies[index].tries = std.num.min(tries + 1, MAX_TRIES)
+    crowd.bodies[index].until = now + STUCK_TICKS * (tries.to_i64() + 1)
+}

@@ -1,0 +1,273 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The underworld as screens: the app on the tablet with every crime group, the places a player has found
+// and the runner who sells for them; the desk of a fence; and the counter of a launderer.
+
+pub const DO_GANG: u32 = 60
+pub const DO_TICK: u32 = 61
+pub const DO_TICK_ALL: u32 = 62
+pub const DO_RUNNER: u32 = 63
+pub const DO_FENCE_SELL: u32 = 64
+pub const DO_FENCE_LOOT: u32 = 65
+pub const DO_JOB: u32 = 66
+pub const DO_LAUNDER: u32 = 67
+
+/// Where a player deals with the underworld. Each place only does what its own screen offers.
+@derive(Copy, Eq)
+pub enum Den { Tablet, Fence, Launderer }
+
+/// A chest or another box on the player's own land, by a number that stays while they look at the page.
+@derive(Copy)
+pub struct Store { pub id: u64, pub at: Spot3 }
+
+/// What one player is looking at: a group, the slots ticked for the runner, and what the fence last said.
+/// `hired` are their couriers now; the host fills it in before a page or an act.
+pub struct UnderLook {
+    pub player: u64
+    pub gang: u64
+    pub ticked: Vec<u64>
+    pub heard: Vec<str>
+    pub offer: Option<UwJob>
+    pub hired: Vec<Courier>
+    pub stores: Vec<Store>
+    pub next_store: u64
+    /// When the host last looked for stores, 0 for never.
+    pub looked: i64
+}
+
+pub fn UnderLook.new(player: u64) -> UnderLook { UnderLook { player: player, gang: 0, ticked: [], heard: [], offer: .None, hired: [], stores: [], next_store: 0, looked: 0 } }
+
+/// Guards of a site who now go for a player. `fight` and `people` carry it out.
+@derive(Copy, Eq)
+pub struct GangOrder { pub site: i64, pub player: u64 }
+
+fn gang_tone(standing: i64) -> ic_ui.Tone {
+    if standing <= HOSTILE { .Bad } else if standing <= -15 { .Warn } else if standing < TRUSTED { .Plain } else { .Good }
+}
+
+fn goods_name(tables: Tables, item: str) -> str {
+    if hot_row(tables, item) is .Some(row) { return tables.hot_goods.text(row, 2).to_owned() }
+    if tables.jewelry.row(item) is .Some(row) { return tables.jewelry.text(row, 1).to_owned() }
+    for l in LOOT { if l.0 == item { return l.2.clone() } }
+    item.clone()
+}
+
+fn item_icon(item: str) -> u64 { ic_ui.item_id("indcomplex:$item") }
+
+/// Full, partly robbed, or when it fills again.
+fn stash_state(s: UwSite, now: i64) -> str {
+    if s.crates.len() == 0 { return "no stash" }
+    let looted = s.crates.filter { c => c.looted }.len()
+    if looted == 0 { return "full" }
+    if looted < s.crates.len() { return "partly looted" }
+    if s.next_restock > now { "restock in ${std.num.max(1, (s.next_restock - now) / MINUTE)} min" } else { "restocking" }
+}
+
+/// The Underworld app: tab 0 the groups, 1 the places found, 2 the runner.
+pub fn Realm.page_underworld(realm: Realm, tables: Tables, look: UnderLook, tab: u32, h: Hands, x: f64, z: f64, now: i64) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Underworld")
+    p.tabs = ["Groups", "Places", "Courier"]
+    p.tab = std.num.min(tab, 2)
+    if p.tab == 0 { groups_tab(realm, tables, mut p, look, now) }
+    else if p.tab == 1 { places_tab(realm, tables, mut p, look.player, now) }
+    else { runner_tab(realm, tables, mut p, look, realm.runner_loads(tables, look.player, h, x, z)) }
+    p
+}
+
+fn groups_tab(realm: Realm, tables: Tables, mut p: ic_ui.Page, look: UnderLook, now: i64) {
+    if realm.job_of(look.player) is .Some(j) { p.text(job_text(tables, realm.crime.jobs[j], now), .Accent) }
+    p.widgets.push(.Split { shares: [1, 1] })
+    let lines: Vec<ic_ui.Line> = []
+    for row in 0..tables.gangs.len() {
+        let id = tables.gangs.text(row, 0).to_owned()
+        let standing = realm.crime_standing(look.player, id)
+        lines.push(ic_ui.Line { a: row.to_i64(), cells: [gang_name(tables, id), gang_tier(tables, standing)], tone: gang_tone(standing), chosen: row == look.gang })
+    }
+    p.widgets.push(.List { verb: DO_GANG, heads: ["Group", "You are"], widths: [5, 3], lines: lines, show: 6 })
+    p.widgets.push(.Next)
+    let id = tables.gangs.text(look.gang, 0).to_owned()
+    let standing = realm.crime_standing(look.player, id)
+    let heat = realm.crime_heat(look.player, id)
+    p.heading(gang_name(tables, id))
+    p.text(gang_field(tables, id, 7), .Muted)
+    p.row("Standing", "${signed(standing)}, ${gang_tier(tables, standing)}", gang_tone(standing))
+    p.bar("Heat", heat, 100, if heat >= HUNTED { .Bad } else if heat >= 25 { .Warn } else { .Good })
+    if standing <= HOSTILE || heat >= HUNTED { p.text("Their guards attack you on sight.", .Bad) }
+    let homes: Vec<str> = []
+    for n in gang_list(tables, id, 5) { homes.push(nation_name(tables, n)) }
+    p.row("Home", std.text.join(homes, ", "), .Plain)
+    let rivals: Vec<str> = []
+    for r in gang_rivals(tables, id) { rivals.push(gang_name(tables, r)) }
+    p.row("Rivals", std.text.join(rivals, ", "), .Plain)
+    p.widgets.push(.End)
+    p.heading("Their fences pay you")
+    p.widgets.push(.List { verb: 0, heads: ["Goods", "Of the value"], widths: [3, 1], lines: price_lines(realm, tables, look.player, id), show: 5 })
+}
+
+fn price_lines(realm: Realm, tables: Tables, player: u64, gang: str) -> Vec<ic_ui.Line> {
+    let out: Vec<ic_ui.Line> = []
+    for b in realm.fence_buys(tables, player, gang) { out.push(ic_ui.Line { a: 0, cells: [b.0.clone(), "${b.1}%"] }) }
+    out
+}
+
+fn places_tab(realm: Realm, tables: Tables, mut p: ic_ui.Page, player: u64, now: i64) {
+    let lines: Vec<ic_ui.Line> = []
+    for s in realm.crime.sites {
+        if !realm.knows_stash(player, s.id) { continue }
+        lines.push(ic_ui.Line { a: s.id, cells: [gang_name(tables, s.faction), s.kind.replace("_", " "), "${s.x} ${s.z}", stash_state(s, now)], tone: gang_tone(realm.crime_standing(player, s.faction)) })
+    }
+    for h in realm.hideouts.houses {
+        if h.known.contains(player) { lines.push(ic_ui.Line { a: 0, cells: ["Crime syndicate", "hideout", "${h.front.x} ${h.front.z}", "Buys stolen goods"] }) }
+    }
+    if lines.len() == 0 {
+        p.text("You know none of their places yet. Listen to rumours in town, earn a fence's trust, or look around in back streets.", .Muted)
+        return
+    }
+    p.widgets.push(.List { verb: 0, heads: ["Group", "Place", "Where", "Stash"], widths: [5, 4, 4, 5], lines: lines, show: 12 })
+    p.text("Cut a crate open with bolt cutters or a thermal drill. The guards will not like it.", .Muted)
+}
+
+fn runner_tab(realm: Realm, tables: Tables, mut p: ic_ui.Page, look: UnderLook, loads: Vec<Load>) {
+    let who = realm.sender(look.player, look.hired)
+    p.text("Stolen goods go to whoever pays best. ${who.text}", if who.free { .Muted } else { .Warn })
+    for t in realm.crime.trips {
+        if t.player != look.player { continue }
+        let sale: i64 = 0
+        for i in t.items { sale += i.sale }
+        if t.back { p.text("${t.name}: bringing your goods back. Make room in your inventory.", .Warn) }
+        else { p.text("${t.name}: ${ic_core.money(sale - runner_cut(sale, t.cut))} due in about ${(t.left + 1199) / MINUTE} min.", .Accent) }
+    }
+    if loads.len() == 0 { p.text("Nothing to sell on you or in the chests on your own land.", .Plain); return }
+    let lines: Vec<ic_ui.Line> = []
+    let sale: i64 = 0
+    let n: i64 = 0
+    for l in loads {
+        let on = look.ticked.contains(l.slot)
+        if on { sale += l.parcel.sale; n += 1 }
+        lines.push(ic_ui.Line { a: l.slot.to_i64(), item: item_icon(l.parcel.item), chosen: on,
+            cells: ["${l.parcel.count} ${goods_name(tables, l.parcel.item)}", l.buyer.clone(), ic_core.money(l.parcel.sale), "${(l.seconds + 59) / 60} min"] })
+    }
+    p.widgets.push(.List { verb: DO_TICK, heads: ["Goods", "Buyer", "Pays", "Trip"], widths: [6, 6, 3, 2], lines: lines, show: 8 })
+    let get = sale - runner_cut(sale, who.cut)
+    p.row("You get", ic_core.money(get), .Good)
+    p.widgets.push(.Split { shares: [1, 1] })
+    p.button(DO_TICK_ALL, 0, 0, if n == loads.len().to_i64() { "Clear" } else { "Pick everything" })
+    p.widgets.push(.Next)
+    p.button_if(DO_RUNNER, get, 0, if who.hire != 0 { "Send ${who.name}" } else { "Send the runner" }, if !who.free { who.text.clone() } else if n == 0 { "Pick something to sell first" } else { "" })
+    p.widgets.push(.End)
+}
+
+/// What the desk at `at` would pay for the stolen goods in the player's pack.
+fn Realm.fence_quote(realm: Realm, tables: Tables, player: u64, gang: str, h: Hands) -> i64 {
+    let sum: i64 = 0
+    for s in h.held {
+        let .Some(row) = hot_row(tables, s.item) else { continue }
+        let from = gang_marked(tables, s.piece.paid)
+        if gang != "" && from == gang { continue }
+        sum += fence_pay(tables, gang, realm.crime_standing(player, gang), row, s.count, from)
+    }
+    sum
+}
+
+pub fn Realm.page_fence(realm: Realm, tables: Tables, look: UnderLook, h: Hands, at: Spot3) -> ic_ui.Page {
+    let gang = if realm.stash_near(at, 24) is .Some(i) { realm.crime.sites[i].faction.clone() } else { "" }
+    let p = ic_ui.Page.new(if gang == "" { "Pawn back room" } else { "${gang_name(tables, gang)} fence" })
+    let deals = true
+    if gang != "" {
+        let standing = realm.crime_standing(look.player, gang)
+        let heat = realm.crime_heat(look.player, gang)
+        deals = realm.fence_deals(look.player, gang)
+        p.row("Standing", "${signed(standing)}, ${gang_tier(tables, standing)}", gang_tone(standing))
+        p.bar("Heat", heat, 100, if heat >= HUNTED { .Bad } else { .Plain })
+    }
+    for line in look.heard { p.text(line, .Muted) }
+    let hot = realm.fence_quote(tables, look.player, gang, h)
+    let loot: i64 = 0
+    for s in h.held { loot += loot_value(tables, s) }
+    p.button_if(DO_FENCE_SELL, 0, 0, "Sell stolen goods: ${ic_core.money(hot)}", if !deals { "They will not deal with you now" } else if hot == 0 { "You carry none that they buy" } else { "" })
+    p.button_if(DO_FENCE_LOOT, 0, 0, "Sell loot for 70%: ${ic_core.money(rounded(loot.to_f64() * LOOT_RATE))}", if loot == 0 { "You carry no marked cash, gold, bonds or stolen jewels" } else { "" })
+    if look.offer is .Some(job) {
+        p.heading("A job")
+        p.text("Rob a ${gang_name(tables, job.target)} stash within 40 minutes for ${ic_core.money(job.pay)}.", .Plain)
+        p.button_if(DO_JOB, 0, 0, "Take the job", if realm.job_of(look.player) is .Some(_) { "You have a job already" } else { "" })
+    }
+    if gang != "" {
+        p.heading("What they pay")
+        p.widgets.push(.List { verb: 0, heads: ["Goods", "Of the value"], widths: [3, 1], lines: price_lines(realm, tables, look.player, gang), show: 5 })
+    }
+    p
+}
+
+pub fn Realm.page_launderer(realm: Realm, tables: Tables, player: u64, h: Hands) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Launderer")
+    let rep = realm.ledger_rep(player)
+    p.text(launder_words(rep), .Plain)
+    if rep < 10 { return p }
+    let sum: i64 = 0
+    for s in h.held { if s.item == "hot_cash" { sum += hot_unit(tables, s.item) * s.count } else if s.item == "cash_bundle" { sum += loot_value(tables, s) } }
+    p.row("Marked cash on you", ic_core.money(sum), .Plain)
+    p.button_if(DO_LAUNDER, 0, 0, "Clean it all: ${ic_core.money((sum.to_f64() * launder_rate(rep)).to_i64())}", if sum == 0 { "You carry no marked bundles or hot cash" } else { "" })
+    p
+}
+
+/// The player walks up to a fence desk: he looks them over once, and the screen keeps what he said.
+pub fn Realm.meet_fence(mut realm: Realm, tables: Tables, mut look: UnderLook, at: Spot3, now: i64, mut rng: ic_core.Rng) -> Deal {
+    let talk = realm.fence_talk(tables, look.player, at, now, mut rng)
+    // Standing, heat and prices have their own place on the screen.
+    look.heard = talk.deal.said.filter { line => !line.starts_with("== ") && !line.starts_with("Buys: ") }
+    look.offer = talk.offer
+    Deal { said: [], takes: [], gifts: [], guards: talk.deal.guards }
+}
+
+/// What the player does on one of these screens.
+pub fn Realm.underworld_act(mut realm: Realm, tables: Tables, mut market: ic_market.Market, mut look: UnderLook, den: Den, act: ic_ui.Action,
+    h: Hands, at: Spot3, now: i64, day: i64) -> Deal {
+    let d = Deal.new()
+    let me = look.player
+    if den == .Fence {
+        if act.verb == DO_FENCE_SELL { return realm.fence_sell(tables, mut market, me, h, at, day) }
+        if act.verb == DO_FENCE_LOOT { return loot_redeem(tables, mut market, me, h, day) }
+        if act.verb == DO_JOB && look.offer is .Some(job) {
+            d.said.push(realm.take_job(tables, job, now))
+            look.offer = .None
+        }
+        return d
+    }
+    if den == .Launderer { return if act.verb == DO_LAUNDER { realm.launder(tables, mut market, me, h, day) } else { d } }
+    if act.verb == DO_GANG && act.a >= 0 && act.a < tables.gangs.len().to_i64() { look.gang = act.a.to_u64() }
+    let loads = realm.runner_loads(tables, me, h, at.x.to_f64(), at.z.to_f64())
+    // A ticked slot that holds something else by now is no longer ticked.
+    look.ticked = look.ticked.filter { s => loads.any { l => l.slot == s } }
+    if act.verb == DO_TICK && act.a >= 0 {
+        let slot = act.a.to_u64()
+        if look.ticked.contains(slot) { look.ticked = look.ticked.filter { s => s != slot } }
+        else if loads.any({ l => l.slot == slot }) { look.ticked.push(slot) }
+    }
+    if act.verb == DO_TICK_ALL {
+        let all = look.ticked.len() == loads.len()
+        look.ticked = []
+        if !all { for l in loads { look.ticked.push(l.slot) } }
+    }
+    if act.verb == DO_RUNNER {
+        d = realm.runner_send(me, look.hired, loads, look.ticked, act.a)
+        if d.takes.len() > 0 { look.ticked = [] }
+    }
+    d
+}
+
+/// A new site of a group, with crates where the building has them. `site` calls this when it has built one.
+pub fn Realm.add_stash(mut realm: Realm, tables: Tables, gang: str, tier: i64, city: bool, at: Spot3, radius: i64, guards: i64, crates: Vec<(Spot3, bool)>,
+    mut rng: ic_core.Rng) -> i64 {
+    let plan = stash_site_plan(tables, tier)
+    let kind = "stash_house"
+    for row in 0..tables.stash_sites.len() { if table_int(tables.stash_sites, row, 0) == tier { kind = tables.stash_sites.text(row, 1).to_owned() } }
+    let id = realm.crime.next_site_id
+    realm.crime.next_site_id += 1
+    let goods = plan.4 + rng.next_int((plan.5 - plan.4 + 1).to_u64()).to_i64()
+    let cash = plan.6 + rng.next_int((plan.7 - plan.6 + 1).to_u64()).to_i64()
+    let list: Vec<UwCrate> = []
+    for c in crates { list.push(UwCrate { at: c.0, cash: c.1, looted: false }) }
+    realm.crime.sites.push(UwSite { id: id, faction: gang.clone(), tier: tier, kind: kind, name: "${gang_name(tables, gang)} ${kind.replace("_", " ")}",
+        x: at.x, y: at.y, z: at.z, radius: radius, guards: guards, city: city, goods_pot: goods, cash_pot: cash, next_restock: 0, crates: list })
+    id
+}

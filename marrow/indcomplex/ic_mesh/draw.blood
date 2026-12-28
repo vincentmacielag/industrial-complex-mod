@@ -1,0 +1,550 @@
+namespace ic_mesh
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Culling, LOD, distance-timed animation and draw-list emission (no marrow calls, no per-frame alloc).
+
+/// Contact shadows fade into the ground's own texture beyond this.
+const SHADOW_DIST: f32 = 40.0f32
+/// Rockets are seen from anywhere: past this many blocks they are drawn here and as much smaller, so that the game's far
+/// end of sight never cuts them off.
+pub const PULL_TO: f32 = 300.0f32
+pub const SEEN_FROM: f32 = 9000.0f32
+
+/// What to multiply place and size with.
+pub fn pulled(x: f32, y: f32, z: f32) -> f32 {
+    let far = std.f32.sqrt(x * x + y * y + z * z)
+    if far > PULL_TO { PULL_TO / far } else { 1.0f32 }
+}
+
+/// Paint after some flights: `part` percent of all the soot there can be.
+priv fn sooted(flown: u8, phase: u8, part: u16) -> u32 {
+    let soot = std.num.min(flown, 5u8).to_f32() * 0.17f32 + (if phase == 5u8 { 0.15f32 } else { 0.0f32 })
+    let k = std.f32.min(1.0f32, soot * part.to_f32() * 0.01f32)
+    pack_rgba((255.0f32 - k * 161.0f32).to_u8(), (255.0f32 - k * 171.0f32).to_u8(), (255.0f32 - k * 181.0f32).to_u8(), 255u8)
+}
+
+fn fract(factor_f: f32) -> f32 { factor_f - std.f32.floor(factor_f) }
+
+@overflow(wrap)
+fn p_hash(seed: u32, index_i: u32, count_k: u32) -> u32 {
+    let height_h: u32 = seed ^ (index_i * 2654435761u32) ^ (count_k * 40503u32)
+    let x = height_h ^ (height_h >> 16u32)
+    (x * 2246822519u32) ^ (x >> 13u32)
+}
+
+fn glow_level(state: u8, time_t: f32, seed: u32) -> f32 {
+    if state == ST_BROKEN || state == ST_NO_POWER {
+        let str_s = fast_sin(time_t * 21.0f32 + seed.to_f32() * 0.17f32)
+        0.78f32 + 0.18f32 * str_s
+    } else {
+        1.0f32
+    }
+}
+
+const ORDER_BINS: u64 = 80
+const BIN_BLOCKS: f32 = 4.0f32
+
+/// The places of `machines` in `order`, nearest first, to within `BIN_BLOCKS`. What is seen from any distance comes before all.
+pub fn nearest_first(machines: [MachineView], view: View, mut order: Vec<u32>) {
+    let starts: [u32; 81] = [0u32; 81]
+    let n = machines.len()
+    order.clear()
+    for _ in 0..n { order.push(0u32) }
+    // Each one's bin waits behind the places.
+    for m in machines {
+        let bin = bin_of(m, view)
+        starts[bin + 1] += 1u32
+        order.push(bin.to_u32())
+    }
+    for i in 1..ORDER_BINS + 1 { starts[i] += starts[i - 1] }
+    for i in 0..n {
+        let bin = order[n + i].to_u64()
+        order[starts[bin].to_u64()] = i.to_u32()
+        starts[bin] += 1u32
+    }
+    order.truncate(n)
+}
+
+priv fn bin_of(m: MachineView, view: View) -> u64 {
+    if m.far_seen { return 0 }
+    bin_at((m.x - view.cam_x).to_f32(), (m.y - view.cam_y).to_f32(), (m.z - view.cam_z).to_f32())
+}
+
+priv fn bin_at(x: f32, y: f32, z: f32) -> u64 {
+    std.num.min((std.f32.sqrt(x * x + y * y + z * z) / BIN_BLOCKS).to_u64(), ORDER_BINS - 1)
+}
+
+/// So many times its own radius away a thing is some 50 pixels high, and the coarsest version of it does.
+const COARSE_FROM: f32 = 30.0f32
+
+/// Leaves out the farthest parts until `most` are left. The first `keep` always stay.
+pub fn cut_far(mut items: Vec<DrawItem>, keep: u64, most: u64) {
+    if items.len() <= most { return }
+    let room = std.u64.saturating_sub(most, keep)
+    let bins: [u32; 80] = [0u32; 80]
+    for i in keep..items.len() { bins[bin_at(items[i].x, items[i].y, items[i].z)] += 1u32 }
+    let last: u64 = 0
+    let inside: u64 = 0
+    while last < ORDER_BINS && inside + bins[last].to_u64() <= room {
+        inside += bins[last].to_u64()
+        last += 1
+    }
+    // Of the bin that fits only in part, the first ones.
+    let more = room - inside
+    let to = keep
+    for i in keep..items.len() {
+        let bin = bin_at(items[i].x, items[i].y, items[i].z)
+        if bin > last || (bin == last && more == 0) { continue }
+        if bin == last { more -= 1 }
+        items[to] = items[i]
+        to += 1
+    }
+    items.truncate(to)
+}
+
+/// `order` says in which order to go through `machines`; empty: as they come.
+pub fn draw_frame(mesh_lib: MeshLib, machines: [MachineView], order: [u32], view: View, emit: (DrawItem) -> ()) -> u32 {
+    let pose: PoseBuf = PoseBuf.new()
+    let name_qid = anim.quat_identity()
+    let name_cy = view.name_yaw * 0.017453292f32
+    let name_cp = view.pitch * 0.017453292f32
+    let fwd_x = -std.f32.sin(name_cy) * std.f32.cos(name_cp)
+    let fwd_y = -std.f32.sin(name_cp)
+    let fwd_z = std.f32.cos(name_cy) * std.f32.cos(name_cp)
+    let name_hy = std.f32.max(0.1f32, view.fov_y * 0.008726646f32)
+    let name_hx = std.f32.atan2(std.f32.tan(name_hy) * view.aspect, 1.0f32)
+    let half_fov = std.f32.max(name_hy, name_hx) + 0.04f32
+    let sin_h = std.f32.sin(half_fov)
+    let cos_h = std.f32.cos(half_fov)
+    let far_hz = view.far_anim_hz
+    let inv_far = if far_hz > 0.0f32 { 1.0f32 / far_hz } else { 0.0f32 }
+    let cam_x = view.cam_x
+    let cam_y = view.cam_y
+    let cam_z = view.cam_z
+    let max_dist = view.max_dist
+    let lod_dist = view.lod_dist
+    let far_lod_dist = view.far_lod_dist
+    let far_anim_dist = view.far_anim_dist
+    let near_fx_dist = view.near_fx_dist
+    let count: u32 = 0u32
+    let fx_count: u32 = 0u32
+    let model_index: u64 = 0u64
+    let name_nm = machines.len()
+    while model_index < name_nm {
+        let name_mi0 = if order.len() == name_nm { order[model_index].to_u64() } else { model_index }
+        model_index += 1u64
+        if machines[name_mi0].dim != view.dim { continue }
+        let far_seen = machines[name_mi0].far_seen
+        let limq = if far_seen { SEEN_FROM } else { max_dist + 64.0f32 }
+        let relz = (machines[name_mi0].z - cam_z).to_f32()
+        if relz > limq || relz < -limq { continue }
+        let relx = (machines[name_mi0].x - cam_x).to_f32()
+        let rely = (machines[name_mi0].y - cam_y).to_f32()
+        // cheap rejection before touching the model tables or copying the machine record
+        if relx * relx + rely * rely + relz * relz > limq * limq { continue }
+        let name_idx = machines[name_mi0].model.to_u64()
+        if name_idx >= mesh_lib.models.len() { continue }
+        let pull = if far_seen { pulled(relx, rely, relz) } else { 1.0f32 }
+        relx *= pull
+        rely *= pull
+        relz *= pull
+        let scale = mesh_lib.models[name_idx].scale * pull
+        let name_r0 = mesh_lib.models[name_idx].origin_radius * pull
+        let reach = if far_seen { std.f32.max(max_dist, PULL_TO + 1.0f32) } else { max_dist }
+        let lim0 = reach + name_r0
+        if relx * relx + rely * rely + relz * relz > lim0 * lim0 { continue }
+        let model_m = machines[name_mi0]
+        let model = mesh_lib.models[name_idx]
+        // fine cull around the rotated model bounds sphere
+        if model.draw_parts.len() == 0u64 { continue }
+        let yaw_zero = model_m.name_yaw == 0.0f32 && model_m.pitch == 0.0f32 && model_m.roll == 0.0f32
+        let name_qy = if yaw_zero { name_qid } else { rotq(1u8, model_m.name_yaw) }
+        if model_m.pitch != 0.0f32 || model_m.roll != 0.0f32 {
+            name_qy = fqmul(name_qy, fqmul(rotq(0u8, model_m.pitch), rotq(2u8, model_m.roll)))
+        }
+        let middle = qrot(name_qy, model.center[0] * pull, model.center[1] * pull, model.center[2] * pull)
+        let name_dx = relx + middle[0]
+        let name_dy = rely + middle[1]
+        let name_dz = relz + middle[2]
+        let dist2 = name_dx * name_dx + name_dy * name_dy + name_dz * name_dz
+        let radius = model.radius * pull * 1.1f32 + 0.1f32
+        let maxr = reach + radius
+        if dist2 > maxr * maxr { continue }
+        let dist = std.f32.sqrt(dist2)
+        if dist > radius {
+            // sphere-cone test without asin/cos: dot >= cos_h * sqrt(d2-r2) - sin_h * r
+            let name_qd = dist2 - radius * radius
+            let perp = if name_qd > 0.0f32 { std.f32.sqrt(name_qd) } else { 0.0f32 }
+            let name_dot = name_dx * fwd_x + name_dy * fwd_y + name_dz * fwd_z
+            if name_dot < cos_h * perp - sin_h * radius { continue }
+        }
+        let lod_low = dist > (if far_seen { lod_dist + radius * 2.0f32 } else { lod_dist })
+        let name_t0 = model_m.time_t
+        let time_t = name_t0
+        let age_val = model_m.age_val
+        let run = model_m.run
+        if dist > far_anim_dist && inv_far > 0.0f32 {
+            time_t = std.f32.floor(name_t0 * far_hz) * inv_far
+            age_val = std.f32.floor(age_val * far_hz) * inv_far
+            run = std.f32.floor(run * far_hz) * inv_far
+        }
+        let brand_i = if model_m.brand.to_u64() < 8u64 { model_m.brand.to_u64() } else { 0u64 }
+        let b_body = if model_m.paint != 0u32 { model_m.paint } else { BRAND_BODY[brand_i] }
+        let b_accent = BRAND_ACCENT[brand_i]
+        let state = model_m.state
+        let active = is_active(state)
+        let name_off = model.offset
+        let offx = name_off[0] * scale
+        let offy = name_off[1] * scale
+        let offz = name_off[2] * scale
+        let has_off = offx != 0.0f32 || offy != 0.0f32 || offz != 0.0f32
+        let roff = if !has_off {
+            [0.0f32; 3]
+        } else if yaw_zero {
+            [offx, offy, offz]
+        } else {
+            qrot(name_qy, offx, offy, offz)
+        }
+        let name_bx = relx + roff[0]
+        let name_by = rely + roff[1]
+        let name_bz = relz + roff[2]
+        let model_far = if model.far_dist > 0.0f32 { model.far_dist } else { far_lod_dist }
+        // Instance-count and distance driven far LOD: emit one low-LOD static part for
+        // far machines, and none past the last cap.
+        if dist > model_far || count >= SOFT_INSTANCE_CAP {
+            if count >= HARD_INSTANCE_CAP { continue }
+            // The machine, and behind it in the list what it makes, by its number.
+            let far_at = model.far_part.to_u64()
+            for at in [far_at, far_at + model_m.flown.to_u64()] {
+                if at >= model.draw_parts.len() || (at != far_at && model_m.progress <= 0.0f32) { break }
+                let far_ref = model.draw_parts[at]
+                if far_ref.class != DC_FAR { break }
+                let far_mesh = if far_ref.mesh_lo != 0u32 && dist > radius * COARSE_FROM { far_ref.mesh_lo } else { far_ref.mesh_hi }
+                if far_mesh != 0u32 {
+                    let far_item = DrawItem {
+                        mesh: far_mesh,
+                        x: name_bx, y: name_by, z: name_bz,
+                        quat_q: name_qy,
+                        scale: scale,
+                        tint: 0xFFFFFFFFu32,
+                        light_blk: model_m.light_blk,
+                        light_sky: model_m.light_sky,
+                        emissive: 0u8,
+                        flags: DI_FAR_LOD
+                    }
+                    emit(far_item)
+                    count += 1u32
+                }
+                if model_m.flown == 0u8 { break }
+            }
+            continue
+        }
+        sample_pose(mut pose, model, state, time_t, age_val, run, model_m.progress, model_m.motion)
+        let lamp_cls: u8 = if state == ST_RUNNING {
+            DC_LAMP_GREEN
+        } else if state == ST_IDLE {
+            DC_LAMP_AMBER
+        } else if state == ST_STARTING || state == ST_CHANGING {
+            if fract(time_t * 2.5f32) < 0.5f32 { DC_LAMP_AMBER } else { DC_OPAQUE }
+        } else if state == ST_FINISHED {
+            if fract(time_t) < 0.5f32 { DC_LAMP_GREEN } else { DC_OPAQUE }
+        } else {
+            if model.kind == MK_PIECE || fract(time_t * 2.0f32) < 0.5f32 { DC_LAMP_RED } else { DC_OPAQUE }
+        }
+        let inside_on = active || state == ST_FINISHED
+        let inside_em: u8 = if state == ST_FINISHED { 140u8 } else { 255u8 }
+        let light_blk = model_m.light_blk
+        let light_sky = model_m.light_sky
+        let motion = model_m.motion
+        let mflags = motion.flags
+        let dmg_mask = motion.dmg
+        let wrecked = (mflags & MF_WRECK) != 0u32
+        let spool = motion.rotor_spool
+        let nparts = model.draw_parts.len()
+        let part_index: u64 = 0u64
+        while part_index < nparts {
+            let part_ref = model.draw_parts[part_index]
+            part_index += 1u64
+            let name_cls = part_ref.class
+            if name_cls == DC_FAR { continue }
+            if name_cls == DC_SHADOW && (dist > SHADOW_DIST || (mflags & MF_FLYING) != 0u32) { continue }
+            let tint: u32 = 0xFFFFFFFFu32
+            let em_u8: u8 = 0u8
+            let flags: u16 = 0u16
+            let skip_part = false
+            let cond_c = if name_cls >= DC_SOOT { 0u16 } else { part_ref.cond }
+            if (cond_c & COND_BLADE) != 0u16 && spool >= 0.8f32 { skip_part = true }
+            if (cond_c & COND_DMG4) != 0u16 && (dmg_mask & 4u32) == 0u32 { skip_part = true }
+            if (cond_c & COND_DMG8) != 0u16 && (dmg_mask & 8u32) == 0u32 { skip_part = true }
+            if (cond_c & COND_DMG16) != 0u16 && (dmg_mask & 16u32) == 0u32 { skip_part = true }
+            if (cond_c & COND_DMG32) != 0u16 && (dmg_mask & 32u32) == 0u32 { skip_part = true }
+            if (cond_c & COND_NODMG4) != 0u16 && (dmg_mask & 4u32) != 0u32 { skip_part = true }
+            if (cond_c & COND_NODMG8) != 0u16 && (dmg_mask & 8u32) != 0u32 { skip_part = true }
+            if (cond_c & COND_NODMG16) != 0u16 && (dmg_mask & 16u32) != 0u32 { skip_part = true }
+            if (cond_c & COND_NODMG32) != 0u16 && (dmg_mask & 32u32) != 0u32 { skip_part = true }
+            if name_cls >= DC_SOOT {
+                if name_cls == DC_SOOT { tint = sooted(model_m.flown, model_m.phase, part_ref.cond) }
+                else if name_cls == DC_FLOWN {
+                    skip_part = model_m.flown.to_u16() != (part_ref.cond & 255u16)
+                    if (part_ref.cond & 256u16) != 0u16 { flags = DI_TRANSLUCENT }
+                    if (part_ref.cond & 512u16) != 0u16 { em_u8 = 255u8 }
+                }
+                else if name_cls == DC_WORN { skip_part = model_m.flown.to_u16() < part_ref.cond }
+                else if name_cls == DC_FROST { skip_part = model_m.flown != 0u8 || model_m.phase > 4u8 }
+                else if name_cls == DC_LANDED { skip_part = motion.turret_yaw < 4.5f32 }
+                else if name_cls >= DC_RED_LIGHT {
+                    if siren_lit(name_cls == DC_RED_LIGHT, (mflags & MF_SIREN) != 0u32 && !wrecked, time_t, model_m.seed) { em_u8 = 255u8 } else { tint = 0x585858FFu32 }
+                } else if fract(time_t * 0.7142857f32 + (model_m.seed & 7u32).to_f32() * 0.125f32) < 0.5f32 { em_u8 = 255u8 }
+                else { tint = 0x5A5A5AFFu32 }
+            } else if name_cls == DC_DRIVER {
+                if (mflags & MF_DRIVER) == 0u32 || wrecked { skip_part = true }
+            } else if name_cls == DC_BRAKE {
+                if (mflags & MF_BRAKE) == 0u32 || wrecked { skip_part = true }
+                else { tint = 0xFF2A20FFu32; em_u8 = 235u8 }
+            } else if name_cls == DC_REVERSE {
+                if (mflags & MF_REVERSE) == 0u32 || wrecked { skip_part = true }
+                else { tint = 0xFFFFFFFFu32; em_u8 = 235u8 }
+            } else if name_cls == DC_HEAD {
+                if (mflags & MF_HEAD) != 0u32 { tint = 0xFFF2D0FFu32; em_u8 = 235u8 } else { tint = 0x55555CFFu32 }
+            } else if name_cls == DC_TAIL_OFF {
+                if (mflags & MF_BRAKE) != 0u32 || wrecked { skip_part = true }
+                else if (mflags & MF_HEAD) != 0u32 { tint = 0xC02018FFu32 }
+                else { tint = 0x7A1A16FFu32 }
+            } else if name_cls == DC_TAIL_ON {
+                if (mflags & MF_BRAKE) == 0u32 || wrecked { skip_part = true }
+                else { tint = 0xFF2A20FFu32; em_u8 = 235u8 }
+            } else if name_cls == DC_BLUR {
+                let spool_f = math.clamp_f32((spool - 0.45f32) / 0.55f32, 0.0f32, 1.0f32)
+                if spool_f <= 0.01f32 { skip_part = true }
+                else {
+                    let a_b = math.clamp_f32(spool_f * 0.32f32 * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8()
+                    tint = pack_rgba(150u8, 166u8, 186u8, a_b)
+                    flags = DI_TRANSLUCENT
+                }
+            } else if name_cls == DC_BLADE {
+                if spool >= 0.8f32 { skip_part = true }
+            } else if name_cls >= DC_CARGO1 && name_cls <= DC_CARGO4 {
+                let need = (name_cls - DC_CARGO1 + 1u8).to_f32()
+                if motion.cargo + 0.05f32 < need { skip_part = true }
+            } else if name_cls >= DC_DMG4 && name_cls <= DC_DMG32 {
+                let bit: u32 = if name_cls == DC_DMG4 { 4u32 } else if name_cls == DC_DMG8 { 8u32 }
+                    else if name_cls == DC_DMG16 { 16u32 } else { 32u32 }
+                if (dmg_mask & bit) == 0u32 { skip_part = true }
+                else if wrecked { tint = 0x5A5A5AFFu32 }
+            } else if name_cls >= DC_NODMG4 && name_cls <= DC_NODMG32 {
+                let bit: u32 = if name_cls == DC_NODMG4 { 4u32 } else if name_cls == DC_NODMG8 { 8u32 }
+                    else if name_cls == DC_NODMG16 { 16u32 } else { 32u32 }
+                if (dmg_mask & bit) != 0u32 { skip_part = true }
+                else if wrecked { tint = 0x5A5A5AFFu32 }
+            } else if name_cls == DC_ENGINE {
+                if (mflags & MF_ENGINE) == 0u32 || (mflags & MF_AB) != 0u32 || wrecked { skip_part = true }
+                else {
+                    let flicker_f = 0.82f32 + 0.18f32 * fast_sin(time_t * 37.0f32 + model_m.seed.to_f32() * 0.13f32)
+                    em_u8 = math.clamp_f32(flicker_f * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8()
+                }
+            } else if name_cls == DC_AB {
+                if (mflags & MF_AB) == 0u32 || (mflags & MF_ENGINE) == 0u32 || wrecked { skip_part = true }
+                else {
+                    let flicker_f = 0.84f32 + 0.16f32 * fast_sin(time_t * 49.0f32 + model_m.seed.to_f32() * 0.17f32)
+                    em_u8 = math.clamp_f32(flicker_f * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8()
+                }
+            } else if name_cls == DC_GUNFIRE {
+                if motion.gun_fire <= 0.01f32 || wrecked { skip_part = true }
+                else {
+                    let flicker_f = 0.86f32 + 0.14f32 * fast_sin(time_t * 57.0f32 + model_m.seed.to_f32() * 0.19f32)
+                    em_u8 = math.clamp_f32(flicker_f * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8()
+                }
+            } else if name_cls != 0u8 {
+                if name_cls >= DC_LAMP_GREEN && name_cls <= DC_LAMP_RED {
+                    if name_cls != lamp_cls { skip_part = true }
+                    else { em_u8 = 255u8 }
+                } else if name_cls == DC_BRAND_BODY {
+                    tint = b_body
+                } else if name_cls == DC_BRAND_ACCENT {
+                    tint = b_accent
+                } else if name_cls == DC_INSIDE {
+                    if !inside_on { skip_part = true }
+                    else { em_u8 = inside_em }
+                } else if name_cls == DC_ACTIVE {
+                    if !active || wrecked { skip_part = true }
+                    else {
+                        let flick = 0.90f32 + 0.10f32 * fast_sin(time_t * 43.0f32 + model_m.seed.to_f32() * 0.11f32)
+                        em_u8 = math.clamp_f32(flick * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8()
+                    }
+                } else if name_cls == DC_HOT {
+                    if active { em_u8 = 255u8 } else { tint = 0x6A4A42FFu32 }
+                } else if name_cls == DC_GLASS || name_cls == DC_SHADOW {
+                    flags = DI_TRANSLUCENT
+                } else if name_cls == DC_GLOW_GLASS {
+                    let geometry_g = glow_level(state, time_t, model_m.seed)
+                    em_u8 = math.clamp_f32(geometry_g * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8()
+                    flags = DI_TRANSLUCENT
+                } else {
+                    let geometry_g = glow_level(state, time_t, model_m.seed)
+                    em_u8 = math.clamp_f32(geometry_g * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8()
+                    if wrecked { tint = 0x5A5A5AFFu32 }
+                }
+            }
+            if skip_part { continue }
+            if wrecked && name_cls != DC_BLUR {
+                let red_byte = ((tint >> 24u32) & 255u32) * 96u32 / 255u32
+                let green_byte = ((tint >> 16u32) & 255u32) * 96u32 / 255u32
+                let blue_byte = ((tint >> 8u32) & 255u32) * 96u32 / 255u32
+                tint = (red_byte << 24u32) | (green_byte << 16u32) | (blue_byte << 8u32) | (tint & 255u32)
+            }
+            let mesh = if lod_low { if part_ref.mesh_lo != 0u32 { part_ref.mesh_lo } else { part_ref.mesh_hi } } else { part_ref.mesh_hi }
+            if mesh == 0u32 { continue }
+            if part_ref.joint_static {
+                emit(DrawItem {
+                    mesh: mesh,
+                    x: name_bx, y: name_by, z: name_bz,
+                    quat_q: name_qy,
+                    scale: scale,
+                    tint: tint,
+                    light_blk: light_blk,
+                    light_sky: light_sky,
+                    emissive: em_u8,
+                    flags: flags
+                })
+            } else {
+                let joint_j = part_ref.joint.to_u64()
+                let name_lq = pose.name_wq[joint_j]
+                let name_tj = pose.name_wt[joint_j]
+                let name_tw = if yaw_zero { name_tj } else { qrot(name_qy, name_tj[0], name_tj[1], name_tj[2]) }
+                let name_ix = name_bx + scale * name_tw[0]
+                let name_iy = name_by + scale * name_tw[1]
+                let name_iz = name_bz + scale * name_tw[2]
+                let name_iq = if yaw_zero { name_lq } else { fqmul(name_qy, name_lq) }
+                emit(DrawItem {
+                    mesh: mesh,
+                    x: name_ix, y: name_iy, z: name_iz,
+                    quat_q: name_iq,
+                    scale: scale,
+                    tint: tint,
+                    light_blk: light_blk,
+                    light_sky: light_sky,
+                    emissive: em_u8,
+                    flags: flags,
+                    long: pose.long[joint_j]
+                })
+            }
+            count += 1u32
+        }
+        if active && dist <= near_fx_dist && model.name_fxs.len() > 0u64 && fx_count < FX_PUFF_CAP {
+            let name_fi: u64 = 0u64
+            while name_fi < model.name_fxs.len() && fx_count < FX_PUFF_CAP {
+                let name_fx = model.name_fxs[name_fi]
+                let kind_i = name_fx.kind.to_u64()
+                let gate = name_fx.gate
+                let gate_ok = if gate == FXG_ENGINE { (mflags & MF_ENGINE) != 0u32 && !wrecked }
+                    else if gate == FXG_MOVING { motion.speed > 0.02f32 || motion.speed < -0.02f32 }
+                    else if gate == FXG_WRECK { wrecked || (mflags & MF_BURN) != 0u32 }
+                    else { true }
+                if gate_ok && kind_i < 4u64 {
+                    let puff_n: u32 = if name_fx.kind == FX_STEAM { 4u32 } else if name_fx.kind == FX_SPARK { 2u32 } else if name_fx.kind == FX_CHIP { 1u32 } else { 2u32 }
+                    let inv_n: f32 = 1.0f32 / puff_n.to_f32()
+                    let puff_k: u32 = 0u32
+                    while puff_k < puff_n && fx_count < FX_PUFF_CAP {
+                            let hash = p_hash(model_m.seed, name_fi.to_u32() ^ puff_k, name_fx.kind.to_u32() + 7u32)
+                            let hash_a = (hash & 255u32).to_f32() * 0.0039215686f32
+                            let hash_b = ((hash >> 8u32) & 255u32).to_f32() * 0.0039215686f32
+                            let hash_c = ((hash >> 16u32) & 255u32).to_f32() * 0.0039215686f32
+                            let hash_d = ((hash >> 24u32) & 255u32).to_f32() * 0.0039215686f32
+                            let speed_f: f32 = if name_fx.kind == FX_STEAM { 0.32f32 } else if name_fx.kind == FX_SPARK { 2.8f32 } else if name_fx.kind == FX_CHIP { 1.05f32 } else { 1.5f32 }
+                            let cyc_base = time_t * speed_f + puff_k.to_f32() * inv_n + hash_a * 0.31f32
+                            let cyc = cyc_base - std.f32.floor(cyc_base)
+                            let px_base = name_fx.pos[0]
+                            let py_base = name_fx.pos[1]
+                            let pz_base = name_fx.pos[2]
+                            let dirx = name_fx.name_dir[0]
+                            let diry = name_fx.name_dir[1]
+                            let dirz = name_fx.name_dir[2]
+                            let loc_x = px_base
+                            let loc_y = py_base
+                            let loc_z = pz_base
+                            let size_f = 1.0f32
+                            let alpha_f = 0.0f32
+                            let col_red: u8 = 216u8
+                            let col_green: u8 = 230u8
+                            let col_blue: u8 = 242u8
+                            let em_val: u8 = 90u8
+                            if name_fx.kind == FX_STEAM {
+                                loc_x += dirx * 2.8f32 * cyc + (hash_b - 0.5f32) * 0.16f32 + (hash_c - 0.5f32) * 1.30f32 * cyc
+                                loc_y += 0.10f32 + (0.92f32 + diry * 2.2f32) * cyc + 0.12f32 * cyc * (1.0f32 - cyc)
+                                loc_z += dirz * 2.8f32 * cyc + (hash_c - 0.5f32) * 0.16f32 + (hash_d - 0.5f32) * 1.30f32 * cyc
+                                size_f = 0.92f32 + 3.5f32 * cyc
+                                alpha_f = math.clamp01(cyc / 0.16f32) * math.clamp01((1.0f32 - cyc) / 0.45f32) * (0.50f32 + 0.16f32 * hash_d)
+                                col_red = (204.0f32 + 26.0f32 * hash_b).to_u8()
+                                col_green = (220.0f32 + 20.0f32 * hash_b).to_u8()
+                                col_blue = (232.0f32 + 18.0f32 * hash_b).to_u8()
+                                em_val = 90u8
+                            } else if name_fx.kind == FX_SPARK {
+                                loc_x += dirx * 4.0f32 * cyc + (hash_b - 0.5f32) * 0.30f32
+                                loc_y += 0.10f32 + diry * 3.2f32 * cyc + 0.55f32 * cyc - 0.85f32 * cyc * cyc
+                                loc_z += dirz * 4.0f32 * cyc + (hash_c - 0.5f32) * 0.30f32
+                                size_f = 1.25f32 * (1.0f32 - 0.55f32 * cyc)
+                                alpha_f = math.clamp01(cyc / 0.05f32) * math.clamp01((1.0f32 - cyc) / 0.35f32) * 0.95f32
+                                col_red = 255u8
+                                col_green = 214u8
+                                col_blue = 126u8
+                                em_val = 255u8
+                            } else if name_fx.kind == FX_CHIP {
+                                loc_x += dirx * 2.6f32 * cyc + (hash_b - 0.5f32) * 0.38f32
+                                loc_y += 0.08f32 + diry * 2.4f32 * cyc + 0.35f32 * cyc - 0.9f32 * cyc * cyc
+                                loc_z += dirz * 2.6f32 * cyc + (hash_c - 0.5f32) * 0.38f32
+                                size_f = 1.05f32 + 0.35f32 * cyc
+                                alpha_f = math.clamp01(cyc / 0.08f32) * math.clamp01((1.0f32 - cyc) / 0.40f32) * 0.85f32
+                                col_red = 122u8
+                                col_green = 130u8
+                                col_blue = 138u8
+                                em_val = 18u8
+                            } else {
+                                loc_x += dirx * 2.4f32 * cyc + (hash_b - 0.5f32) * 0.24f32 + (hash_c - 0.5f32) * 0.90f32 * cyc
+                                loc_y += 0.10f32 + diry * 1.6f32 * cyc + 0.20f32 * cyc - 0.62f32 * cyc * cyc
+                                loc_z += dirz * 2.4f32 * cyc + (hash_c - 0.5f32) * 0.24f32 + (hash_d - 0.5f32) * 0.90f32 * cyc
+                                size_f = 0.78f32 + 1.15f32 * cyc
+                                alpha_f = math.clamp01(cyc / 0.12f32) * math.clamp01((1.0f32 - cyc) / 0.45f32) * 0.55f32
+                                col_red = 108u8
+                                col_green = 184u8
+                                col_blue = 242u8
+                                em_val = 70u8
+                            }
+                            if alpha_f > 0.02f32 {
+                                let a_u8 = math.clamp_f32(alpha_f * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8()
+                                let world_v: [f32; 3] = if yaw_zero { [loc_x, loc_y, loc_z] } else { qrot(name_qy, loc_x, loc_y, loc_z) }
+                                let step_i = ((hash_a + cyc) * 8.0f32).to_u64() & 7u64
+                                let rot_i = if hash_d > 0.5f32 { step_i } else { (8u64 - step_i) & 7u64 }
+                                let fmesh = mesh_lib.fx_meshes[rot_i]
+                                if fmesh != 0u32 {
+                                    emit(DrawItem {
+                                        mesh: fmesh,
+                                        x: name_bx + scale * world_v[0],
+                                        y: name_by + scale * world_v[1],
+                                        z: name_bz + scale * world_v[2],
+                                        quat_q: name_qid,
+                                        scale: scale * size_f,
+                                        tint: pack_rgba(col_red, col_green, col_blue, a_u8),
+                                        light_blk: light_blk,
+                                        light_sky: light_sky,
+                                        emissive: em_val,
+                                        flags: DI_BILLBOARD | DI_TRANSLUCENT | DI_UNSHADED
+                                    })
+                                    count += 1u32
+                                    fx_count += 1u32
+                                }
+                            }
+                            puff_k += 1u32
+                    }
+                }
+                name_fi += 1u64
+            }
+        }
+    }
+    count
+}
+
+/// Two short flashes of red, then two of blue, within twelve ticks.
+fn siren_lit(red: bool, on: bool, time: f32, seed: u32) -> bool {
+    let tick = fract(time * 1.6666667f32 + (seed & 3u32).to_f32() * 0.25f32) * 12.0f32
+    let own = if red { tick } else { tick - 6.0f32 }
+    on && own >= 0.0f32 && own < 6.0f32 && (own < 2.0f32 || own >= 4.0f32)
+}

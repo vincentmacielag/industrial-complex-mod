@@ -1,0 +1,155 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(Copy, Eq, bind.Pack, std.Json)
+pub enum Kind { Cricket, Heron, Anvil, Argosy }
+
+@derive(Copy, Eq, bind.Pack, std.Json)
+pub enum RocketState { Building, Ready, Flying, NeedsService }
+
+/// Parts in a rocket's record. grade is 0 to 2 for a graded engine; bought ones came straight from Atlas.
+@derive(bind.Pack)
+pub struct Part {
+    pub item: str
+    pub count: i64
+    pub grade: Option<i64>
+    pub bought: bool
+}
+
+/// A rocket is a record, never an item.
+@derive(bind.Pack)
+pub struct Rocket {
+    pub id: u64
+    pub owner: str
+    pub kind: Kind
+    pub mount: Pos
+    pub state: RocketState = .Building
+    /// Its reusable part has been built once.
+    pub built: bool = false
+    pub paid: Option<Paid> = .None
+    /// Where it stands when that is not its mount.
+    pub rest: Option<Pos> = .None
+    /// How high above that block.
+    pub rest_top: f64 = 0.125
+    pub body: Vec<Part> = []
+    /// The Heron's upper stage and fairing, used up by every launch.
+    pub upper: Vec<Part> = []
+    /// The worst engine counts: 0 = A. Counted when parts are fitted, so a used-up upper stage still counts until then.
+    pub grade: i64 = 0
+    pub flights: i64 = 0
+    pub landings: i64 = 0
+    pub oxygen: i64 = 0
+    pub fuel: i64 = 0
+    pub serviced: bool = true
+    pub fired: bool = false
+    pub in_orbit: bool = false
+    /// Game time when the running build or service ends, 0 when nothing runs.
+    pub ready_at: i64 = 0
+}
+
+/// Ends a flight before anything was used up: its rockets go back to how they were.
+pub fn Flight.stand_down(mut flight: Flight, mut rockets: Vec<Rocket>) {
+    flight.phase = .Aborted
+    for rocket in mut rockets {
+        if rocket.state is .Flying && flight.rockets.contains(rocket.id) { rocket.state = flight.before }
+    }
+}
+
+priv fn apply(mut flight: Flight, catalog: Catalog, effect: Effect, around: Around, mut rockets: Vec<Rocket>) {
+    match effect {
+        .Nothing => {},
+        .TakeFuel => {
+            for rocket in mut rockets {
+                if !flight.rockets.contains(rocket.id) { continue }
+                rocket.oxygen = std.num.max(0, rocket.oxygen - catalog.rocket(rocket.kind).oxygen)
+                rocket.fuel = std.num.max(0, rocket.fuel - catalog.rocket(rocket.kind).fuel)
+                rocket.upper.clear()
+            }
+        },
+        .StandDown => flight.stand_down(mut rockets),
+        .LoseAll => rockets.retain { rocket => !flight.rockets.contains(rocket.id) },
+        .LoseBooster => rockets.retain { rocket => rocket.kind is .Argosy || !flight.rockets.contains(rocket.id) },
+        .LoseShip => rockets.retain { rocket => !(rocket.kind is .Argosy) || !flight.rockets.contains(rocket.id) },
+        .Settle => {
+            for rocket in mut rockets {
+                if rocket.state is .Flying && flight.rockets.contains(rocket.id) {
+                    let line = settle(flight, around, mut rocket)
+                    flight.report.push(catalog.say(line, []))
+                }
+            }
+        },
+    }
+    if effect is .StandDown | .LoseAll | .LoseBooster | .LoseShip { flight.report = explain(flight, catalog) }
+}
+
+/// What a rocket that came through is like when the flight ends, and the line that says so.
+priv fn settle(flight: Flight, around: Around, mut rocket: Rocket) -> str {
+    if flight.plan is .Fire {
+        rocket.state = flight.before
+        rocket.fired = true
+        return "test_passed"
+    }
+    if flight.plan is .Ascent && rocket.kind is .Argosy {
+        rocket.in_orbit = true
+        rocket.rest = .None
+        return "ship_in_orbit"
+    }
+    rocket.state = .NeedsService
+    rocket.flights += 1
+    rocket.landings += 1
+    rocket.serviced = false
+    rocket.fired = around.keeps_test
+    rocket.in_orbit = false
+    rocket.ready_at = 0
+    rocket.rest_top = flight.pad_top
+    rocket.rest = if flight.big() { .None } else { .Some(flight.pad) }
+    match flight.plan {
+        .Ascent => "booster_caught",
+        .Return => "ship_caught",
+        _ => "landed",
+    }
+}
+
+/// Cause and fix after a failure, for the screens.
+priv fn explain(flight: Flight, catalog: Catalog) -> Vec<str> {
+    if flight.plan is .Orbit { return explain_heron(flight, catalog) }
+    let kind = flight.seen.kind
+    let chance = percent(flight.odds.landing(), true)
+    let anvil = catalog.rocket(.Anvil).value
+    let argosy = catalog.rocket(.Argosy).value
+    if flight.plan is .Return {
+        let line = if kind is .Breakup { "ship_breakup" } else if kind is .Hard { "ship_hard" } else { "ship_miss" }
+        let lost = catalog.say("lost", [ic_core.money(argosy)])
+        return [catalog.say(line, []), catalog.say("ship_chance", [chance]), lost]
+    }
+    if kind is .Abort { return [catalog.say("big_abort", []), catalog.say("big_abort_why", [])] }
+    if kind is .Breakup {
+        let lost = catalog.say("lost", [ic_core.money(anvil + argosy)])
+        return [catalog.say("big_breakup", []), lost, catalog.say("big_breakup_why", [])]
+    }
+    let line = if kind is .Hard { "big_hard" } else { "big_miss" }
+    [catalog.say(line, []), catalog.say("big_chance", [chance]), catalog.say("lost", [ic_core.money(anvil)])]
+}
+
+priv fn explain_heron(flight: Flight, catalog: Catalog) -> Vec<str> {
+    let odds = flight.odds
+    let kind = flight.seen.kind
+    let why: Vec<str> = []
+    if kind is .Abort | .Breakup {
+        if odds.grade >= 2 { why.push("a grade C engine") }
+        if !odds.fired { why.push("no static fire") }
+        let cause = if why.is_empty() { "an engine fault" } else { std.text.join(why, " and ") }
+        let line = if kind is .Abort { "heron_abort" } else { "heron_breakup" }
+        return [catalog.say(line, []), catalog.say("${line}_why", [cause])]
+    }
+    if !odds.serviced { why.push("not serviced") }
+    if odds.thunder { why.push("thunderstorm") }
+    if !odds.fired { why.push("no static fire") }
+    if odds.grade >= 1 { why.push(if odds.grade >= 2 { "grade C engine" } else { "grade B engine" }) }
+    let chance = percent(odds.landing(), false)
+    let reason = if why.is_empty() {
+        catalog.say("heron_luck", [chance])
+    } else {
+        catalog.say("heron_chance", [chance, std.text.join(why, ", ")])
+    }
+    [catalog.say(if kind is .Hard { "heron_hard" } else { "heron_miss" }, []), reason, catalog.say("heron_paid", [])]
+}

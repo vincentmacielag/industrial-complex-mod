@@ -1,0 +1,751 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Traffic: townspeople's cars on the roads around players, and the convoys that supply nations at war. How they drive is
+// ic_rail's rules; here they appear and go away, see what is in front of them, are drawn, hit, run into and spoken to.
+
+/// The roads of the nations world, made by tools/road_map.py.
+const ROADS_FILE: str = "assets/indcomplex/data/rail/roads.bin"
+const CAR_BIT: u64 = 1 << 51
+const CONVOY_BIT: u64 = 1 << 52
+const MOST_CARS: u64 = 48
+/// So many cars are around a player, by day and by night.
+const CARS_BY_DAY: u64 = 7
+const CARS_BY_NIGHT: u64 = 3
+/// Models by kind, and what stands in until the drawing code has them.
+const STREET_MODELS: [(str, str); 8] = [("traffic_sedan", "car_sedan"), ("traffic_hatchback", "car_hatchback"), ("traffic_pickup", "car_pickup"), ("traffic_box_truck", "car_box_truck"),
+    ("traffic_semi", "semi"), ("traffic_bus", "bus"), ("supply_truck", "car_box_truck"), ("escort_car", "escort")]
+const BUS_KIND: u8 = 5
+const SUPPLY_KIND: u8 = 6
+const ESCORT_KIND: u8 = 7
+/// A blow by the same vehicle counts again after this many ticks.
+const BUMP_TICKS: u64 = 10
+
+/// A vehicle of a convoy that stands in the scene.
+@derive(Copy)
+struct Unit { convoy: i64, unit: u64, v: ic_rail.TrafficVehicle, rolled: f64 = 0.0 }
+
+pub struct Streets {
+    pub roads: ic_rail.Roads
+    /// The road map of the mod, until it is known whether this is its world.
+    map: Option<ic_rail.Roads>
+    cars: Vec<ic_rail.Car>
+    /// How far each has rolled, for its wheels.
+    rolled: Vec<f64>
+    next_car: u32
+    pub fronts: ic_rail.Fronts
+    park: CarPark
+    units: Vec<Unit>
+    /// Vehicles of players that ran into a car lately, and until when that counts.
+    bumps: Vec<(u32, u64)>
+    models: Vec<u32>
+    rng: ic_core.Rng
+}
+
+pub fn Streets.new() -> Streets {
+    let models: Vec<u32> = []
+    for m in STREET_MODELS { models.push(ic_scene.model_key(if has_model(m.0) { m.0 } else { m.1 })) }
+    Streets { roads: ic_rail.Roads.new(), map: .None, cars: [], rolled: [], next_car: 1, fronts: ic_rail.Fronts.new(), park: CarPark.new(), units: [], bumps: [], models: models, rng: ic_core.Rng.new(11) }
+}
+
+/// Reads the road map while the world is being opened, for that takes longer than a tick has.
+fn Streets.open_map(mut s: Streets) needs { marrow.Core, marrow.Assets } {
+    s.rng = ic_core.Rng.new(ic_host.now_ns().to_i64())
+    let .Some(raw) = read_asset_file(ROADS_FILE) else {
+        ic_host.warn("the road map is missing: no cars drive in the nations world")
+        return
+    }
+    match try ic_rail.Roads.of_map(move raw) {
+        .Ok { value } => s.map = .Some(value),
+        .Err { .. } => ic_host.warn("the road map is broken"),
+    }
+}
+
+/// How well a nation at war is supplied, 1 for fully. Other areas ask this.
+pub fn nation_supply(g: Game, nation: str) -> f64 { g.streets.fronts.supply.supply_of(nation) }
+
+fn street_prop(car: u32) -> u64 { ic_scene.prop_id(Area.Rail.number(), CAR_BIT | car.to_u64()) }
+
+fn unit_prop(u: Unit) -> u64 { ic_scene.prop_id(Area.Rail.number(), CONVOY_BIT | (u.convoy & 0xFFFF_FFFF).to_u64() << 8 | u.unit) }
+
+/// The car a prop of ours is.
+fn Streets.car_of(s: Streets, prop: u64) -> Option<u64> {
+    for i in 0..s.cars.len() { if street_prop(s.cars[i].id) == prop { return .Some(i) } }
+    .None
+}
+
+fn Streets.unit_of(s: Streets, prop: u64) -> Option<u64> {
+    for i in 0..s.units.len() { if unit_prop(s.units[i]) == prop { return .Some(i) } }
+    .None
+}
+
+fn is_dark(day: i64) -> bool {
+    let t = (day % DAY + DAY) % DAY
+    t >= 13000 && t < 23000
+}
+
+fn traffic_tick(mut g: Game, crowd: Crowd, day: i64, now: i64) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.streets.map is .Some(_) && g.realty.asked {
+        if g.realty.open && std.mem.take(mut g.streets.map) is .Some(map) { g.streets.roads = ic_rail.Roads.with_own(move map, g.streets.roads) }
+        g.streets.map = .None
+    }
+    if now % 200 == 11 { supply_tick(mut g, now) }
+    if !g.streets.fronts.columns.is_empty() { convoys_tick(mut g, crowd, day, now) }
+    if now % 20 == 13 && g.has_towns() { parked_cars_tick(mut g, now) }
+    if g.streets.roads.roads.is_empty() { return }
+    if now % 20 == 3 && crowd.count > 0 { cars_appear(mut g, is_dark(day)) }
+    if g.streets.cars.is_empty() { return }
+    let i: u64 = 0
+    while i < g.streets.cars.len() { if car_tick(mut g, crowd, i, is_dark(day), now) { i += 1 } else { g.drop_car(i) } }
+    if now % 2 == 0 { bumps_tick(mut g, now) }
+}
+
+fn Game.drop_car(mut g: Game, i: u64) {
+    g.scene.remove(street_prop(g.streets.cars[i].id))
+    let _ = g.streets.cars.swap_remove(i) ?? return
+    let _ = g.streets.rolled.swap_remove(i) ?? return
+}
+
+// ---- cars appear ----
+
+fn cars_appear(mut g: Game, dark: bool) needs { marrow.WorldRead } {
+    for p in 0..g.garage.riders.len() {
+        if g.streets.cars.len() >= MOST_CARS { return }
+        let r = g.garage.riders[p]
+        if r.dim != 0 || r.watching { continue }
+        let near: u64 = 0
+        for c in g.streets.cars { if (c.v.x - r.x) * (c.v.x - r.x) + (c.v.z - r.z) * (c.v.z - r.z) < 170.0 * 170.0 { near += 1 } }
+        if near >= (if dark { CARS_BY_NIGHT } else { CARS_BY_DAY }) { continue }
+        for _try in 0..5 { if car_appears(mut g, r) { break } }
+    }
+}
+
+/// Tries one place on a road, far enough off and out of sight.
+fn car_appears(mut g: Game, r: ic_host.Rider) -> bool needs { marrow.WorldRead } {
+    let turn = g.streets.rng.next_f64() * 6.283185307179586
+    let far = 66.0 + g.streets.rng.next_f64() * 90.0
+    let (sin, cos) = ic_core.sin_cos(turn)
+    let .Some(h) = g.streets.roads.nearest(r.x + cos * far, r.z + sin * far, 30.0) else { return false }
+    let (x, y, z) = g.streets.roads.roads[h.road].path.at(h.d)
+    let (dx, dz) = (x - r.x, z - r.z)
+    let d = ic_core.hypot(dx, dz)
+    if d < 64.0 || d > 168.0 { return false }
+    if d < 100.0 {
+        let (lx, lz) = flat_look(r)
+        if (dx * lx + dz * lz) / d > 0.45 { return false }
+    }
+    let (bx, bz) = (cell(x).to_i32(), cell(z).to_i32())
+    if !ic_host.is_loaded(0, bx, bz) { return false }
+    for o in g.garage.riders { if o.dim == 0 && !o.watching && (o.x - x) * (o.x - x) + (o.y - y) * (o.y - y) + (o.z - z) * (o.z - z) < 56.0 * 56.0 { return false } }
+    let ground = ic_host.get_block(0, bx, cell(y - 0.6).to_i32(), bz)
+    let boxes: [f32; 6] = [0.0; 6]
+    if ground == 0 || ground == ic_host.UNLOADED || ic_host.block_shape(ground, mut boxes).0 { return false }
+    for c in g.streets.cars { if (c.v.x - x) * (c.v.x - x) + (c.v.y - y) * (c.v.y - y) + (c.v.z - z) * (c.v.z - z) < 20.0 * 20.0 { return false } }
+    let ahead = g.streets.rng.next_bool()
+    g.new_car(h.road, h.d, ahead, .None)
+}
+
+/// Sets a car on a road; false when there is no way for it from there.
+fn Game.new_car(mut g: Game, road: u64, d: f64, ahead: bool, kind: Option<u8>) -> bool {
+    let way = g.streets.roads.wander(road, d, ahead, 450.0, mut g.streets.rng)
+    if way.len() < 2 || way.length() < 40.0 { return false }
+    let street = g.streets.roads.roads[road].kind == ic_rail.STREET
+    let what = kind ?? ic_rail.traffic_kind_pick(mut g.streets.rng, !street)
+    let color = ic_rail.traffic_pick_color(what, mut g.streets.rng)
+    let own = g.streets.rng.next_f64()
+    let car = ic_rail.Car.new(g.streets.roads, g.streets.next_car, what, color, move way, own)
+    g.streets.next_car += 1
+    g.streets.cars.push(move car)
+    g.streets.rolled.push(0.0)
+    true
+}
+
+// ---- a car's tick ----
+
+/// False when it is gone.
+fn car_tick(mut g: Game, crowd: Crowd, i: u64, dark: bool, now: i64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let v = g.streets.cars[i].v
+    let near = v.age % 20 != 6 || nearest_player(crowd, v.x, v.z) < 200.0
+    if g.streets.cars[i].timers(near, dark) { return false }
+    if g.streets.cars[i].v.age % 3 == 0 {
+        let (gap, alive, wall) = g.look_ahead(g.streets.cars[i].v, g.streets.cars[i].id, 0)
+        g.streets.cars[i].v.gap = gap
+        g.streets.cars[i].v.gap_is_living = alive
+        g.streets.cars[i].v.blocked_by_block = if wall { g.streets.cars[i].v.blocked_by_block + 3 } else { 0 }
+        if g.streets.cars[i].v.blocked_by_block > 60 && g.streets.cars[i].v.speed < 0.3 {
+            g.streets.cars[i].v.blocked_by_block = 0
+            if !g.streets.cars[i].turn(mut g.streets.roads, mut g.streets.rng) { return false }
+        }
+    }
+    let news = g.streets.cars[i].drive(mut g.streets.roads, mut g.streets.rng)
+    if news == .Gone { return false }
+    if news == .Horn { car_horn(g.streets.cars[i].v) }
+    g.streets.rolled[i] += g.streets.cars[i].v.speed * 0.05
+    car_smoke(g.streets.cars[i].v)
+    g.show_car(street_prop(g.streets.cars[i].id), g.streets.cars[i].v, g.streets.cars[i].way, g.streets.rolled[i])
+    true
+}
+
+fn car_horn(v: ic_rail.TrafficVehicle) needs { marrow.WorldWrite } {
+    ic_host.noise("indcomplex:car_horn", 0, v.x, v.y + 1.0, v.z, 1.3, ic_rail.traffic_horn_pitch(v.kind).to_f64(), .Neutral)
+}
+
+/// One that is badly hit smokes from the front, and then burns.
+fn car_smoke(v: ic_rail.TrafficVehicle) needs { marrow.WorldWrite } {
+    let left = v.health / ic_rail.traffic_kind_hp(v.kind)
+    if left >= 0.5f32 || v.age % (if left < 0.25f32 { 2 } else { 4 }) != 0 { return }
+    let (sin, cos) = ic_core.sin_cos(v.yaw.to_f64() * 0.017453292519943295)
+    let front = ic_rail.traffic_kind_len(v.kind).to_f64() * 0.38
+    let at = (v.x - sin * front, v.y + ic_rail.traffic_kind_height(v.kind).to_f64() * 0.55, v.z + cos * front)
+    ic_host.puff(if left < 0.25f32 { "minecraft:flame" } else { "minecraft:large_smoke" }, 0, at, (0.0, 0.06, 0.0), 1.0, 0)
+}
+
+/// Its colour as a number among those of the traffic, or among the three of buses.
+fn paint_of(v: ic_rail.TrafficVehicle) -> u32 {
+    for i in 0..10u64 { if ic_rail.traffic_color_at(i) == v.color && v.kind != BUS_KIND { return i.to_u32() } }
+    for i in 0..3u64 { if ic_rail.traffic_bus_color_at(i) == v.color { return i.to_u32() } }
+    0
+}
+
+fn Game.show_car(mut g: Game, prop: u64, v: ic_rail.TrafficVehicle, way: ic_rail.Path, rolled: f64) {
+    let new = g.scene.get(prop) is .None
+    let turn = ic_rail.traffic_kind_wheel(v.kind).to_f64() * 6.283185307179586
+    let (_ax, ay, _az) = way.at(v.s - 2.0)
+    let (_bx, by, _bz) = way.at(v.s + 2.0)
+    let flags = ic_mesh.MF_ENGINE | (if ic_rail.traffic_has_flag(v, ic_rail.TRAFFIC_FLAG_NODRIVER) { 0 } else { ic_mesh.MF_DRIVER }) | (if ic_rail.traffic_has_flag(v, ic_rail.TRAFFIC_FLAG_BRAKE) { ic_mesh.MF_BRAKE } else { 0 })
+        | (if ic_rail.traffic_has_flag(v, ic_rail.TRAFFIC_FLAG_LIGHTS) { ic_mesh.MF_HEAD } else { 0 })
+    g.scene.put(prop, ic_scene.Prop { model: g.streets.models[v.kind.to_u64()], look: paint_of(v), flags: flags, x: v.x, y: v.y, z: v.z, yaw: v.yaw.to_f64() / 360.0,
+        pitch: ic_core.atan2(ay - by, 4.0) / 6.283185307179586, phase: rolled / turn, spin: v.speed / turn, far: 220.0 })
+    if new {
+        g.garage.long_bench(prop, ic_rail.traffic_kind_id(v.kind), LongBench { step: 2.2, long: ic_rail.traffic_kind_len(v.kind).to_f64() })
+    }
+}
+
+/// The nearest thing in front of a car: how far, whether it is alive or driven, and whether blocks are in the way.
+/// `car` and `convoy` are who is asking.
+fn Game.look_ahead(g: Game, v: ic_rail.TrafficVehicle, car: u32, convoy: i64) -> (f64, bool, bool) needs { marrow.WorldRead } {
+    let range = v.sight()
+    let (sin, cos) = ic_core.sin_cos(v.yaw.to_f64() * 0.017453292519943295)
+    let (mx, mz) = (v.x - sin * range * 0.5, v.z + cos * range * 0.5)
+    let around = range * 0.5 + 3.0
+    let best = 999.0f64
+    let alive = false
+    let ids: [u64; 32] = [0; 32]
+    let n = ic_host.living_in(0, (mx - around, v.y - 1.0, mz - around), (mx + around, v.y + 3.2, mz + around), g.garage.hulls[0..g.garage.hulls.len()], mut ids)
+    for id in ids[0..n] {
+        let .Some((x, _y, z)) = ic_host.entity_at(id) else { continue }
+        if g.garage.riders.any({ r => r.watching && marrow.player_entity(r.id).bits == id }) { continue }
+        if v.gap_to(x, z, 0.6, .None) is .Some(d) && d < best {
+            best = d
+            alive = true
+        }
+    }
+    for i in 0..g.garage.m.len() {
+        let (x, y, z) = (g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z)
+        if g.garage.m.v[i].dim != 0 || std.f64.abs(x - mx) > around + 2.0 || std.f64.abs(z - mz) > around + 2.0 || std.f64.abs(y - v.y) > 4.0 { continue }
+        if v.gap_to(x, z, g.garage.m.t.width[g.garage.m.v[i].profile.to_u64()], .None) is .Some(d) && d < best {
+            best = d
+            alive = true
+        }
+    }
+    for c in g.streets.cars {
+        if c.id == car { continue }
+        let d = car_gap(v, c.v, mx, mz, around)
+        if d < best {
+            best = d
+            alive = false
+        }
+    }
+    for u in g.streets.units {
+        // those of one convoy keep their distance by themselves
+        if u.convoy == convoy { continue }
+        let d = car_gap(v, u.v, mx, mz, around)
+        if d < best {
+            best = d
+            alive = false
+        }
+    }
+    let half = ic_rail.traffic_kind_len(v.kind).to_f64() / 2.0
+    for off in [2.2f64, 5.5] {
+        let d = half + off
+        let (x, z) = (v.x - sin * d, v.z + cos * d)
+        if blocks_in(0, (x - 0.5, v.y + 0.7, z - 0.5), (x + 0.5, v.y + 1.4, z + 0.5)) { return (std.f64.min(best, off - 0.6), alive && best <= off - 0.6, true) }
+    }
+    (best, alive, false)
+}
+
+/// The gap to another car, taken over the whole of its length.
+fn car_gap(v: ic_rail.TrafficVehicle, o: ic_rail.TrafficVehicle, mx: f64, mz: f64, around: f64) -> f64 {
+    let best = 999.0f64
+    if std.f64.abs(o.x - mx) > around + 9.0 || std.f64.abs(o.z - mz) > around + 9.0 || std.f64.abs(o.y - v.y) > 4.5 { return best }
+    let (sin, cos) = ic_core.sin_cos(o.yaw.to_f64() * 0.017453292519943295)
+    let wide = ic_rail.traffic_vehicle_width(o.kind).to_f64()
+    let parts = ic_rail.traffic_parts(o.kind)
+    for k in -parts..parts + 1 {
+        let off = k.to_f64() * 2.2
+        if v.gap_to(o.x - sin * off, o.z + cos * off, wide, .Some(o.yaw)) is .Some(d) { best = std.f64.min(best, d) }
+    }
+    best
+}
+
+/// Whether blocks one cannot walk through reach into a room.
+fn blocks_in(dim: i32, lo: (f64, f64, f64), hi: (f64, f64, f64)) -> bool needs { marrow.WorldRead } {
+    let boxes: [f32; 48] = [0.0; 48]
+    for y in cell(lo.1)..cell(hi.1) + 1 {
+        for x in cell(lo.0)..cell(hi.0) + 1 {
+            for z in cell(lo.2)..cell(hi.2) + 1 {
+                let state = ic_host.get_block(dim, x.to_i32(), y.to_i32(), z.to_i32())
+                if state == 0 || state == ic_host.UNLOADED { continue }
+                let n = std.num.min(ic_host.block_shape(state, mut boxes).1, 8)
+                let (bx, by, bz) = (x.to_f64(), y.to_f64(), z.to_f64())
+                for k in 0..n {
+                    let b = k * 6
+                    if bx + boxes[b].to_f64() < hi.0 && bx + boxes[b + 3].to_f64() > lo.0 && by + boxes[b + 1].to_f64() < hi.1 && by + boxes[b + 4].to_f64() > lo.1
+                        && bz + boxes[b + 2].to_f64() < hi.2 && bz + boxes[b + 5].to_f64() > lo.2 { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ---- hits ----
+
+/// Vehicles of players that drive into cars.
+fn bumps_tick(mut g: Game, now: i64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.streets.bumps = if g.streets.bumps.is_empty() { [] } else { g.streets.bumps.filter { b => b.1 > now.to_u64() } }
+    for i in 0..g.garage.m.len() {
+        if g.garage.m.v[i].dim != 0 { continue }
+        let fast = ic_core.hypot(g.garage.m.v[i].vx, g.garage.m.v[i].vz) * 20.0
+        let driver: u64 = if g.garage.m.v[i].extra.passengers.is_empty() { 0 } else { g.garage.m.v[i].extra.passengers[0] }
+        if fast < (if driver == 0 { 3.0 } else { 2.0 }) { continue }
+        let uid = g.garage.m.v[i].uid
+        if g.streets.bumps.any({ b => b.0 == uid }) { continue }
+        let .Some(hit) = g.car_touched(i) else { continue }
+        let harm = std.f64.max(4.0, std.f64.min(90.0, fast * 2.4))
+        let roll = g.streets.rng.next_int(100).to_u32()
+        ic_move.crash_damage(mut g.garage.m, i, std.f64.min(harm * 0.45, 25.0), roll)
+        g.garage.m.v[i].vx *= 0.35
+        g.garage.m.v[i].vz *= 0.35
+        g.garage.tell_driver(i)
+        g.streets.bumps.push((uid, now.to_u64() + BUMP_TICKS))
+        if hit.0 {
+            g.streets.units[hit.1].v.speed *= 0.3
+            hurt_unit(mut g, hit.1, harm, driver, now)
+        } else {
+            g.streets.cars[hit.1].v.speed *= 0.3
+            // it drives off whoever was at the wheel
+            let _ = ic_rail.traffic_flee_now(mut g.streets.cars[hit.1].v)
+            hurt_car(mut g, hit.1, harm, driver, now)
+        }
+    }
+}
+
+/// The car a vehicle touches: whether it is one of a convoy, and its number.
+fn Game.car_touched(g: Game, i: u64) -> Option<(bool, u64)> {
+    for u in 0..g.streets.units.len() { if g.touches(i, g.streets.units[u].v) { return .Some((true, u)) } }
+    for c in 0..g.streets.cars.len() { if g.touches(i, g.streets.cars[c].v) { return .Some((false, c)) } }
+    .None
+}
+
+fn Game.touches(g: Game, i: u64, o: ic_rail.TrafficVehicle) -> bool {
+    let p = g.garage.m.v[i].profile.to_u64()
+    let (x, y, z) = (g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z)
+    if std.f64.abs(o.x - x) > 14.0 || std.f64.abs(o.z - z) > 14.0 { return false }
+    if y + g.garage.m.t.height[p] < o.y - 0.2 || y > o.y + ic_rail.traffic_kind_height(o.kind).to_f64() + 0.2 { return false }
+    let reach = (g.garage.m.t.width[p] + ic_rail.traffic_vehicle_width(o.kind).to_f64()) / 2.0 + 0.2
+    let (sin, cos) = ic_core.sin_cos(o.yaw.to_f64() * 0.017453292519943295)
+    let parts = ic_rail.traffic_parts(o.kind)
+    for k in -parts..parts + 1 {
+        let off = k.to_f64() * 2.2
+        if std.f64.abs(o.x - sin * off - x) < reach && std.f64.abs(o.z + cos * off - z) < reach { return true }
+    }
+    false
+}
+
+/// A hit on a car or a unit of a convoy; false when the prop is neither.
+fn traffic_hurt(mut g: Game, prop: u64, h: ic_host.Hurt) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (now, _day) = ic_host.world_time(0) ?? (0, 0)
+    let car = g.streets.car_of(prop)
+    let unit = g.streets.unit_of(prop)
+    if car is .None && unit is .None { return false }
+    if h.amount <= 0.0 { return true }
+    let key: u64 = 0
+    if h.player != 0 && ic_host.rider(h.player) is .Some(r) { key = r.key }
+    if car is .Some(i) { hurt_car(mut g, i, h.amount, key, now) }
+    if unit is .Some(u) { hurt_unit(mut g, u, h.amount, key, now) }
+    true
+}
+
+fn hurt_car(mut g: Game, i: u64, amount: f64, by: u64, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let quiet = g.streets.cars[i].v.horn_cd != 0
+    let did = ic_rail.traffic_hurt_nonconvoy(mut g.streets.cars[i].v, amount.to_f32(), by != 0, by, now)
+    let v = g.streets.cars[i].v
+    ic_host.noise("minecraft:block.anvil.land", 0, v.x, v.y, v.z, 0.4, 1.4, .Neutral)
+    if by != 0 && !quiet { car_horn(v) }
+    if did.crime {
+        let had = g.lands.realm.stars(by)
+        let _ = g.lands.realm.raise_stars(by, 0, 1)
+        if g.garage.rider_of(by) is .Some(r) {
+            tell_wanted(g, r.id, by, had, "you attacked a civilian vehicle")
+            ic_host.say_bar(r.id, "§cWitnesses saw you attack a civilian vehicle.")
+        }
+    }
+    if !did.removed { return }
+    let killer = if by != 0 { by } else if now - v.attacked_at < 400 { v.attacker } else { 0 }
+    car_wreck(v)
+    if killer != 0 { road_news(mut g, "crime", "${g.trade.market.player_name(killer)} wrecked a civilian ${ic_rail.traffic_kind_name(v.kind).lower()}", "", v) }
+    g.drop_car(i)
+}
+
+fn car_wreck(v: ic_rail.TrafficVehicle) needs { marrow.WorldWrite } {
+    ic_host.puff("minecraft:explosion_emitter", 0, (v.x, v.y + 1.0, v.z), (0.0, 0.0, 0.0), 0.0, 1)
+    ic_host.puff("minecraft:large_smoke", 0, (v.x, v.y + 1.2, v.z), (1.5, 0.8, 1.5), 0.05, 40)
+    ic_host.puff("minecraft:flame", 0, (v.x, v.y + 0.8, v.z), (1.2, 0.5, 1.2), 0.04, 24)
+    ic_host.noise("indcomplex:explosion_big", 0, v.x, v.y, v.z, 1.3, 1.0, .Neutral)
+}
+
+fn road_news(mut g: Game, kind: str, headline: str, nation: str, v: ic_rail.TrafficVehicle) {
+    let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: kind.clone(), headline: headline.clone(), nation: nation.clone(), flags: 2, x: cell(v.x), y: cell(v.y), z: cell(v.z) }, g.trade.market.now)
+}
+
+// ---- convoys ----
+
+fn supply_tick(mut g: Game, now: i64) needs { marrow.WorldRead } {
+    let (a, b) = (g.lands.realm.war_a.clone(), g.lands.realm.war_b.clone())
+    let war = if g.lands.realm.at_war() { "$a/$b/${g.lands.realm.war_end}" } else { "" }
+    if !g.streets.fronts.tick(now, war, a, b, mut g.streets.rng) { return }
+    let who = if g.streets.rng.next_bool() { a } else { b }
+    let _ = launch_convoy(mut g, who, .None)
+}
+
+/// Sends a convoy of a nation to the front, or for a trial along the road nearest to somebody. Says what came of it.
+fn launch_convoy(mut g: Game, nation: str, near: Option<ic_host.Rider>) -> str {
+    let way = ic_rail.Path.new()
+    let origin = "test start"
+    let dest = ""
+    if near is .Some(r) {
+        let .Some(h) = g.streets.roads.nearest(r.x, r.z, 400.0) else { return "no road within 400 blocks" }
+        way = g.streets.roads.longer_way(h)
+        dest = g.streets.roads.roads[h.road].label.clone()
+    } else {
+        let t = g.lands.t.nation_sites
+        let enemy = g.lands.realm.enemy_of(nation)
+        let (home, foe) = (nation_capital(t, nation), nation_capital(t, enemy))
+        // the outpost nearest to the enemy's capital
+        let to: Option<u64> = .None
+        let best = 0.0f64
+        for i in 0..t.len() {
+            if t.text(i, t.col("nation")) != nation || t.text(i, t.col("capital")) == "yes" { continue }
+            let d = if foe is .Some(f) { ic_core.hypot(t.num(i, t.col("x")) - t.num(f, t.col("x")), t.num(i, t.col("z")) - t.num(f, t.col("z"))) } else { 0.0 }
+            if to is .None || d < best {
+                to = .Some(i)
+                best = d
+            }
+        }
+        let .Some(a) = home else { return "convoy skipped: $nation has no capital/outpost yet" }
+        let .Some(b) = to else { return "convoy skipped: $nation has no capital/outpost yet" }
+        origin = t.text(a, t.col("name")).to_owned()
+        dest = t.text(b, t.col("name")).to_owned()
+        way = g.streets.roads.route(t.num(a, t.col("x")), t.num(a, t.col("z")), t.num(b, t.col("x")), t.num(b, t.col("z")), 120.0) ?? ic_rail.Path.new()
+        if way.len() < 2 || way.length() < 60.0 { return "convoy skipped: no road route $origin -> $dest" }
+    }
+    let id = g.streets.fronts.next_id
+    g.streets.fronts.next_id += 1
+    let long = way.length()
+    let k = ic_rail.Column.new(id, nation, g.lands.realm.enemy_of(nation), origin, dest, move way, near is .Some(_), mut g.streets.rng)
+    let trucks = k.c.trucks()
+    let (x, y, z) = k.c.lead_pos(k.way)
+    g.streets.fronts.columns.push(move k)
+    let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "war", headline: "Supply convoy leaves $origin for $dest (${ic_realm.nation_name(g.lands.t, nation)})", nation: nation.clone(), flags: 2, x: cell(x), y: cell(y), z: cell(z) }, g.trade.market.now)
+    "convoy $id of $nation $origin -> $dest (${nearest(long)} m, $trucks trucks + escort)"
+}
+
+fn nation_capital(t: ic_core.Table, nation: str) -> Option<u64> {
+    for i in 0..t.len() { if t.text(i, t.col("nation")) == nation && t.text(i, t.col("capital")) == "yes" { return .Some(i) } }
+    .None
+}
+
+fn convoys_tick(mut g: Game, crowd: Crowd, day: i64, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let second = now % 20 == 9
+    for k in 0..g.streets.fronts.columns.len() {
+        if g.streets.fronts.columns[k].c.arrived { continue }
+        if second { convoy_shows(mut g, crowd, k) }
+        let id = g.streets.fronts.columns[k].c.id
+        let seen = g.streets.units.any({ u => u.convoy == id })
+        if !seen && !second { continue }
+        let did = g.streets.fronts.columns[k].drive(g.streets.roads.mth, now, if seen { 1 } else { 20 })
+        convoy_guarded(mut g, k, now)
+        if did.ambush_due { convoy_ambushed(mut g, crowd, k, now) }
+        if did.arrived { convoy_arrives(mut g, k, now) }
+    }
+    let i: u64 = 0
+    while i < g.streets.units.len() {
+        if unit_tick(mut g, i, is_dark(day), now) { i += 1 } else {
+            g.scene.remove(unit_prop(g.streets.units[i]))
+            let _ = g.streets.units.swap_remove(i) ?? return
+        }
+    }
+    if second { g.streets.fronts.columns = g.streets.fronts.columns.filter { k => !k.c.arrived } }
+}
+
+/// Its vehicles stand in the world while a player is near.
+fn convoy_shows(mut g: Game, crowd: Crowd, k: u64) needs { marrow.WorldRead } {
+    let id = g.streets.fronts.columns[k].c.id
+    let (x, _y, z) = g.streets.fronts.columns[k].c.lead_pos(g.streets.fronts.columns[k].way)
+    let far = nearest_player(crowd, x, z)
+    if far > 190.0 {
+        for u in g.streets.units { if u.convoy == id { g.scene.remove(unit_prop(u)) } }
+        g.streets.units = g.streets.units.filter { u => u.convoy != id }
+        return
+    }
+    if far >= 150.0 && !g.streets.units.any({ u => u.convoy == id }) { return }
+    for unit in 0..g.streets.fronts.columns[k].c.kind.len() {
+        let s = g.streets.fronts.columns[k].place(unit)
+        if !g.streets.fronts.columns[k].c.alive(unit) || s < 0.0 || g.streets.units.any({ u => u.convoy == id && u.unit == unit }) { continue }
+        let (ux, _uy, uz) = g.streets.fronts.columns[k].way.at(s)
+        if !ic_host.is_loaded(0, cell(ux).to_i32(), cell(uz).to_i32()) { continue }
+        let v = ic_rail.traffic_new(g.streets.fronts.columns[k].c.kind[unit], 0.5)
+        v.convoy_id = id
+        v.unit = unit.to_i32()
+        v.s = s
+        v.health = g.streets.fronts.columns[k].c.hp[unit]
+        ic_rail.traffic_place(g.streets.roads.mth, mut v, g.streets.fronts.columns[k].way, true)
+        g.streets.units.push(Unit { convoy: id, unit: unit, v: v })
+    }
+}
+
+/// False when it is gone.
+fn unit_tick(mut g: Game, i: u64, dark: bool, now: i64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let u = g.streets.units[i]
+    let .Some(k) = g.streets.fronts.by_id(u.convoy) else { return false }
+    if g.streets.fronts.columns[k].c.arrived { return false }
+    if ic_rail.traffic_server_timers(mut g.streets.units[i].v, g.streets.fronts.columns[k].way, true, dark) { return false }
+    let (s, speed, hold) = (g.streets.fronts.columns[k].c.s, g.streets.fronts.columns[k].c.speed, g.streets.fronts.columns[k].c.hold_until)
+    let (hostile, hostile_until) = (g.streets.fronts.columns[k].c.hostile_to, g.streets.fronts.columns[k].c.hostile_until)
+    let alive = g.streets.fronts.columns[k].c.alive(u.unit)
+    if ic_rail.traffic_puppet_tick(g.streets.roads.mth, mut g.streets.units[i].v, g.streets.fronts.columns[k].way, s, speed, alive, u.unit.to_i32(), hold, now) { return false }
+    let v = g.streets.units[i].v
+    let leads = true
+    for b in 0..u.unit { if g.streets.fronts.columns[k].c.alive(b) { leads = false } }
+    if leads && v.age % 3 == 0 {
+        g.streets.fronts.columns[k].c.gap = g.look_ahead(v, 0, u.convoy).0
+        g.streets.fronts.columns[k].c.gap_t = now
+    }
+    g.streets.units[i].rolled += speed * 0.05
+    car_smoke(v)
+    g.show_car(unit_prop(u), v, g.streets.fronts.columns[k].way, g.streets.units[i].rolled)
+    if !g.gunmen.raiders.is_empty() && (v.age.to_i64() + u.unit.to_i64() * 5) % 20 == 0 { raiders_shoot(mut g, i, now) }
+    // The escort shoots back at who attacked.
+    if v.kind == ESCORT_KIND && now < hostile_until && v.age % 22 == 0 && g.garage.rider_of(hostile) is .Some(r) {
+        let (dx, dy, dz) = (r.x - v.x, r.y - v.y, r.z - v.z)
+        if r.dim == 0 && r.health > 0.0 && !r.creative && !r.watching && dx * dx + dy * dy + dz * dz < 50.0 * 50.0 {
+            tracer((v.x, v.y + 2.4, v.z), (r.x, r.y + 1.2, r.z), true)
+            g.desk.blows.push(Blow { player: r.id, kind: "minecraft:generic", amount: 2.5, from: .Nobody })
+        }
+    }
+    true
+}
+
+/// A shot one can see, and hear when it is `loud`.
+fn tracer(from: (f64, f64, f64), to: (f64, f64, f64), loud: bool) needs { marrow.WorldWrite } {
+    let (dx, dy, dz) = (to.0 - from.0, to.1 - from.1, to.2 - from.2)
+    let n = std.f64.min(14.0, ic_core.sqrt(dx * dx + dy * dy + dz * dz) / 2.5).to_i64()
+    for i in 0..n {
+        let t = i.to_f64() / n.to_f64()
+        ic_host.puff("minecraft:crit", 0, (from.0 + dx * t, from.1 + dy * t, from.2 + dz * t), (0.0, 0.0, 0.0), 0.0, 1)
+    }
+    if loud { ic_host.noise("indcomplex:gun_rifle", 0, from.0, from.1, from.2, 0.9, 1.15, .Hostile) }
+}
+
+/// Who is paid to protect it has to stay with it.
+fn convoy_guarded(mut g: Game, k: u64, now: i64) {
+    let c = g.streets.fronts.columns[k].c
+    if c.contract == 0 { return }
+    let (x, y, z) = c.lead_pos(g.streets.fronts.columns[k].way)
+    if g.garage.rider_of(c.contract) is .Some(r) && r.dim == 0 && (r.x - x) * (r.x - x) + (r.y - y) * (r.y - y) + (r.z - z) * (r.z - z) < 250.0 * 250.0 {
+        g.streets.fronts.columns[k].c.contract_near = now
+    }
+}
+
+fn convoy_arrives(mut g: Game, k: u64, now: i64) needs { marrow.WorldWrite } {
+    g.streets.fronts.columns[k].c.arrived = true
+    let c = g.streets.fronts.columns[k].c
+    let (nation, dest) = (c.nation.clone(), c.dest.clone())
+    let trucks = c.trucks()
+    let all = c.kind.len() - 1
+    let trial = c.is_test
+    let (guard, reward, near) = (c.contract, c.reward, c.contract_near)
+    g.streets.fronts.supply.add_supply(nation, ic_rail.convoy_arrival_supply(trucks, trial))
+    let name = ic_realm.nation_name(g.lands.t, nation)
+    let (x, y, z) = g.streets.fronts.columns[k].way.at(g.streets.fronts.columns[k].way.length())
+    let supply = if trial { "" } else { ", supply now ${nearest(nation_supply(g, nation) * 100.0)}%" }
+    let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "war", headline: "$name convoy reached $dest: $trucks of $all trucks delivered$supply", nation: nation.clone(), flags: 2, x: cell(x), y: cell(y), z: cell(z) }, g.trade.market.now)
+    if guard == 0 { return }
+    let .Some(r) = g.garage.rider_of(guard) else { return }
+    if trucks == 0 || now - near >= 3600 {
+        let _ = ic_host.tell(r.id, "Escort contract failed: ${if trucks == 0 { "no trucks arrived." } else { "you left the convoy." }}")
+        return
+    }
+    let pay = ic_rail.convoy_escort_pay(reward, trucks)
+    g.trade.market.deposit(guard, pay, "convoy escort", market_day(g), "")
+    nation_standing(mut g, guard, nation, 8, "convoy escort")
+    let _ = ic_host.tell(r.id, "Escort complete: $trucks trucks arrived. $name pays ${ic_core.money(pay)}.")
+    let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "traffic", headline: "${g.trade.market.player_name(guard)} escorted a $name convoy to $dest", nation: nation, flags: 2, x: cell(x), y: cell(y), z: cell(z) }, g.trade.market.now)
+}
+
+fn hurt_unit(mut g: Game, i: u64, amount: f64, by: u64, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let u = g.streets.units[i]
+    let .Some(k) = g.streets.fronts.by_id(u.convoy) else { return }
+    let did = ic_rail.traffic_hurt_convoy(mut g.streets.units[i].v, mut g.streets.fronts.columns[k].c, amount.to_f32(), by != 0, by, now)
+    ic_host.noise("minecraft:block.anvil.land", 0, u.v.x, u.v.y, u.v.z, 0.4, 1.4, .Neutral)
+    if !did.removed { return }
+    let c = g.streets.fronts.columns[k].c
+    let (nation, enemy, dest, guard) = (c.nation.clone(), c.enemy.clone(), c.dest.clone(), c.contract)
+    g.streets.fronts.supply.add_supply(nation, did.supply_delta)
+    car_wreck(u.v)
+    drop_supplies(mut g, u.v.x, u.v.y + 1.2, u.v.z, u.v.kind == SUPPLY_KIND)
+    let name = ic_realm.nation_name(g.lands.t, nation)
+    if by != 0 {
+        nation_standing(mut g, by, nation, -6, "destroyed convoy")
+        if enemy != "" && g.lands.realm.war_between(nation, enemy) {
+            nation_standing(mut g, by, enemy, 3, "destroyed enemy convoy")
+            let reward = ic_rail.convoy_unit_destroyed_reward(u.v.kind)
+            g.trade.market.deposit(by, reward, "war contract: convoy", market_day(g), "")
+            if g.garage.rider_of(by) is .Some(r) { let _ = ic_host.tell(r.id, "${ic_realm.nation_name(g.lands.t, enemy)} pays ${ic_core.money(reward)} for the $name ${ic_rail.traffic_kind_name(u.v.kind).lower()}.") }
+        }
+        road_news(mut g, "war", "${g.trade.market.player_name(by)} destroyed a $name supply ${if u.v.kind == SUPPLY_KIND { "truck" } else { "escort" }} near $dest", nation, u.v)
+    } else { road_news(mut g, "war", "$name convoy lost a vehicle", nation, u.v) }
+    if did.convoy_arrived && guard != 0 && g.garage.rider_of(guard) is .Some(r) { let _ = ic_host.tell(r.id, "The convoy was destroyed. Escort contract failed.") }
+}
+
+/// Fuel and ammunition fall out of a truck.
+fn drop_supplies(mut g: Game, x: f64, y: f64, z: f64, big: bool) needs { marrow.WorldWrite } {
+    let fuel = if big { 2 + g.streets.rng.next_int(2) } else { 1 }
+    let crates = if big { 1 + g.streets.rng.next_int(2) } else { 1 }
+    let (bx, by, bz) = (cell(x).to_i32(), cell(y).to_i32(), cell(z).to_i32())
+    for _i in 0..fuel { ic_host.drop_item_meta(0, bx, by, bz, item_bits("fuel_barrel")[0], 1, 0) }
+    for _i in 0..crates { ic_host.drop_item_meta(0, bx, by, bz, item_bits("ammo_crate")[0], 1, 0) }
+    if big { ic_host.drop_item_meta(0, bx, by, bz, item_bits("shotgun_shells")[0], 12, 0) }
+}
+
+/// A right click on a vehicle of a convoy: the escort has work, and a truck can be robbed when one sneaks.
+fn click_unit(mut g: Game, i: u64, r: ic_host.Rider, sneaks: bool) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let u = g.streets.units[i]
+    let .Some(k) = g.streets.fronts.by_id(u.convoy) else { return "" }
+    let (now, _day) = ic_host.world_time(0) ?? (0, 0)
+    let c = g.streets.fronts.columns[k].c
+    let (nation, dest, trucks, trial) = (c.nation.clone(), c.dest.clone(), c.trucks().to_i64(), c.is_test)
+    let name = ic_realm.nation_name(g.lands.t, nation)
+    if u.v.kind == ESCORT_KIND {
+        if c.contract == r.key { return "You are escorting this convoy to $dest." }
+        if c.contract != 0 { return "This convoy already has an escort contract." }
+        if c.s > g.streets.fronts.columns[k].way.length() * 0.6 { return "Too late: the convoy is almost there." }
+        let reward = 2500 + 300 * trucks
+        g.streets.fronts.columns[k].c.contract = r.key
+        g.streets.fronts.columns[k].c.reward = reward
+        g.streets.fronts.columns[k].c.contract_near = now
+        let _ = ic_host.tell(r.id, "$name escort contract: protect $trucks trucks to $dest. ${ic_core.money(reward + 120 * (trucks - 1))} on arrival. Raiders may ambush on the way.")
+        return ""
+    }
+    if !sneaks { return "" }
+    if u.v.looted >= 2 { return "Nothing left to grab." }
+    g.streets.units[i].v.looted += 1
+    drop_supplies(mut g, r.x, r.y + 1.2, r.z, false)
+    if !trial { g.streets.fronts.supply.add_supply(nation, -0.03) }
+    nation_standing(mut g, r.key, nation, -4, "robbed convoy")
+    g.streets.fronts.columns[k].c.hostile_to = r.key
+    g.streets.fronts.columns[k].c.hostile_until = now + 800
+    g.streets.fronts.columns[k].c.hold_until = std.num.max(g.streets.fronts.columns[k].c.hold_until, now + 80)
+    "You grab a crate from the $name supply truck."
+}
+
+// ---- commands ----
+
+const TRAFFIC_USAGE: str = "/indc traffic spawn COUNT [KIND], roads, buildroad, clear; /indc supply [NATION [set PART]]; /indc convoy NATION or test"
+
+fn traffic_command(mut g: Game, player: u32, words: Vec<str>) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let who = ic_host.rider(player)
+    if words[1] == "supply" { return supply_command(mut g, words) }
+    if words[1] == "convoy" {
+        if words.len() < 3 { return TRAFFIC_USAGE }
+        if words[2] != "test" { return launch_convoy(mut g, words[2], .None) }
+        return if who is .Some(_) { launch_convoy(mut g, "ostrand", who) } else { "test convoy needs a player" }
+    }
+    if words.len() < 3 { return TRAFFIC_USAGE }
+    if words[2] == "clear" {
+        let n = g.streets.cars.len()
+        while g.streets.cars.len() > 0 { g.drop_car(0) }
+        return "traffic: removed $n"
+    }
+    let .Some(r) = who else { return "Only a player has roads nearby." }
+    if words[2] == "roads" {
+        let near = if g.streets.roads.nearest(r.x, r.z, 5000.0) is .Some(h) { "${g.streets.roads.roads[h.road].label} ${nearest(h.dist)} m away" } else { "none" }
+        return "roads: ${g.streets.roads.roads.len()}, ${nearest(g.streets.roads.metres())} m total. Nearest: $near. Vehicles alive: ${g.streets.cars.len()} civilian, ${g.streets.units.len()} convoy."
+    }
+    if words[2] == "buildroad" { return test_road(mut g, cell(r.x), cell(r.y), cell(r.z)) }
+    if words[2] != "spawn" { return TRAFFIC_USAGE }
+    let .Some(count) = number_in(words, 3, 1.0, 60.0) else { return TRAFFIC_USAGE }
+    let kind: Option<u8> = if number_in(words, 4, 0.0, 7.0) is .Some(k) { .Some(k.to_u8()) } else { .None }
+    let made: u64 = 0
+    for _try in 0..count.to_u64() * 6 {
+        if made >= count.to_u64() { break }
+        let (sin, cos) = ic_core.sin_cos(g.streets.rng.next_f64() * 6.283185307179586)
+        let far = 18.0 + g.streets.rng.next_f64() * 110.0
+        let spot = g.streets.roads.nearest(r.x + cos * far, r.z + sin * far, 20.0)
+        if spot is .None { spot = g.streets.roads.nearest(r.x, r.z, 300.0) }
+        let .Some(h) = spot else { break }
+        let long = g.streets.roads.roads[h.road].path.length()
+        let d = std.f64.max(2.0, std.f64.min(long - 2.0, h.d + (g.streets.rng.next_f64() - 0.5) * 60.0))
+        let (x, _y, z) = g.streets.roads.roads[h.road].path.at(d)
+        if ic_core.hypot(x - r.x, z - r.z) < 12.0 || g.streets.cars.any({ c => (c.v.x - x) * (c.v.x - x) + (c.v.z - z) * (c.v.z - z) < 14.0 * 14.0 }) { continue }
+        let ahead = g.streets.rng.next_bool()
+        if g.new_car(h.road, d, ahead, kind) { made += 1 }
+    }
+    "traffic: spawned $made of ${nearest(count)}${if made == 0 { " (no road near you: /indc traffic buildroad, or find a highway)" } else { "" }}"
+}
+
+fn supply_command(mut g: Game, words: Vec<str>) -> str {
+    if words.len() < 3 {
+        let out = ""
+        for n in g.streets.fronts.supply.names { out.push("${supply_line(g, n)}\n") }
+        return if out == "" { "Every nation is fully supplied." } else { out }
+    }
+    if words.len() >= 5 && words[3] == "set" {
+        let .Some(v) = number_in(words, 4, 0.0, 1.0) else { return TRAFFIC_USAGE }
+        g.streets.fronts.supply.set_supply(words[2], v)
+    }
+    supply_line(g, words[2])
+}
+
+fn supply_line(g: Game, nation: str) -> str {
+    let n: u64 = 0
+    for k in g.streets.fronts.columns { if !k.c.arrived && k.c.nation == nation { n += 1 } }
+    "supply $nation: ${nearest(nation_supply(g, nation) * 100.0)}%  convoys on the road: $n"
+}
+
+/// A road on flat ground to try things on: 160 blocks east, a wide bend, 100 south, and a street off to the north.
+fn test_road(mut g: Game, px: i64, py: i64, pz: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (x0, y, z0) = ((px + 12).to_f64() + 0.5, py.to_f64(), pz.to_f64() + 0.5)
+    let main: Vec<(f64, f64, f64, u8)> = []
+    let street: Vec<(f64, f64, f64, u8)> = []
+    for i in 0..41i64 { main.push((x0 + i.to_f64() * 4.0, y, z0, 0)) }
+    for i in 1..16i64 {
+        let (sin, cos) = ic_core.sin_cos(i.to_f64() * 0.10471975511965977)
+        main.push((x0 + 160.0 + 30.0 * sin, y, z0 + 30.0 * (1.0 - cos), 0))
+    }
+    for i in 1..26i64 { main.push((x0 + 190.0, y, z0 + 30.0 + i.to_f64() * 4.0, 0)) }
+    for i in 0..16i64 { street.push((x0 + 80.0, y, z0 - 90.0 + i.to_f64() * 6.0, 0)) }
+    let gray = ic_host.state_id("minecraft:gray_concrete") ?? 0
+    let a = g.streets.roads.add(ic_rail.HIGHWAY, "ostrand", "test highway", 3.0, main) ?? return TRAFFIC_USAGE
+    let b = g.streets.roads.add(ic_rail.STREET, "ostrand", "test street", 3.0, street) ?? return TRAFFIC_USAGE
+    for road in [a, b] {
+        let long = g.streets.roads.roads[road].path.length()
+        let s = 0.0f64
+        while s <= long {
+            let (x, _y, z) = g.streets.roads.roads[road].path.at(s)
+            for dx in -1..2i64 { for dz in -1..2i64 { ic_host.set_block(0, (cell(x) + dx).to_i32(), (py - 1).to_i32(), (cell(z) + dz).to_i32(), gray) } }
+            s += 1.0
+        }
+    }
+    "test road: from x ${nearest(x0)} z ${nearest(z0)}, surface y $py"
+}

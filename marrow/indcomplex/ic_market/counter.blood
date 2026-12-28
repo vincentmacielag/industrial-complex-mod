@@ -1,0 +1,214 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Companies with a counter of their own: a few goods dearer than any shop, and one kind of batch made to order.
+
+/// The company, what its batch is called, the item, how many, the ticks it takes, and what lies on the counter.
+const HOUSES: [(str, str, str, i64, i64, str); 10] = [
+    ("quillon", "Chip batch", "logic_chip", 64, 12000, "logic_chip,memory_chip,power_chip,circuit_board"),
+    ("coldspire", "Board batch", "circuit_board", 32, 12000, "circuit_board,memory_chip,wiring_harness,network_key,display_panel"),
+    ("marrowfen", "Medicine order", "quick_heal", 12, 9600, "painkillers,antidote,quick_heal,trauma_kit"),
+    ("tinwright", "Conveyor order", "conveyor_belt", 32, 12000, "conveyor_belt,part_bin,charging_dock,robot_arm,shop_robot"),
+    ("lanternbyte", "Computer build", "shop_computer", 4, 12000, "shop_computer,task_tablet,display_panel,circuit_board"),
+    ("stonelarch", "Panel pour", "concrete_panel", 64, 12000, "concrete_panel,ribbed_concrete,safety_rail,bollard,steel_plate"),
+    ("longwagon", "Jerrycan fill", "jerrycan", 8, 12000, "jerrycan,ship_crate,vehicle_engine,fuel_pump"),
+    ("greywake", "Hull plate order", "hull_plate", 32, 12000, "ship_crate,hull_plate,propeller,marine_engine"),
+    ("emberreach", "Titanium order", "titanium_plate", 32, 12000, "titanium_ingot,titanium_plate,inconel_plate,nickel_ingot"),
+    ("deepcairn", "Ore order", "steel_ingot", 128, 9600, "steel_ingot,aluminum_ingot,titanium_ingot,nickel_ingot"),
+]
+const MAX_BATCHES: u64 = 3
+const SELL_MOST: i64 = 64
+
+pub const DO_GOOD: u32 = 110
+pub const DO_HOUSE_BUY: u32 = 111
+pub const DO_HOUSE_SELL: u32 = 112
+pub const DO_BATCH: u32 = 113
+pub const DO_BATCH_TAKE: u32 = 114
+const DO_DEAL_FORM: u32 = 117
+const DO_DEAL_ORDER: u32 = 118
+/// `a` is the order, `b` one of the STEP_ numbers.
+pub const DO_DEAL_STEP: u32 = 119
+
+/// A paid batch that is being made, or waits at any counter of the company.
+@derive(bind.Pack)
+pub struct Batch { pub u: u64, pub company: str, pub item: str, pub qty: i64, pub ready: i64, pub paid: i64 = 0 }
+
+priv fn house_at(company: str) -> Option<u64> {
+    for i in 0..HOUSES.len() { if HOUSES[i].0 == company { return .Some(i) } }
+    .None
+}
+
+/// Is this the counter of a company that sells its own goods?
+pub fn Desk.house(desk: Desk) -> bool { desk.person && house_at(desk.company) is .Some(_) }
+
+/// What the dearest shop asks for one today, 0 when nobody sells it.
+fn dearest(mut market: Market, item: str, day: i64) -> i64 {
+    let .Some(at) = market.good(item) else { return 0 }
+    sellers_ready(mut market, day)
+    let top: i64 = 0
+    for company in market.sellers[at].clone() { top = std.num.max(top, market.unit(market.p.co_id[company].clone(), item, day, 1)) }
+    top
+}
+
+fn house_ask(mut market: Market, item: str, day: i64) -> i64 { ceil_i(dearest(mut market, item, day).to_f64() * 1.15) }
+fn batch_price(mut market: Market, item: str, qty: i64, day: i64) -> i64 { ceil_i(dearest(mut market, item, day).to_f64() * 1.1 * qty.to_f64()) }
+
+/// Nine tenths of the lowest buyer, 0 when nobody buys it.
+fn house_pay(mut market: Market, item: str, piece: Piece, day: i64) -> i64 {
+    let bids = market.bids(item, day, piece, "")
+    if bids.len() == 0 { 0 } else { floor_i(bids[bids.len() - 1].exact * 0.9) }
+}
+
+/// How many of a thing still fit in what the player carries.
+priv fn room_for(market: Market, look: Look, held: Vec<Held>, item: str, piece: Piece) -> i64 {
+    let pile = market.item_stack(item)
+    let room = look.spot.free * pile
+    for h in held { if h.item == item && h.plain && h.piece == piece { room += std.num.max(0, pile - h.count) } }
+    room
+}
+
+priv fn minutes(ticks: i64) -> i64 { std.num.max(1, (ticks + 1199) / 1200) }
+
+fn page_house(mut market: Market, mut look: Look, held: Vec<Held>, now: i64, mut p: ic_ui.Page) {
+    let house = HOUSES[house_at(look.desk.company) ?? 0]
+    let day = now / 24000
+    let goods = house.5.split(",")
+    if !goods.contains(look.item) { look.item = goods[0].clone() }
+    p.widgets.push(.Split { shares: [6, 5] })
+    let lines: Vec<ic_ui.Line> = []
+    let (ask, pay, have) = (0i64, 0i64, 0i64)
+    for k in 0..goods.len() {
+        let (a, b) = (house_ask(mut market, goods[k], day), house_pay(mut market, goods[k], Piece {}, day))
+        if a <= 0 && b <= 0 { continue }
+        let n: i64 = 0
+        for h in held { if h.item == goods[k] { n += h.count } }
+        if goods[k] == look.item {
+            ask = a
+            pay = b
+            have = n
+        }
+        lines.push(ic_ui.Line { a: k.to_i64(), cells: [market.item_name(goods[k]), if a > 0 { ic_core.money(a) } else { "-" }, if b > 0 { ic_core.money(b) } else { "-" }, "$n"],
+            item: icon(goods[k]), chosen: goods[k] == look.item })
+    }
+    p.widgets.push(.List { verb: DO_GOOD, heads: ["Goods", "Buy", "We pay", "You have"], widths: [5, 2, 2, 2], lines: lines, show: 6 })
+    for n in [1i64, 16] { p.button_if(DO_HOUSE_BUY, n, ask * n, "Buy $n for ${ic_core.money(ask * n)}", if ask > 0 { "" } else { "Not in stock today" }) }
+    if pay > 0 { p.button_if(DO_HOUSE_SELL, 0, 0, "Sell ${std.num.clamp(have, 1, SELL_MOST)}", if have > 0 { "" } else { "You have none we would buy" }) }
+    p.widgets.push(.Next)
+    let cost = batch_price(mut market, house.2, house.3, day)
+    p.widgets.push(.Item { stack: ic_ui.Stack { item: icon(house.2), count: 1 }, text: house.1.clone(), note: "${house.3} x ${market.item_name(house.2)}" })
+    p.button_if(DO_BATCH, 0, cost, "Order for ${ic_core.money(cost)}, ready in ${minutes(house.4)} min", if cost > 0 { "" } else { "We cannot take that order today" })
+    let ready = false
+    for b in market.batches {
+        if b.u != look.player || b.company != house.0 { continue }
+        if now >= b.ready { ready = true }
+        p.text("Your batch: ${b.qty} x ${market.item_name(b.item)}, ${if now >= b.ready { "ready" } else { "ready in ${minutes(b.ready - now)} min" }}", .Plain)
+    }
+    if ready { p.button(DO_BATCH_TAKE, 0, 0, "Collect") }
+    p.widgets.push(.End)
+}
+
+fn act_house(mut market: Market, mut look: Look, act: ic_ui.Action, held: Vec<Held>, now: i64, mut gifts: Vec<Gift>, take: (u64, i64) -> bool) -> str {
+    let house = HOUSES[house_at(look.desk.company) ?? 0]
+    let (day, player) = (now / 24000, look.player)
+    let name = market.p.co_name[market.co_index(house.0).to_u64()].clone()
+    let goods = house.5.split(",")
+    if act.verb == DO_GOOD && act.a >= 0 && act.a.to_u64() < goods.len() { look.item = goods[act.a.to_u64()].clone() }
+    if act.verb == DO_BATCH_TAKE { return market.batch_take(look, held, now, mut gifts) }
+    if act.verb == DO_BATCH {
+        let cost = batch_price(mut market, house.2, house.3, day)
+        if cost <= 0 { return "We cannot take that order today." }
+        if market.batches.filter({ b => b.u == player }).len() >= MAX_BATCHES { return "Collect one of your $MAX_BATCHES open batches first." }
+        if cost > act.b { return "The price is ${ic_core.money(cost)} now. Press again to pay that." }
+        if !market.charge(player, cost, "$name: ${house.1}", day) { return "You need ${ic_core.money(cost)} in the bank." }
+        market.batches.push(Batch { u: player, company: house.0.clone(), item: house.2.clone(), qty: house.3, ready: now + house.4, paid: market.paid_stamp(house.2, cost / house.3) })
+        return "${house.1} ordered. Collect it at any $name counter in ${minutes(house.4)} min."
+    }
+    let item = look.item.clone()
+    if !goods.contains(item) { return "" }
+    let what = market.item_name(item)
+    if act.verb == DO_HOUSE_BUY {
+        let n = std.num.clamp(act.a, 1, SELL_MOST)
+        let ask = house_ask(mut market, item, day)
+        let piece = Piece { paid: market.paid_stamp(item, ask) }
+        if ask <= 0 { return "Not in stock today." }
+        if room_for(market, look, held, item, piece) < n { return "Make room in your inventory first." }
+        if ask * n > act.b { return "The price is ${ic_core.money(ask * n)} now. Press again to pay that." }
+        if !market.charge(player, ask * n, "$name: $n x $what", day) { return "You need ${ic_core.money(ask * n)} in the bank." }
+        gifts.push(Gift { item: item, count: n, piece: piece })
+        return "Bought $n x $what for ${ic_core.money(ask * n)}."
+    }
+    if act.verb != DO_HOUSE_SELL { return "" }
+    let (sold, total) = (0i64, 0i64)
+    for h in held {
+        let n = std.num.min(SELL_MOST - sold, h.count)
+        let each = if h.item == item && n > 0 { house_pay(mut market, item, h.piece, day) } else { 0 }
+        if each <= 0 || !take(h.slot, n) { continue }
+        sold += n
+        total += each * n
+        market.sat_record(item, day, n)
+    }
+    if sold == 0 { return "You have none we would buy." }
+    market.deposit(player, total, "$name: sold $sold x $what", day, "")
+    "Sold $sold x $what for ${ic_core.money(total)}."
+}
+
+/// Hands over what fits; the rest stays in the order.
+priv fn Market.batch_take(mut market: Market, look: Look, held: Vec<Held>, now: i64, mut gifts: Vec<Gift>) -> str {
+    let (got, left, room) = (0i64, 0i64, -1i64)
+    for i in 0..market.batches.len() {
+        let b = market.batches[i].clone()
+        if b.u != look.player || b.company != look.desk.company || now < b.ready { continue }
+        let piece = Piece { paid: b.paid }
+        if room < 0 { room = room_for(market, look, held, b.item, piece) }
+        let n = std.num.min(b.qty, room)
+        room -= n
+        market.batches[i].qty -= n
+        got += n
+        left += b.qty - n
+        if n > 0 { gifts.push(Gift { item: b.item, count: n, piece: piece }) }
+    }
+    market.batches.retain({ b => b.qty > 0 })
+    if got + left == 0 { return "Nothing is ready for you here." }
+    "Collected $got${if left > 0 { "; $left still waiting, make room and collect again." } else { "." }}"
+}
+
+// ---- what everybody hears ----
+
+/// Up to which day and which order the players were told; -1 before the first look, which tells nothing.
+pub struct Told { pub day: i64 = -1, pub order: u64 = 0 }
+
+/// What there is to call out since the last look: the news of a new day, and rush orders once the board is full again.
+pub fn Market.call_out(market: Market, mut told: Told) -> Vec<str> {
+    let out: Vec<str> = []
+    let day = market.now / 24000
+    let first = told.day < 0
+    if day != told.day {
+        if !first && starting_on(market.p, day) is .Some(event) { out.push("${event_title_for(market, event)} (2 days)") }
+        told.day = day
+    }
+    if !first && market.board.filling { return out }
+    let (n, best) = (0u64, 0u64)
+    for i in 0..market.board.contracts.len() {
+        if first || market.board.contracts[i].id < told.order || !market.board.contracts[i].rush || market.board.contracts[i].state != 0 { continue }
+        if n == 0 || market.board.contracts[i].budget > market.board.contracts[best].budget { best = i }
+        n += 1
+    }
+    told.order = market.board.next_id
+    if n == 0 { return out }
+    let c = market.board.contracts[best]
+    let what = "${c.qty}x ${market.item_name(c.item)} pays ${ic_core.money(c.budget)}"
+    out.push(if n == 1 { "RUSH ORDER: $what, first to deliver within 8 minutes." } else { "$n RUSH ORDERS, best: $what. 8 minutes; see the Market." })
+    out
+}
+
+/// The sign over an export dock, "" for none. Several exports on one dock share it.
+pub fn Market.dock_text(market: Market, dock: DockAt) -> str {
+    let out = ""
+    for c in market.board.contracts {
+        if c.kind != 3 || c.dock != dock || (c.state != 1 && c.state != 6) { continue }
+        let name = market.item_name(c.item)
+        if out != "" { out.push("\n") }
+        out.push(if c.state == 1 { "EXPORT #${c.id}\n$name ${c.delivered}/${c.qty}\nDeadline ${std.num.max(0, (c.deliver_by - market.now) / 1200)} min" }
+            else { "EXPORT #${c.id} LOADED\n${c.qty}x $name\nShips within ${std.num.max(0, (c.close_at - market.now) / 1200)} min" })
+    }
+    out
+}

@@ -1,0 +1,183 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The Launch Site app: a rocket site with its land, buildings and machines in one go. The buildings are an order on Sites
+// like any other and the machines come with the installers; what then stands there is the space area's.
+
+const SITE_LAUNCH: u32 = 4
+const QUOTE_TICKS: u64 = 100
+
+/// What a player wants, and what the land under them costs as last worked out.
+struct LaunchDesk { player: u32, wish: ic_build.LaunchWish, quote: Option<ic_site.Quote>, until: u64 }
+
+fn Campus.launch_desk(mut c: Campus, player: u32) -> u64 {
+    if ic_build.index_by(c.launches, { d => d.player == player }) is .Some(n) { return n }
+    c.launches.push(LaunchDesk { player: player, wish: ic_build.LaunchWish {}, quote: .None, until: 0 })
+    c.launches.len() - 1
+}
+
+/// Land of the player's own that has room for the site and no order on it.
+fn launch_plots(g: Game, key: u64) -> Vec<ic_build.Plot> {
+    let side = ic_site.Size.M.side()
+    plots_of(g, key).filter({ p => !p.dock && p.area.width() >= side && p.area.depth() >= side && !g.campus.orders.any({ o => o.is_open() && o.deed == p.deed }) })
+}
+
+/// The machines that come with it: of the Heron and test area, of the Anvil pad, and the turbines for them.
+fn launch_gear(mut g: Game, look: i64, site: bool, anvil: bool, power: bool) -> Vec<(str, ic_build.Offer)> needs { marrow.WorldRead } {
+    let out: Vec<(str, ic_build.Offer)> = []
+    for piece in ic_build.LAUNCH_PIECES {
+        for o in equip_offers(mut g, catalogue_target(piece, 0, look)) { if ic_build.is_launch_gear(piece, o.spot, site, anvil, power) { out.push(("$piece/${o.spot.id}", o.clone())) } }
+    }
+    out
+}
+
+fn gear_ids(gear: Vec<(str, ic_build.Offer)>) -> Vec<str> { gear.map { q => q.0.clone() } }
+
+/// A finished building of this kind on this piece of land.
+fn finished_on(g: Game, deed: u64, what: str) -> Option<u64> {
+    let d = g.realty.land.deed(deed)?
+    ic_build.index_by(g.build.firms.jobs, { j => j.done && j.what == what && g.realty.land.deeds[d].area.has(j.x, j.z) })
+}
+
+/// Finished ground that is kept for the Anvil pad, with the land it is on.
+fn kept_grounds(g: Game, key: u64) -> Vec<(u64, ic_build.Plot)> {
+    let plots = plots_of(g, key)
+    let out: Vec<(u64, ic_build.Plot)> = []
+    for k in 0..g.build.firms.jobs.len() {
+        let j = g.build.firms.jobs[k]
+        if !j.done || j.what != "launch_ground" { continue }
+        if ic_build.index_by(plots, { p => p.area.has(j.x, j.z) }) is .Some(p) { out.push((k, ic_build.Plot { deed: plots[p].deed, area: plots[p].area })) }
+    }
+    out
+}
+
+fn launch_quote(mut g: Game, who: ic_site.Who, x: i64, z: i64) -> ic_site.Quote needs { marrow.WorldRead } {
+    know_square(mut g, who, .M, ic_site.Size.M.at(x, z))
+    g.realty.land.quote(mut g.realty.map, who, .M, x, z)
+}
+
+fn buy_launch_land(mut r: Realty, mut t: Trade, who: ic_site.Who, x: i64, z: i64, shown: i64) -> (bool, str) {
+    r.land.buy_parcel(mut r.map, who, .M, x, z, shown) { n, why => t.market.charge(who.key, n, why, t.market.now / DAY) }
+}
+
+fn launch_page(mut g: Game, player: u32, key: u64) -> ic_ui.Page needs { marrow.WorldRead } {
+    let n = g.campus.launch_desk(player)
+    let w = g.campus.launches[n].wish
+    let look = w.look_number(g.build.firms.book) ?? 0
+    let plots = launch_plots(g, key)
+    let pick = w.land % (plots.len() + 1)
+    let land = ic_build.LandOffer { text: "Buy a 192 x 192 parcel where you stand", price: 0, no: "" }
+    if pick < plots.len() {
+        let (x, z) = plots[pick].area.middle()
+        land.text = "Your parcel at $x, $z"
+    } else {
+        if g.campus.launches[n].quote is .None || g.clock >= g.campus.launches[n].until {
+            let who = who_is(g, player, key)
+            let (x, z) = spot_before(player)
+            g.campus.launches[n].quote = .Some(launch_quote(mut g, who, x, z))
+            g.campus.launches[n].until = g.clock + QUOTE_TICKS
+        }
+        if g.campus.launches[n].quote is .Some(q) {
+            land.price = q.price
+            if !q.no.is_empty() { land.no = q.no[0].clone() }
+        }
+    }
+    let gear: Vec<ic_build.Offer> = if w.gear { launch_gear(mut g, look, true, w.anvil, w.power).map { q => q.1.clone() } } else { [] }
+    let grounds: Vec<ic_build.Reserved> = []
+    for (k, plot) in kept_grounds(g, key) {
+        let (id, x, z) = (g.build.firms.jobs[k].id, g.build.firms.jobs[k].x, g.build.firms.jobs[k].z)
+        let worn = g.build.firms.book.anvil_look(g.build.firms.jobs[k].look, look)
+        let yard = finished_on(g, plot.deed, "launch_power") is .Some(_)
+        let price: i64 = 0
+        if w.gear { for (_, o) in launch_gear(mut g, worn, false, true, w.power && yard) { price += o.total() } }
+        grounds.push(ic_build.Reserved { job: id, x: x, z: z, gear: price, no_yard: w.gear && w.power && !yard })
+    }
+    w.page(g.build.firms.book, g.campus.layouts, land, plots.len() + 1, gear, grounds)
+}
+
+fn launch_act(mut g: Game, player: u32, key: u64, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let n = g.campus.launch_desk(player)
+    let adds = act.verb == ic_build.LAUNCH_ADD
+    if act.verb != ic_build.LAUNCH_ORDER && !adds {
+        g.campus.launches[n].wish.act(act.verb)
+        return ""
+    }
+    g.campus.launches[n].quote = .None
+    let w = g.campus.launches[n].wish
+    let firms = g.build.firms.book.site_firms()
+    let .Some(look) = w.look_number(g.build.firms.book) else { return "The launch site cannot be ordered on this server right now." }
+    if firms.is_empty() { return "The launch site cannot be ordered on this server right now." }
+    if ic_host.server_player_pose(player) is .Some(pose) && pose.0 != 0 { return "Builders only work in the overworld. Go there first." }
+    let firm = firms[w.firm % firms.len()]
+    if adds { launch_add(mut g, key, w, firm, look, act.a) } else { launch_order(mut g, player, key, w, firm, look, act.a) }
+}
+
+/// `shown` is the price of the land the player saw.
+fn launch_order(mut g: Game, player: u32, key: u64, w: ic_build.LaunchWish, firm: u64, look: i64, shown: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let plots = launch_plots(g, key)
+    let pick = w.land % (plots.len() + 1)
+    let bought = ""
+    let gear: Vec<(str, ic_build.Offer)> = if w.gear { launch_gear(mut g, look, true, w.anvil, w.power) } else { [] }
+    let plot = ic_build.Plot { deed: 0, area: ic_site.Area { x0: 0, z0: 0, x1: 0, z1: 0 } }
+    if pick < plots.len() { plot = ic_build.Plot { deed: plots[pick].deed, area: plots[pick].area } } else {
+        let who = who_is(g, player, key)
+        let (x, z) = spot_before(player)
+        let q = launch_quote(mut g, who, x, z)
+        if !q.no.is_empty() { return q.no[0].clone() }
+        if shown != q.price { return "The land here now costs ${ic_core.money(q.price)}. Press Order again." }
+        if is_built(g.build.firms.jobs, q.area) { return "Something is already built on this ground." }
+        // land without the money for the machines that go with it is not bought
+        let (cost, has) = (q.price, g.trade.market.balance(key))
+        for (_, o) in gear { cost += o.total() }
+        if has < cost {
+            let payer = if g.trade.market.payer(key) is .Some(_) { "${g.trade.market.payer_name(key)} has" } else { "you have" }
+            return "Not enough money: this costs ${ic_core.money(cost)} and $payer ${ic_core.money(has)}. Nothing was paid."
+        }
+        let (done, said) = buy_launch_land(mut g.realty, mut g.trade, who, x, z, shown)
+        if !done { return said }
+        let d = g.realty.land.deeds[g.realty.land.deeds.len() - 1]
+        plot = ic_build.Plot { deed: d.id, area: d.area }
+        bought = "$said "
+    }
+    let .Some(l) = ic_build.index_by(g.campus.layouts, { q => q.id == w.layout() }) else { return "Pick a layout and a builder firm first." }
+    let wish = order_wish(g, key, plot, firm, w.front, look)
+    let why = match layout_made(mut g, l, wish) { .Err(no) => no.clone(), .Ok(o) => file_order(mut g, o.clone()) }
+    if why != "" { return "$bought$why" }
+    let said = "${bought}The builders are surveying. Open Sites to check and confirm the buildings."
+    if !w.gear { return said }
+    let no = equip_order(mut g, key, gear_ids(gear))
+    if no == "" { "$said The equipment is paid and is installed as the buildings stand." } else { "Equipment not bought: $no $said" }
+}
+
+/// Buys these spots for the buildings of the newest order.
+fn equip_order(mut g: Game, key: u64, ids: Vec<str>) -> str needs { marrow.WorldRead } {
+    let targets: Vec<ic_build.Target> = []
+    let last = g.campus.orders.len() - 1
+    for s in 0..g.campus.orders[last].slots.len() { if slot_target(g.build.firms.book, g.campus.orders[last], s) is .Some(t) { targets.push(t) } }
+    equip_buy(mut g, key, targets, ids)
+}
+
+/// The Anvil pad on the ground that is kept for it.
+fn launch_add(mut g: Game, key: u64, w: ic_build.LaunchWish, firm: u64, look: i64, job: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let grounds = kept_grounds(g, key)
+    let .Some(at) = ic_build.index_by(grounds, { q => g.build.firms.jobs[q.0].id.to_i64() == job }) else { return "That reserved ground is not there any more." }
+    let (k, plot) = (grounds[at].0, ic_build.Plot { deed: grounds[at].1.deed, area: grounds[at].1.area })
+    if g.campus.orders.any({ o => o.is_open() && o.deed == plot.deed }) { return ORDER_THERE }
+    let worn = g.build.firms.book.anvil_look(g.build.firms.jobs[k].look, look)
+    let wish = order_wish(g, key, plot, firm, 0, worn)
+    let (mx, mz) = plot.area.middle()
+    let nation = nation_at(mut g, 0, mx, mz)
+    let others = g.build.firms.jobs.filter({ j => j.id.to_i64() != job && !j.is_wall() })
+    let made = g.build.firms.book.addon_order("launch_anvil", wish, g.build.firms.jobs[k], nation, { a => is_built(others, a) })
+    let why = match made { .Err(no) => no.clone(), .Ok(o) => file_order(mut g, o.clone()) }
+    if why != "" { return why }
+    if !w.gear { return SURVEYING }
+    let no = equip_order(mut g, key, gear_ids(launch_gear(mut g, worn, false, true, false)))
+    if no != "" { return "Equipment not bought: $no $SURVEYING" }
+    let said = "$SURVEYING The Anvil equipment is paid."
+    if !w.power { return said }
+    // the two extra turbines go into the power yard that stands on the same land
+    let .Some(y) = finished_on(g, plot.deed, "launch_power") else { return "Turbines not bought: the power yard is not standing. $said" }
+    let .Some(yard) = job_target(g.build.firms.book, g.build.firms.jobs[y]) else { return said }
+    let short = equip_buy(mut g, key, [move yard], ["launch_power/power_2", "launch_power/power_3"])
+    if short == "" { said } else { "Turbines not bought: $short $said" }
+}

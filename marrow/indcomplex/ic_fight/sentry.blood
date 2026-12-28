@@ -1,0 +1,593 @@
+namespace ic_fight
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Sentries as placed blocks: who they may shoot, how they turn, and what every shot hits.
+
+pub const AMMO_SLOTS: u64 = 4
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Round { Empty, Pistol, Rifle, Sniper, Can }
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Ammo {
+    pub round: Round
+    pub count: i32
+}
+
+// What a target is to a turret. The host sorts entities into these once per tick.
+@derive(Copy, Eq)
+pub enum TargetClass {
+    Player
+    // gang guards and insurgents: enemies on the owner's land
+    Attacker
+    Police
+    PoliceHeli
+    // missiles and rockets: shot out of the sky, never damaged
+    Missile
+    // unmanned gunships
+    Raider
+    // a drone, `owner` is who launched it
+    Drone
+    // flying vehicle, `owner` is the pilot or 0
+    Aircraft
+    // hostile mobs
+    Hostile
+    // mobs that belong to nobody
+    Animal
+    Other
+}
+
+@derive(Copy)
+pub struct SentryTarget {
+    pub id: u64
+    pub class: TargetClass
+    pub owner: u64
+    pub box: ClipBox
+    pub pos: Vec3
+    pub alive: bool
+    // creative players are left alone
+    pub creative: bool
+    pub raider_tag: bool
+}
+
+// The claim a turret stands on; id 0 is no claim. `company` land is shared by its company.
+@derive(Copy, Eq)
+pub struct Land {
+    pub id: u32
+    pub x0: i32
+    pub z0: i32
+    pub x1: i32
+    pub z1: i32
+    pub company: bool
+}
+
+pub fn Land.none() -> Land {
+    Land { id: 0, x0: 0, z0: 0, x1: 0, z1: 0, company: false }
+}
+
+pub fn Land.contains(land: Land, at: Vec3) -> bool {
+    let x = floor_i64(at.x)
+    let z = floor_i64(at.z)
+    land.id != 0 && x >= land.x0.to_i64() && x <= land.x1.to_i64() && z >= land.z0.to_i64() && z <= land.z1.to_i64()
+}
+
+@derive(bind.Pack)
+pub struct Friend {
+    pub id: u64
+    pub name: str
+}
+
+pub struct Sentry {
+    pub kind: i32
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub owner: u64
+    pub owner_name: str
+    pub friends: Vec<Friend>
+    // Players near who are guests of whoever owns the land: never shot. Worked out while they are near, not saved.
+    pub guests: Vec<u64> = []
+    pub mode: i32
+    pub police: bool
+    pub ground: bool
+    pub range: i32
+    pub store: i32
+    pub slots: [Ammo; 4]
+    pub land: Land
+    pub own_land: bool
+    // Shown by the client: the wanted aim, and a count that goes up with every salvo.
+    pub aim_yaw: f32
+    pub aim_pitch: f32
+    pub last_fire: i32
+    pub engaged: bool
+    pub no_ammo: bool
+    pub eff_mode: i32
+    pub changed: bool
+    priv yaw: f32
+    priv pitch: f32
+    priv cooldown: i32
+    priv scan: i32
+    priv land_ticks: i32
+    priv feed_ticks: i32
+    pub target: u64
+}
+
+@derive(Copy)
+pub struct SentryHit {
+    pub target: u64
+    pub class: TargetClass
+    pub damage: f32
+    pub owner: u64
+    // missiles are removed instead of hurt
+    pub destroy: bool
+    // a trespasser on the owner's own land: respawn protection does not help
+    pub on_land: bool
+}
+
+@derive(Copy, Eq)
+pub enum FxKind { Shot, ShotBlock, ShotBody, Flak, Destroyed }
+
+// One thing for clients to show and play. `gun` picks sound, colour and size from their tables.
+@derive(Copy)
+pub struct Fx {
+    pub kind: FxKind
+    pub dim: i32
+    pub gun: u8
+    pub quiet: bool
+    pub from: Vec3
+    pub to: Vec3
+}
+
+pub fn Sentry.new(kind: i32, dim: i32, x: i32, y: i32, z: i32, owner: u64, owner_name: str) -> Sentry {
+    Sentry {
+        kind: kind, dim: dim, x: x, y: y, z: z, owner: owner, owner_name: owner_name.clone(), friends: [],
+        mode: SENTRY_HOSTILE, police: false, ground: false, range: 0, store: 0,
+        slots: [Ammo { round: .Empty, count: 0 }; 4], land: Land.none(), own_land: false,
+        aim_yaw: 0.0, aim_pitch: 0.0, last_fire: 0, engaged: false, no_ammo: false, eff_mode: SENTRY_HOSTILE,
+        changed: false, yaw: 0.0, pitch: 0.0, cooldown: 0, scan: 0, land_ticks: 0, feed_ticks: 0, target: 0,
+    }
+}
+
+pub fn round_of(tables: Tables, kind: i32, item_id: str) -> Round {
+    if sentry_ammo_mul(tables, kind, item_id, false) <= 0.0 { return .Empty }
+    if item_id == "pistol_ammo" { .Pistol } else if item_id == "rifle_ammo" { .Rifle }
+        else if item_id == "sniper_ammo" { .Sniper } else { .Can }
+}
+
+pub fn round_item(tables: Tables, kind: i32, round: Round) -> str {
+    match round {
+        .Empty => "",
+        .Pistol => "pistol_ammo",
+        .Rifle => "rifle_ammo",
+        .Sniper => "sniper_ammo",
+        .Can => tables.sentry_kinds[kind.to_u64()].can_item.clone(),
+    }
+}
+
+priv fn round_power(round: Round) -> f32 {
+    match round { .Empty => 0.0, .Pistol => 0.8, .Rifle => 1.0, .Sniper => 2.4, .Can => 1.0 }
+}
+
+pub fn Sentry.muzzle(s: Sentry, tables: Tables) -> Vec3 {
+    sentry_muzzle(s.x.to_f64(), s.y.to_f64(), s.z.to_f64(), tables.sentry_kinds[s.kind.to_u64()].eye)
+}
+
+pub fn Sentry.rounds(s: Sentry, tables: Tables) -> i32 {
+    let kind = tables.sentry_kinds[s.kind.to_u64()]
+    let each = if kind.store > 0 { kind.per } else { 1 }
+    let total = s.store
+    for slot in s.slots { total += slot.count * each }
+    total
+}
+
+pub fn Sentry.max_range(s: Sentry, tables: Tables) -> i32 {
+    sentry_max_range(tables, s.kind, s.range)
+}
+
+// Puts up to `count` of a round in; returns how many went in.
+pub fn Sentry.load(mut s: Sentry, tables: Tables, round: Round, count: i32, stack: i32) -> i32 {
+    let left = count
+    if round == .Empty { return 0 }
+    for i in 0..AMMO_SLOTS {
+        let slot = s.slots[i]
+        if slot.count > 0 && slot.round != round { continue }
+        let put = std.num.min(left, stack - slot.count)
+        if put <= 0 { continue }
+        s.slots[i] = Ammo { round: round, count: slot.count + put }
+        left -= put
+    }
+    s.changed = s.changed || left != count
+    count - left
+}
+
+pub fn Sentry.listed(s: Sentry, player: u64) -> bool {
+    if player == 0 { return false }
+    if player == s.owner { return true }
+    for friend in s.friends { if friend.id == player { return true } }
+    false
+}
+
+// `member(land id, player)`: owner, partner or company member of the claim.
+pub fn Sentry.friendly(s: Sentry, player: u64, member: (u32, u64) -> bool) -> bool {
+    s.listed(player) || (player != 0 && (s.own_land || s.land.company) && member(s.land.id, player))
+}
+
+pub fn Sentry.is_owner(s: Sentry, player: u64, operator: bool, member: (u32, u64) -> bool) -> bool {
+    operator || (player != 0 && player == s.owner)
+        || (s.land.company && member(s.land.id, s.owner) && member(s.land.id, player))
+}
+
+pub fn Sentry.can_open(s: Sentry, player: u64, operator: bool, member: (u32, u64) -> bool) -> bool {
+    s.is_owner(player, operator, member) || s.listed(player) || (s.own_land && member(s.land.id, player))
+}
+
+priv fn shoots_air(kind: SentryKindData) -> bool {
+    kind.can_item == "ammo_20mm_belt" || kind.can_item == "ammo_50mm_flak_can"
+}
+
+// 0 is not in the air, 1 a threat that is always shot, 2 other aircraft, where the mode decides.
+pub fn Sentry.air_kind(s: Sentry, target: SentryTarget, member: (u32, u64) -> bool) -> u8 {
+    match target.class {
+        .Raider => 1,
+        .PoliceHeli => 2,
+        .Missile | .Drone => if s.friendly(target.owner, member) { 0 } else { 1 },
+        .Aircraft => if s.friendly(target.owner, member) { 0 } else { 2 },
+        _ => 0,
+    }
+}
+
+pub fn Sentry.valid(s: Sentry, tables: Tables, mode: i32, target: SentryTarget, member: (u32, u64) -> bool) -> bool {
+    if !target.alive || (target.class == .Player && s.guests.contains(target.owner)) { return false }
+    let kind = tables.sentry_kinds[s.kind.to_u64()]
+    let anti_air = shoots_air(kind)
+    let cram = kind.shots > 1
+    let air = s.air_kind(target, member)
+    if target.raider_tag { return if air != 0 { anti_air } else { !cram || s.ground } }
+    let inside = s.own_land && s.land.contains(target.pos)
+    if air != 0 {
+        if !anti_air { return false }
+        if air == 1 { return true }
+        if target.class == .PoliceHeli { return s.police && mode != SENTRY_HOSTILE }
+        return mode == SENTRY_EVERYONE || (mode == SENTRY_TRESPASS && inside)
+    }
+    if cram && !s.ground { return false }
+    let stranger = mode == SENTRY_EVERYONE || inside
+    match target.class {
+        .Player => mode != SENTRY_HOSTILE && !target.creative && stranger && !s.friendly(target.owner, member),
+        .Attacker => inside || mode == SENTRY_EVERYONE,
+        .Police => s.police && mode != SENTRY_HOSTILE && stranger && !s.listed(target.owner),
+        .Hostile => true,
+        .Animal => mode == SENTRY_EVERYONE,
+        _ => false,
+    }
+}
+
+pub fn target_aim(target: SentryTarget) -> Vec3 {
+    let b = target.box
+    sentry_aim_point(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z)
+}
+
+// Targets chained by 16 block column, so a turret only looks at the ones around it. Reused every tick.
+pub struct TargetGrid {
+    pub targets: Vec<SentryTarget>
+    priv first: [u32; 1024]
+    priv next: Vec<u32>
+}
+
+pub fn TargetGrid.new() -> TargetGrid {
+    TargetGrid { targets: [], first: [std.u32.MAX; 1024], next: [] }
+}
+
+priv fn column(at: f64) -> i64 {
+    floor_i64(at / 16.0)
+}
+
+priv fn bucket(x: i64, z: i64) -> u64 {
+    ((x & 31) * 32 + (z & 31)).to_u64()
+}
+
+pub fn TargetGrid.build(mut grid: TargetGrid) {
+    grid.first = [std.u32.MAX; 1024]
+    grid.next.clear()
+    for _ in 0..grid.targets.len() { grid.next.push(std.u32.MAX) }
+    let i = grid.targets.len()
+    while i > 0 {
+        i -= 1
+        let at = grid.targets[i].pos
+        let slot = bucket(column(at.x), column(at.z))
+        grid.next[i] = grid.first[slot]
+        grid.first[slot] = i.to_u32()
+    }
+}
+
+// Calls `see` with every target whose column touches the box.
+priv fn TargetGrid.each(grid: TargetGrid, box: ClipBox, see: (u64) -> ()) {
+    for x in column(box.min_x)..=column(box.max_x) {
+        for z in column(box.min_z)..=column(box.max_z) {
+            let i = grid.first[bucket(x, z)]
+            while i != std.u32.MAX {
+                let at = grid.targets[i.to_u64()].pos
+                if column(at.x) == x && column(at.z) == z { see(i.to_u64()) }
+                i = grid.next[i.to_u64()]
+            }
+        }
+    }
+}
+priv fn box_around(a: Vec3, b: Vec3, by: f64) -> ClipBox {
+    ClipBox {
+        min_x: std.num.min(a.x, b.x) - by, min_y: std.num.min(a.y, b.y) - by, min_z: std.num.min(a.z, b.z) - by,
+        max_x: std.num.max(a.x, b.x) + by, max_y: std.num.max(a.y, b.y) + by, max_z: std.num.max(a.z, b.z) + by,
+    }
+}
+
+priv fn grown(b: ClipBox, by: f64) -> ClipBox {
+    box_around(vec3(b.min_x, b.min_y, b.min_z), vec3(b.max_x, b.max_y, b.max_z), by)
+}
+
+priv fn boxes_touch(a: ClipBox, b: ClipBox) -> bool {
+    a.min_x < b.max_x && a.max_x > b.min_x && a.min_y < b.max_y && a.max_y > b.min_y && a.min_z < b.max_z && a.max_z > b.min_z
+}
+
+priv fn degrees_apart(want: f32, have: f32) -> f32 {
+    (want - have + 540.0) % 360.0 - 180.0
+}
+
+// Everything a turret's tick reads from the world and writes for the host to carry out.
+pub struct SentryWork {
+    pub rng: LegacyRng
+    pub hits: Vec<SentryHit>
+    pub fx: Vec<Fx>
+}
+
+priv fn Sentry.find(s: Sentry, tables: Tables, mode: i32, grid: TargetGrid, clip: (Vec3, Vec3) -> BlockHit,
+    member: (u32, u64) -> bool) -> Option<u64> {
+    let me = s.muzzle(tables)
+    let reach = s.max_range(tables).to_f64()
+    let anti_air = shoots_air(tables.sentry_kinds[s.kind.to_u64()])
+    let best: Option<u64> = .None
+    let best_score = 1.0e18
+    grid.each(box_around(me, me, reach + 4.0), { i =>
+        let target = grid.targets[i]
+        let aim = target_aim(target)
+        let distance = vec_len(vec_sub(aim, me))
+        if distance <= reach && s.valid(tables, mode, target, member) {
+            let score = if anti_air && s.air_kind(target, member) != 0 { distance - 1000.0 } else { distance }
+            if score < best_score && !clip(me, aim).hit {
+                best_score = score
+                best = .Some(i)
+            }
+        }
+    })
+    best
+}
+
+priv fn TargetGrid.index_of(grid: TargetGrid, id: u64) -> Option<u64> {
+    if id == 0 { return .None }
+    for i in 0..grid.targets.len() { if grid.targets[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Sentry.feed(mut s: Sentry, tables: Tables) {
+    for i in 0..AMMO_SLOTS {
+        let step = sentry_feed_slot(tables, s.kind, s.store, s.slots[i].count)
+        s.store = step.store
+        s.slots[i].count = step.count_after
+    }
+}
+
+// One round out; 0 when empty.
+priv fn Sentry.take_round(mut s: Sentry, tables: Tables) -> f32 {
+    if tables.sentry_kinds[s.kind.to_u64()].store > 0 {
+        if s.store <= 0 { s.feed(tables) }
+        if s.store <= 0 { return 0.0 }
+        s.store -= 1
+        return 1.0
+    }
+    for i in 0..AMMO_SLOTS {
+        if s.slots[i].count > 0 {
+            s.slots[i].count -= 1
+            return round_power(s.slots[i].round)
+        }
+    }
+    0.0
+}
+
+priv fn Sentry.hit(s: Sentry, target: SentryTarget, damage: f32, mut work: SentryWork) {
+    let destroy = target.class == .Missile
+    work.hits.push(SentryHit {
+        target: target.id, class: target.class, damage: damage, owner: s.owner, destroy: destroy,
+        on_land: target.class == .Player && s.own_land && s.land.contains(target.pos),
+    })
+    if destroy { work.fx.push(Fx { kind: .Destroyed, dim: s.dim, gun: s.kind.to_u8(), quiet: false, from: target.pos, to: target.pos }) }
+}
+
+priv fn Sentry.flak(s: Sentry, tables: Tables, mode: i32, at: Vec3, already: u64, grid: TargetGrid,
+    member: (u32, u64) -> bool, mut work: SentryWork) {
+    work.fx.push(Fx { kind: .Flak, dim: s.dim, gun: s.kind.to_u8(), quiet: false, from: at, to: at })
+    let around = box_around(at, at, 4.0)
+    grid.each(grown(around, 4.0), { i =>
+        let target = grid.targets[i]
+        if target.id != already && boxes_touch(target.box, around) && s.valid(tables, mode, target, member) {
+            let distance = vec_len(vec_sub(box_center(target.box), at))
+            if distance <= 4.0 { s.hit(target, sentry_flak_damage(tables, s.kind, distance), mut work) }
+        }
+    })
+}
+
+pub fn sentry_spread(kind_id: str) -> f64 {
+    if kind_id == "sentry_heavy" { 0.008 } else if kind_id == "sentry_50" { 0.002 } else if kind_id == "sentry_rifle" { 0.012 }
+        else if kind_id == "sentry_cram" { 0.03 } else if kind_id == "sentry_bofors" { 0.004 } else { 0.014 }
+}
+
+pub fn sentry_turn(kind_id: str) -> f32 {
+    if kind_id == "sentry_heavy" { 14.0 } else if kind_id == "sentry_50" { 12.0 }
+        else if kind_id == "sentry_cram" { 40.0 } else if kind_id == "sentry_bofors" { 18.0 } else { 24.0 }
+}
+
+// The first legal target along the ray takes the round; friends and bystanders let it pass.
+priv fn Sentry.shoot(s: Sentry, tables: Tables, mode: i32, aimed: SentryTarget, power: f32, first: bool, grid: TargetGrid,
+    clip: (Vec3, Vec3) -> BlockHit, member: (u32, u64) -> bool, mut work: SentryWork) {
+    let kind = tables.sentry_kinds[s.kind.to_u64()]
+    let me = s.muzzle(tables)
+    let aim = target_aim(aimed)
+    let spread = sentry_spread(kind.id)
+    let jitter = next_gaussian3(work.rng.next_long().to_i64())
+    let dir = vec_norm(vec_add3(vec_norm(vec_sub(aim, me)), jitter.0 * spread, jitter.1 * spread, jitter.2 * spread))
+    let reach = (s.max_range(tables) + 2).to_f64()
+    let end = vec_add(me, vec_scale(dir, reach))
+    let block = clip(me, end)
+    let stop = if block.hit { block_hit_pos(block) } else { end }
+    let path = box_around(me, stop, 1.0)
+    let anti_air = shoots_air(kind)
+    let hit: Option<u64> = .None
+    let hit_at = stop
+    let hit_dist = 1.0e18
+    grid.each(grown(path, 4.0), { i =>
+        let target = grid.targets[i]
+        let is_aimed = target.id == aimed.id
+        if target.alive && boxes_touch(target.box, path) && (is_aimed || s.valid(tables, mode, target, member)) {
+            let cut = aabb_clip(grown(target.box, 0.1), me, stop)
+            if cut.hit {
+                let point = clip_point_at(me, stop, cut.t)
+                let dist = vec_dist_sqr(me, point)
+                if dist < hit_dist {
+                    hit = .Some(i)
+                    hit_at = point
+                    hit_dist = dist
+                }
+            } else if is_aimed && anti_air && aabb_clip(grown(target.box, 1.2), me, stop).hit {
+                // flak and CRAM: a near miss on a fast aircraft counts
+                hit = .Some(i)
+                hit_at = vec_add3(target.pos, 0.0, (target.box.max_y - target.box.min_y) / 2.0, 0.0)
+                hit_dist = vec_dist_sqr(me, target.pos)
+            }
+        }
+    })
+    let bofors = kind.id == "sentry_bofors"
+    let shown = if block.hit { FxKind.ShotBlock } else { FxKind.Shot }
+    if hit is .Some(i) {
+        let target = grid.targets[i]
+        shown = .ShotBody
+        s.hit(target, sentry_shot_damage(tables, s.kind, power, ic_core.sqrt(hit_dist), reach), mut work)
+        if bofors { s.flak(tables, mode, hit_at, target.id, grid, member, mut work) }
+    } else if bofors && vec_len(vec_sub(aim, me)) <= s.max_range(tables).to_f64() {
+        shown = .Shot
+        hit_at = aim
+        s.flak(tables, mode, aim, 0, grid, member, mut work)
+    }
+    if first || shown == .ShotBlock {
+        let quiet = !first || (kind.shots > 1 && s.last_fire % 2 != 0)
+        work.fx.push(Fx { kind: shown, dim: s.dim, gun: s.kind.to_u8(), quiet: quiet, from: vec_add(me, dir), to: hit_at })
+    }
+}
+
+// One server tick. `offline` is a turret knocked out in a raid.
+pub fn Sentry.tick(mut s: Sentry, tables: Tables, now: i64, offline: bool, grid: TargetGrid,
+    clip: (Vec3, Vec3) -> BlockHit, land_at: (i32, i32, i32) -> Land, member: (u32, u64) -> bool, mut work: SentryWork) {
+    let kind = tables.sentry_kinds[s.kind.to_u64()]
+    if s.cooldown > 0 { s.cooldown -= 1 }
+    s.land_ticks -= 1
+    if s.land_ticks < 0 {
+        s.land_ticks = 40
+        s.land = land_at(s.dim, s.x, s.z)
+        s.own_land = s.land.id != 0 && s.owner != 0 && member(s.land.id, s.owner)
+    }
+    let mode = if offline { SENTRY_OFF } else { sentry_effective_mode(s.mode, s.own_land) }
+    if kind.store > 0 {
+        s.feed_ticks += 1
+        if s.feed_ticks >= 10 {
+            s.feed_ticks = 0
+            s.feed(tables)
+        }
+    }
+    let empty = s.rounds(tables) <= 0
+    if empty != s.no_ammo || mode != s.eff_mode {
+        s.no_ammo = empty
+        s.eff_mode = mode
+        s.changed = true
+    }
+    let me = s.muzzle(tables)
+    let found: Option<u64> = .None
+    if mode == SENTRY_OFF {
+        s.target = 0
+    } else {
+        found = grid.index_of(s.target)
+        let keep = false
+        if found is .Some(i) {
+            let target = grid.targets[i]
+            let aim = target_aim(target)
+            keep = s.valid(tables, mode, target, member)
+                && vec_len(vec_sub(aim, me)) <= (s.max_range(tables) + 1).to_f64() && !clip(me, aim).hit
+        }
+        if !keep {
+            s.scan += 1
+            if s.scan % 4 == 0 || found.is_some() {
+                found = s.find(tables, mode, grid, clip, member)
+                s.target = if found is .Some(i) { grid.targets[i].id } else { 0 }
+            }
+        }
+    }
+    if found.is_some() != s.engaged {
+        s.engaged = found.is_some()
+        s.changed = true
+    }
+    let .Some(index) = found else {
+        if kind.id == "sentry_post" && mode != SENTRY_OFF && now % 8 == 0 {
+            s.aim_yaw = (70.0 * ic_core.sin(now.to_f64() / 45.0)).to_f32()
+            s.aim_pitch = 0.0
+            s.changed = true
+        }
+        return
+    }
+    let target = grid.targets[index]
+    let to = vec_sub(target_aim(target), me)
+    let want_yaw = (ic_core.atan2(-to.x, to.z) * 57.2958).to_f32()
+    let want_pitch = -(ic_core.atan2(to.y, ic_core.sqrt(to.x * to.x + to.z * to.z)) * 57.2958).to_f32()
+    if std.f32.abs(degrees_apart(want_yaw, s.aim_yaw)) > 2.5 || std.f32.abs(want_pitch - s.aim_pitch) > 2.5 {
+        s.aim_yaw = want_yaw
+        s.aim_pitch = want_pitch
+        s.changed = true
+    }
+    let turn = sentry_turn(kind.id)
+    s.yaw += clamp_f32(degrees_apart(want_yaw, s.yaw), -turn, turn)
+    s.pitch += clamp_f32(want_pitch - s.pitch, -turn, turn)
+    let aligned = std.f32.abs(degrees_apart(want_yaw, s.yaw)) < 5.0 && std.f32.abs(want_pitch - s.pitch) < 5.0
+    if s.cooldown > 0 || !aligned || s.no_ammo { return }
+    s.cooldown = kind.delay
+    s.last_fire += 1
+    s.changed = true
+    for i in 0..kind.shots {
+        let power = s.take_round(tables)
+        if power <= 0.0 { break }
+        s.shoot(tables, mode, target, power, i == 0, grid, clip, member, mut work)
+    }
+}
+
+/// What is saved of a sentry beside names; the aim, the target and whose land it is on are found again.
+@derive(bind.Pack)
+struct SentryRow { kind: i32, dim: i32, x: i32, y: i32, z: i32, mode: i32, range: i32, store: i32, low: (Ammo, Ammo), high: (Ammo, Ammo), police: bool, ground: bool, owner: u64 }
+
+pub fn Sentry.save(s: Sentry, mut out: Vec<u8>) {
+    let row = SentryRow { kind: s.kind, dim: s.dim, x: s.x, y: s.y, z: s.z, mode: s.mode, range: s.range, store: s.store, low: (s.slots[0], s.slots[1]), high: (s.slots[2], s.slots[3]),
+        police: s.police, ground: s.ground, owner: s.owner }
+    bind.Pack.pack(row, mut out.items)
+    bind.Pack.pack(s.owner_name, mut out.items)
+    bind.Pack.pack(s.friends, mut out.items)
+}
+
+/// `kinds` is how many kinds of sentry there are.
+pub fn Sentry.load_saved(bytes: [u8], mut r: bind.Reader, kinds: u64) -> Sentry fails { std.Malformed } {
+    let row: SentryRow = bind.Pack.unpack(bytes, mut r)?
+    let name: str = bind.Pack.unpack(bytes, mut r)?
+    if row.kind < 0 || row.kind.to_u64() >= kinds || row.mode < 0 || row.mode > 3 { fail std.Malformed { at: r.at } }
+    let s = Sentry.new(row.kind, row.dim, row.x, row.y, row.z, row.owner, name)
+    s.mode = row.mode
+    s.range = row.range
+    s.store = row.store
+    s.slots = [row.low.0, row.low.1, row.high.0, row.high.1]
+    if s.slots.any({ a => a.count < 0 || a.count > 255 }) { fail std.Malformed { at: r.at } }
+    s.police = row.police
+    s.ground = row.ground
+    s.friends = bind.Pack.unpack(bytes, mut r)?
+    s
+}

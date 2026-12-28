@@ -1,0 +1,131 @@
+namespace ic_scene
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Things that stand or move in the world and are drawn by us: vehicles, people, machines' moving
+// parts, projectiles. The server puts them, each player is sent the ones near them.
+
+/// One thing. Angles are in turns, 1.0 is once around.
+@derive(Copy, Eq)
+pub struct Prop {
+    /// What the drawing code makes of it, a number of the drawing side's own table.
+    pub model: u32 = 0
+    /// A colour, livery, face or other variant of the model.
+    pub look: u32 = 0
+    /// Up to 32 switches of the model: lights on, doors open, burning.
+    pub flags: u32 = 0
+    pub dim: i32 = 0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub roll: f64 = 0.0
+    /// A second direction, for what turns on top: a turret and its gun, a head, a crane.
+    pub aim_yaw: f64 = 0.0
+    pub aim_pitch: f64 = 0.0
+    /// How far its wheels, legs or rotor have turned. Runs on by itself at `spin` turns per second, so a
+    /// machine that turns evenly is sent once.
+    pub phase: f64 = 0.0
+    pub spin: f64 = 0.0
+    /// Players see it from this many blocks away. Not sent.
+    pub far: f64 = 96.0
+}
+
+/// A name for a prop that no other area can take: `kind` is the area's number, `n` its own count.
+pub fn prop_id(kind: u8, n: u64) -> u64 {
+    (kind.to_u64() << 56) | (n & 0xFF_FFFF_FFFF_FFFF)
+}
+
+/// The id of the one prop an area has at a block, such as a machine.
+pub fn block_prop_id(kind: u8, dim: i32, x: i64, y: i64, z: i64) -> u64 {
+    let place = ((x & 0x1F_FFFF) << 35) | ((z & 0x1F_FFFF) << 14) | ((y & 0x3FF) << 4) | (dim.to_i64() & 0xF)
+    prop_id(kind, place.to_u64())
+}
+
+/// The number of a model by its name, the same on both sides without a shared list.
+pub fn model_key(name: str) -> u32 {
+    (std.hash.xxh64(name, 0) & 0xFFFF_FFFF).to_u32()
+}
+
+pub const PLACE_STEPS: f64 = 256.0
+pub const TURN_STEPS: f64 = 65536.0
+pub const PHASE_STEPS: f64 = 1024.0
+
+const FIELDS: u64 = 13
+
+/// A prop as whole numbers, which is how it is compared and sent: model, look, flags, x, y, z, five
+/// angles, phase, spin.
+@derive(Copy, Eq)
+struct Raw { v: [i64; 13] }
+
+const LOOK: u64 = 1
+const FLAGS: u64 = 2
+const FIRST_ANGLE: u64 = 6
+const PHASE: u64 = 11
+const SPIN: u64 = 12
+
+fn steps(value: f64, per_one: f64) -> i64 {
+    std.f64.floor(value * per_one + 0.5).to_i64()
+}
+
+fn turn_steps(turns: f64) -> i64 {
+    steps(turns - std.f64.floor(turns), TURN_STEPS) & 0xFFFF
+}
+
+fn raw_of(p: Prop) -> Raw {
+    Raw { v: [
+        p.model.to_i64(), p.look.to_i64(), p.flags.to_i64(),
+        steps(p.x, PLACE_STEPS), steps(p.y, PLACE_STEPS), steps(p.z, PLACE_STEPS),
+        turn_steps(p.yaw), turn_steps(p.pitch), turn_steps(p.roll), turn_steps(p.aim_yaw), turn_steps(p.aim_pitch),
+        steps(p.phase, PHASE_STEPS), steps(p.spin, PHASE_STEPS),
+    ] }
+}
+
+// ---- bytes ----
+
+fn put_number(mut out: Vec<u8>, value: u64) {
+    let left = value
+    while left >= 0x80 {
+        out.push(((left & 0x7F) | 0x80).to_u8())
+        left >>= 7
+    }
+    out.push(left.to_u8())
+}
+
+/// Small numbers of either sign stay short.
+fn put_signed(mut out: Vec<u8>, value: i64) {
+    put_number(mut out, if value < 0 { ((-(value + 1)).to_u64() << 1) | 1 } else { value.to_u64() << 1 })
+}
+
+struct Reader { at: u64, bad: bool }
+
+fn Reader.number(mut r: Reader, raw: [u8]) -> u64 {
+    let out: u64 = 0
+    let shift: u64 = 0
+    while r.at < raw.len() && shift < 63 {
+        let b = raw[r.at].to_u64()
+        r.at += 1
+        out |= (b & 0x7F) << shift
+        if b < 0x80 {
+            return out
+        }
+        shift += 7
+    }
+    r.bad = true
+    0
+}
+
+fn Reader.signed(mut r: Reader, raw: [u8]) -> i64 {
+    let n = r.number(raw)
+    // Nothing real changes by this much, and sums of what is left cannot overflow.
+    if n >> 48 != 0 {
+        r.bad = true
+        return 0
+    }
+    let half = (n >> 1).to_i64()
+    if n & 1 == 1 { -half - 1 } else { half }
+}
+
+/// The way from one angle to another that is shorter.
+fn short_way(from: i64, to: i64) -> i64 {
+    ((to - from + 32768) & 0xFFFF) - 32768
+}

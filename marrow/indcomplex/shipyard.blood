@@ -1,0 +1,428 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Shipyards in the world: the project board, the hull that grows in the basin, its welders, and the water that lets it out.
+// The rules are ic_sea's. Nothing runs for a dock nobody is near, nor for one where nothing goes on.
+
+const SHIP_BOARD: str = "ship_project_board"
+/// The kind of a `View` on a project board; its `id` is the ship looked at.
+const YARD_VIEW: u32 = 1
+const DOCK_NEAR: i64 = 260
+/// The game carries so many changed blocks out of one tick.
+const HULL_BLOCKS: u64 = 500
+const SEEN_WELDERS: i64 = 8
+
+/// The docks as lots of the land office. Their sign hangs beside the gate.
+fn yard_lots(docks: Vec<ic_sea.Dock>, mut land: ic_site.Land) {
+    for d in docks {
+        let (x0, z0, x1, z1) = d.bounds()
+        let (sx, sz) = d.at(-6, -(d.basin.half + 6))
+        land.put_on_sale(ic_site.Lot { key: d.id.clone(), name: d.name.clone(), nation: d.nation.clone(), kind: "drydock", area: ic_site.Area { x0: x0, z0: z0, x1: x1, z1: z1 },
+            y: ic_sea.YARD_DECK, price: d.price, bare: false, tier: -1, w: 0, d: 0, board: (sx, ic_sea.YARD_DECK + 1, sz) })
+    }
+}
+
+fn yard_at(g: Game, x: i32, z: i32) -> Option<u64> { if g.realty.open { g.waters.sea.docks.find_index({ d => d.has(x.to_i64(), z.to_i64()) }) } else { .None } }
+
+/// The deed of the land the dock lies on, by its place in the list.
+fn yard_deed(g: Game, dock: u64) -> Option<u64> {
+    let (x, z) = g.waters.sea.docks[dock].middle()
+    if g.realty.land.at(x, z) is .Owned { deed } { .Some(deed) } else { .None }
+}
+
+/// Why this player may not run the yard, "" when they may.
+fn yard_refuses(g: Game, player: u32, key: u64, dock: u64) -> str needs { marrow.WorldRead } {
+    let who = who_is(g, player, key)
+    if who.admin { return "" }
+    let .Some(deed) = yard_deed(g, dock) else { return "Buy this shipyard first (For Sale board at the gate)." }
+    if g.realty.land.deeds[deed].shared_with(who) { "" } else { "This shipyard belongs to ${g.realty.land.owner_label(g.realty.land.deeds[deed])}." }
+}
+
+/// Those whose waiting parts this player may take besides their own: all who share the yard, when they do too.
+fn yard_sharers(g: Game, player: u32, key: u64, dock: u64) -> Vec<u64> needs { marrow.WorldRead } {
+    let out: Vec<u64> = []
+    if g.waters.sea.slips[dock].back.is_empty() { return out }
+    let .Some(deed) = yard_deed(g, dock) else { return out }
+    if !g.realty.land.deeds[deed].shared_with(who_is(g, player, key)) { return out }
+    for b in g.waters.sea.slips[dock].back {
+        if b.who != key && !out.contains(b.who) && g.realty.land.deeds[deed].shared_with(who_of(g, b.who)) { out.push(b.who) }
+    }
+    out
+}
+
+/// The player with this account, when they are in the game.
+fn present(g: Game, key: u64) -> Option<u32> {
+    for player in g.trade.accounts.keys_view() { if g.trade.accounts.lookup(player) == .Some(key) { return .Some(player) } }
+    .None
+}
+
+fn tell_present(g: Game, key: u64, text: str) needs { marrow.WorldWrite } { if present(g, key) is .Some(player) { let _ = ic_host.tell(player, text) } }
+
+// ---- the board ----
+
+fn yard_use(mut g: Game, ev: ic_host.Event, key: u64) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(dock) = yard_at(g, ev.x, ev.z) else {
+        let _ = ic_host.tell(ev.player_id, "This board is not inside a shipyard.")
+        return .None
+    }
+    let why = yard_refuses(g, ev.player_id, key, dock)
+    if why == "" { return .Some(View { area: .Sea, kind: YARD_VIEW, id: -1, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }) }
+    // Whoever sold the yard still gets the parts that wait in their name.
+    if g.waters.sea.slips[dock].waiting(key, []) > 0 { let _ = ic_host.tell(ev.player_id, yard_collect(mut g, ev.player_id, key, dock)) }
+    let _ = ic_host.tell(ev.player_id, why)
+    .None
+}
+
+/// Puts parts into the player's hands while there is room, and gives how many.
+fn yard_give(t: Trade, player: u32, item: str, count: i64) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(n) = t.by_bits.lookup(item_bits(item)[0]) else { return 0 }
+    let room: i64 = 0
+    for s in 0..HANDS {
+        let there = ic_host.player_stack_get(player, s.to_u16())
+        if there.count == 0 { room += t.piles[n].to_i64() }
+        else if t.by_bits.lookup(there.bits) == .Some(n) && ic_host.marks_read(there.meta) == (marks_of(ic_market.Piece {}), true) { room += std.num.max(0, t.piles[n].to_i64() - there.count.to_i64()) }
+    }
+    let k = std.num.min(room, count)
+    if k > 0 { t.give(player, ic_market.Gift { item: item.clone(), count: k, piece: ic_market.Piece {} }) }
+    k
+}
+
+fn yard_take(mut g: Game, player: u32, key: u64, dock: u64) -> (i64, i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let sharers = yard_sharers(g, player, key, dock)
+    let got: i64 = 0
+    for at in 0..g.waters.sea.slips[dock].back.len() {
+        if !g.waters.sea.slips[dock].may_use(key, sharers, at) { continue }
+        let (item, count) = (g.waters.sea.slips[dock].back[at].item.clone(), g.waters.sea.slips[dock].back[at].count)
+        let n = yard_give(g.trade, player, item, count)
+        g.waters.sea.slips[dock].given_back(at, n)
+        got += n
+    }
+    g.waters.sea.slips[dock].tidy()
+    let left = g.waters.sea.slips[dock].waiting(key, sharers)
+    (got, left)
+}
+
+fn yard_collect(mut g: Game, player: u32, key: u64, dock: u64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (got, left) = yard_take(mut g, player, key, dock)
+    if got == 0 && left > 0 { return "Your inventory is full." }
+    if left > 0 { "Collected $got parts, $left more are waiting." } else { "Collected $got parts." }
+}
+
+/// How many of each part the ship can take now lie in the player's hands.
+fn yard_bag(g: Game, player: u32, dock: u64) -> Vec<i64> needs { marrow.WorldRead } {
+    let .Some(ship) = g.waters.sea.slips[dock].ship else { return [] }
+    let held = g.trade.held(player)
+    let out: Vec<i64> = []
+    for (part, _there) in g.waters.sea.slips[dock].wants(g.waters.sea.hulls[ship]) {
+        let n: i64 = 0
+        for h in held { if h.item == part.item { n += h.count } }
+        out.push(n)
+    }
+    out
+}
+
+/// The machine that makes a part; the ships themselves come out of a yard.
+fn made_on(t: ic_work.Tables, id: str) -> str {
+    let on = ic_work.makers_text(t, t.item(id))
+    if on == "" { "Shipyard" } else { on }
+}
+
+fn yard_page(g: Game, player: u32, key: u64, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead } {
+    let .Some(dock) = yard_at(g, v.x, v.z) else { return .None }
+    if !is_block(v.dim, desk_pos(v), SHIP_BOARD) || yard_refuses(g, player, key, dock) != "" { return .None }
+    let market = g.trade.market
+    let slip = g.waters.sea.slips[dock]
+    let around = ic_sea.Around { bag: yard_bag(g, player, dock), waiting: slip.waiting(key, yard_sharers(g, player, key, dock)), home: present(g, slip.owner) is .Some(_) }
+    if slip.finished() && slip.ship is .Some(ship) && market.ship_order(slip.owner, g.waters.sea.hulls[ship].id) is .Some(at) {
+        let order = market.board.contracts[at]
+        let issuer = market.co_index(order.issuer)
+        around.order = .Some((order.id, order.win_bid, if issuer >= 0 { market.p.co_name[issuer.to_u64()].clone() } else { order.issuer.clone() }))
+    }
+    let picked = if v.id < 0 { std.u64.MAX } else { v.id.to_u64() }
+    .Some(g.waters.sea.docks[dock].page(g.waters.sea.hulls, slip, picked, around, { id => market.item_name(id) }, { id => market.base(id) }, { id => made_on(g.work.t, id) }))
+}
+
+fn yard_act(mut g: Game, player: u32, key: u64, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(dock) = yard_at(g, v.x, v.z) else { return "" }
+    if !is_block(v.dim, desk_pos(v), SHIP_BOARD) || yard_refuses(g, player, key, dock) != "" { return "" }
+    match act.verb {
+        ic_sea.YARD_PICK => {
+            g.turn(player, View { id: act.a, ..v })
+            ""
+        },
+        ic_sea.YARD_START => if act.a < 0 { "" } else { g.waters.sea.slips[dock].start(g.waters.sea.docks[dock], g.waters.sea.hulls, act.a.to_u64(), key) },
+        ic_sea.YARD_HAND => yard_hand_in(mut g, player, key, dock, act.a),
+        ic_sea.YARD_SCRAP => {
+            if !g.waters.sea.slips[dock].open() { return "" }
+            let all = g.waters.sea.slips[dock].scrap()
+            if all == 0 { return "Project scrapped. No parts had been handed in." }
+            let (got, left) = yard_take(mut g, player, key, dock)
+            "Scrapped: $got parts back to you${if left > 0 { ", $left to collect" } else { "" }}${if all > got + left { ", the rest waits for who delivered it" } else { "" }}."
+        },
+        ic_sea.YARD_HIRE => yard_hire(mut g, key, dock),
+        ic_sea.YARD_FIRE => {
+            if g.waters.sea.slips[dock].welders > 0 { g.waters.sea.slips[dock].welders -= 1 }
+            ""
+        },
+        ic_sea.YARD_COLLECT => yard_collect(mut g, player, key, dock),
+        ic_sea.YARD_KEEP => yard_launch(mut g, dock, .Kept),
+        ic_sea.YARD_SELL => yard_launch(mut g, dock, .Sold),
+        ic_sea.YARD_PUMP => g.waters.sea.slips[dock].pump_out(),
+        _ => "",
+    }
+}
+
+fn yard_launch(mut g: Game, dock: u64, going: ic_sea.Going) -> str {
+    let .Some(ship) = g.waters.sea.slips[dock].ship else { return "" }
+    g.waters.sea.slips[dock].launch(g.waters.sea.hulls[ship], going)
+}
+
+fn yard_hire(mut g: Game, key: u64, dock: u64) -> str {
+    let day = g.trade.market.now / DAY
+    if g.waters.sea.slips[dock].full_crew(g.waters.sea.docks[dock]) { return "This yard holds at most ${g.waters.sea.docks[dock].basin.welders} welders." }
+    if !g.trade.market.charge(key, ic_sea.HIRE, "Welder hiring fee", day) { return "You need ${ic_core.money(ic_sea.HIRE)} for the hiring fee." }
+    g.waters.sea.slips[dock].hire(key, day)
+    ""
+}
+
+fn yard_hand_in(mut g: Game, player: u32, key: u64, dock: u64, row: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ship) = g.waters.sea.slips[dock].ship else { return "" }
+    let wants = g.waters.sea.slips[dock].wants(g.waters.sea.hulls[ship])
+    let sharers = yard_sharers(g, player, key, dock)
+    let all: i64 = 0
+    for kind in 0..wants.len() {
+        if row >= 0 && row != kind.to_i64() { continue }
+        let bag: i64 = 0
+        let held = g.trade.held(player)
+        for h in held { if h.item == wants[kind].0.item { bag += h.count } }
+        let (n, carried) = g.waters.sea.slips[dock].hand_in(g.waters.sea.hulls[ship], key, sharers, kind, bag)
+        all += n
+        let left = carried
+        for h in held {
+            if left == 0 || h.item != wants[kind].0.item { continue }
+            let k = std.num.min(left, h.count)
+            let _ = take_stack(player, h.slot, k)
+            left -= k
+        }
+    }
+    if all > 0 { return if all == 1 { "Handed in 1 part." } else { "Handed in $all parts." } }
+    if row < 0 { "You carry nothing it needs." } else if row.to_u64() < wants.len() && wants[row.to_u64()].1 >= wants[row.to_u64()].0.count { "There are enough of these." } else { "You carry none of that." }
+}
+
+// ---- in the world ----
+
+/// Whether the chunks of a basin are here, the gate and the walls with it.
+fn basin_here(d: ic_sea.Dock) -> bool needs { marrow.WorldRead } {
+    let along: i64 = 0
+    while along > -(d.basin.long + 20) {
+        for across in [-d.basin.half - 1, 0, d.basin.half + 1] {
+            let (x, z) = d.at(std.num.max(along, -(d.basin.long + 3)), across)
+            if !ic_host.is_loaded(SEA_DIM, x.to_i32(), z.to_i32()) { return false }
+        }
+        along -= 16
+    }
+    true
+}
+
+fn yard_noise(d: ic_sea.Dock, along: i64, name: str, volume: f64, pitch: f64) needs { marrow.WorldWrite } {
+    let (x, z) = d.at(along, 0)
+    ic_host.noise(name, SEA_DIM, x.to_f64() + 0.5, ic_sea.YARD_DECK.to_f64(), z.to_f64() + 0.5, volume, pitch)
+}
+
+fn yards_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.clock % 10 == 3 { show_crew(mut g, c) }
+    if !g.realty.open { return }
+    for dock in 0..g.waters.sea.slips.len() {
+        let slip = g.waters.sea.slips[dock]
+        let second = g.clock % 20 == dock
+        let flows = slip.flows()
+        if !flows && !second { continue }
+        if slip.ship is .None && !flows && slip.welders == 0 { continue }
+        let d = g.waters.sea.docks[dock]
+        let (x, z) = d.middle()
+        if nearest_eyes(c, x.to_f64(), z.to_f64()) >= DOCK_NEAR * DOCK_NEAR { continue }
+        if second { yard_wages(mut g, dock) }
+        if !basin_here(d) { continue }
+        if flows { yard_flow(mut g, dock) } else { yard_work(mut g, dock) }
+    }
+}
+
+/// The block states of every kind of cell on this dock, as numbers.
+fn learn_cells(mut g: Game, dock: u64, ship: u64) needs { marrow.WorldRead } {
+    if g.waters.cells[dock].0 == .Some(ship) { return }
+    let d = g.waters.sea.docks[dock]
+    let ids: Vec<u32> = []
+    for kind in 0..ic_sea.KINDS { ids.push(ic_host.state_like(ic_sea.cell_block(kind, d.sea, d.turned, g.waters.sea.hulls[ship].topside)) ?? 0) }
+    g.waters.cells[dock] = (.Some(ship), ids)
+}
+
+/// A second of work on the hull.
+fn yard_work(mut g: Game, dock: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ship) = g.waters.sea.slips[dock].ship else { return }
+    if g.waters.sea.slips[dock].finished() { return }
+    learn_cells(mut g, dock, ship)
+    let owner = g.waters.sea.slips[dock].owner
+    let welding = g.waters.sea.slips[dock].welders > 0 && present(g, owner) is .Some(_)
+    let d = g.waters.sea.docks[dock]
+    let h = g.waters.sea.hulls[ship]
+    g.waters.sea.slips[dock].work_on(h, d, welding)
+    let from = g.waters.sea.slips[dock].laid
+    let to = std.num.min(g.waters.sea.slips[dock].due(h), from + HULL_BLOCKS)
+    for i in from..to {
+        let cell = g.waters.sea.slips[dock].cells[i]
+        let p = d.cell(h, cell)
+        ic_host.set_block(SEA_DIM, p.x.to_i32(), p.y.to_i32(), p.z.to_i32(), g.waters.cells[dock].1[cell.kind.to_u64()])
+    }
+    if to > from { g.waters.sea.slips[dock].laid = to }
+    if g.waters.sea.slips[dock].advance(h) {
+        let stage = g.waters.sea.slips[dock].stage
+        tell_present(g, owner, if stage >= ic_sea.STAGES { "${d.name}: the ${h.label} is finished. Open the project board to launch her." } else { "${d.name}: stage done. Next: ${h.stages[stage].name}." })
+    }
+}
+
+fn yard_company(g: Game, dock: u64) -> str {
+    let .Some(deed) = yard_deed(g, dock) else { return "" }
+    let account = "b:${g.realty.land.deeds[deed].company}"
+    if g.trade.company(account) is .Some(_) { account } else { "" }
+}
+
+fn yard_wages(mut g: Game, dock: u64) needs { marrow.WorldWrite } {
+    let owner = g.waters.sea.slips[dock].owner
+    if g.waters.sea.slips[dock].welders <= 0 || present(g, owner) is .None { return }
+    let day = g.trade.market.now / DAY
+    let due = g.waters.sea.slips[dock].wages(day)
+    if due == 0 { return }
+    let company = yard_company(g, dock)
+    let paid = if company == "" { g.trade.market.charge(owner, due, "Shipyard welders' wages", day) } else { g.trade.purse(company, owner) >= due }
+    if paid && company != "" { g.trade.post(company, owner, -due, "Shipyard welders' wages", false) }
+    let name = g.waters.sea.docks[dock].name.clone()
+    if !paid { g.waters.sea.slips[dock].welders = 0 }
+    tell_present(g, owner, if paid { "$name: welders paid, ${ic_core.money(due)}." } else { "$name: you could not pay the welders. They walked off the job." })
+}
+
+fn yard_flow(mut g: Game, dock: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let d = g.waters.sea.docks[dock]
+    let water = ic_host.state_like("minecraft:water") ?? 0
+    match g.waters.sea.slips[dock].flow(d) {
+        .Still => {},
+        .Layer { y, fill, heard } => {
+            fill_basin(d, y, if fill { water } else { 0 })
+            if heard { yard_noise(d, -(d.basin.long / 2), if fill { "minecraft:block.water.ambient" } else { "minecraft:item.bucket.empty" }, 3.0, if fill { 0.7 } else { 0.5 }) }
+        },
+        .Gate { row, open } => {
+            for up in -10i64..=0 {
+                let y = ic_sea.YARD_DECK + up
+                for along in -2i64..=0 {
+                    for across in [row, -row] {
+                        let (x, z) = d.at(along, across)
+                        let state = if !open { ic_host.state_like(ic_sea.gate_block(along, across, up)) ?? 0 } else if y <= ic_sea.YARD_WATER { water } else { 0 }
+                        ic_host.set_block(SEA_DIM, x.to_i32(), y.to_i32(), z.to_i32(), state)
+                    }
+                }
+            }
+            if row == 0 { yard_noise(d, -1, if open { "minecraft:block.piston.extend" } else { "minecraft:block.piston.contract" }, 4.0, 0.5) }
+        },
+        .Strip => {
+            let .Some(ship) = g.waters.sea.slips[dock].ship else { return }
+            let afloat = g.waters.sea.slips[dock].water == .Afloat
+            let h = g.waters.sea.hulls[ship]
+            for cell in g.waters.sea.slips[dock].strip(h, HULL_BLOCKS) {
+                let p = d.cell(h, cell)
+                ic_host.set_block(SEA_DIM, p.x.to_i32(), p.y.to_i32(), p.z.to_i32(), if afloat && p.y <= ic_sea.YARD_WATER { water } else { 0 })
+            }
+        },
+        .Sails => if yard_sails(mut g, dock) { g.waters.sea.slips[dock].left() } else { g.waters.sea.slips[dock].hold() },
+    }
+}
+
+/// Fills the empty places of a layer of the basin with water, or takes the water out of it.
+fn fill_basin(d: ic_sea.Dock, y: i64, state: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (a, b) = (d.at(-d.basin.long - 2, -d.basin.half), d.at(-3, d.basin.half))
+    let (x0, z0) = (std.num.min(a.0, b.0), std.num.min(a.1, b.1))
+    let (wide, deep) = (((a.0 - b.0).abs() + 1).to_u64(), ((a.1 - b.1).abs() + 1).to_u64())
+    let now = Vec.filled<u32>(wide * deep, 0)
+    if !ic_host.blocks(SEA_DIM, x0, y, z0, wide, 1, deep, mut now.view_of_mut()) { return }
+    for z in 0..deep {
+        let x: u64 = 0
+        while x < wide {
+            let n: u64 = 0
+            while x + n < wide && (if state == 0 { now[z * wide + x + n] != 0 && ic_host.is_water(now[z * wide + x + n]) } else { now[z * wide + x + n] == 0 }) { n += 1 }
+            if n > 0 {
+                let at = (x0 + x.to_i64(), z0 + z.to_i64())
+                ic_host.fill_blocks(SEA_DIM, (at.0.to_i32(), y.to_i32(), at.1.to_i32()), (at.0.to_i32() + n.to_i32() - 1, y.to_i32(), at.1.to_i32()), state)
+            }
+            x += n + 1
+        }
+    }
+}
+
+/// The hull is out of the water: the ship is somebody's now. False while whoever is paid is away.
+fn yard_sails(mut g: Game, dock: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ship) = g.waters.sea.slips[dock].ship else { return true }
+    let owner = g.waters.sea.slips[dock].owner
+    let d = g.waters.sea.docks[dock]
+    let h = g.waters.sea.hulls[ship]
+    let here = present(g, owner)
+    if g.waters.sea.slips[dock].going == .Fleet {
+        fleet_sails(mut g, dock)
+        return true
+    }
+    if g.waters.sea.slips[dock].going == .Kept {
+        if !g.waters.sea.slips[dock].fitted.is_empty() {
+            let .Some(player) = here else { return false }
+            for p in g.waters.sea.slips[dock].unfit() { g.trade.give(player, ic_market.Gift { item: p.item.clone(), count: p.count, piece: ic_market.Piece {} }) }
+        }
+        let (x, z) = d.at(-8 - h.long / 2, 0)
+        let p = g.garage.profile_of(h.id)
+        let i = g.garage.add(p, SEA_DIM, x.to_f64() + 0.5, ic_sea.YARD_WATER.to_f64() + 0.7, z.to_f64() + 0.5, d.sea.yaw().to_f64())
+        g.garage.m.v[i].extra.owner = g.waters.sea.slips[dock].owner
+        return true
+    }
+    let .Some(player) = here else { return false }
+    let (now, name) = (g.trade.market.now, ic_host.player_name(player))
+    let market = g.trade.market
+    let bonus = g.waters.sea.slips[dock].bonus({ id => market.base(id) })
+    if bonus > 0 {
+        g.trade.market.deposit(owner, bonus, "Ship fit-out: ${h.label}", now / DAY, name)
+        let _ = ic_host.tell(player, "Fit-out bonus for the ${h.label}: +${ic_core.money(bonus)}")
+    }
+    if ship_delivers(mut g, owner, h.id) { return true }
+    let company = yard_company(g, dock)
+    if company == "" { g.trade.market.deposit(owner, h.payout, "Ship sale: ${h.label}", now / DAY, name) } else { g.trade.post(company, owner, h.payout, "Ship sale: ${h.label}", false) }
+    let _ = ic_host.tell(player, "The ${h.label} sailed out under contract. +${ic_core.money(h.payout)}")
+    true
+}
+
+/// The welders beside the hull, where the work goes on, with sparks and hissing, the ferry clerks, and who is aboard the container ships.
+fn show_crew(mut g: Game, c: Crowd) needs { marrow.WorldWrite } {
+    let crew: Vec<ic_people.Part> = []
+    for dock in 0..g.waters.sea.slips.len() {
+        let slip = g.waters.sea.slips[dock]
+        if slip.welders == 0 || !slip.open() || slip.finished() { continue }
+        let .Some(ship) = slip.ship else { continue }
+        let d = g.waters.sea.docks[dock]
+        let h = g.waters.sea.hulls[ship]
+        let (mx, mz) = d.middle()
+        if nearest_eyes(c, mx.to_f64(), mz.to_f64()) >= DOCK_NEAR * DOCK_NEAR { continue }
+        let sparks = present(g, slip.owner) is .Some(_)
+        let want = std.num.min(slip.welders, SEEN_WELDERS)
+        for n in 0..want {
+            let (along, across) = d.welder(h, slip, n, want)
+            let (x, z) = d.at(along, across)
+            let at = ic_people.block(SEA_DIM, x.to_i32(), ic_sea.YARD_FLOOR.to_i32() + 1, z.to_i32())
+            let key = dock * 16 + n.to_u64()
+            crew.push(ic_people.crew_part(key, g.folk.new_name(Area.Sea.number(), key), clothed(g.folk, key, d.nation, "worker"), at, .Work, g.folk.line_of("worker", "bayside_shipyard")))
+            if !sparks || (g.clock / 10 + n.to_u64()) % 2 == 1 { continue }
+            // The torch is on the side of the hull.
+            let (tx, tz) = d.at(along, if across > 0 { across - 1 } else if across < 0 { across + 1 } else { 0 })
+            let (px, py, pz) = ((x + tx).to_f64() / 2.0 + 0.5, ic_sea.YARD_FLOOR.to_f64() + 2.3, (z + tz).to_f64() / 2.0 + 0.5)
+            ic_host.puff("minecraft:electric_spark", SEA_DIM, (px, py, pz), (0.2, 0.2, 0.2), 0.15, 6)
+            ic_host.puff("minecraft:flame", SEA_DIM, (px, py + 0.1, pz), (0.1, 0.1, 0.1), 0.01, 1)
+            if (g.clock / 10 + n.to_u64()) % 6 == 0 { ic_host.noise("minecraft:block.fire.extinguish", SEA_DIM, px, py, pz, 0.5, 1.8) }
+        }
+    }
+    add_clerks(g, c, mut crew)
+    add_ship_crew(mut g, c, mut crew)
+    if crew.is_empty() && !g.waters.crew { return }
+    g.waters.crew = !crew.is_empty()
+    g.folk.show(.Sea, crew)
+}

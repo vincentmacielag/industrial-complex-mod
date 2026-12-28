@@ -1,0 +1,390 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// The space tables, read once at start.
+pub struct Catalog {
+    pub heron: Heron
+    pub burns: Vec<Burn>
+    pub events: Vec<Event>
+    pub rockets: Vec<RocketType>
+    pub kits: Vec<Kit>
+    pub site_needs: Vec<NeedRow>
+    pub jobs: Vec<JobKind>
+    pub satellites: Vec<Satellite>
+    pub modules: Vec<ModuleKind>
+    pub shots: Vec<ShotRow>
+    /// The console map, see map_land.
+    pub land: Vec<u8>
+    pub rules: Rules
+    priv atlas: Vec<AtlasRow>
+    priv names: Map<str, str>
+    priv prices: Map<str, i64>
+    priv curves: ic_core.Table
+    priv texts: ic_core.Table
+}
+
+pub struct RocketType {
+    pub id: str
+    pub name: str
+    pub oxygen: i64
+    pub fuel: i64
+    pub fuel_item: str
+    pub build_ticks: i64
+    pub upper_ticks: i64
+    pub assembly: i64
+    pub alone_model: str
+    pub stacked_model: str
+    pub test_engines: u64
+    /// Parts at list price plus assembly: what losing one costs.
+    pub value: i64
+    /// List price of one full load.
+    pub propellant: i64
+}
+
+@derive(Copy, Eq)
+pub enum KitPart { Body, Upper, Service, Repair }
+
+pub struct Need {
+    pub item: str
+    pub name: str
+    pub count: i64
+}
+
+/// A piece a rocket needs around its mount, and at what distance it counts.
+pub struct NeedRow {
+    pub rocket: Kind
+    pub piece: PieceKind
+    pub label: str
+    pub need: i64
+    pub min: i64
+    pub max: i64
+    pub reach: str
+}
+
+/// A part Atlas Aerospace sells straight into a rocket's record.
+priv struct AtlasRow {
+    item: str
+    price: i64
+}
+
+/// What whoever runs the server may change, besides the prices and fees in the rows above.
+@derive(Copy)
+pub struct Rules {
+    /// Rockets fly and are built.
+    pub open: bool
+    pub hour_cap: i64
+    pub jobs_per_day: i64
+    /// Launches of companies, the line in the chat before one, and the ticks between two of a site.
+    pub companies: bool
+    pub company_chat: bool
+    pub gap_min: i64
+    pub gap_more: i64
+    /// How many times its list price the pad crew pays for a part.
+    pub suppliers: f64
+}
+
+/// What one half of a rocket is made of. The service kit is the same for every rocket.
+pub struct Kit {
+    pub rocket: Kind
+    pub part: KitPart
+    pub needs: Vec<Need>
+}
+
+/// `read` gives a table of `data/space` by name, `price` an item's list price and `name` what players call it.
+pub fn Catalog.new(read: (str) -> str, price: (str) -> i64, name: (str) -> str) -> Catalog {
+    let catalog = Catalog {
+        heron: Heron.new(),
+        burns: [],
+        events: [],
+        rockets: [],
+        kits: [],
+        site_needs: [],
+        jobs: [],
+        satellites: [],
+        modules: [],
+        shots: [],
+        land: map_land(),
+        rules: Rules { open: true, hour_cap: 0, jobs_per_day: 0, companies: true, company_chat: true, gap_min: 0, gap_more: 0, suppliers: 1.0 },
+        atlas: [],
+        names: Map.new(),
+        prices: Map.new(),
+        curves: ic_core.Table.parse(read("curves")),
+        texts: ic_core.Table.parse(read("texts")),
+    }
+    let burns = ic_core.Table.parse(read("burns"))
+    for i in 0..burns.len() {
+        let craft: Craft = match burns.text(i, 1) {
+            "stack" => .Stack,
+            "booster" => .Booster,
+            "ship" => .Ship,
+            _ => .Home,
+        }
+        catalog.burns.push(Burn { craft, from: burns.num(i, 2), to: burns.num(i, 3), engines: burns.int(i, 4).to_u64() })
+    }
+    let events = ic_core.Table.parse(read("events"))
+    for i in 0..events.len() { catalog.events.push(read_event(events, i, catalog.heron.ticks)) }
+    let shots = ic_core.Table.parse(read("shots"))
+    for i in 0..shots.len() { catalog.shots.push(read_shot(shots, i)) }
+    let kits = ic_core.Table.parse(read("kits"))
+    for i in 0..kits.len() { catalog.kits.push(read_kit(kits, i, name)) }
+    for kit in catalog.kits {
+        for need in kit.needs { catalog.names.insert(need.item.clone(), need.name.clone()) }
+    }
+    for item in ["liquid_oxygen", "liquid_methane", "jet_fuel_barrel", "lunar_builder_robot"] { catalog.names.insert(item.clone(), name(item)) }
+    let atlas = ic_core.Table.parse(read("atlas"))
+    for i in 0..atlas.len() {
+        let item = atlas.text(i, 0).to_owned()
+        catalog.names.insert(item.clone(), name(item))
+        catalog.atlas.push(AtlasRow { item, price: 0 })
+    }
+    let needs = ic_core.Table.parse(read("needs"))
+    for i in 0..needs.len() { catalog.site_needs.push(read_need(needs, i)) }
+    let rockets = ic_core.Table.parse(read("rockets"))
+    for i in 0..rockets.len() {
+        let kind = kind_named(rockets.text(i, 0))
+        let value = rockets.int(i, 7)
+        for need in catalog.kit(kind, .Body) { value += price(need.item) * need.count }
+        let load = price("liquid_oxygen") * rockets.int(i, 2) + price(rockets.text(i, 4).to_owned()) * rockets.int(i, 3)
+        catalog.rockets.push(read_rocket(rockets, i, value, load))
+    }
+    let satellites = ic_core.Table.parse(read("satellites"))
+    for i in 0..satellites.len() {
+        let item = satellites.text(i, 0).to_owned()
+        catalog.satellites.push(Satellite {
+            name: name(item),
+            price: price(item),
+            item,
+            kind: satellites.text(i, 1).to_owned(),
+            bonus: satellites.text(i, 2).to_owned(),
+        })
+    }
+    let modules = ic_core.Table.parse(read("modules"))
+    for i in 0..modules.len() {
+        let kit = "${modules.text(i, 0)}_kit"
+        catalog.names.insert(kit.clone(), name(kit))
+        catalog.modules.push(read_module(modules, i))
+    }
+    let jobs = ic_core.Table.parse(read("jobs"))
+    for i in 0..jobs.len() {
+        let used: i64 = 0
+        let fuel: i64 = 0
+        if jobs.text(i, 4) != "" {
+            for need in catalog.kit(kind_named(jobs.text(i, 4)), .Upper) { used += price(need.item) * need.count }
+        }
+        if jobs.text(i, 5) != "" {
+            fuel = catalog.rocket(kind_named(jobs.text(i, 5))).propellant
+        }
+        catalog.jobs.push(read_job(jobs, i, used, fuel))
+    }
+    for item in catalog.names.keys() { catalog.prices.insert(item.clone(), price(item)) }
+    catalog.set(ic_core.Settings.new())
+    catalog
+}
+
+priv fn at_rate(price: i64, factor: f64) -> i64 { std.f64.floor(price.to_f64() * factor + 0.5).to_i64() }
+
+/// Puts the server's settings into the tables. They count from now on; offers already listed keep their pay.
+pub fn Catalog.set(mut catalog: Catalog, settings: ic_core.Settings) {
+    let markup = settings.number(ic_core.SPACE_ATLAS_MARKUP)
+    let least = settings.whole(ic_core.SPACE_NPC_LAUNCH_MIN_MINUTES)
+    let most = std.num.max(least, settings.whole(ic_core.SPACE_NPC_LAUNCH_MAX_MINUTES))
+    let open = settings.on(ic_core.SPACE_ENABLED)
+    catalog.rules = Rules {
+        open,
+        hour_cap: settings.whole(ic_core.SPACE_HOUR_CAP),
+        jobs_per_day: settings.whole(ic_core.SPACE_OFFERS_PER_DAY),
+        companies: open && settings.on(ic_core.SPACE_NPC_LAUNCHES),
+        company_chat: settings.on(ic_core.SPACE_NPC_LAUNCH_CHAT),
+        gap_min: least * 1200,
+        gap_more: (most - least) * 1200,
+        suppliers: std.num.max(1.6, markup * 1.25),
+    }
+    for i in 0..catalog.atlas.len() {
+        let price = at_rate(catalog.list_price(catalog.atlas[i].item), markup)
+        catalog.atlas[i].price = price
+    }
+    for i in 0..catalog.jobs.len() {
+        let fee: Option<ic_core.Whole> = match catalog.jobs[i].id {
+            "weather" => .Some(ic_core.SPACE_FEE_WEATHER),
+            "network" => .Some(ic_core.SPACE_FEE_NETWORK),
+            "navigation" => .Some(ic_core.SPACE_FEE_NAVIGATION),
+            "observation" => .Some(ic_core.SPACE_FEE_OBSERVATION),
+            "science" => .Some(ic_core.SPACE_FEE_SCIENCE),
+            _ => .None,
+        }
+        if fee is .Some(which) { catalog.jobs[i].fee = settings.whole(which) }
+    }
+    for row in [("anvil", ic_core.SPACE_ASSEMBLY_BOOSTER), ("argosy", ic_core.SPACE_ASSEMBLY_SHIP)] {
+        for i in 0..catalog.rockets.len() {
+            if catalog.rockets[i].id != row.0 { continue }
+            let assembly = settings.whole(row.1)
+            catalog.rockets[i].value += assembly - catalog.rockets[i].assembly
+            catalog.rockets[i].assembly = assembly
+        }
+    }
+}
+
+/// What the pad crew pays for one part Atlas does not sell, 0 when it has no price.
+pub fn Catalog.supply_price(catalog: Catalog, item: str) -> i64 { at_rate(catalog.list_price(item), catalog.rules.suppliers) }
+
+priv fn read_job(jobs: ic_core.Table, row: u64, expended: i64, propellant: i64) -> JobKind {
+    let id = jobs.text(row, 0).to_owned()
+    JobKind {
+        words: jobs.text(row, 1).to_owned(),
+        vehicle: jobs.text(row, 2).to_owned(),
+        fee: jobs.int(row, 3),
+        expended,
+        propellant,
+        flown_by: match jobs.text(row, 6) {
+            "capsule" => .Capsule,
+            "stack" => .Stack,
+            "moon" => .Moon,
+            _ => .Heron,
+        },
+        owner_mul: jobs.int(row, 7),
+        day_mul: jobs.int(row, 8),
+        kind_hash: jobs.int(row, 9) * ic_core.java_hash(id),
+        supply: jobs.text(row, 10).to_owned(),
+        id,
+    }
+}
+
+pub fn Catalog.job(catalog: Catalog, id: str) -> view JobKind from { catalog } {
+    for i in 0..catalog.jobs.len() {
+        if catalog.jobs[i].id == id { return catalog.jobs[i] }
+    }
+    catalog.jobs[0]
+}
+
+pub fn Catalog.satellite(catalog: Catalog, item: str) -> view Satellite from { catalog } {
+    for i in 0..catalog.satellites.len() {
+        if catalog.satellites[i].item == item { return catalog.satellites[i] }
+    }
+    catalog.satellites[0]
+}
+
+priv fn read_module(modules: ic_core.Table, row: u64) -> ModuleKind {
+    let spots: Vec<(i64, i64)> = []
+    let words = modules.text(row, 2).to_owned()
+    for word in words.split(" ") {
+        let pair = word.split(",")
+        spots.push((std.num.parse_i64(pair[0]) ?? 0, std.num.parse_i64(pair[1]) ?? 0))
+    }
+    ModuleKind {
+        id: modules.text(row, 0).to_owned(),
+        name: modules.text(row, 1).to_owned(),
+        spots,
+        half: modules.int(row, 3),
+        height: modules.int(row, 4),
+        air: modules.int(row, 5) == 1,
+    }
+}
+
+priv fn read_need(needs: ic_core.Table, row: u64) -> NeedRow {
+    NeedRow {
+        rocket: kind_named(needs.text(row, 1)),
+        piece: piece_named(needs.text(row, 2)) ?? .Pad,
+        label: needs.text(row, 3).to_owned(),
+        need: needs.int(row, 4),
+        min: needs.int(row, 5),
+        max: needs.int(row, 6),
+        reach: needs.text(row, 7).to_owned(),
+    }
+}
+
+/// What Atlas asks for one of this part, 0 when it does not sell it.
+pub fn Catalog.atlas_price(catalog: Catalog, item: str) -> i64 {
+    for row in catalog.atlas {
+        if row.item == item { return row.price }
+    }
+    0
+}
+
+/// What one of a part, a satellite or a propellant is worth, 0 when it has no price.
+pub fn Catalog.list_price(catalog: Catalog, item: str) -> i64 { catalog.prices.lookup(item) ?? 0 }
+
+pub fn Catalog.item_name(catalog: Catalog, item: str) -> str { catalog.names.lookup(item) ?? item.clone() }
+
+priv fn read_kit(kits: ic_core.Table, row: u64, name: (str) -> str) -> Kit {
+    let needs: Vec<Need> = []
+    let words = kits.text(row, 3).to_owned()
+    for word in words.split(" ") {
+        let pair = word.split(":")
+        needs.push(Need { item: pair[0].clone(), name: name(pair[0]), count: std.num.parse_i64(pair[1]) ?? 0 })
+    }
+    let part: KitPart = match kits.text(row, 2) {
+        "upper" => .Upper,
+        "service" => .Service,
+        "repair" => .Repair,
+        _ => .Body,
+    }
+    Kit { rocket: kind_named(kits.text(row, 1)), part, needs }
+}
+
+priv fn read_rocket(rockets: ic_core.Table, row: u64, value: i64, propellant: i64) -> RocketType {
+    RocketType {
+        id: rockets.text(row, 0).to_owned(),
+        name: rockets.text(row, 1).to_owned(),
+        oxygen: rockets.int(row, 2),
+        fuel: rockets.int(row, 3),
+        fuel_item: rockets.text(row, 4).to_owned(),
+        build_ticks: rockets.int(row, 5),
+        upper_ticks: rockets.int(row, 6),
+        assembly: rockets.int(row, 7),
+        alone_model: rockets.text(row, 8).to_owned(),
+        stacked_model: rockets.text(row, 9).to_owned(),
+        test_engines: rockets.int(row, 10).to_u64(),
+        value,
+        propellant,
+    }
+}
+
+pub fn Catalog.rocket(catalog: Catalog, kind: Kind) -> view RocketType from { catalog } {
+    let row: u64 = match kind {
+        .Cricket => 0,
+        .Heron => 1,
+        .Anvil => 2,
+        .Argosy => 3,
+    }
+    catalog.rockets[row]
+}
+
+/// The parts of one half of a rocket, or of its service.
+pub fn Catalog.kit(catalog: Catalog, kind: Kind, part: KitPart) -> [Need] from { catalog } {
+    for i in 0..catalog.kits.len() {
+        if catalog.kits[i].part == part && (part is .Service || catalog.kits[i].rocket == kind) {
+            return catalog.kits[i].needs.view_of()
+        }
+    }
+    catalog.kits[0].needs.view_of()[0..0]
+}
+
+priv fn kind_named(name: str) -> Kind {
+    match name {
+        "heron" => .Heron,
+        "anvil" => .Anvil,
+        "argosy" => .Argosy,
+        _ => .Cricket,
+    }
+}
+
+/// A curve of `curves.tsv`; heights in it count from where the arms hold the rocket or where it is set down.
+pub fn Catalog.curve(catalog: Catalog, name: str, caught: f64, down: f64, start: Option<Key>) -> Curve {
+    let keys: Vec<Key> = []
+    if start is .Some(key) { keys.push(key) }
+    if catalog.curves.row(name) is .Some(row) { read_keys(catalog.curves.text(row, 1), caught, down, mut keys) }
+    Curve.new(move keys)
+}
+
+/// A line of `texts.tsv` with its `{}` filled in order.
+pub fn Catalog.say(catalog: Catalog, id: str, values: Vec<str>) -> str {
+    let .Some(row) = catalog.texts.row(id) else { return id.clone() }
+    let line = catalog.texts.text(row, 1).to_owned()
+    let out = ""
+    let next: u64 = 0
+    for part in line.split("{}") {
+        if next > 0 { out.push(values[next - 1]) }
+        out.push(part)
+        next += 1
+    }
+    out
+}

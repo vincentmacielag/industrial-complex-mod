@@ -1,0 +1,218 @@
+namespace ic_fight
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Alarms with reinforcement waves, sirens and security cameras. The stars a player gets are the law's, which is ic_realm's.
+
+pub const ALARM_TICKS: i64 = 1200
+const SENT: i64 = -1
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Spot { pub dim: i32, pub x: i32, pub y: i32, pub z: i32 }
+
+@derive(Copy)
+pub struct AlarmSite {
+    // `at` of the alarm in 32 block squares
+    pub dim: i32
+    pub square_x: i32
+    pub square_z: i32
+    pub spawned: i32
+    pub expire: i64
+}
+
+@derive(Copy)
+pub struct Wave {
+    pub at: Spot
+    pub culprit: u64
+    pub due: i64
+}
+
+@derive(Copy, bind.Pack)
+pub struct Siren {
+    pub at: Spot
+    pub until: i64
+    pub active: bool
+}
+
+@derive(Copy, Eq)
+pub enum Difficulty { Easy, Normal, Hard }
+
+pub struct Security {
+    pub difficulty: Difficulty
+    // reinforcements only come while heists are switched on
+    pub heists: bool
+    /// Who set off an alarm, and until when.
+    pub alerts: Vec<(u64, i64)>
+    pub sites: Vec<AlarmSite>
+    pub waves: Vec<Wave>
+    pub sirens: Vec<Siren>
+}
+
+pub fn Security.new() -> Security {
+    Security { difficulty: .Normal, heists: true, alerts: [], sites: [], waves: [], sirens: [] }
+}
+
+pub fn Difficulty.cap(difficulty: Difficulty) -> i32 {
+    match difficulty { .Easy => 4, .Normal => 6, .Hard => 10 }
+}
+
+pub fn Difficulty.wave(difficulty: Difficulty) -> i32 {
+    match difficulty { .Easy => 2, .Normal => 3, .Hard => 4 }
+}
+
+/// Until when a player is hunted after an alarm, 0 for nobody hunted.
+pub fn Security.alert_until(s: Security, player: u64) -> i64 {
+    for a in s.alerts { if a.0 == player { return a.1 } }
+    0
+}
+
+/// Dead, caught or gone: nobody is sent after them any more.
+pub fn Security.forget(mut s: Security, player: u64) {
+    s.alerts.retain({ a => a.0 != player })
+    s.waves.retain({ wave => wave.culprit != player })
+}
+
+priv fn AlarmSite.holds(site: AlarmSite, at: Spot) -> bool {
+    site.dim == at.dim && site.square_x == (at.x >> 5) && site.square_z == (at.z >> 5)
+}
+
+// An alarm at a place. `culprit` 0 is nobody known: only the sirens start. At a heist (`site`) sirens and
+// reinforcements follow; `gang` is a gang's own site, where nobody calls the police; `safe` is the spawn area.
+// The caller turns the guards within `radius` against the culprit.
+pub fn Security.alarm(mut s: Security, at: Spot, culprit: u64, radius: i32, site: bool, gang: bool, safe: bool, now: i64) {
+    if culprit == 0 { s.sound_sirens(at, radius, now) }
+        else if site { s.sound_sirens(at, std.num.min(radius + 16, 80), now) }
+    if culprit == 0 || gang { return }
+    s.alerts.retain({ a => a.0 != culprit && a.1 > now })
+    s.alerts.push((culprit, now + ALARM_TICKS))
+    if !site { return }
+    let index = s.sites.len()
+    for k in 0..s.sites.len() { if s.sites[k].holds(at) { index = k } }
+    if index == s.sites.len() {
+        s.sites.push(AlarmSite { dim: at.dim, square_x: at.x >> 5, square_z: at.z >> 5, spawned: 0, expire: 0 })
+    }
+    s.sites[index].expire = now + 6000
+    let coming = false
+    for wave in s.waves { coming = coming || s.sites[index].holds(wave.at) }
+    if s.heists && !safe && !coming && s.sites[index].spawned < s.difficulty.cap() {
+        s.waves.push(Wave { at: at, culprit: culprit, due: now + 600 })
+    }
+}
+
+// Sends the waves that are due. `guards(wave)` is how many guards stand within 70 blocks, or none when the culprit is
+// gone, dead or over 110 blocks away; `send(wave, count)` places them and returns how many found room.
+pub fn Security.tick_waves(mut s: Security, now: i64, guards: (Wave) -> Option<i32>, send: (Wave, i32) -> i32) {
+    if s.waves.is_empty() && s.sites.is_empty() { return }
+    s.sites.retain({ site => site.expire >= now })
+    let count = s.waves.len()
+    for i in 0..count {
+        let wave = s.waves[i]
+        if now < wave.due { continue }
+        s.waves[i].due = SENT
+        let index = s.sites.len()
+        for k in 0..s.sites.len() { if s.sites[k].holds(wave.at) { index = k } }
+        if index == s.sites.len() { continue }
+        let .Some(around) = guards(wave) else { continue }
+        let cap = s.difficulty.cap()
+        let wanted = std.num.min(s.difficulty.wave(), std.num.min(cap - s.sites[index].spawned, 16 - around))
+        if wanted <= 0 { continue }
+        let made = send(wave, wanted)
+        s.sites[index].spawned += made
+        if made > 0 && s.sites[index].spawned < cap && s.alert_until(wave.culprit) > now {
+            s.waves.push(Wave { at: wave.at, culprit: wave.culprit, due: now + 600 })
+        }
+    }
+    s.waves.retain({ wave => wave.due != SENT })
+}
+
+pub fn Security.sound_sirens(mut s: Security, at: Spot, radius: i32, now: i64) {
+    for siren in mut s.sirens {
+        let dx = (siren.at.x - at.x).to_i64()
+        let dy = (siren.at.y - at.y).to_i64()
+        let dz = (siren.at.z - at.z).to_i64()
+        if siren.at.dim != at.dim || dx * dx + dy * dy + dz * dz > radius.to_i64() * radius.to_i64() { continue }
+        siren.until = std.num.max(siren.until, now + ALARM_TICKS)
+        siren.active = true
+    }
+}
+
+// One tick of a siren: the pitch to play now, high and low in turn every 8 ticks.
+pub fn Siren.tick(mut siren: Siren, now: i64) -> Option<f32> {
+    if !siren.active { return .None }
+    if now >= siren.until {
+        siren.active = false
+        return .None
+    }
+    if now % 8 != 0 { return .None }
+    .Some(if (now / 8) % 2 == 0 { 1.5 } else { 1.1 })
+}
+
+// Guns and break-in tools a camera reacts to.
+pub const WATCHED: [str; 16] = ["service_pistol", "carbine", "battle_rifle", "shotgun", "rail_rifle", "guard_rifle", "bullpup_rifle",
+    "anti_materiel_rifle", "grenade_launcher", "combat_shotgun", "minigun", "manpads", "heavy_mg_50cal", "thermal_drill",
+    "bolt_cutters", "breaching_charge"]
+
+@derive(Copy)
+pub struct Camera {
+    pub at: Spot
+    // unit step of the wall side it looks to
+    pub face_x: i32
+    pub face_z: i32
+    pub ceiling: bool
+}
+
+pub fn Camera.looks_now(camera: Camera, now: i64) -> bool {
+    (now + camera.at.x.to_i64()) % 10 == 0
+}
+
+pub fn Camera.lens(camera: Camera) -> Vec3 {
+    vec3(camera.at.x.to_f64() + 0.5 + camera.face_x.to_f64() * 0.4,
+        camera.at.y.to_f64() + 0.5 + (if camera.ceiling { -0.2 } else { 0.1 }),
+        camera.at.z.to_f64() + 0.5 + camera.face_z.to_f64() * 0.4)
+}
+
+// 80 degrees to each side of where the camera points, walls block it.
+pub fn Camera.sees(camera: Camera, eye: Vec3, clip: (Vec3, Vec3) -> BlockHit) -> bool {
+    let lens = camera.lens()
+    let to = vec_sub(eye, lens)
+    let ahead = (to.x * camera.face_x.to_f64() + to.z * camera.face_z.to_f64()) / std.num.max(0.001, ic_core.hypot(to.x, to.z))
+    ahead >= ic_core.cos(80.0 * TO_RADIANS) && !clip(lens, eye).hit
+}
+
+@derive(Copy)
+pub struct GuardShot {
+    pub from: Vec3
+    pub dir: Vec3
+    pub damage: f32
+}
+
+/// How good somebody is with a gun, next to a guard: a rookie hits less and slower, an elite more and faster.
+@derive(Copy)
+pub struct Skill {
+    pub damage: f32 = 1.0, pub spread: f64 = 1.0, pub pause: f32 = 1.0
+    /// What a hit takes, the same at every difficulty; 0 goes by the difficulty and `damage`.
+    pub hit: f32 = 0.0
+    /// How far they notice an enemy, and how far they shoot.
+    pub sees: f64 = 56.0, pub fires: f64 = 46.0
+}
+
+/// How far a guard's shots go wide, in radians.
+pub fn guard_spread(difficulty: Difficulty) -> f64 { (match difficulty { .Easy => 2.8, .Normal => 1.4, .Hard => 0.7 }) * TO_RADIANS }
+
+// A guard's rifle: worse aim at a moving target, damage and spread by difficulty. Three draws of `noise`.
+pub fn guard_shot(difficulty: Difficulty, eye: Vec3, look: Vec3, target: Vec3, target_height: f64, target_vel: Vec3,
+    skill: Skill, mut noise: Gaussian) -> GuardShot {
+    let wide = guard_spread(difficulty) * skill.spread
+    let damage: f32 = match difficulty { .Easy => 4.0, .Normal => 6.0, .Hard => 8.0 }
+    damage = if skill.hit > 0.0 { skill.hit } else { damage * skill.damage }
+    let from = vec_add3(vec_add(eye, vec_scale(look, 0.5)), 0.0, -0.15, 0.0)
+    if vec_horiz_sqr(target_vel) > 0.01 { wide *= 1.7 }
+    let x = noise.next() * wide
+    let y = noise.next() * wide * 0.6
+    let z = noise.next() * wide
+    let aim = vec_norm(vec_sub(vec_add3(target, 0.0, target_height * 0.62, 0.0), from))
+    GuardShot { from: from, dir: vec_norm(vec_add3(aim, x, y, z)), damage: damage }
+}
+
+// Ticks to the next shot: bursts of three with a longer pause after each. `pause` is a draw of 0..14.
+pub fn guard_pause(burst: i32, pause: i32, slow: f32) -> i32 {
+    std.num.max(2, std.f32.floor((if burst % 3 == 0 { 22 + pause } else { 9 }).to_f32() * slow + 0.5).to_i32())
+}

@@ -1,0 +1,400 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The player's own sites. The rules and the page are ic_build's; here they meet the land, money and companies, and the
+// edges of land are marked for whoever walks along them.
+
+const ESTATE_SAVE: u16 = 1
+const EDGE_LASTS: u64 = 6000
+const EDGE_EVERY: u64 = 10
+const EDGE_NEAR: i64 = 48
+/// Off every map, for a player who is not in the overworld.
+const NOWHERE: (i64, i64) = (1099511627776, 1099511627776)
+
+/// Kinds of page: the site, and what to build on it.
+const SITE_PAGE: u32 = 0
+const BUILD_PAGE: u32 = 1
+
+struct SiteDesk { player: u32, look: ic_build.SiteLook, choice: ic_build.Choosing, page: Option<ic_ui.Page>, view: View, until: u64 }
+
+struct Edge { player: u32, area: ic_site.Area, until: u64 }
+
+pub struct Estate {
+    pub book: ic_build.Estates
+    /// Every kind of facility with its size, read from the price list when it is first needed.
+    kinds: Vec<ic_build.Facility>
+    desks: Vec<SiteDesk>
+    edges: Vec<Edge>
+    placing: Vec<Aiming>
+    signs: Signs
+    selling: Vec<SaleLook>
+    movers: Vec<MoverDesk>
+    pub roads: PlotRoads
+    pub highways: Highways
+    pub park: ParkLots
+    sorting: Vec<SortDesk>
+    /// Spaces for cargo planes at the big airports.
+    pub hangars: ic_build.Hangars
+    /// By item: whether some machine makes it. Filled when the first sorter needs it.
+    goods: Vec<bool>
+    /// By side: what an empty square of that size holds.
+    empty: Map<i64, (str, str)>
+}
+
+pub fn Estate.new() -> Estate { Estate { book: ic_build.Estates.new(), kinds: [], desks: [], edges: [], placing: [], signs: Signs.new(), selling: [], movers: [], roads: PlotRoads.new(), highways: Highways.new(), park: ParkLots.new(), sorting: [], hangars: ic_build.Hangars.new(), goods: [], empty: Map.new() } }
+
+const SITE_GONE: str = "That site is gone."
+
+fn estate_view(deed: i64) -> View { View { area: .Estate, id: deed, anchored: false } }
+
+fn Estate.learn(mut s: Estate, b: ic_build.Book) { if s.kinds.is_empty() { s.kinds = b.facilities() } }
+
+fn Estate.desk(mut s: Estate, player: u32) -> u64 {
+    if ic_build.index_by(s.desks, { d => d.player == player }) is .Some(i) { return i }
+    s.desks.push(SiteDesk { player: player, look: ic_build.SiteLook {}, choice: ic_build.Choosing {}, page: .None, view: View { area: .Tablet }, until: 0 })
+    s.desks.len() - 1
+}
+
+// ---- rights ----
+
+/// Why this player may not touch what stands at a place, "" when they may. A company's building is for its members and the
+/// owner of the land; everywhere else the land's own rules count.
+fn land_why(g: Game, who: ic_site.Who, x: i64, z: i64) -> str {
+    let land = g.realty.land
+    let runs = g.estate.book.company_at(land, g.build.firms.jobs, x, z)
+    if who.admin || runs == "" { return land.refuses(who, x, z) }
+    match land.at(x, z) {
+        .Owned { deed } => if land.deeds[deed].owner.key == who.key || who.companies.contains(runs) { "" } else { "This is ${land.owner_label(land.deeds[deed])}'s property." },
+        _ => "",
+    }
+}
+
+/// The companies that may run a building on this deed: its owner's own, and those under the parent of the company that holds it.
+fn tenants_for(g: Game, deed: u64) -> Vec<(str, str)> {
+    let biz = g.trade.market.biz.list
+    let d = g.realty.land.deeds[deed]
+    let above = ""
+    if ic_build.index_by(biz, { b => b.id == d.company }) is .Some(i) { above = if biz[i].holding { biz[i].id.clone() } else { biz[i].parent.clone() } }
+    let known = above != "" && biz.any({ b => b.id == above && b.holding })
+    let out: Vec<(str, str)> = []
+    for b in biz { if b.role(d.owner.key) == ic_market.OWNER || known && (b.parent == above || b.id == above) { out.push((b.id.clone(), b.name.clone())) } }
+    out
+}
+
+/// Why a deed may not be sold or handed on now, "" when it may.
+fn estate_holds(mut g: Game, act: ic_ui.Action) -> str needs { marrow.WorldRead } {
+    let sells = act.verb == ic_site.LAND_SELL || act.verb == ic_site.LAND_LEAVE && act.b == 1
+    if !sells && act.verb != ic_site.LAND_HAND { return "" }
+    let .Some(deed) = g.realty.land.deed(std.num.max(act.a, 0).to_u64()) else { return "" }
+    let oil = oil_held(mut g, deed)
+    if oil != "" { return oil }
+    let waits = racks_there(g, g.realty.land.deeds[deed].area)
+    if waits == "" { waits = g.folk.people.movers.busy(act.a) }
+    if waits == "" { waits = builders_there(g, deed) }
+    if waits != "" || !sells { return waits }
+    if g.estate.book.holding(g.realty.land, deed) is .Some(i) { forget_marks(mut g, i) }
+    g.estate.book.sell_refused(g.realty.land, g.build.firms.jobs, deed)
+}
+
+/// The Security app at its Hire tab, with the site this land belongs to picked.
+fn guards_view(mut g: Game, player: u32, deed: i64) -> View needs { marrow.WorldRead, marrow.WorldWrite } {
+    let v = war_enter(mut g, player, View { tab: 1, ..war_view(ic_war.PAGE_STAFF) })
+    let key = g.trade.account(player)
+    let .Some(b) = g.camp.war.boss(key) else { return v }
+    let l = g.camp.look(key)
+    for s in g.camp.war.bosses[b].places { if s.deeds.any({ id => id.to_i64() == deed }) { g.camp.looks[l].site = s.key } }
+    v
+}
+
+/// Servers and switches are taken out of the racks before land changes hands.
+fn racks_there(g: Game, a: ic_site.Area) -> str {
+    for n in g.work.nodes {
+        if n.is != ic_work.RACK || n.at.dim != 0 || !a.has(n.at.pos.x, n.at.pos.z) || n.slots.all({ s => s.is_empty() }) { continue }
+        return "Take the servers and switches out of your racks first (rack at ${n.at.pos.x}, ${n.at.pos.y}, ${n.at.pos.z})."
+    }
+    ""
+}
+
+/// An open build order holds its land: nothing is sold, handed on or carried away there.
+fn builders_there(g: Game, deed: u64) -> str {
+    let d = g.realty.land.deeds[deed]
+    let busy = g.campus.orders.any({ o => o.is_open() && o.deed == d.id }) || ic_build.promised(g.campus.orders).any({ p => p.0.meets(d.area) })
+    if busy { "Builders are working on this land. Cancel the build order first." } else { "" }
+}
+
+/// Brings the sites up to date after land was bought, sold or handed on. `had` deeds were there before; the edges of new parcels are marked.
+fn land_changed(mut g: Game, player: u32, had: u64) {
+    oil_follow(mut g, g.trade.accounts.lookup(player) ?? 0)
+    g.estate.book.tidy(g.realty.land, .Some(g.build.firms.jobs.clone()))
+    g.realty.land.joined = g.estate.book.extras(g.realty.land)
+    for d in mut g.estate.desks { d.page = .None }
+    let fresh: Vec<ic_site.Area> = []
+    for i in had..std.num.max(had, g.realty.land.deeds.len()) { if g.realty.land.deeds[i].what is .Parcel { .. } { fresh.push(g.realty.land.deeds[i].area) } }
+    if !fresh.is_empty() { mark_edges(mut g, player, fresh) }
+}
+
+// ---- edges ----
+
+/// Marks the edges of these pieces of land for a player, in place of what was marked before.
+fn mark_edges(mut g: Game, player: u32, areas: Vec<ic_site.Area>) {
+    g.estate.edges = g.estate.edges.filter { e => e.player != player }
+    for a in areas { g.estate.edges.push(Edge { player: player, area: a, until: g.clock + EDGE_LASTS }) }
+}
+
+fn edge_dot(x: i64, z: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(y) = ic_host.ground_top(0, x.to_i32(), z.to_i32()) else { return }
+    ic_host.puff("minecraft:end_rod", 0, (x.to_f64() + 0.5, y.to_f64() + 1.6, z.to_f64() + 0.5), (0.0, 0.0, 0.0), 0.0, 1)
+}
+
+fn estate_tick(mut g: Game, crowd: Crowd) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    outline_tick(mut g)
+    signs_tick(mut g, crowd)
+    sale_looks_tick(mut g)
+    movers_tick(mut g)
+    plot_roads_tick(mut g, crowd)
+    highways_tick(mut g, crowd)
+    sorters_tick(mut g)
+    park_tick(mut g)
+    if g.estate.edges.is_empty() || g.clock % EDGE_EVERY != 0 { return }
+    let clock = g.clock
+    g.estate.edges = g.estate.edges.filter { e => clock < e.until }
+    for e in g.estate.edges { for i in 0..crowd.count {
+        if crowd.ids[i] != e.player || crowd.dims[i] != 0 { continue }
+        let near = ic_site.Area { x0: crowd.xs[i] - EDGE_NEAR, z0: crowd.zs[i] - EDGE_NEAR, x1: crowd.xs[i] + EDGE_NEAR, z1: crowd.zs[i] + EDGE_NEAR }
+        let a = e.area
+        let x = std.num.max(a.x0, near.x0)
+        while x <= std.num.min(a.x1, near.x1) {
+            for z in [a.z0, a.z1] { if near.has(x, z) { edge_dot(x, z) } }
+            x += 2
+        }
+        let z = std.num.max(a.z0, near.z0)
+        while z <= std.num.min(a.z1, near.z1) {
+            for x in [a.x0, a.x1] { if near.has(x, z) { edge_dot(x, z) } }
+            z += 2
+        }
+    } }
+}
+
+// ---- the page ----
+
+fn estate_apps(g: Game, key: u64, mut out: Vec<App>) {
+    if g.realty.land.deeds.any({ d => d.what is .Parcel { .. } && d.owner.key == key }) {
+        out.push(App { order: 62, label: "Your site", item: "minecraft:filled_map", color: 0x15803DFF, badge: 0, view: estate_view(0) })
+    }
+}
+
+/// What an empty square of land would hold, for the land desk.
+fn empty_lines(mut g: Game, side: i64, area: ic_site.Area) -> Vec<str> {
+    g.estate.learn(g.build.firms.book)
+    if g.estate.empty.lookup(side) is .None { g.estate.empty.insert(side, ic_build.about_empty(g.estate.kinds, side)) }
+    let (room, kinds) = g.estate.empty.lookup(side) ?? return []
+    let fee = ic_work.claim_fee(ic_work.Claim { key: "", owner: "", holder: "", x0: area.x0, z0: area.z0, x1: area.x1, z1: area.z1, name: "", billed: EMPTY_PARCEL })
+    ["Town power ${ic_core.money(fee)} a day while empty, more as you build", room.clone(), kinds.clone(), ic_build.launch_line(g.estate.kinds, g.realty.map, [area])]
+}
+
+fn player_spot(player: u32) -> (i64, i64) needs { marrow.WorldRead } {
+    let .Some((dim, x, _, z, _)) = ic_host.server_player_pose(player) else { return NOWHERE }
+    if dim == 0 { (whole(x), whole(z)) } else { NOWHERE }
+}
+
+fn estate_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == MOVERS_PAGE { return movers_page(mut g, player, v) }
+    if v.kind == HANGAR_PAGE { return .Some(hangar_page(mut g, player)) }
+    let who = who_buys(g, player, g.trade.account(player))
+    let here = player_spot(player)
+    g.estate.learn(g.build.firms.book)
+    let d = g.estate.desk(player)
+    let fresh = g.estate.desks[d].view != v
+    if !fresh && g.clock < g.estate.desks[d].until && g.estate.desks[d].page is .Some(p) { return .Some(p.clone()) }
+    if fresh {
+        g.estate.desks[d].look = ic_build.SiteLook { site: g.estate.desks[d].look.site }
+        if v.id > 0 && g.realty.land.deed(v.id.to_u64()) is .Some(deed) && g.estate.book.site_of(g.realty.land, deed) is .Some(i) {
+            g.estate.desks[d].look.site = g.estate.book.sites[i].id
+        }
+    }
+    let page = if g.estate.book.pick(g.realty.land, who, g.estate.desks[d].look.site, here) is .Some(i) {
+        g.estate.desks[d].look.site = g.estate.book.sites[i].id
+        if v.kind == BUILD_PAGE { facility_page(mut g, d, i, v.tab, here) } else {
+            let jobs = g.build.firms.jobs
+            if g.estate.desks[d].look.notes is .None {
+                g.estate.desks[d].look.notes = .Some(g.estate.book.sites[i].notes(g.realty.land, g.realty.map, g.estate.kinds, jobs))
+            }
+            let firms = tenants_for(g, g.estate.book.sites[i].deeds(g.realty.land)[0])
+            g.estate.desks[d].look.wage = ic_people.worker_wage(g.folk.people.t, "sorter")
+            g.estate.desks[d].look.crew = sorters_of(g, i).map { at =>
+                let w = g.folk.people.workers.workers[at.0][at.1]
+                (w.name.clone(), w.order_status.clone())
+            }
+            g.estate.book.page(i, g.estate.desks[d].look, g.build.firms.book, g.realty.land, who, jobs, firms, here)
+        }
+    } else {
+        let p = ic_ui.Page.new("Your site")
+        p.text("You have no parcel yet. Buy one under Buy land.", .Muted)
+        p
+    }
+    g.estate.desks[d].page = .Some(page.clone())
+    g.estate.desks[d].view = v
+    g.estate.desks[d].until = g.clock + PAGE_TICKS.to_u64()
+    .Some(page)
+}
+
+/// One click on the page. The estate, the land and the money are taken apart here, for all three may change.
+fn Estate.click(mut s: Estate, mut r: Realty, mut t: Trade, d: u64, i: u64, act: ic_ui.Action, who: ic_site.Who, jobs: Vec<ic_build.Job>, firms: Vec<(str, str)>) -> str {
+    let (payer, balance) = (t.market.payer_name(who.key), t.market.balance(who.key))
+    s.book.act(i, mut s.desks[d].look, act, mut r.land, mut r.map, who, jobs, firms, payer, balance) { n, why => t.market.charge(who.key, n, why, t.market.now / DAY) }
+}
+
+/// What of others stands on the land a site may grow by, "" for nothing.
+fn things_on_offer(mut g: Game, d: u64, who: ic_site.Who) -> str needs { marrow.WorldRead } {
+    for a in g.estate.desks[d].look.pieces() {
+        if others_things(mut g, who, a) is .Some(p) { return "Somebody's containers, machines or signs stand on this land at ${p.0}, ${p.1}." }
+    }
+    ""
+}
+
+fn estate_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == MOVERS_PAGE { return movers_act(mut g, player, v, act) }
+    if v.kind == HANGAR_PAGE { return hangar_act(mut g, player, act) }
+    let who = who_buys(g, player, g.trade.account(player))
+    let d = g.estate.desk(player)
+    g.estate.desks[d].page = .None
+    let .Some(i) = g.estate.book.pick(g.realty.land, who, g.estate.desks[d].look.site, player_spot(player)) else { return SITE_GONE }
+    // The click was meant for the site on the page, not for another one of theirs.
+    if g.estate.book.sites[i].id != g.estate.desks[d].look.site { return SITE_GONE }
+    let had = g.realty.land.deeds.len()
+    let firms = tenants_for(g, g.estate.book.sites[i].deeds(g.realty.land)[0])
+    if v.kind == BUILD_PAGE { return facility_act(mut g, player, d, i, act) }
+    if act.verb == ic_build.SITE_BUILD {
+        g.estate.desks[d].choice = ic_build.Choosing {}
+        g.go(player, View { kind: BUILD_PAGE, id: 0, ..v })
+        return ""
+    }
+    if act.verb == ic_build.SITE_HIRE { return hire_sorter(mut g, player, i) }
+    if act.verb == ic_build.SITE_PLANE { return plane_to_hangar(mut g, player, i) }
+    if act.verb == ic_build.SITE_EDGES {
+        mark_edges(mut g, player, g.estate.book.sites[i].land(g.realty.land))
+        return "The edges are marked for five minutes."
+    }
+    // new land is priced and sold by what stands in the world now
+    know_ground(mut g)
+    if act.verb == ic_build.SITE_BUY {
+        let no = things_on_offer(mut g, d, who)
+        if no != "" { return no }
+    }
+    let said = g.estate.click(mut g.realty, mut g.trade, d, i, act, who, g.build.firms.jobs, firms)
+    let no = things_on_offer(mut g, d, who)
+    if no != "" { g.estate.desks[d].look.refuse(no) }
+    land_changed(mut g, player, had)
+    said
+}
+
+/// Oil gear has its own plots: neither block nor kit goes on a player's site.
+fn oil_keeps_off(g: Game, ev: ic_host.Event, thing: u64) -> bool needs { marrow.WorldWrite } {
+    if ev.dim != 0 || !["refinery", "oil_pumpjack", "oil_field_kit"].to_vec().any({ id => item_bits(id).to_vec().contains(thing) }) { return false }
+    if !g.estate.book.is_site(g.realty.land, ev.x.to_i64(), ev.z.to_i64()) { return false }
+    let _ = ic_host.tell(ev.player_id, "Not on a site. ${ic_build.NOT_HERE[0].1}")
+    true
+}
+
+// ---- building on it ----
+
+fn facility_page(mut g: Game, d: u64, i: u64, tab: u32, here: (i64, i64)) -> ic_ui.Page {
+    let land = g.estate.book.sites[i].land(g.realty.land)
+    let have = ic_build.standing(land, g.build.firms.jobs, g.campus.orders)
+    g.estate.desks[d].choice.seek(g.estate.kinds, g.realty.map, land, have)
+    g.estate.desks[d].choice.page(g.build.firms.book, g.estate.kinds, g.campus.layouts, land, have, tab, here)
+}
+
+fn facility_act(mut g: Game, player: u32, d: u64, i: u64, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if act.verb != ic_build.FACILITY_ORDER && act.verb != ic_build.SITE_LAYOUT {
+        g.estate.desks[d].choice.act(g.build.firms.book, g.estate.kinds, act.verb, act.a)
+        return ""
+    }
+    let deeds = g.estate.book.sites[i].deeds(g.realty.land)
+    let land = g.estate.book.sites[i].land(g.realty.land)
+    let .Some(firm) = g.estate.desks[d].choice.seller(g.build.firms.book) else { return "" }
+    let plot = ic_build.largest_plot(land)
+    let spot: Option<ic_build.Proposal> = .None
+    if act.verb == ic_build.FACILITY_ORDER {
+        // Somebody may have built there since the page was drawn.
+        g.estate.desks[d].choice.act(g.build.firms.book, g.estate.kinds, 0, 0)
+        g.estate.desks[d].choice.seek(g.estate.kinds, g.realty.map, land, ic_build.standing(land, g.build.firms.jobs, g.campus.orders))
+        let .Some(p) = std.mem.replace(mut g.estate.desks[d].choice.found, .None) else { return "There is no free spot for it on this site. Add land or pick something smaller." }
+        // The order belongs to the plot under the building.
+        let (x, z) = p.at.building.middle()
+        plot = ic_build.index_by(land, { a => a.has(x, z) }) ?? 0
+        spot = .Some(p)
+    }
+    let deed = g.realty.land.deeds[deeds[plot]].id
+    if g.campus.orders.any({ o => o.is_open() && o.deed == deed }) { return "There is already a build order on this land. Cancel it first, or let it finish." }
+    let (mx, mz) = if spot is .Some(p) { p.at.building.middle() } else { land[plot].middle() }
+    let nation = nation_at(mut g, 0, mx, mz)
+    let wish = ic_build.Wish { id: g.campus.next, owner: g.trade.account(player), firm: firm, deed: deed, land: land[plot], front: 0, look: g.estate.desks[d].choice.look }
+    let made = match spot {
+        .Some(p) => g.build.firms.book.lot_order(g.estate.desks[d].choice.piece, wish, p, nation, { a => is_built(g.build.firms.jobs, a) }),
+        .None => {
+            let n = std.num.max(act.a, 0).to_u64()
+            if !ic_build.layouts_for(g.campus.layouts, land[plot]).contains(n) { return "" }
+            wish.look = 0
+            g.build.firms.book.layout_order(g.campus.layouts[n], wish, nation, { piece => list_price(g.trade.market, piece) }, { a => is_built(g.build.firms.jobs, a) })
+        },
+    }
+    match made {
+        .Err(why) => why.clone(),
+        .Ok(order) => {
+            let why = file_order(mut g, order.clone())
+            if why != "" { return why }
+            g.turn(player, sites_view(SITE_ORDER, order.id.to_i64()))
+            "$SURVEYING ${order.note}".trim().clone()
+        },
+    }
+}
+
+/// /indc estate build: what to build on the parcel under the player.
+fn estate_command(mut g: Game, player: u32, words: Vec<str>) -> str needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if player == 0 || words.len() != 3 || words[2] != "build" { return "/indc estate build" }
+    let (x, z) = player_spot(player)
+    let who = who_is(g, player, g.trade.account(player))
+    if g.realty.land.at(x, z) is .Owned { deed } && g.realty.land.deeds[deed].shared_with(who) && g.estate.book.site_of(g.realty.land, deed) is .Some(i) {
+        let d = g.estate.desk(player)
+        g.estate.desks[d].look.site = g.estate.book.sites[i].id
+        g.estate.desks[d].choice = ic_build.Choosing {}
+        let _ = g.open(player, View { kind: BUILD_PAGE, ..estate_view(0) })
+        return ""
+    }
+    "Stand on your own parcel (bought at the land office) and open this again."
+}
+
+fn estate_leave(mut g: Game, player: u32) {
+    g.estate.movers = g.estate.movers.filter { d => d.player != player }
+    g.estate.selling = g.estate.selling.filter { s => s.player != player }
+    g.estate.desks = g.estate.desks.filter { d => d.player != player }
+    g.estate.edges = g.estate.edges.filter { e => e.player != player }
+    g.estate.placing = g.estate.placing.filter { p => p.player != player }
+    g.estate.signs.told = g.estate.signs.told.filter { t => t.0 != player }
+}
+
+fn estate_save(g: Game) -> Vec<u8> {
+    let w = ic_core.SaveWriter.new(ESTATE_SAVE)
+    g.estate.highways.save(mut w)
+    let out = w.finish()
+    out.reserve(20_000)
+    bind.Pack.pack(g.estate.book, mut out.items)
+    bind.Pack.pack(g.estate.roads.roads, mut out.items)
+    bind.Pack.pack(g.estate.park.jobs, mut out.items)
+    bind.Pack.pack(g.estate.hangars, mut out.items)
+    out
+}
+
+/// Comes after the land and the buildings, which the sites are checked against.
+fn estate_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let r = ic_core.SaveReader.new(move data, ESTATE_SAVE)?
+    let highways = Highways.load(mut r)?
+    let ((book, roads), (jobs, hangars)): ((ic_build.Estates, Vec<ic_build.PlotRoad>), (Vec<ParkJob>, ic_build.Hangars)) = ic_core.unpacked(r)?
+    for h in hangars.all { if h.kind >= ic_build.HANGAR_KINDS.len() { fail .Utf8 } }
+    g.estate.park.jobs = jobs
+    g.estate.highways = highways
+    g.estate.hangars = hangars
+    g.estate.book = book
+    g.estate.roads.roads = roads
+    g.realty.land.joined = g.estate.book.extras(g.realty.land)
+}

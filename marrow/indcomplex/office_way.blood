@@ -1,0 +1,224 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Where a delivery truck can drive around a crate: the blocks as heights, a place to park, and the cheapest ways to it.
+
+const GROUND_HALF: i64 = 51
+const GROUND_WIDE: i64 = 103
+const GROUND_TALL: i64 = 32
+const GROUND_LAYER: u64 = 10609
+/// How far from its parking place a truck looks for a way, and at how many places.
+const WAY_REACH: i64 = 48
+const WAY_CAP: u64 = 6000
+/// Longest step times ten, plus one.
+const WAY_BINS: u64 = 43
+
+/// A block here: how high it reaches in sixteenths, and marks.
+const G_TOP: u8 = 31
+const G_ROAD: u8 = 32
+const G_WET: u8 = 64
+/// A thing with something inside, which nobody drives over.
+const G_THING: u8 = 128
+
+/// Blocks around a place, x fastest, then z, then y. `sky` is the layer over the highest thing in a column, `shut` where nobody may drive.
+struct Ground { x: i64, y: i64, z: i64, cells: Vec<u8>, sky: Vec<u8>, shut: Vec<bool>, rows: i64 }
+
+fn Ground.new(x: i64, y: i64, z: i64) -> Ground {
+    Ground { x: x - GROUND_HALF, y: y - GROUND_TALL / 2, z: z - GROUND_HALF, cells: Vec.filled<u8>(GROUND_LAYER * GROUND_TALL.to_u64(), 0),
+        sky: Vec.filled<u8>(GROUND_LAYER, 0), shut: Vec.filled<bool>(GROUND_LAYER, false), rows: 0 }
+}
+
+fn Ground.column(g: Ground, x: i64, z: i64) -> Option<u64> {
+    let (dx, dz) = (x - g.x, z - g.z)
+    if dx < 0 || dz < 0 || dx >= GROUND_WIDE || dz >= GROUND_WIDE { .None } else { .Some((dz * GROUND_WIDE + dx).to_u64()) }
+}
+
+/// Air above what is known, water below it.
+fn Ground.cell(g: Ground, col: u64, y: i64) -> u8 {
+    let h = y - g.y
+    if h < 0 { G_WET } else if h >= GROUND_TALL { 0 } else { g.cells[h.to_u64() * GROUND_LAYER + col] }
+}
+
+fn Ground.top(g: Ground, col: u64, y: i64) -> u8 { g.cell(col, y) & G_TOP }
+
+/// One column under the truck, which stands at height `h`. The middle one carries it, those beside may be a step higher.
+fn Ground.bears(g: Ground, x: i64, h: i64, z: i64, middle: bool) -> bool {
+    let .Some(c) = g.column(x, z) else { return false }
+    if g.shut[c] { return false }
+    let (at, under) = (g.cell(c, h), g.cell(c, h - 1))
+    if (at | under) & G_WET != 0 || g.top(c, h + 1) > 0 || g.top(c, h + 2) > 0 { return false }
+    let (high, sky) = (at & G_TOP, g.sky[c].to_i64() + g.y)
+    if middle { return high <= 3 && under & G_TOP > 0 && sky <= (if high > 0 { h + 1 } else { h }) }
+    if high > 16 || (high > 3 && at & G_THING != 0) { return false }
+    if high == 0 && under & G_TOP == 0 && g.top(c, h - 2) == 0 { return false }
+    sky <= h + 1
+}
+
+fn Ground.fits(g: Ground, x: i64, h: i64, z: i64) -> bool {
+    for dx in -1i64..2 { for dz in -1i64..2 { if !g.bears(x + dx, h, z + dz, dx == 0 && dz == 0) { return false } } }
+    true
+}
+
+/// The height the truck takes there when it comes from height `y`: level, one up or one down.
+fn Ground.stand(g: Ground, x: i64, y: i64, z: i64) -> Option<i64> {
+    for h in [y, y + 1, y - 1] { if g.fits(x, h, z) { return .Some(h) } }
+    .None
+}
+
+/// Flat and clear five by five.
+fn Ground.parking(g: Ground, x: i64, h: i64, z: i64) -> bool {
+    if !g.fits(x, h, z) { return false }
+    for dx in -2i64..3 { for dz in -2i64..3 { if !g.bears(x + dx, h, z + dz, true) { return false } } }
+    true
+}
+
+/// Room for somebody's feet.
+fn Ground.walkable(g: Ground, x: i64, h: i64, z: i64) -> bool {
+    let .Some(c) = g.column(x, z) else { return false }
+    (g.cell(c, h) | g.cell(c, h - 1)) & G_WET == 0 && g.top(c, h) <= 3 && g.top(c, h + 1) == 0 && g.top(c, h - 1) > 0
+}
+
+/// Where wheels or feet are over a column that passed.
+fn Ground.floor(g: Ground, x: i64, h: i64, z: i64) -> f64 {
+    let .Some(c) = g.column(x, z) else { return h.to_f64() }
+    let at = g.top(c, h)
+    if at > 0 { h.to_f64() + at.to_f64() / 16.0 } else { (h - 1).to_f64() + g.top(c, h - 1).to_f64() / 16.0 }
+}
+
+/// Are nose and tail free with the truck's middle there, pointing along (hx, hz)?
+fn Ground.ends(g: Ground, x: f64, y: f64, z: f64, hx: f64, hz: f64) -> bool {
+    for d in [-2.7f64, -2.0, 2.0, 2.7] { for w in [-0.8f64, 0.0, 0.8] {
+        if !g.bears(cell(x + hx * d - hz * w), cell(y + 0.75), cell(z + hz * d + hx * w), false) { return false }
+    } }
+    true
+}
+
+// ---- the ways ----
+
+/// The cheapest ways from the parking place outward; roads cost a third. `order` is every column reached, nearest first.
+struct Ways { root: u64, x: i64, y: i64, z: i64, cost: Vec<u32>, from: Vec<u32>, high: Vec<i64>, done: Vec<bool>, order: Vec<u32>, bins: Vec<Vec<u32>>, at: u32, waiting: u64 }
+
+fn Ways.new(g: Ground, x: i64, h: i64, z: i64) -> Ways {
+    let root = g.column(x, z) ?? 0
+    let w = Ways { root: root, x: x, y: h, z: z, cost: Vec.filled<u32>(GROUND_LAYER, u32.MAX), from: Vec.filled<u32>(GROUND_LAYER, root.to_u32()), high: Vec.filled<i64>(GROUND_LAYER, h),
+        done: Vec.filled<bool>(GROUND_LAYER, false), order: [], bins: [], at: 0, waiting: 1 }
+    for _i in 0..WAY_BINS { w.bins.push([]) }
+    w.cost[root] = 0
+    w.bins[0].push(root.to_u32())
+    w
+}
+
+/// Looks at some more places. True when all are known.
+fn Ways.step(mut w: Ways, g: Ground, most: u64) -> bool {
+    let n: u64 = 0
+    while w.waiting > 0 && w.order.len() < WAY_CAP {
+        if n == most { return false }
+        let bin = w.at.to_u64() % WAY_BINS
+        if w.bins[bin].is_empty() {
+            w.at += 1
+            continue
+        }
+        let next = w.bins[bin].pop() ?? return true
+        w.waiting -= 1
+        let c = next.to_u64()
+        if w.done[c] || w.cost[c] != w.at { continue }
+        w.done[c] = true
+        w.order.push(next)
+        n += 1
+        let (x, y, z) = (g.x + (c % GROUND_WIDE.to_u64()).to_i64(), w.high[c], g.z + (c / GROUND_WIDE.to_u64()).to_i64())
+        for dx in -1i64..2 { for dz in -1i64..2 {
+            if dx == 0 && dz == 0 || (x + dx - w.x) * (x + dx - w.x) > WAY_REACH * WAY_REACH || (z + dz - w.z) * (z + dz - w.z) > WAY_REACH * WAY_REACH { continue }
+            let .Some(to) = g.column(x + dx, z + dz) else { continue }
+            let long: u32 = if dx != 0 && dz != 0 { 14 } else { 10 }
+            if w.done[to] || w.cost[to] <= w.at + long { continue }
+            let .Some(h) = g.stand(x + dx, y, z + dz) else { continue }
+            // No corner is cut.
+            if long == 14 && (g.stand(x + dx, y, z) is .None || g.stand(x, y, z + dz) is .None) { continue }
+            let cost = w.at + (if g.cell(to, h - 1) & G_ROAD != 0 { long } else { long * 3 })
+            if cost >= w.cost[to] { continue }
+            w.cost[to] = cost
+            w.from[to] = next
+            w.high[to] = h
+            w.bins[cost.to_u64() % WAY_BINS].push(to.to_u32())
+            w.waiting += 1
+        } }
+    }
+    true
+}
+
+fn Ways.place(w: Ways, g: Ground, c: u64) -> (i64, i64, i64) { (g.x + (c % GROUND_WIDE.to_u64()).to_i64(), w.high[c], g.z + (c / GROUND_WIDE.to_u64()).to_i64()) }
+
+fn Ways.far(w: Ways, g: Ground, c: u64) -> f64 {
+    let (x, _y, z) = w.place(g, c)
+    ic_core.hypot((x - w.x).to_f64(), (z - w.z).to_f64())
+}
+
+/// A road far off is the best place to come from.
+fn Ways.score(w: Ways, g: Ground, c: u64) -> f64 { (if g.cell(c, w.high[c] - 1) & G_ROAD != 0 { 30.0 } else { 0.0 }) + std.f64.min(w.far(g, c), 40.0) }
+
+/// The columns from there to the parking place, that one first when `outward`.
+fn Ways.way(w: Ways, g: Ground, start: u64, outward: bool) -> ic_rail.Path {
+    let cols: Vec<u64> = [start]
+    let c = start
+    while c != w.root {
+        c = w.from[c].to_u64()
+        cols.push(c)
+    }
+    let p = ic_rail.Path.new()
+    for i in 0..cols.len() {
+        let (x, y, z) = w.place(g, cols[if outward { cols.len() - 1 - i } else { i }])
+        p.add(x.to_f64() + 0.5, g.floor(x, y, z), z.to_f64() + 0.5, 0)
+    }
+    p
+}
+
+/// Best first: where to come from, or with a direction where to leave to without turning round.
+fn Ways.starts(w: Ways, g: Ground, least: f64, ahead: Option<(f64, f64)>) -> Vec<u64> {
+    let out: Vec<(i64, u64)> = []
+    for next in w.order {
+        let c = next.to_u64()
+        if w.far(g, c) < least { continue }
+        if ahead is .Some(h) {
+            // The fourth place out from the parking place on this way.
+            let trail = [c, c, c, c, c]
+            let q = c
+            while q != w.root {
+                q = w.from[q].to_u64()
+                for i in 0..4u64 { trail[i] = trail[i + 1] }
+                trail[4] = q
+            }
+            let (x, _y, z) = w.place(g, trail[0])
+            let (dx, dz) = ((x - w.x).to_f64(), (z - w.z).to_f64())
+            if dx * h.0 + dz * h.1 < 0.7 * ic_core.hypot(dx, dz) { continue }
+        }
+        out.push(((w.score(g, c) * 1000.0).to_i64(), c))
+    }
+    out.sort_by { a, b => b.0.cmp(a.0) }
+    [x.1 for x in out]
+}
+
+// ---- driving along one ----
+
+/// A place on a way with its corners rounded by less than a block.
+fn way_point(p: ic_rail.Path, d: f64) -> (f64, f64, f64) {
+    let (a, b, c) = (p.at(d - 0.9), p.at(d), p.at(d + 0.9))
+    ((a.0 + b.0 + c.0) / 3.0, (a.1 + b.1 + c.1) / 3.0, (a.2 + b.2 + c.2) / 3.0)
+}
+
+/// The way the truck points there, over its whole length.
+fn way_heading(p: ic_rail.Path, d: f64) -> (f64, f64) {
+    let long = p.length()
+    let mid = std.f64.max(std.f64.min(d, long - 1.5), std.f64.min(1.5, long))
+    let (a, b) = (p.at(mid - 1.5), p.at(mid + 1.5))
+    let n = std.f64.max(ic_core.hypot(b.0 - a.0, b.2 - a.2), 1.0e-6)
+    ((b.0 - a.0) / n, (b.2 - a.2) / n)
+}
+
+/// Nose and tail stay clear over the whole of it.
+fn Ground.lets_pass(g: Ground, p: ic_rail.Path) -> bool {
+    for i in 0..(p.length() * 2.0).to_u64() + 2 {
+        let d = std.f64.min(i.to_f64() / 2.0, p.length())
+        let ((x, y, z), (hx, hz)) = (way_point(p, d), way_heading(p, d))
+        if !g.ends(x, y, z, hx, hz) { return false }
+    }
+    true
+}

@@ -1,0 +1,617 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+pub struct EmbassyOutcome {
+    pub message: str
+    pub charges: str
+    pub deposits: str
+    pub consumed: i64
+    /// What closing the days of an agreement tells the player.
+    pub told: Vec<str> = []
+}
+
+@derive(Copy)
+pub struct CitizenAccess {
+    pub wanted: bool
+    pub provoked: bool
+}
+
+@derive(Copy)
+pub struct FavourAccess {
+    pub provoked: bool
+    pub has_crate: bool
+}
+
+// What one held part is worth, and the most anyone pays for it today (below zero: no shop sells it).
+@derive(Copy)
+pub struct PartPrice {
+    pub value: i64
+    pub cap: f64
+}
+
+pub struct FavourOutcome {
+    pub message: str
+    pub dest: str
+    pub reward: i64
+    pub deadline: i64
+}
+
+pub fn citizenship_price(tables: Tables, nation: str) -> i64 {
+    for row in 0..tables.citizenship_prices.len() {
+        if tables.citizenship_prices.text(row, 0) == nation {
+            return table_int(tables.citizenship_prices, row, 1)
+        }
+    }
+    rule_int(tables, "embassy_default_price", 75000)
+}
+
+pub fn perks(tables: Tables, nation: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in 0..tables.embassy_perks.len() {
+        if tables.embassy_perks.text(row, 0) == nation {
+            out.push(tables.embassy_perks.text(row, 2).to_owned())
+        }
+    }
+    out
+}
+
+pub fn display_item(tables: Tables, market: ic_market.Market, item: str) -> str {
+    for row in 0..tables.item_names.len() {
+        if tables.item_names.text(row, 0) == item {
+            return tables.item_names.text(row, 1).to_owned()
+        }
+    }
+    let named = market.item_name(item)
+    if named != item { return named }
+    item.clone()
+}
+
+pub fn Realm.citizen_of(realm: Realm, player: u64) -> str {
+    for index in 0..realm.citizens.len() {
+        let entry = realm.citizens[index]
+        if entry.player == player { return entry.nation.clone() }
+    }
+    ""
+}
+
+pub fn Realm.is_citizen(realm: Realm, player: u64, nation: str) -> bool {
+    nation != "" && realm.citizen_of(player) == nation
+}
+
+pub fn Realm.set_citizen(mut realm: Realm, player: u64, nation: str, since: i64) {
+    for index in 0..realm.citizens.len() {
+        if realm.citizens[index].player == player {
+            realm.citizens[index].nation = nation.clone()
+            realm.citizens[index].since = since
+            return
+        }
+    }
+    realm.citizens.push(EmbassyCitizen { player: player, nation: nation.clone(), since: since })
+}
+
+pub fn Realm.remove_citizen(mut realm: Realm, player: u64) {
+    realm.citizens = realm.citizens.filter { entry => entry.player != player }
+}
+
+priv fn limit_slot(realm: Realm, player: u64, nation: str, bucket: str) -> i64 {
+    for index in 0..realm.limits.len() {
+        let entry = realm.limits[index]
+        if entry.player == player && entry.nation == nation && entry.bucket == bucket {
+            return index.to_i64()
+        }
+    }
+    -1
+}
+
+pub fn Realm.used_limit(realm: Realm, player: u64, nation: str, bucket: str, day: i64) -> i64 {
+    let slot = limit_slot(realm, player, nation, bucket)
+    if slot < 0 { return 0 }
+    let entry = realm.limits[slot.to_u64()]
+    if entry.day == day { entry.count } else { 0 }
+}
+
+pub fn Realm.set_limit(mut realm: Realm, player: u64, nation: str, bucket: str, day: i64,
+    count: i64) {
+    let slot = limit_slot(realm, player, nation, bucket)
+    if slot >= 0 {
+        realm.limits[slot.to_u64()].day = day
+        realm.limits[slot.to_u64()].count = count
+    } else {
+        realm.limits.push(EmbassyLimit {
+            player: player, nation: nation.clone(), bucket: bucket.clone(), day: day, count: count,
+        })
+    }
+}
+
+pub fn Realm.use_limit(mut realm: Realm, player: u64, nation: str, bucket: str, day: i64,
+    amount: i64) {
+    let used = realm.used_limit(player, nation, bucket, day)
+    realm.set_limit(player, nation, bucket, day, used + amount)
+}
+
+pub fn Realm.gifts_left(realm: Realm, tables: Tables, player: u64, nation: str, day: i64) -> i64 {
+    rule_int(tables, "gift_max", 2) - realm.used_limit(player, nation, "gift", day)
+}
+
+pub fn Realm.gain_standing(mut realm: Realm, tables: Tables, player: u64, nation: str, points: i64,
+    why: str, day: i64) -> i64 {
+    let cap = rule_int(tables, "env_cap", 10)
+    let used = realm.used_limit(player, nation, "env", day)
+    let room = cap - used
+    let granted = if points < room { points } else { room }
+    if granted <= 0 { return 0 }
+    realm.use_limit(player, nation, "env", day, granted)
+    let _ = realm.add_standing(tables, player, nation, granted, why, day)
+    granted
+}
+
+pub fn Realm.buy_citizen(mut realm: Realm, tables: Tables, mut market: ic_market.Market,
+    player: u64, nation: str, day: i64, access: CitizenAccess) -> EmbassyOutcome {
+    let outcome = EmbassyOutcome { message: "", charges: "", deposits: "", consumed: 0 }
+    let name = nation_name(tables, nation)
+    if realm.is_citizen(player, nation) {
+        outcome.message = "You are already a citizen of ${name}."
+        return outcome
+    }
+    let need = rule_int(tables, "citizenship_need", 60)
+    let standing = realm.standing(tables, player, nation)
+    if standing < need {
+        outcome.message = "They want standing ${need}+ before they grant papers (you have ${standing})."
+        return outcome
+    }
+    if access.wanted {
+        outcome.message = "They will not issue papers to a wanted person."
+        return outcome
+    }
+    if access.provoked {
+        outcome.message = "Their guards are angry at you. Wait."
+        return outcome
+    }
+    let price = citizenship_price(tables, nation)
+    let reason = "Citizenship - ${name}"
+    outcome.charges = "${price}@${reason}"
+    if !market.charge(player, price, reason, day) {
+        outcome.message = "Citizenship costs $$${price}."
+        return outcome
+    }
+    let old = realm.citizen_of(player)
+    realm.set_citizen(player, nation, day)
+    let rivals = nation_rivals(tables, nation)
+    for index in 0..rivals.len() {
+        let _ = realm.add_standing(tables, player, rivals[index].clone(), -10,
+            "Became a citizen of ${name}", day)
+    }
+    if old == "" {
+        outcome.message = "You are now a citizen of ${name}."
+    } else {
+        outcome.message = "You are now a citizen of ${name}. Your ${nation_name(tables, old)} papers are void."
+    }
+    outcome
+}
+
+pub fn Realm.renounce_citizen(mut realm: Realm, tables: Tables, player: u64, nation: str) -> EmbassyOutcome {
+    let outcome = EmbassyOutcome { message: "", charges: "", deposits: "", consumed: 0 }
+    if !realm.is_citizen(player, nation) {
+        outcome.message = "You are not a citizen here."
+        return outcome
+    }
+    realm.remove_citizen(player)
+    outcome.message = "You gave up your ${nation_name(tables, nation)} papers. No refund."
+    outcome
+}
+
+pub fn Realm.envoy_gift(mut realm: Realm, tables: Tables, mut market: ic_market.Market,
+    player: u64, nation: str, day: i64) -> EmbassyOutcome {
+    let outcome = EmbassyOutcome { message: "", charges: "", deposits: "", consumed: 0 }
+    if realm.gifts_left(tables, player, nation, day) <= 0 {
+        outcome.message = "They have accepted enough gifts today."
+        return outcome
+    }
+    let name = nation_name(tables, nation)
+    let reason = "Gift to ${name}"
+    outcome.charges = "250@${reason}"
+    if !market.charge(player, 250, reason, day) {
+        outcome.message = "You can't afford a $250 gift."
+        return outcome
+    }
+    realm.use_limit(player, nation, "gift", day, 1)
+    let _ = realm.add_standing(tables, player, nation, 5, "Gift", day)
+    outcome.message = "The quartermaster accepts your gift."
+    outcome
+}
+
+
+pub fn Realm.envoy_deal(mut realm: Realm, tables: Tables, mut market: ic_market.Market,
+    player: u64, nation: str, day: i64, have: i64, provoked: bool) -> EmbassyOutcome {
+    let outcome = EmbassyOutcome { message: "", charges: "", deposits: "", consumed: 0 }
+    if provoked {
+        outcome.message = "They won't talk while their guards are angry."
+        return outcome
+    }
+    if realm.used_limit(player, nation, "deal", day) > 0 {
+        outcome.message = "You made a deal today. Come back tomorrow."
+        return outcome
+    }
+    let offers = contracts(tables, realm, day, nation, realm.is_citizen(player, nation))
+    let offer = Contract { kind: "", item: "", count: 0, reward: 0, war: false, enemy: "", standing: 0 }
+    let found = false
+    for index in 0..offers.len() {
+        if !found && offers[index].kind == "supply" {
+            offer = offers[index].clone()
+            found = true
+        }
+    }
+    if !found {
+        outcome.message = "They need nothing today."
+        return outcome
+    }
+    let name = nation_name(tables, nation)
+    let label = display_item(tables, market, offer.item)
+    if have < offer.count {
+        outcome.message = "You need ${offer.count} x ${label}."
+        return outcome
+    }
+    let pay = (0.6 * offer.count.to_f64() * unit(offer.item).to_f64()).to_i64()
+    let reason = "Special deal: ${name}"
+    market.deposit(player, pay, reason, day, "")
+    outcome.deposits = "${pay}@${reason}"
+    outcome.consumed = offer.count
+    realm.use_limit(player, nation, "deal", day, 1)
+    let granted = realm.gain_standing(tables, player, nation, 3, "Special deal", day)
+    outcome.message = "Deal done: $$${pay} (below market), standing +${granted}."
+    outcome
+}
+
+pub fn Realm.envoy_part(mut realm: Realm, tables: Tables, mut market: ic_market.Market,
+    player: u64, nation: str, day: i64, held_count: i64, item: str, part: PartPrice,
+    provoked: bool) -> EmbassyOutcome {
+    let outcome = EmbassyOutcome { message: "", charges: "", deposits: "", consumed: 0 }
+    if provoked {
+        outcome.message = "They won't talk while their guards are angry."
+        return outcome
+    }
+    if held_count <= 0 {
+        outcome.message = "Hold the part you want to sell in your main hand."
+        return outcome
+    }
+    if !item.starts_with("indcomplex:") || part.value <= 0 {
+        outcome.message = "They only take machined parts they can price."
+        return outcome
+    }
+    let cap = rule_int(tables, "part_cap", 4)
+    let used = realm.used_limit(player, nation, "part", day)
+    let left = cap - used
+    if left <= 0 {
+        outcome.message = "They have enough parts from you for today."
+        return outcome
+    }
+    let count = if held_count < 16 { held_count } else { 16 }
+    let list = part.value.to_f64() * 0.85
+    let each = if part.cap >= 0.0 && part.cap < list { part.cap } else { list }
+    let value = (each * count.to_f64()).to_i64()
+    let quotient = value / 600
+    let wanted = if quotient < 1 { 1 } else if quotient > left { left } else { quotient }
+    let name = nation_name(tables, nation)
+    let reason = "Parts sold to ${name}"
+    market.deposit(player, value, reason, day, "")
+    outcome.deposits = "${value}@${reason}"
+    outcome.consumed = count
+    realm.use_limit(player, nation, "part", day, wanted)
+    let granted = realm.gain_standing(tables, player, nation, wanted, "Sold parts", day)
+    let label = display_item(tables, market, item)
+    outcome.message = "Sold ${count} x ${label} for $$${value}, standing +${granted}."
+    outcome
+}
+
+pub fn favour_dest(tables: Tables, day: i64, from: str) -> str {
+    let rivals = nation_rivals(tables, from)
+    let candidates: Vec<str> = []
+    for index in 0..tables.nations.len() {
+        let id = tables.nations.text(index, 0).to_owned()
+        if id == from { continue }
+        let rival = false
+        for check in 0..rivals.len() {
+            if rivals[check] == id { rival = true }
+        }
+        if !rival { candidates.push(id) }
+    }
+    if candidates.is_empty() { return "" }
+    let position = 1
+    while position < candidates.len() {
+        let current = candidates[position].clone()
+        let scan = position
+        while scan > 0 && str_before(current, candidates[scan - 1]) {
+            candidates[scan] = candidates[scan - 1].clone()
+            scan -= 1
+        }
+        candidates[scan] = current
+        position += 1
+    }
+    let rng = ic_core.Rng.new(day * 17 + ic_core.java_hash(from))
+    candidates[rng.next_int(candidates.len())].clone()
+}
+
+pub fn Realm.envoy_favour(mut realm: Realm, tables: Tables, market: ic_market.Market,
+    player: u64, nation: str, day: i64, game_time: i64, access: FavourAccess) -> FavourOutcome {
+    let outcome = FavourOutcome { message: "", dest: "", reward: 0, deadline: 0 }
+    if access.provoked {
+        outcome.message = "They won't talk while their guards are angry."
+        return outcome
+    }
+    if realm.used_limit(player, nation, "fav", day) > 0 {
+        outcome.message = "No more favours today."
+        return outcome
+    }
+    if access.has_crate {
+        outcome.message = "You already carry a crate."
+        return outcome
+    }
+    let dest = favour_dest(tables, day, nation)
+    let capital = if dest == "" { -1 } else { realm.capital_index(dest) }
+    if capital < 0 {
+        outcome.message = "No courier route today."
+        return outcome
+    }
+    let site = realm.sites[capital.to_u64()]
+    let deadline = game_time + rule_int(tables, "favour_deadline_ticks", 30000)
+    let base = rule_int(tables, "favour_pay_base", 500)
+    let span = rule_int(tables, "favour_pay_span", 500)
+    let rng = ic_core.Rng.new(day + ic_core.java_hash(dest))
+    let reward = base + rng.next_int(span.to_u64()).to_i64()
+    realm.use_limit(player, nation, "fav", day, 1)
+    outcome.dest = dest.clone()
+    outcome.reward = reward
+    outcome.deadline = deadline
+    outcome.message = "Carry their sealed papers to ${nation_name(tables, dest)} (${site.x}, ${site.z}) within 25 minutes."
+    outcome
+}
+
+pub fn Realm.favour_delivered(mut realm: Realm, tables: Tables, player: u64, from: str,
+    day: i64) -> i64 {
+    realm.gain_standing(tables, player, from, rule_int(tables, "favour_standing", 6),
+        "Ran a favour", day)
+}
+
+// An agreement never pays what a shop asks, delivery pay and end bonus together.
+priv fn agreement_pay(flat: i64, shop: i64, share: f64) -> f64 {
+    let full = share * flat.to_f64()
+    if shop <= 0 { return full }
+    let most = shop.to_f64() * 0.85 * share / 1.15
+    if most < full { most } else { full }
+}
+
+// Days on which the owner was away do not count.
+pub fn Realm.agreements_later(mut realm: Realm, player: u64, days: i64) {
+    for entry in mut realm.agreements {
+        if entry.player == player { entry.start += days }
+    }
+}
+
+/// Everyone with a supply agreement or a crate on the way.
+pub fn Realm.time_runs_for(realm: Realm) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in realm.agreements { if !out.contains(a.player) { out.push(a.player) } }
+    for k in realm.crates { if !out.contains(k.owner) { out.push(k.owner) } }
+    out
+}
+
+/// A player was away for so many ticks, over so many midnights: what they promised a nation waited. A letter does not.
+pub fn Realm.time_waits(mut realm: Realm, player: u64, ticks: i64, days: i64) {
+    realm.agreements_later(player, days)
+    for k in mut realm.crates { if k.owner == player { k.deadline += ticks } }
+}
+
+/// How many supply agreements waited for a player who is back; late in the day they get until tomorrow.
+pub fn Realm.time_waited(mut realm: Realm, player: u64, time: i64) -> u64 {
+    if time > 12000 { realm.agreements_later(player, 1) }
+    let n: u64 = 0
+    for a in realm.agreements { if a.player == player { n += 1 } }
+    n
+}
+
+priv fn agreement_slot(realm: Realm, player: u64, nation: str) -> i64 {
+    for index in 0..realm.agreements.len() {
+        let entry = realm.agreements[index]
+        if entry.player == player && entry.nation == nation { return index.to_i64() }
+    }
+    -1
+}
+
+pub fn Realm.has_agreement(realm: Realm, player: u64, nation: str) -> bool {
+    agreement_slot(realm, player, nation) >= 0
+}
+
+priv fn remove_agreement(mut realm: Realm, player: u64, nation: str) {
+    realm.agreements = realm.agreements.filter {
+        entry => !(entry.player == player && entry.nation == nation)
+    }
+}
+
+pub fn Realm.agr_start(mut realm: Realm, tables: Tables, mut market: ic_market.Market,
+    player: u64, nation: str, day: i64, day_time: i64, provoked: bool) -> EmbassyOutcome {
+    let outcome = EmbassyOutcome { message: "", charges: "", deposits: "", consumed: 0 }
+    if agreement_slot(realm, player, nation) >= 0 {
+        outcome.message = "You already have a supply agreement with them."
+        return outcome
+    }
+    if realm.standing(tables, player, nation) < -80 {
+        outcome.message = "They will not sign anything yet. Try a gift or a favour first."
+        return outcome
+    }
+    if provoked {
+        outcome.message = "They won't talk while their guards are angry."
+        return outcome
+    }
+    let offers = contracts(tables, realm, day, nation, realm.is_citizen(player, nation))
+    let supplies: Vec<Contract> = []
+    for index in 0..offers.len() {
+        if offers[index].kind == "supply" { supplies.push(offers[index].clone()) }
+    }
+    if supplies.is_empty() {
+        outcome.message = "They need nothing today."
+        return outcome
+    }
+    let pick = if supplies.len() > 1 { 1 } else { 0 }
+    let offer = supplies[pick].clone()
+    let raw_per = offer.count / 2 / 8 * 8
+    let per = if raw_per < 8 { 8 } else { raw_per }
+    let days = rule_int(tables, "agr_days", 5)
+    let late = day_time > rule_int(tables, "agr_start_cutoff", 12000)
+    let start = day + if late { 1 } else { 0 }
+    realm.agreements.push(Agreement {
+        player: player, nation: nation.clone(), item: offer.item.clone(), per: per, days: days,
+        start: start, done: 0, cur: 0, miss: 0, cred: false,
+    })
+    let label = display_item(tables, market, offer.item)
+    outcome.message = "Agreement signed: ${per} x ${label} per day for ${days} days."
+    if late { outcome.message = "${outcome.message} First delivery tomorrow." }
+    outcome
+}
+
+pub fn Realm.sync_embassy(mut realm: Realm, tables: Tables, mut market: ic_market.Market,
+    player: u64, day: i64, shop_price: (str) -> i64) -> EmbassyOutcome {
+    let outcome = EmbassyOutcome { message: "", charges: "", deposits: "", consumed: 0 }
+    let pending: Vec<str> = []
+    for index in 0..realm.agreements.len() {
+        let entry = realm.agreements[index]
+        if entry.player != player { continue }
+        let seen = false
+        for check in 0..pending.len() {
+            if pending[check] == entry.nation { seen = true }
+        }
+        if !seen { pending.push(entry.nation.clone()) }
+    }
+    for pending_index in 0..pending.len() {
+        let nation = pending[pending_index].clone();
+        let slot = agreement_slot(realm, player, nation)
+        if slot < 0 { continue }
+        if !nation_exists(tables, nation) {
+            remove_agreement(mut realm, player, nation)
+            continue
+        }
+        let item = realm.agreements[slot.to_u64()].item.clone()
+        let per = realm.agreements[slot.to_u64()].per
+        let days = realm.agreements[slot.to_u64()].days
+        let start = realm.agreements[slot.to_u64()].start
+        let done = realm.agreements[slot.to_u64()].done
+        let cur = realm.agreements[slot.to_u64()].cur
+        let miss = realm.agreements[slot.to_u64()].miss
+        let cred = realm.agreements[slot.to_u64()].cred
+        let name = nation_name(tables, nation)
+        let active = true
+        while active && done < days && start + done < day {
+            if cur < per {
+                miss = miss + 1
+                let _ = realm.add_standing(tables, player, nation, -4, "Missed a supply delivery", day)
+                outcome.told.push("[$name] Missed delivery on the supply agreement ($miss/2).")
+                if miss >= 2 {
+                    let _ = realm.add_standing(tables, player, nation, -4, "Supply agreement broken", day)
+                    outcome.told.push("[$name] The supply agreement is cancelled.")
+                    remove_agreement(mut realm, player, nation)
+                    active = false
+                    break
+                }
+            }
+            done = done + 1
+            cur = 0
+            cred = false
+            if done >= days {
+                if miss == 0 {
+                    let each = agreement_pay(unit(item), shop_price(item), 0.25)
+                    let raw_bonus = (days * per).to_f64() * each
+                    let bonus = std.f64.floor(raw_bonus + 0.5).to_i64()
+                    let reason = "Supply agreement finished: ${name}"
+                    market.deposit(player, bonus, reason, day, "")
+                    outcome.deposits = append_tag(outcome.deposits, "${bonus}@${reason}")
+                    let _ = realm.add_standing(tables, player, nation, 8,
+                        "Supply agreement finished", day)
+                    outcome.told.push("[$name] Supply agreement finished: bonus $$$bonus, standing +8.")
+                } else { outcome.told.push("[$name] Supply agreement ended with a miss: no bonus.") }
+                remove_agreement(mut realm, player, nation)
+                active = false
+                break
+            }
+        }
+        if active {
+            let slot_after = agreement_slot(realm, player, nation)
+            if slot_after >= 0 {
+                realm.agreements[slot_after.to_u64()].done = done
+                realm.agreements[slot_after.to_u64()].cur = cur
+                realm.agreements[slot_after.to_u64()].miss = miss
+                realm.agreements[slot_after.to_u64()].cred = cred
+            }
+        }
+    }
+    outcome
+}
+
+pub fn Realm.agr_deliver(mut realm: Realm, tables: Tables, mut market: ic_market.Market,
+    player: u64, nation: str, day: i64, have: i64, shop_price: (str) -> i64) -> EmbassyOutcome {
+    let sync = realm.sync_embassy(tables, mut market, player, day, shop_price)
+    let outcome = EmbassyOutcome {
+        message: "", charges: "", deposits: sync.deposits, consumed: 0, told: sync.told.clone(),
+    }
+    let slot = agreement_slot(realm, player, nation)
+    if slot < 0 {
+        outcome.message = "No agreement with them."
+        return outcome
+    }
+    let item = realm.agreements[slot.to_u64()].item.clone()
+    let per = realm.agreements[slot.to_u64()].per
+    let start = realm.agreements[slot.to_u64()].start
+    let done = realm.agreements[slot.to_u64()].done
+    let cur = realm.agreements[slot.to_u64()].cur
+    let cred = realm.agreements[slot.to_u64()].cred
+    if start + done > day {
+        outcome.message = "First delivery is due tomorrow."
+        return outcome
+    }
+    let room = per - cur
+    if room <= 0 {
+        outcome.message = "Today's delivery is already complete."
+        return outcome
+    }
+    if have <= 0 {
+        outcome.message = "You have none of the ${display_item(tables, market, item)}."
+        return outcome
+    }
+    let give = if have < room { have } else { room }
+    let pay = (give.to_f64() * agreement_pay(unit(item), shop_price(item), 0.9)).to_i64()
+    let name = nation_name(tables, nation)
+    let reason = "Supply agreement: ${name}"
+    market.deposit(player, pay, reason, day, "")
+    outcome.deposits = append_tag(outcome.deposits, "${pay}@${reason}")
+    let next_cur = cur + give
+    outcome.message = "Delivered ${give}, paid $$${pay}. Today ${next_cur}/${per}."
+    let next_cred = cred
+    if next_cur >= per && !cred {
+        next_cred = true
+        let granted = realm.gain_standing(tables, player, nation, 2, "Supply agreement", day)
+        outcome.message = "${outcome.message} Day complete, standing +${granted}."
+    }
+    realm.agreements[slot.to_u64()].cur = next_cur
+    realm.agreements[slot.to_u64()].cred = next_cred
+    outcome.consumed = give
+    outcome
+}
+
+pub fn Realm.agr_cancel(mut realm: Realm, tables: Tables, player: u64, nation: str,
+    day: i64) -> EmbassyOutcome {
+    let outcome = EmbassyOutcome { message: "", charges: "", deposits: "", consumed: 0 }
+    if agreement_slot(realm, player, nation) < 0 {
+        outcome.message = "No agreement with them."
+        return outcome
+    }
+    remove_agreement(mut realm, player, nation)
+    let _ = realm.add_standing(tables, player, nation, -3, "Cancelled a supply agreement", day)
+    outcome.message = "Agreement cancelled. They are not pleased."
+    outcome
+}
+
+pub fn Realm.revoke_citizenship(mut realm: Realm, tables: Tables, player: u64) -> str {
+    let citizen = realm.citizen_of(player)
+    if citizen != "" && realm.standing(tables, player, citizen) < 0 {
+        realm.remove_citizen(player)
+        return "[${nation_name(tables, citizen)}] Your citizenship is revoked: you lost their trust."
+    }
+    ""
+}

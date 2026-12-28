@@ -1,0 +1,553 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// A stack of items on its way: `data` is what the game keeps with the item, unread by the rules.
+@derive(bind.Pack)
+pub struct Cargo {
+    pub item: str
+    pub count: i64
+    pub data: str = ""
+}
+
+/// What stands on a crew gantry. A Heron needs a capsule, and a lander for the Moon; an Argosy needs three capsules.
+@derive(bind.Pack)
+pub struct Gantry {
+    pub pos: Pos
+    pub owner: str
+    pub capsule: bool = false
+    pub lander: bool = false
+    pub station: bool = false
+    pub deck: i64 = 0
+    pub oxygen: i64 = 0
+    pub methane: i64 = 0
+    pub seats: Vec<u64> = []
+    pub hold: Vec<Cargo> = []
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum TripPhase { Ascent, Orbit, Transit, Moon }
+
+/// Somebody who is off the Earth, or on the way up.
+@derive(bind.Pack)
+pub struct Traveller {
+    pub player: u64
+    pub phase: TripPhase
+    pub gantry: Pos
+    pub home: Pos
+    pub flight: u64
+    pub ship: Option<u64> = .None
+    /// The hatch of the Argosy they landed with.
+    pub ship_at: Option<Pos> = .None
+    pub arrive_at: i64 = 0
+    /// Propellant of a Moon flight that has not landed yet; it goes back when nobody lands.
+    pub oxygen: i64 = 0
+    pub methane: i64 = 0
+    /// Left the game, and goes home when they are back.
+    pub gone: bool = false
+}
+
+@derive(Copy, bind.Pack)
+pub enum Goal {
+    Cabin
+    Moon(Pos)
+    Home(Pos)
+    /// Their bed on the Earth, else the world's spawn.
+    Bed
+}
+
+/// Where a player is when a rocket lifts off.
+@derive(Copy)
+pub enum Presence {
+    Offline
+    Far
+    Beside(Pos)
+}
+
+pub const SEATS: i64 = 4
+pub const CABIN_CAPSULES: i64 = 3
+pub const HOLD_SLOTS: u64 = 54
+/// The floor block under the middle of the orbit cabin.
+pub const CABIN: Pos = Pos { x: 0, y: 128, z: 0 }
+const MOON_OXYGEN: i64 = 180
+const MOON_METHANE: i64 = 50
+const TRANSIT_TICKS: i64 = 800
+const GANTRY_RANGE: i64 = 48
+const SOFT_RADIUS: i64 = 1000
+const STATION_MOST: i64 = 4
+
+/// The owner's launch mount this gantry serves.
+pub fn Site.mount_for(site: Site, gantry: Pos, owner: str) -> Option<Pos> {
+    let best: Option<Pos> = .None
+    let reach = GANTRY_RANGE * GANTRY_RANGE
+    for piece in site.pieces {
+        if piece.kind != .Mount || piece.owner != owner { continue }
+        let away = flat(piece.pos, gantry) + (piece.pos.y - gantry.y) * (piece.pos.y - gantry.y)
+        if away > reach { continue }
+        reach = away
+        best = .Some(piece.pos)
+    }
+    best
+}
+
+pub fn Space.gantry(mut space: Space, pos: Pos, owner: str) -> u64 {
+    for i in 0..space.gantries.len() {
+        if space.gantries[i].pos == pos {
+            space.gantries[i].owner = owner.clone()
+            return i
+        }
+    }
+    space.gantries.push(Gantry { pos, owner: owner.clone() })
+    space.gantries.len() - 1
+}
+
+/// The Argosy of the mount beside this gantry; without one the gantry serves a Heron.
+pub fn Space.gantry_ship(space: Space, gantry: u64) -> Option<u64> {
+    let owner = space.gantries[gantry].owner.clone()
+    let .Some(mount) = space.site.mount_for(space.gantries[gantry].pos, owner) else { return .None }
+    space.ship_at(mount, owner)
+}
+
+/// Somebody who left from this gantry is away and in the game, so what is on it stays with them.
+pub fn Space.gantry_used(space: Space, pos: Pos) -> bool {
+    for away in space.away { if away.gantry == pos && !away.gone { return true } }
+    false
+}
+
+/// Oxygen and methane for one flight to the Moon and back.
+fn moon_fuel(kind: Kind, saver: bool) -> (i64, i64) {
+    let times = if kind == .Argosy { 2 } else { 1 }
+    if saver { (MOON_OXYGEN * 3 / 4 * times, MOON_METHANE * 3 / 4 * times) } else { (MOON_OXYGEN * times, MOON_METHANE * times) }
+}
+
+@derive(Copy, Eq)
+pub enum GantryButton { FitCabin, FitCapsule, FitLander, Fuel, Board, Unfit, LoadStation, StationBack }
+
+/// One button of the gantry screen; gives the sentence to show. The hold is a chest screen of the mod.
+pub fn Space.press_gantry(mut space: Space, catalog: Catalog, at: u64, player: u64, button: GantryButton, saver: bool, mut deal: Deal) -> str {
+    let ship = space.gantry_ship(at).is_some()
+    let pos = space.gantries[at].pos
+    match button {
+        .FitCabin => {
+            let missing = CABIN_CAPSULES - space.gantries[at].deck
+            if missing <= 0 { return catalog.say("cabin_full", []) }
+            let put = deal.take("crew_capsule", missing)
+            space.gantries[at].deck += put
+            if put == 0 { return catalog.say("cabin_carry", ["$CABIN_CAPSULES"]) }
+            if put == missing { return catalog.say("cabin_done", ["${CABIN_CAPSULES * SEATS}"]) }
+            catalog.say("cabin_part", ["${space.gantries[at].deck}", "$CABIN_CAPSULES"])
+        },
+        .FitCapsule => {
+            if space.gantries[at].capsule { return catalog.say("capsule_there", []) }
+            if deal.take("crew_capsule", 1) == 0 { return catalog.say("capsule_carry", []) }
+            space.gantries[at].capsule = true
+            catalog.say("capsule_done", [])
+        },
+        .FitLander => {
+            if space.gantries[at].lander { return catalog.say("lander_there", []) }
+            if deal.take("moon_lander", 1) == 0 { return catalog.say("lander_carry", []) }
+            space.gantries[at].lander = true
+            catalog.say("lander_done", [])
+        },
+        .Fuel => {
+            let need = moon_fuel(if ship { .Argosy } else { .Heron }, saver)
+            let oxygen = deal.take("liquid_oxygen", need.0 - space.gantries[at].oxygen)
+            let methane = deal.take("liquid_methane", need.1 - space.gantries[at].methane)
+            space.gantries[at].oxygen += oxygen
+            space.gantries[at].methane += methane
+            if oxygen + methane == 0 { return catalog.say("moon_fuel_none", []) }
+            catalog.say("moon_fuel_loaded", ["$oxygen", "$methane"])
+        },
+        .Board => space.board(catalog, at, player, ship),
+        .Unfit => {
+            if space.gantry_used(pos) { return catalog.say("gantry_away", []) }
+            let before = deal.back.len()
+            space.strip_gantry(at, mut deal)
+            catalog.say(if deal.back.len() == before { "gantry_bare" } else { "gantry_stripped" }, [])
+        },
+        .LoadStation => {
+            if space.gantries[at].station { return catalog.say("station_loaded", []) }
+            if space.stations_of(space.gantries[at].owner) >= STATION_MOST {
+                return catalog.say("station_complete", ["$STATION_MOST"])
+            }
+            if deal.take("space_station_module", 1) == 0 { return catalog.say("station_carry", []) }
+            space.gantries[at].station = true
+            catalog.say("station_done", [])
+        },
+        .StationBack => {
+            if !space.gantries[at].station { return catalog.say("station_none", []) }
+            space.gantries[at].station = false
+            deal.back.push(Part { item: "space_station_module", count: 1, grade: .None, bought: false })
+            catalog.say("station_back", [])
+        },
+    }
+}
+
+/// Takes a seat, or gives it up on a second press.
+priv fn Space.board(mut space: Space, catalog: Catalog, at: u64, player: u64, ship: bool) -> str {
+    if ship && space.gantries[at].deck < CABIN_CAPSULES { return catalog.say("board_cabin", []) }
+    if !ship && !space.gantries[at].capsule { return catalog.say("board_capsule", []) }
+    if space.gantries[at].seats.contains(player) {
+        space.gantries[at].seats.retain { seated => seated != player }
+        return catalog.say("board_left", [])
+    }
+    let seats = if ship { CABIN_CAPSULES * SEATS } else { SEATS }
+    if space.gantries[at].seats.len().to_i64() >= seats { return catalog.say("board_full", ["$seats"]) }
+    space.gantries[at].seats.push(player)
+    catalog.say("board_seat", ["$GANTRY_RANGE", if ship { "Argosy" } else { "Heron" }])
+}
+
+/// Everything on a gantry goes to `deal.back` and `space.gantries[at].hold` stays for the mod to hand out first.
+pub fn Space.strip_gantry(mut space: Space, at: u64, mut deal: Deal) {
+    let capsules = space.gantries[at].deck + (if space.gantries[at].capsule { 1 } else { 0 })
+    let items = [
+        ("crew_capsule", capsules),
+        ("moon_lander", if space.gantries[at].lander { 1 } else { 0 }),
+        ("liquid_oxygen", space.gantries[at].oxygen),
+        ("liquid_methane", space.gantries[at].methane),
+    ]
+    for row in items {
+        if row.1 > 0 { deal.back.push(Part { item: row.0.clone(), count: row.1, grade: .None, bought: false }) }
+    }
+    space.gantries[at].capsule = false
+    space.gantries[at].lander = false
+    space.gantries[at].deck = 0
+    space.gantries[at].oxygen = 0
+    space.gantries[at].methane = 0
+    space.gantries[at].seats.clear()
+}
+
+// ---- up
+
+/// The Heron from this mount goes up with a capsule: people are seated, or no satellite job needs the fairing.
+pub fn Space.capsule_on(space: Space, catalog: Catalog, mount: Pos, owner: str) -> bool {
+    for gantry in space.gantries {
+        if !gantry.capsule || gantry.owner != owner || space.site.mount_for(gantry.pos, owner) != .Some(mount) { continue }
+        if !gantry.seats.is_empty() { return true }
+        let .Some(at) = space.jobs.accepted(owner) else { return true }
+        let kind = space.jobs.boards[at.0].offers[at.1].kind.clone()
+        return kind == "crew_moon" || catalog.job(kind).flown_by is .Capsule
+    }
+    false
+}
+
+/// A capsule taken off the gantry before the rocket has left the ground does not fly, and neither does its job.
+fn Space.look_for_capsule(mut space: Space, catalog: Catalog, index: u64) {
+    let (mount, owner) = (space.flights[index].mount, space.flights[index].owner.clone())
+    if !(space.flights[index].plan is .Orbit) || !space.flights[index].capsule || space.capsule_fitted(mount, owner) { return }
+    space.flights[index].capsule = false
+    if space.jobs.accepted(owner) is .Some(at) && catalog.job(space.jobs.boards[at.0].offers[at.1].kind).flown_by is .Capsule { space.flights[index].job = 0 }
+    space.flights[index].prepare(catalog)
+}
+
+/// Crews move with their rocket's events.
+pub fn Space.crew_event(mut space: Space, catalog: Catalog, index: u64, event: str, presence: (u64) -> Presence) {
+    let plan = space.flights[index].plan
+    if !(plan is .Orbit | .Ascent) { return }
+    match event {
+        "liftoff" => space.crew_lifts_off(catalog, index, presence),
+        "seco" | "in_orbit" | "done" => space.crew_in_orbit(catalog, index),
+        "abort" => space.crew_escapes(index, catalog.say("escape_pad", [])),
+        "ascent_fail" => space.crew_escapes(index, catalog.say(if plan is .Ascent { "escape_cabin" } else { "escape_capsule" }, [])),
+        _ => {},
+    }
+}
+
+priv fn Space.crew_lifts_off(mut space: Space, catalog: Catalog, index: u64, presence: (u64) -> Presence) {
+    let owner = space.flights[index].owner.clone()
+    let mount = space.flights[index].mount
+    let big = space.flights[index].plan is .Ascent
+    if !space.flights[index].capsule && space.capsule_on(catalog, mount, owner) { space.flights[index].capsule = true }
+    for i in 0..space.gantries.len() {
+        let fitted = if big { space.gantries[i].deck >= CABIN_CAPSULES } else { space.gantries[i].capsule }
+        if !fitted || space.gantries[i].seats.is_empty() || space.gantries[i].owner != owner { continue }
+        if space.site.mount_for(space.gantries[i].pos, owner) != .Some(mount) { continue }
+        let seated = space.gantries[i].seats.clone()
+        for player in seated {
+            match presence(player) {
+                .Offline => {},
+                .Far => space.notices.push(.Say(player, catalog.say("left_behind", []))),
+                .Beside(home) => {
+                    space.away.push(Traveller {
+                        player,
+                        phase: .Ascent,
+                        gantry: space.gantries[i].pos,
+                        home,
+                        flight: space.flights[index].id,
+                        ship: if big { .Some(space.flights[index].rockets[1]) } else { .None },
+                    })
+                    if big { space.flights[index].capsule = true }
+                    space.notices.push(.Go(player, .Cabin, catalog.say(if big { "aboard_ship" } else { "aboard_heron" }, [])))
+                    space.notices.push(.Watch(player, space.flights[index].id))
+                },
+            }
+        }
+        space.gantries[i].seats.clear()
+        break
+    }
+    space.flights[index].prepare(catalog)
+}
+
+priv fn Space.crew_in_orbit(mut space: Space, catalog: Catalog, index: u64) {
+    let owner = space.flights[index].owner.clone()
+    for i in 0..space.away.len() {
+        if !(space.away[i].phase is .Ascent) || space.away[i].flight != space.flights[index].id { continue }
+        space.away[i].phase = .Orbit
+        let player = space.away[i].player
+        space.first_by(catalog, owner, player, "crew_orbit", 0)
+        if space.away[i].ship.is_some() { let _ = space.finish_job(catalog, owner, "crew_orbit") }
+        space.notices.push(.Say(player, catalog.say("crew_orbit", [])))
+    }
+}
+
+priv fn Space.crew_escapes(mut space: Space, index: u64, words: str) {
+    let flight = space.flights[index].id
+    let crew = [away.player for away in space.away if away.flight == flight]
+    for player in crew { space.go_home(player, words) }
+}
+
+// ---- on to the Moon
+
+/// Everybody in orbit from one gantry who is in the game leaves together, on one load of propellant. Empty when they are on their way.
+/// `bare` names a traveller without the whole suit, `banned` an item that may not leave the Earth; both else empty.
+pub fn Space.depart(mut space: Space, catalog: Catalog, player: u64, now: i64, saver: bool, bare: (u64) -> str, banned: (Cargo) -> str) -> str {
+    if !catalog.rules.open { return catalog.say("depart_off", []) }
+    let .Some(me) = space.traveller(player) else { return catalog.say("depart_orbit", []) }
+    if !(space.away[me].phase is .Orbit) { return catalog.say("depart_orbit", []) }
+    let gantry = space.away[me].gantry
+    let ship = space.away[me].ship
+    let found = [i for i in 0..space.gantries.len() if space.gantries[i].pos == gantry]
+    if found.is_empty() { return catalog.say(if ship.is_some() { "depart_no_ship" } else { "depart_no_lander" }, []) }
+    let at = found[0]
+    if ship is .Some(id) {
+        let .Some(rocket) = space.index_by_id(id) else { return catalog.say("depart_no_ship", []) }
+        if !space.rockets[rocket].in_orbit { return catalog.say("depart_wait", []) }
+        for cargo in space.gantries[at].hold {
+            let name = banned(cargo)
+            if name != "" { return catalog.say("depart_banned", [name]) }
+        }
+    } else if !space.gantries[at].lander {
+        return catalog.say("depart_no_lander", [])
+    }
+    let need = moon_fuel(if ship.is_some() { .Argosy } else { .Heron }, saver)
+    let loaded = (space.gantries[at].oxygen, space.gantries[at].methane)
+    if loaded.0 < need.0 || loaded.1 < need.1 {
+        let who = if ship.is_some() { "Argosy" } else { "lander" }
+        return catalog.say("depart_fuel", [who, "${need.0}", "${need.1}", "${loaded.0}", "${loaded.1}"])
+    }
+    let crew = [i for i in 0..space.away.len() if space.away[i].phase is .Orbit && !space.away[i].gone && space.away[i].gantry == gantry && space.away[i].ship == ship]
+    for i in crew {
+        let name = bare(space.away[i].player)
+        if name != "" { return catalog.say("depart_bare", [name]) }
+    }
+    space.gantries[at].oxygen -= need.0
+    space.gantries[at].methane -= need.1
+    for i in crew {
+        space.away[i].phase = .Transit
+        space.away[i].arrive_at = now + TRANSIT_TICKS
+        space.away[i].oxygen = need.0
+        space.away[i].methane = need.1
+        space.notices.push(.Say(space.away[i].player, catalog.say("departed", ["${TRANSIT_TICKS / 20}"])))
+    }
+    ""
+}
+
+pub fn Space.traveller(space: Space, player: u64) -> Option<u64> {
+    for i in 0..space.away.len() { if space.away[i].player == player { return .Some(i) } }
+    .None
+}
+
+/// Lands everybody whose time has come. `free` tells whether a ship can stand with its hatch at a place.
+pub fn Space.land_crews(mut space: Space, catalog: Catalog, now: i64, free: (Pos) -> bool) {
+    for i in 0..space.away.len() {
+        if !(space.away[i].phase is .Transit) || space.away[i].arrive_at > now || space.away[i].gone { continue }
+        let gantry = space.away[i].gantry
+        space.away[i].phase = .Moon
+        // somebody has landed, so the propellant of this departure is burnt and nobody gets it back any more
+        let arrive_at = space.away[i].arrive_at
+        for other in mut space.away {
+            if other.phase is .Transit && other.gantry == gantry && other.arrive_at == arrive_at {
+                other.oxygen = 0
+                other.methane = 0
+            }
+        }
+        let spot = LANDING
+        if space.away[i].ship is .None { space.lander_down = true }
+        if space.away[i].ship is .Some(ship) {
+            space.away[i].ship_at = space.parking(ship, free)
+            if space.away[i].ship_at is .Some(hatch) { spot = Pos { x: hatch.x - 2, ..hatch } }
+        }
+        let player = space.away[i].player
+        let words = catalog.say(if space.away[i].ship.is_some() { "landed_ship" } else { "landed_lander" }, [])
+        space.notices.push(.Go(player, .Moon(spot), words))
+        let owner = ""
+        for other in space.gantries { if other.pos == gantry { owner = other.owner.clone() } }
+        if owner == "" { continue }
+        // a landing a government pays for earns no prize on top
+        let paid = space.finish_job(catalog, owner, "crew_moon")
+        space.first_by(catalog, owner, player, "moon_crew", if paid { 0 } else { CREW_REWARD })
+    }
+}
+
+/// Where an Argosy stands on the landing plain: with its crew mates, or on the first free spot.
+priv fn Space.parking(space: Space, ship: u64, free: (Pos) -> bool) -> Option<Pos> {
+    for away in space.away { if away.ship == .Some(ship) && away.ship_at.is_some() { return away.ship_at } }
+    for spot in parking_spots() {
+        let taken = false
+        for away in space.away { if away.ship_at == .Some(spot) { taken = true } }
+        if !taken && free(spot) { return .Some(spot) }
+    }
+    .None
+}
+
+/// The hatches of the ships that have room on the landing plain, the first one first.
+pub fn parking_spots() -> Vec<Pos> {
+    let rows: [i64; 6] = [-22, -32, -42, 22, 32, 42]
+    [Pos { x: LANDER.x, y: LANDER.y, z: LANDER.z + dz } for dz in rows]
+}
+
+// ---- back
+
+/// Ends a trip and brings the player down. Propellant of a Moon flight that nobody landed goes back on the gantry.
+pub fn Space.go_home(mut space: Space, player: u64, words: str) {
+    let .Some(at) = space.traveller(player) else { return }
+    space.notices.push(.Go(player, .Home(space.away[at].home), words.clone()))
+    space.end_trip(player)
+}
+
+/// Back on the ground from wherever they are, flown there or not.
+pub fn Space.send_home(mut space: Space, player: u64, words: str) {
+    if space.traveller(player) is .Some(_) { space.go_home(player, words) } else { space.notices.push(.Go(player, .Home(NOWHERE), words.clone())) }
+}
+
+/// From the Moon to their own bed, flown there or not. A ship they came with stays where it is.
+pub fn Space.to_bed(mut space: Space, player: u64, words: str) {
+    space.notices.push(.Go(player, .Bed, words.clone()))
+    space.end_trip(player)
+}
+
+/// Left the game: does not land any more, and no ship waits for them.
+pub fn Space.left(mut space: Space, player: u64) {
+    if space.traveller(player) is .Some(at) { space.away[at].gone = true }
+}
+
+/// The record's end alone, for a player who came down some other way.
+pub fn Space.end_trip(mut space: Space, player: u64) {
+    let .Some(at) = space.traveller(player) else { return }
+    let gantry = space.away[at].gantry
+    let oxygen = space.away[at].oxygen
+    let methane = space.away[at].methane
+    let arrive_at = space.away[at].arrive_at
+    let transit = space.away[at].phase is .Transit
+    let hatch = space.away[at].ship_at
+    space.away.retain { away => away.player != player }
+    let others = false
+    let parked = false
+    for away in space.away {
+        if away.phase is .Transit && away.gantry == gantry && away.arrive_at == arrive_at { others = true }
+        if away.ship_at == hatch { parked = true }
+    }
+    if hatch is .Some(pos) && !parked { space.notices.push(.Unpark(pos)) }
+    if !transit || others { return }
+    for place in mut space.gantries {
+        if place.pos != gantry { continue }
+        place.oxygen += oxygen
+        place.methane += methane
+    }
+}
+
+/// The return button. The last of an Argosy's crew brings the ship home too, by the ship's own rules.
+pub fn Space.return_home(mut space: Space, catalog: Catalog, player: u64, words: str, world: Conditions) {
+    let .Some(at) = space.traveller(player) else { return }
+    let ship = space.away[at].ship
+    space.go_home(player, words)
+    let .Some(id) = ship else { return }
+    if space.crew_aboard(id) { return }
+    let .Some(rocket) = space.index_by_id(id) else { return }
+    if !space.rockets[rocket].in_orbit { return }
+    let mount = space.rockets[rocket].mount
+    let owner = space.rockets[rocket].owner.clone()
+    let no = space.return_problem(catalog, mount, owner)
+    if no == "" { space.bring_home(catalog, mount, owner, world) }
+    space.notices.push(.Say(player, if no == "" { catalog.say("ship_home", []) } else { catalog.say("ship_waits", [no]) }))
+}
+
+pub fn Space.crew_aboard(space: Space, ship: u64) -> bool {
+    for away in space.away { if away.ship == .Some(ship) && !away.gone { return true } }
+    false
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum World { Earth, Orbit, Moon }
+
+/// Once a second for everybody online: keeps where a player is and what the record says together.
+pub fn Space.watch(mut space: Space, catalog: Catalog, player: u64, place: World, pos: Pos, staff: bool) {
+    let found = space.traveller(player)
+    let .Some(at) = found else {
+        if place != .Earth && !staff { space.notices.push(.Go(player, .Home(NOWHERE), catalog.say("no_flight", []))) }
+        return
+    }
+    if place == .Earth {
+        space.end_trip(player)
+        return
+    }
+    if !catalog.rules.open {
+        space.go_home(player, catalog.say("crewed_ended", []))
+        return
+    }
+    if space.away[at].phase is .Ascent {
+        let phase: Phase = .Failed
+        for flight in space.flights { if flight.id == space.away[at].flight { phase = flight.phase } }
+        if phase is .Done {
+            space.away[at].phase = .Orbit
+        } else if phase is .Failed | .Aborted {
+            space.go_home(player, catalog.say("flight_over", []))
+            return
+        }
+    }
+    if staff { return }
+    if place == .Orbit && flat(pos, CABIN) + (pos.y - CABIN.y) * (pos.y - CABIN.y) > 576 { space.notices.push(.Go(player, .Cabin, "")) }
+    if place == .Moon && !within(pos, LANDING, 0, SOFT_RADIUS) {
+        space.notices.push(.Go(player, .Moon(LANDING), catalog.say("too_far", [])))
+    }
+}
+
+// ---- the station in orbit
+
+@derive(bind.Pack)
+pub struct Station {
+    pub owner: str
+    pub modules: i64 = 0
+    /// Module ticks towards the next day's pay.
+    pub ticks: i64 = 0
+}
+
+const STATION_PAY: i64 = 3000
+
+pub fn Space.stations_of(space: Space, owner: str) -> i64 {
+    for station in space.stations { if station.owner == owner { return station.modules } }
+    0
+}
+
+/// A module loaded on a gantry goes up with the owner's next Heron.
+pub fn Space.station_up(mut space: Space, catalog: Catalog, index: u64) {
+    let owner = space.flights[index].owner.clone()
+    if !(space.flights[index].plan is .Orbit) || space.stations_of(owner) >= STATION_MOST { return }
+    for i in 0..space.gantries.len() {
+        if !space.gantries[i].station || space.gantries[i].owner != owner { continue }
+        if space.site.mount_for(space.gantries[i].pos, owner) != .Some(space.flights[index].mount) { continue }
+        space.gantries[i].station = false
+        if space.stations_of(owner) == 0 { space.stations.push(Station { owner: owner.clone() }) }
+        for station in mut space.stations { if station.owner == owner { station.modules += 1 } }
+        space.notices.push(.Tell(owner, catalog.say("station_up", [])))
+        return
+    }
+}
+
+/// `ticks` more for every station whose owner has a member online; each module pays once a game day.
+pub fn Space.station_pay(mut space: Space, ticks: i64, online: (str) -> bool) {
+    for i in 0..space.stations.len() {
+        if !online(space.stations[i].owner) { continue }
+        let earned = space.stations[i].ticks + ticks * space.stations[i].modules
+        space.ledger.add(space.stations[i].owner, earned / DAY_TICKS * STATION_PAY)
+        space.stations[i].ticks = earned % DAY_TICKS
+    }
+}

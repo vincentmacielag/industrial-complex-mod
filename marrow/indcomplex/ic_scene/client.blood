@@ -1,0 +1,258 @@
+namespace ic_scene
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The client's half. `take` reads packets as they come; the drawing code walks `0..len()` every frame and
+// asks `at` where each prop is right now. Nothing here allocates while drawing.
+
+const MAX_SLOTS: u64 = 65536
+const TICK_SECONDS: f64 = 0.05
+// A prop never takes longer than this to get where the server last said it was.
+const LONGEST_GLIDE: f64 = 0.5
+
+@derive(Copy)
+struct Shown {
+    slot: u32
+    id: u64
+    /// What the server last said, and what was on screen when it said so.
+    raw: Raw
+    from: Prop
+    to: Prop
+    /// When it was said, in the caller's seconds, and how long the way there takes.
+    when: f64
+    glide: f64
+    tick: u64
+    /// Another one each time something new is said of any prop; 0 for the client's own.
+    word: u64
+}
+
+pub struct Stage {
+    shown: Vec<Shown>
+    /// Place in `shown` by slot, plus one.
+    place: Vec<u32>
+    /// The prop the player looks out of; it is given without a model.
+    pub hidden: u64
+    /// How many at the end of `shown` are the client's own, which no server knows of.
+    own: u64
+    /// What the client itself knows better about one prop, until `as_told`.
+    better: Option<(u64, Prop)>
+    words: u64
+}
+
+pub fn Stage.new() -> Stage {
+    Stage { shown: [], place: [], hidden: 0, own: 0, better: .None, words: 0 }
+}
+
+/// Takes the client's own props away again: they are put anew every frame.
+pub fn Stage.clear_own(mut s: Stage) {
+    s.shown.truncate(s.shown.len() - s.own)
+    s.own = 0
+}
+
+/// Shows a prop of the client's own, exactly there.
+pub fn Stage.put_own(mut s: Stage, id: u64, p: Prop) {
+    s.shown.push(Shown { slot: u32.MAX, id: id, raw: Raw { v: [0; 13] }, from: p, to: p, when: 0.0, glide: 0.0, tick: 0, word: 0 })
+    s.own += 1
+}
+
+pub fn Stage.len(s: Stage) -> u64 {
+    s.shown.len()
+}
+
+pub fn Stage.id(s: Stage, i: u64) -> u64 {
+    s.shown[i].id
+}
+
+/// What a prop is, for whoever looks for a few kinds among all: much cheaper than `at`.
+pub fn Stage.model(s: Stage, i: u64) -> u32 { s.shown[i].to.model }
+
+pub fn Stage.find(s: Stage, id: u64) -> Option<u64> {
+    for i in 0..s.shown.len() {
+        if s.shown[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn between(from: f64, to: f64, part: f64) -> f64 {
+    from + (to - from) * part
+}
+
+fn turn_between(from: f64, to: f64, part: f64) -> f64 {
+    let way = to - from
+    from + (way - std.f64.floor(way + 0.5)) * part
+}
+
+/// Not 0 when `at` gives the same prop from `now` on, for as long as this gives the same number.
+pub fn Stage.rests(s: Stage, i: u64, now: f64) -> u64 {
+    let p = s.shown[i]
+    if s.better is .Some((id, _)) && id == p.id { return 0 }
+    if p.to.spin != 0.0 || now - p.when < p.glide || now < p.when || (p.id == s.hidden && p.id != 0) { 0 } else { p.word }
+}
+
+/// The prop as it has to be drawn at `now`, the same clock `take` was given.
+pub fn Stage.at(s: Stage, i: u64, now: f64) -> Prop {
+    let p = s.shown[i]
+    let out = if s.better is .Some((id, q)) && id == p.id { q } else { on_the_way(p.from, p.to, p.when, p.glide, now) }
+    if p.id == s.hidden && p.id != 0 { out.model = 0 }
+    out
+}
+
+/// Shows a prop like this, whatever the server says of it; its own way goes on below that.
+pub fn Stage.show(mut s: Stage, id: u64, p: Prop) { s.better = .Some((id, p)) }
+
+pub fn Stage.as_told(mut s: Stage) { s.better = .None }
+
+/// Between `from` at `when` and `to`, `glide` seconds later.
+pub fn on_the_way(from: Prop, to: Prop, when: f64, glide: f64, now: f64) -> Prop {
+    let past = now - when
+    let part = if glide <= 0.0 || past >= glide {
+        1.0
+    } else if past <= 0.0 {
+        0.0
+    } else {
+        past / glide
+    }
+    let run = if past > 0.0 { to.spin * past } else { 0.0 }
+    Prop {
+        x: between(from.x, to.x, part),
+        y: between(from.y, to.y, part),
+        z: between(from.z, to.z, part),
+        yaw: turn_between(from.yaw, to.yaw, part),
+        pitch: turn_between(from.pitch, to.pitch, part),
+        roll: turn_between(from.roll, to.roll, part),
+        aim_yaw: turn_between(from.aim_yaw, to.aim_yaw, part),
+        aim_pitch: turn_between(from.aim_pitch, to.aim_pitch, part),
+        phase: between(from.phase, to.phase, part) + run,
+        ..to
+    }
+}
+
+/// Shows these props and nothing else, for a picture the client makes by itself.
+pub fn Stage.set(mut s: Stage, props: Vec<(u64, Prop)>) {
+    s.clear()
+    for (id, p) in props {
+        s.place.push((s.shown.len() + 1).to_u32())
+        s.shown.push(Shown { slot: s.shown.len().to_u32(), id: id, raw: Raw { v: [0; 13] }, from: p, to: p, when: 0.0, glide: 0.0, tick: 0, word: 0 })
+    }
+}
+
+fn prop_of(raw: Raw) -> Prop {
+    let v = raw.v
+    Prop {
+        model: v[0].to_u32(), look: v[1].to_u32(), flags: v[2].to_u32(),
+        x: v[3].to_f64() / PLACE_STEPS, y: v[4].to_f64() / PLACE_STEPS, z: v[5].to_f64() / PLACE_STEPS,
+        yaw: v[6].to_f64() / TURN_STEPS, pitch: v[7].to_f64() / TURN_STEPS, roll: v[8].to_f64() / TURN_STEPS,
+        aim_yaw: v[9].to_f64() / TURN_STEPS, aim_pitch: v[10].to_f64() / TURN_STEPS,
+        phase: v[11].to_f64() / PHASE_STEPS, spin: v[12].to_f64() / PHASE_STEPS,
+    }
+}
+
+fn Stage.clear(mut s: Stage) {
+    s.shown.clear()
+    s.place.clear()
+}
+
+fn Stage.drop(mut s: Stage, slot: u64) -> bool {
+    if slot >= s.place.len() || s.place[slot] == 0 {
+        return false
+    }
+    let i = s.place[slot].to_u64() - 1
+    s.place[slot] = 0
+    let _ = s.shown.swap_remove(i) ?? return false
+    if i < s.shown.len() {
+        s.place[s.shown[i].slot.to_u64()] = (i + 1).to_u32()
+    }
+    true
+}
+
+/// Reads one packet. False, and an empty stage, when it makes no sense.
+pub fn Stage.take(mut s: Stage, raw: [u8], now: f64) -> bool {
+    s.clear_own()
+    let ok = s.read(raw, now)
+    if !ok {
+        s.clear()
+    }
+    ok
+}
+
+fn Stage.read(mut s: Stage, raw: [u8], now: f64) -> bool {
+    if raw.len() < 3 || raw[0] != VERSION || raw[1] > START {
+        return false
+    }
+    if raw[1] == START {
+        s.clear()
+    }
+    let r = Reader { at: 2, bad: false }
+    let tick = r.number(raw)
+    while r.at < raw.len() && !r.bad {
+        let slot = r.number(raw)
+        let mask = r.number(raw)
+        if r.bad || slot >= MAX_SLOTS || mask >= JUMP << 1 {
+            return false
+        }
+        if mask == GONE {
+            if !s.drop(slot) {
+                return false
+            }
+            continue
+        }
+        while s.place.len() <= slot {
+            s.place.push(0)
+        }
+        let known = s.place[slot] > 0
+        let fresh = mask & NEW != 0
+        if known == fresh {
+            return false
+        }
+        let id: u64 = 0
+        if fresh {
+            let kind = r.number(raw)
+            if kind > 255 {
+                return false
+            }
+            id = (kind << 56) | r.number(raw)
+        }
+        let was = if fresh { Raw { v: [0; 13] } } else { s.shown[s.place[slot].to_u64() - 1].raw }
+        let new = was
+        for f in 0..FIELDS {
+            if mask & (1 << f) != 0 {
+                new.v[f] = change(was.v[f], r.signed(raw), f)
+            }
+        }
+        for f in 0..3 {
+            if new.v[f] < 0 || new.v[f] > 0xFFFF_FFFF {
+                return false
+            }
+        }
+        if r.bad {
+            return false
+        }
+        let to = prop_of(new)
+        s.words += 1
+        if fresh {
+            s.shown.push(Shown { slot: slot.to_u32(), id: id, raw: new, from: to, to: to, when: now, glide: 0.0, tick: tick, word: s.words })
+            s.place[slot] = s.shown.len().to_u32()
+        } else {
+            let i = s.place[slot].to_u64() - 1
+            let old = s.shown[i]
+            let gap = std.f64.min((tick - std.num.min(old.tick, tick)).to_f64() * TICK_SECONDS, LONGEST_GLIDE)
+            // After standing still the next word comes as soon as for anything else that moves.
+            let glide = if mask & JUMP != 0 {
+                0.0
+            } else if gap >= LONGEST_GLIDE {
+                2.0 * TICK_SECONDS
+            } else {
+                gap
+            }
+            let from = if glide > 0.0 { s.at(i, now) } else { to }
+            // Another look begins its own count: an arm that starts anew does not run its last cycle backwards.
+            if new.v[LOOK] != old.raw.v[LOOK] { from.phase = to.phase }
+            s.shown[i] = Shown { raw: new, from: from, to: to, when: now, glide: glide, tick: tick, word: s.words, ..old }
+        }
+    }
+    !r.bad
+}
+
+fn change(was: i64, by: i64, field: u64) -> i64 {
+    if field >= FIRST_ANGLE && field < PHASE { (was + by) & 0xFFFF } else { was + by }
+}

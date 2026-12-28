@@ -1,0 +1,233 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// "Your site": the land on a map with what stands on it, its name, who runs which building, and more land.
+
+pub const SITE_GO: u32 = 10
+pub const SITE_RENAME: u32 = 11
+pub const SITE_PICK: u32 = 12
+pub const SITE_RUN: u32 = 13
+pub const SITE_SHARE: u32 = 14
+pub const SITE_ADD: u32 = 15
+pub const SITE_BESIDE: u32 = 16
+pub const SITE_BIGGER: u32 = 17
+pub const SITE_BUY: u32 = 18
+pub const SITE_JOIN: u32 = 19
+/// Marks the edges of the site's land; the caller's.
+pub const SITE_EDGES: u32 = 20
+/// Opens "Build on your site"; the caller's.
+pub const SITE_BUILD: u32 = 21
+pub const SITE_HIRE: u32 = 22
+/// Sends an aircraft that was built here to its hangar.
+pub const SITE_PLANE: u32 = 23
+
+/// Inks of the plan: a building at work, one that a company runs, one going up, the picked one, a road.
+const plan_inks: [u32; 5] = [0x94A3B8FF, 0x60A5FAFF, 0x6B7280FF, 0xFDE047FF, 0x4B5563FF]
+
+/// What one player looks at; never saved.
+pub struct SiteLook {
+    pub site: u64 = 0
+    picked: u64 = 0
+    adding: bool = false
+    side: u64 = 2
+    depth: u64 = 1
+    offer: Option<GrowOffer> = .None
+    /// What fits, worked out when the page opens and after every click.
+    pub notes: Option<Notes> = .None
+    /// The sorters with what they are doing, and what one costs a day.
+    pub crew: Vec<(str, str)> = []
+    pub wage: i64 = 0
+}
+
+pub struct Notes { used: str, size: str, kinds: str, launch: str }
+
+/// The site a player means: the one they looked at, the one they stand on, or their first.
+pub fn Estates.pick(mut e: Estates, land: ic_site.Land, who: ic_site.Who, wanted: u64, here: (i64, i64)) -> Option<u64> {
+    if e.at(wanted) is .Some(i) {
+        let deeds = e.sites[i].deeds(land)
+        if !deeds.is_empty() && land.deeds[deeds[0]].shared_with(who) { return .Some(i) }
+    }
+    if land.at(here.0, here.1) is .Owned { deed } && land.deeds[deed].shared_with(who) {
+        if e.site_of(land, deed) is .Some(i) { return .Some(i) }
+    }
+    for d in 0..land.deeds.len() {
+        if land.deeds[d].what is .Parcel { .. } && land.deeds[d].shared_with(who) { return e.site_of(land, d) }
+    }
+    .None
+}
+
+pub fn Site.title(s: Site, land: ic_site.Land) -> str {
+    if s.name != "" { return s.name.clone() }
+    let (x, z) = bounds(s.land(land)).middle()
+    "Site at $x, $z"
+}
+
+pub fn Site.notes(s: Site, land: ic_site.Land, map: ic_site.NatMap, kinds: Vec<Facility>, jobs: Vec<Job>) -> Notes {
+    let have = s.land(land)
+    let taken = lots_on(have, jobs)
+    let more = count_room(have, taken)
+    let blocks: i64 = 0
+    for a in have { blocks += a.size() }
+    let room = if more.total() == 0 { "no room for more" } else { "room for ${in_words(more.words())}" }
+    Notes {
+        used: "Builder buildings: ${taken.len()} of about ${taken.len().to_i64() + more.total()}, $room.",
+        size: "${have.len()} ${if have.len() == 1 { "piece" } else { "pieces" }}, ${ic_core.money(blocks).replace("$", "")} square blocks.",
+        kinds: kinds_that_fit(kinds, have, taken),
+        launch: launch_line(kinds, map, have),
+    }
+}
+
+/// A piece of the map with what stands on it.
+struct SitePlan { x: i64, z: i64, wide: i64, patches: Vec<ic_ui.Patch>, markers: Vec<ic_ui.Marker> }
+
+/// As much of the map as shows all of these.
+fn SitePlan.of(show: Vec<ic_site.Area>) -> SitePlan {
+    let b = bounds(show).grow(8)
+    let (x, z) = b.middle()
+    SitePlan { x: x, z: z, wide: std.num.max(b.width() * 11 / 10, b.depth() * 3 / 2), patches: [], markers: [] }
+}
+
+fn SitePlan.fill(mut p: SitePlan, a: ic_site.Area, ink: u32) { p.patches.push(a.patch(ink)) }
+
+fn SitePlan.mark(mut p: SitePlan, x: i64, z: i64, label: str, tone: ic_ui.Tone, a: i64) {
+    p.markers.push(ic_ui.Marker { x: x.to_f32(), y: z.to_f32(), label: label.clone(), tone: tone, a: a })
+}
+
+fn SitePlan.widget(move p: SitePlan, verb: u32, here: (i64, i64)) -> ic_ui.Widget {
+    p.mark(here.0, here.1, "You", .Accent, -1)
+    .Land { verb: verb, x: p.x, z: p.z, wide: p.wide, patches: p.patches, markers: p.markers }
+}
+
+/// `firms` are the companies that may run a building here, with their names.
+pub fn Estates.page(e: Estates, i: u64, look: SiteLook, b: Book, land: ic_site.Land, who: ic_site.Who, jobs: Vec<Job>, firms: Vec<(str, str)>, here: (i64, i64)) -> ic_ui.Page {
+    let s = e.sites[i]
+    let have = s.land(land)
+    let mine = s.is_owner(land, who)
+    let why = if mine { "" } else { "Only the plot's owner can do this." }
+    let p = ic_ui.Page.new(if s.name == "" { "Your site" } else { s.name })
+
+    let show = have.clone()
+    if look.offer is .Some(o) { for part in o.parts { show.push(part.area) } }
+    let plan = SitePlan.of(show)
+    for a in have { plan.fill(a, ic_site.INK_MINE) }
+    if look.offer is .Some(o) { for part in o.parts { plan.fill(part.area, ic_site.INK_SALE) } }
+    let lines: Vec<ic_ui.Line> = []
+    let picked: Option<u64> = .None
+    for k in built_on(have, jobs) {
+        let j = jobs[k]
+        let run = land.firms.lookup(s.runner(j.id)) ?? ""
+        let chosen = j.id == look.picked
+        if chosen { picked = .Some(k) }
+        let ink: u64 = if chosen { 3 } else if !j.done { 2 } else if run != "" { 1 } else { 0 }
+        plan.fill(j.area, plan_inks[ink])
+        let (x, z) = j.area.middle()
+        plan.mark(x, z, b.label(j), .Plain, j.id.to_i64())
+        lines.push(ic_ui.Line { a: j.id.to_i64(), cells: [b.label(j), if !j.done { "being built" } else { run }], chosen: chosen })
+    }
+    p.widgets.push(.Split { shares: [54, 46] })
+    p.widgets.push(plan.widget(SITE_PICK, here))
+    let sites: Vec<u64> = []
+    for d in 0..land.deeds.len() {
+        if !(land.deeds[d].what is .Parcel { .. }) || !land.deeds[d].shared_with(who) { continue }
+        if e.holding(land, d) is .Some(k) && !sites.contains(k) { sites.push(k) }
+    }
+    if sites.len() > 1 { for k in sites { chip(mut p, SITE_GO, e.sites[k].id.to_i64(), e.sites[k].title(land), k == i) } }
+    p.button_if(SITE_JOIN, 0, 0, "Join plot", why)
+    p.button(SITE_EDGES, 0, 0, "Show edges")
+    p.button(SITE_BUILD, 0, 0, "Build here")
+    p.button_ask(SITE_HIRE, 0, 0, "Hire sorter (${ic_core.money(look.wage)}/day)", if mine { "" } else { "Only the plot's owner can hire." })
+    p.button(SITE_PLANE, 0, 0, "To hangar")
+    p.button_if(SITE_ADD, 0, 0, if look.adding { "Done adding" } else { "Add land" }, why)
+    match next_size(have) {
+        .Some(size) => p.button_if(SITE_BIGGER, 0, 0, "Upgrade to ${size.side()} x ${size.side()}", why),
+        .None => p.button_if(SITE_BIGGER, 0, 0, "Upgrade", "This is the biggest size."),
+    }
+    p.widgets.push(.Next)
+    if mine { p.field(SITE_RENAME, 0, "Name this site", s.name, SITE_NAME.to_u32()) }
+    if look.notes is .Some(n) {
+        p.text(n.used, .Plain)
+        p.text(n.size, .Muted)
+    }
+    if look.adding {
+        for k in side_order { chip(mut p, SITE_BESIDE, k.to_i64(), SIDE_WORDS[k], k == look.side) }
+        for k in 0..DEPTHS.len() {
+            let d = DEPTHS[k]
+            p.widgets.push(.Button { verb: SITE_BESIDE, a: -1, b: k.to_i64(), label: if d > 0 { "$d deep" } else { "${-d} x ${-d} plot" }, why: "", ask: false,
+                tone: if k == look.depth { .Accent } else { .Plain } })
+        }
+    }
+    if look.offer is .Some(o) {
+        if o.no != "" { p.text(o.no, .Bad) } else {
+            p.text("After: ${o.after.say()}", .Good)
+            p.button_ask(SITE_BUY, o.price, 0, "Buy for ${ic_core.money(o.price)}", "")
+        }
+    } else if !look.adding {
+        if !lines.is_empty() { p.widgets.push(.List { verb: SITE_PICK, heads: ["Building", "Run by"], widths: [60, 40], lines: lines, show: 5 }) }
+        if picked is .Some(k) { s.building_card(mut p, b, land, jobs[k], firms, why) }
+        else if look.notes is .Some(n) {
+            p.text(n.kinds, .Plain)
+            p.text(n.launch, .Muted)
+        }
+        if picked is .None { for (name, does) in look.crew { p.row(name, does, .Plain) } }
+    }
+    p.widgets.push(.End)
+    p
+}
+
+fn Site.building_card(s: Site, mut p: ic_ui.Page, b: Book, land: ic_site.Land, j: Job, firms: Vec<(str, str)>, why: str) {
+    let run = s.runner(j.id)
+    p.heading("${b.label(j)}${if j.done { "" } else { " (being built)" }}")
+    p.text("Pick the company that runs it: its members and you may use it.", .Muted)
+    if why != "" {
+        p.row("Run by", land.firms.lookup(run) ?? "no company", .Plain)
+        return
+    }
+    let id = j.id.to_i64()
+    for k in 0..firms.len() + 1 {
+        let (firm, name) = if k == 0 { ("", "No company") } else { (firms[k - 1].0.clone(), firms[k - 1].1.clone()) }
+        p.widgets.push(.Button { verb: SITE_RUN, a: id, b: k.to_i64() - 1, label: name, why: "", ask: false, tone: if firm == run { .Accent } else { .Plain } })
+    }
+    p.button(SITE_SHARE, id, 0, "Shares the warehouse: ${if s.apart.contains(j.id) { "no" } else { "yes" }}")
+}
+
+/// Does what a click asks for; `pay` takes money from whoever pays.
+pub fn Estates.act(mut e: Estates, i: u64, mut look: SiteLook, act: ic_ui.Action, mut land: ic_site.Land, mut map: ic_site.NatMap, who: ic_site.Who, jobs: Vec<Job>, firms: Vec<(str, str)>, payer: str, balance: i64, pay: (i64, str) -> bool) -> str {
+    let v = act.verb
+    let a = std.num.max(act.a, 0).to_u64()
+    look.notes = .None
+    if v == SITE_BUY {
+        let .Some(seen) = std.mem.replace(mut look.offer, .None) else { return "" }
+        if act.a != seen.price { return "" }
+        let ask = seen.ask
+        let (done, said) = e.buy(i, mut land, mut map, who, jobs, seen, payer, balance, pay)
+        if done { look.adding = false } else { look.offer = .Some(e.sites[i].offer(land, mut map, who, jobs, ask)) }
+        return said
+    }
+    let had = std.mem.replace(mut look.offer, .None)
+    if v == SITE_GO {
+        look.site = a
+        look.picked = 0
+        look.adding = false
+    } else if v == SITE_PICK {
+        if act.a >= 0 { look.picked = a }
+        look.adding = false
+    } else if v == SITE_ADD || v == SITE_BESIDE {
+        if v == SITE_ADD { look.adding = !look.adding }
+        else if act.a >= 0 { look.side = std.num.min(a, 3) }
+        else { look.depth = std.num.min(std.num.max(act.b, 0).to_u64(), DEPTHS.len() - 1) }
+        if look.adding { look.offer = .Some(e.sites[i].offer(land, mut map, who, jobs, .Beside { side: look.side, depth: DEPTHS[look.depth] })) }
+    } else if v == SITE_BIGGER {
+        look.adding = false
+        look.offer = .Some(e.sites[i].offer(land, mut map, who, jobs, .Bigger))
+    } else if v == SITE_JOIN {
+        return e.join(land, who, e.sites[i].id)
+    } else if v == SITE_RENAME {
+        look.offer = had
+        return e.sites[i].rename(land, who, act.text.split("\n")[0])
+    } else if v == SITE_RUN {
+        let company = if act.b >= 0 && act.b.to_u64() < firms.len() { firms[act.b.to_u64()].0.clone() } else { "" }
+        return e.sites[i].let_run(land, jobs, who, a, company, firms.map { f => f.0.clone() })
+    } else if v == SITE_SHARE {
+        return e.sites[i].share(land, jobs, who, a)
+    }
+    ""
+}

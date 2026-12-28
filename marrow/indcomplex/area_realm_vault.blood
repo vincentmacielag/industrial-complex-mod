@@ -1,0 +1,301 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Vault doors in the game: the block, the eight of its frame, the drill, the release inside. The rules are ic_realm's.
+
+const VAULT_BLOCKS: [str; 2] = ["vault_door", "vault_frame"]
+
+/// A vault door and the way it looks.
+@derive(Copy, Eq)
+pub struct VaultPlace { at: ic_fight.Spot, fx: i64, fz: i64 }
+
+/// What a model of the door follows: how far it stands open, 0 to 1, whether a drill is clamped on, and how far it has cut, 0 to 1.
+@derive(Copy)
+pub struct VaultLook { pub open: f64, pub drill: bool, pub cut: f64 }
+
+fn vault_face(at: ic_fight.Spot) -> (i64, i64) needs { marrow.WorldRead } {
+    side_step(ic_host.get_state(at.dim, at.x, at.y, at.z, "facing") ?? "north")
+}
+
+fn part_number(word: str) -> i64 { match word { "0" => 0, "1" => 1, _ => 2 } }
+
+/// The vault door that a block is part of.
+fn vault_place(at: ic_fight.Spot) -> Option<VaultPlace> needs { marrow.WorldRead } {
+    let name = mark_name(at)
+    let (fx, fz) = vault_face(at)
+    if name.starts_with("vault_door") { return .Some(VaultPlace { at: at, fx: fx, fz: fz }) }
+    if !name.starts_with("vault_frame") { return .None }
+    let col = part_number(ic_host.get_state(at.dim, at.x, at.y, at.z, "col") ?? "1")
+    let row = part_number(ic_host.get_state(at.dim, at.x, at.y, at.z, "row") ?? "0")
+    let c = ic_realm.vault_of_frame(table_spot(at.x, at.y, at.z), fx, fz, col, row)
+    let door = ic_fight.Spot { dim: at.dim, x: c.x.to_i32(), y: c.y.to_i32(), z: c.z.to_i32() }
+    if mark_name(door).starts_with("vault_door") { .Some(VaultPlace { at: door, fx: fx, fz: fz }) } else { .None }
+}
+
+/// How a vault door looks now, for its model.
+pub fn vault_look(g: Game, at: ic_fight.Spot) -> VaultLook needs { marrow.WorldRead } {
+    let look = VaultLook { open: if mark_name(at).contains("open=true") { 1.0 } else { 0.0 }, drill: false, cut: 0.0 }
+    if g.lands.realm.vault_at(at.dim, table_spot(at.x, at.y, at.z)) is .Some(i) {
+        let d = g.lands.realm.heist.vaults[i]
+        look.drill = d.drilling
+        look.cut = std.num.min(1.0, d.progress.to_f64() / ic_fight.DRILL_TICKS.to_f64())
+    }
+    for s in g.lands.swings { if s.0 == at { look.open = ic_realm.swing(s.1, g.lands.realm.now - s.2) } }
+    look
+}
+
+const VAULT_FAR: f64 = 96.0
+/// How often a door at rest is looked at again.
+const VAULT_LOOK_TICKS: i64 = 20
+/// How often a drill at work is heard cutting.
+const CHATTER_TICKS: i64 = 6
+/// The model's own switch: a drill is clamped on.
+const VAULT_DRILL: u32 = 1 << 18
+
+fn vault_prop(at: ic_fight.Spot) -> u64 { ic_scene.block_prop_id(Area.Realm.number(), at.dim, at.x.to_i64(), at.y.to_i64(), at.z.to_i64()) }
+
+/// Puts the model of a door where the door is; its blocks show nothing themselves.
+fn show_vault(mut g: Game, p: VaultPlace) needs { marrow.WorldRead } {
+    let look = vault_look(g, p.at)
+    let (yaw, bolts, wheel) = ic_mesh.vault_pose(look.open)
+    let lamps = std.num.min(4, std.f64.floor(look.cut * 5.0).to_i64()).to_u32()
+    g.scene.put(vault_prop(p.at), ic_scene.Prop { model: ic_scene.model_key("vault_door"), look: if look.drill { lamps } else { 0 },
+        flags: if look.drill { VAULT_DRILL | ic_mesh.MF_ENGINE } else { 0 }, dim: p.at.dim, x: p.at.x.to_f64() + 0.5, y: p.at.y.to_f64(), z: p.at.z.to_f64() + 0.5,
+        yaw: step_angle([p.fx.to_i32(), p.fz.to_i32()]) / 360.0, aim_yaw: yaw, aim_pitch: bolts, phase: wheel, far: VAULT_FAR })
+}
+
+/// Whoever builds a vault door without a player, such as in a bank, says so here: a door nobody told of is not drawn before somebody clicks it.
+pub fn vault_stands(mut g: Game, at: ic_fight.Spot) { let _ = g.lands.realm.vault(at.dim, table_spot(at.x, at.y, at.z)) }
+
+/// Turns the door and its frame open or shut.
+fn turn_vault(mut g: Game, p: VaultPlace, open: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let word = if open { "true" } else { "false" }
+    let _ = ic_host.set_state(p.at.dim, p.at.x, p.at.y, p.at.z, "open", word)
+    for part in ic_realm.vault_frame(table_spot(p.at.x, p.at.y, p.at.z), p.fx, p.fz) {
+        let s = ic_fight.Spot { dim: p.at.dim, x: part.2.x.to_i32(), y: part.2.y.to_i32(), z: part.2.z.to_i32() }
+        if mark_name(s).starts_with("vault_frame") { let _ = ic_host.set_state(s.dim, s.x, s.y, s.z, "open", word) }
+    }
+    g.lands.swings = g.lands.swings.filter { s => s.0 != p.at }
+    g.lands.swings.push((p.at, open, g.lands.realm.now))
+    let mid = middle(p.at)
+    ic_host.noise(if open { "minecraft:block.iron_door.open" } else { "minecraft:block.iron_door.close" }, p.at.dim, mid[0], mid[1], mid[2], 2.0, 0.5)
+    ic_host.noise(if open { "minecraft:block.piston.extend" } else { "minecraft:block.piston.contract" }, p.at.dim, mid[0], mid[1], mid[2], 2.0, 0.5)
+}
+
+fn side_step(face: str) -> (i64, i64) {
+    let step = facing_step(face)
+    (step[0].to_i64(), step[1].to_i64())
+}
+
+/// A new door needs all nine places.
+fn vault_fits(ev: ic_host.Event, face: str) -> bool needs { marrow.WorldRead } {
+    let (fx, fz) = side_step(face)
+    for p in ic_realm.vault_frame(table_spot(ev.x, ev.y, ev.z), fx, fz) {
+        let m = ic_host.matter(ic_host.get_block(ev.dim, p.2.x.to_i32(), p.2.y.to_i32(), p.2.z.to_i32()))
+        if !m.air && !m.loose { return false }
+    }
+    true
+}
+
+/// Puts the frame around a door that a player put down, or takes the door back.
+fn vault_put(mut g: Game, ev: ic_host.Event) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let at = spot_of(ev)
+    let face = side_put(ev.player_id)
+    if !vault_fits(ev, face) {
+        refuse(mut g)
+        let _ = ic_host.tell(ev.player_id, "There is not enough room for the vault door here.")
+        return
+    }
+    let (fx, fz) = side_step(face)
+    for p in ic_realm.vault_frame(table_spot(ev.x, ev.y, ev.z), fx, fz) {
+        let _ = ic_host.set_named_block(ev.dim, p.2.x.to_i32(), p.2.y.to_i32(), p.2.z.to_i32(), "indcomplex:vault_frame[col=${p.0},facing=$face,open=false,row=${p.1}]")
+    }
+    vault_stands(mut g, at)
+    show_vault(mut g, VaultPlace { at: at, fx: fx, fz: fz })
+}
+
+/// Takes away the whole door when one of its blocks goes. The block itself may already be air.
+fn vault_break(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = spot_of(ev)
+    let door = at
+    let looks: [(i64, i64); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)]
+    if ev.block_hash == content.id_hash("indcomplex", "vault_frame") {
+        let found = false
+        for x in (-1i32)..2i32 { for z in (-1i32)..2i32 { for y in (-2i32)..1i32 {
+            let c = ic_fight.Spot { dim: at.dim, x: at.x + x, y: at.y + y, z: at.z + z }
+            if found || !mark_name(c).starts_with("vault_door") { continue }
+            let (fx, fz) = vault_face(c)
+            if ic_realm.vault_frame(table_spot(c.x, c.y, c.z), fx, fz).any({ p => p.2 == table_spot(at.x, at.y, at.z) }) {
+                door = c
+                found = true
+            }
+        } } }
+        if !found { return false }
+    }
+    let low = table_spot(door.x, door.y, door.z)
+    for f in looks { for p in ic_realm.vault_frame(low, f.0, f.1) {
+        let s = ic_fight.Spot { dim: door.dim, x: p.2.x.to_i32(), y: p.2.y.to_i32(), z: p.2.z.to_i32() }
+        let name = mark_name(s)
+        // Only its own: another vault may stand beside it.
+        if name.starts_with("vault_frame") && vault_face(s) == f && name.contains("col=${p.0},") && name.contains("row=${p.1}]") { ic_host.set_block(s.dim, s.x, s.y, s.z, 0) }
+    } }
+    ic_host.set_block(door.dim, door.x, door.y, door.z, 0)
+    g.lands.realm.heist.vaults = g.lands.realm.heist.vaults.filter { v => v.spot() != low || v.dim != door.dim.to_i64() }
+    g.lands.swings = g.lands.swings.filter { s => s.0 != door }
+    g.scene.remove(vault_prop(door))
+    true
+}
+
+fn vault_use(mut g: Game, ev: ic_host.Event, key: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let player = ev.player_id
+    let .Some(p) = vault_place(spot_of(ev)) else { return }
+    let .Some((_dim, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    let at = table_spot(p.at.x, p.at.y, p.at.z)
+    vault_stands(mut g, p.at)
+    let inside = ic_realm.inside_vault(x - p.at.x.to_f64() - 0.5, z - p.at.z.to_f64() - 0.5, p.fx, p.fz)
+    let v = match g.lands.realm.vault_at(p.at.dim, at) { .Some(i) => g.lands.realm.heist.vaults[i].rules(), .None => ic_fight.Vault.new() }
+    let open = mark_name(p.at).contains("open=true")
+    if hand_with(g, player, "thermal_drill") is .Some(slot) {
+        if open || v.drilling || inside {
+            ic_host.say_bar(player, if open { "It's already open." } else if v.drilling { "A drill is already burning." } else { "Use the inner release instead." })
+            return
+        }
+        if ic_host.plays_along(player) { let _ = take_stack(player, slot, 1) }
+        let i = g.lands.realm.vault(p.at.dim, at)
+        g.lands.realm.heist.vaults[i].drilling = true
+        g.lands.realm.heist.vaults[i].driller = key
+        show_vault(mut g, p)
+        let mid = middle(p.at)
+        ic_host.noise("minecraft:block.anvil.place", p.at.dim, mid[0], mid[1], mid[2], 1.0, 0.6)
+        raise_alarm(mut g, p.at, player, ic_realm.DRILL_ALARM.to_i32(), true, 3, "you drilled a vault")
+        let nation = nation_at(mut g, p.at.dim, at.x, at.z)
+        let place = ic_realm.vault_place(g.lands.t, at.x, at.z, casino_near(g, at.x, at.z), nation)
+        let _ = ic_realm.news_vault_drilled(mut g.trade.market, g.lands.t, place.1, place.0 == "casino", ic_host.player_name(player), at.x, at.y, at.z, nation, g.trade.market.now)
+        wanted_for(mut g, player, 3, 0, "you drilled a vault")
+        ic_host.say_bar(player, "Drill clamped. ALARM! Hold the door for ${ic_fight.DRILL_TICKS / 20} s.")
+    } else if open {
+        ic_host.say_bar(player, "The vault stands open. It re-locks after 10 in-game days.")
+    } else if v.drilling {
+        if ev.flags & ic_host.FLAG_SNEAK == 0 {
+            ic_host.say_bar(player, "Drilling: ${v.percent()}%  (sneak + click pulls the drill)")
+            return
+        }
+        let i = g.lands.realm.vault(p.at.dim, at)
+        g.lands.realm.heist.vaults[i].drilling = false
+        g.lands.realm.heist.vaults[i].driller = 0
+        show_vault(mut g, p)
+        g.trade.give(player, ic_market.Gift { item: "thermal_drill", count: 1, piece: ic_market.Piece {} })
+        ic_host.say_bar(player, "Drill pulled off. Progress is kept.")
+    } else if inside {
+        v.unlock(g.lands.realm.now)
+        let i = g.lands.realm.vault(p.at.dim, at)
+        g.lands.realm.heist.vaults[i].keep(v)
+        turn_vault(mut g, p, true)
+        ic_host.say_bar(player, "Inner release pulled.")
+    } else {
+        ic_host.say_bar(player, if v.progress > 0 { "Half-cut vault door (${v.percent()}%). Clamp a thermal drill on it." }
+            else { "A time-locked bank vault door. Only a thermal drill will get through (and every guard in town will hear it)." })
+    }
+}
+
+/// A breaching charge of `by` (0 for nobody) went off at a vault: `at` is its door or any part of the frame. One charge does
+/// half the drilling. `fight` calls it once per blast and raises the alarm itself. True when that opened the door.
+pub fn vault_blown(mut g: Game, by: u32, at: ic_fight.Spot) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(p) = vault_place(at) else { return false }
+    if mark_name(p.at).contains("open=true") { return false }
+    let i = g.lands.realm.vault(p.at.dim, table_spot(p.at.x, p.at.y, p.at.z))
+    let v = g.lands.realm.heist.vaults[i].rules()
+    let opened = v.breach(g.lands.realm.now)
+    g.lands.realm.heist.vaults[i].keep(v)
+    if by != 0 { ic_host.say_bar(by, if opened { "The vault door blows open!" } else { "Vault door half cut. One more charge (or the drill) finishes it." }) }
+    if opened {
+        turn_vault(mut g, p, true)
+        let ids: [u32; 1024] = [0; 1024]
+        let n = ic_host.player_list(mut ids).to_u64()
+        tell_opened(ids[0..n], p.at)
+    }
+    opened
+}
+
+fn tell_opened(players: [u32], at: ic_fight.Spot) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for q in players { if away_sqr(q, at.dim, v3(middle(at))) < 1600.0 { ic_host.say_bar(q, "The vault door swings open!") } }
+}
+
+/// Squared, from a player's feet; far away in another dimension.
+fn away_sqr(player: u32, dim: i32, to: ic_fight.Vec3) -> f64 needs { marrow.WorldRead } {
+    let .Some((d, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return 1.0e12 }
+    if d != dim { return 1.0e12 }
+    (x - to.x) * (x - to.x) + (y - to.y) * (y - to.y) + (z - to.z) * (z - to.z)
+}
+
+fn vaults_tick(mut g: Game, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    if g.lands.swings.len() > 0 {
+        for k in 0..g.lands.swings.len() {
+            let at = g.lands.swings[k].0
+            if vault_place(at) is .Some(p) { show_vault(mut g, p) }
+        }
+        g.lands.swings = g.lands.swings.filter { s => now - s.2 < ic_realm.SWING_TICKS }
+    }
+    let i = g.lands.realm.heist.vaults.len()
+    while i > 0 {
+        i -= 1
+        let d = g.lands.realm.heist.vaults[i]
+        let look = (now + i.to_i64()) % VAULT_LOOK_TICKS == 0
+        if !d.drilling && !d.open && !look { continue }
+        let at = ic_fight.Spot { dim: d.dim.to_i32(), x: d.x.to_i32(), y: d.y.to_i32(), z: d.z.to_i32() }
+        if !spot_loaded(at) { continue }
+        let .Some(p) = vault_place(at) else {
+            g.scene.remove(vault_prop(at))
+            let _ = g.lands.realm.heist.vaults.swap_remove(i) ?? return
+            continue
+        }
+        if look { show_vault(mut g, p) }
+        if !d.drilling && !d.open { continue }
+        let drill = ic_realm.drill_point(d.spot(), p.fx, p.fz)
+        let guards = if d.drilling { guards_at_drill(g, at.dim, drill) } else { 0 }
+        let empty = !d.open || !players.any({ q => in_vault_box(q, at) })
+        let v = d.rules()
+        let event = v.tick(now, { => guards }, { => empty })
+        g.lands.realm.heist.vaults[i].keep(v)
+        if d.drilling && event != .Opened && (now + i.to_i64()) % CHATTER_TICKS == 0 {
+            ic_host.noise("indcomplex:cut_chatter", at.dim, at.x.to_f64() + 0.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5, 1.4, 0.9)
+        }
+        if d.drilling && event != .Opened && now % 4 == 0 {
+            // The bit meets the steel a little further in than where the drill sits.
+            let bit = (drill.x - p.fx.to_f64() * 0.6, drill.y, drill.z - p.fz.to_f64() * 0.6)
+            ic_host.puff("minecraft:lava", at.dim, bit, (0.1, 0.1, 0.1), 0.0, 6)
+            ic_host.puff("minecraft:flame", at.dim, bit, (0.0, 0.0, 0.0), 0.01, 2)
+            ic_host.puff("minecraft:smoke", at.dim, (bit.0, bit.1 + 0.25, bit.2), (0.0, 0.0, 0.0), 0.04, 1)
+        }
+        if event == .Tampering || event == .AlarmAndTampering {
+            for q in players { if away_sqr(q, at.dim, drill) < 576.0 { ic_host.say_bar(q, "Guards are tampering with the drill! Clear them out.") } }
+        }
+        if event == .Alarm || event == .AlarmAndTampering {
+            // Whoever put the drill there while they are near, else the nearest.
+            let (near, best) = (0u32, 900.0f64)
+            let own = false
+            for q in players {
+                let far = away_sqr(q, at.dim, drill)
+                let theirs = d.driller != 0 && far < 900.0 && g.trade.accounts.lookup(q) == .Some(d.driller) && !ic_host.is_watching(q)
+                if theirs || (!own && far < best) {
+                    near = q
+                    best = far
+                    own = theirs
+                }
+            }
+            if near != 0 { raise_alarm(mut g, at, near, ic_realm.DRILL_ALARM.to_i32(), true, 3, if own { "you are drilling a vault" } else { "" }) }
+        }
+        if event == .Opened {
+            turn_vault(mut g, p, true)
+            tell_opened(players, at)
+        }
+        if event == .Closed { turn_vault(mut g, p, false) }
+    }
+}
+
+/// Six blocks around the door and three up and down: it does not shut on anybody there.
+fn in_vault_box(player: u32, at: ic_fight.Spot) -> bool needs { marrow.WorldRead } {
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return false }
+    let up = y - at.y.to_f64()
+    dim == at.dim && (x - at.x.to_f64() - 0.5).abs() < 6.8 && (z - at.z.to_f64() - 0.5).abs() < 6.8 && up < 4.0 && up > -4.8
+}

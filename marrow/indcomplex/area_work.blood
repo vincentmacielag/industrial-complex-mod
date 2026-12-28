@@ -1,0 +1,507 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Machines, smelters and generators.
+
+const TICK_RADIUS: i64 = 64
+// Each machine's prop is brought up to date this often.
+const SHOW_TICKS: u64 = 4
+
+fn work_blocks(g: Game) -> Vec<u64> {
+    let out: Vec<u64> = [g.part.hash, content.id_hash("indcomplex", OIL_DESK)]
+    for b in OIL_FIELD_BLOCKS { out.push(content.id_hash("indcomplex", b)) }
+    for k in g.kinds { out.push(k.hash) }
+    out
+}
+
+fn kind_of(g: Game, block: u64) -> Option<u32> {
+    for i in 0..g.kinds.len() { if g.kinds[i].hash == block { return .Some(i.to_u32()) } }
+    .None
+}
+
+fn face_from_yaw(yaw: f32) -> u8 {
+    let d = std.f64.floor((yaw.to_f64() + 45.0) / 90.0).to_i64()
+    (((d % 4) + 4) % 4).to_u8()
+}
+
+fn face_of(player: u32) -> u8 needs { marrow.WorldRead } {
+    match ic_host.server_player_pose(player) { .Some(p) => face_from_yaw(p.4), .None => 0 }
+}
+
+/// Puts the whole machine down with its controller at `pos`; false, and nothing changed, when it has no room.
+pub fn place_machine(mut g: Game, kind: u32, pos: ic_work.Pos, face: u8, dim: i32) -> bool
+    needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.work.cell_at(dim, pos) is .Some(_) { return false }
+    let ok = ic_work.can_fit(g.work.t.machines[kind.to_u64()], pos, face,
+        { y => y >= -64 && y < 320 },
+        { x, y, z => is_free(dim, x, y, z) })
+    if ok {
+        let _ = g.work.put(ic_work.Place { kind: kind, pos: pos, face: face, dim: dim })
+        repaint(mut g)
+    }
+    ok
+}
+
+/// Takes up again what waited for its chunk. The game is asked once for each chunk, however much waits there.
+fn paint_loaded(mut g: Game) needs { marrow.WorldRead } {
+    let ready: Vec<(i32, ic_work.Chunk)> = []
+    for at in g.unpainted.keys_view() { if ic_host.is_loaded(at.0, at.1.x << 4, at.1.z << 4) { ready.push(at) } }
+    for at in ready {
+        let .Some(waited) = g.unpainted.remove(at) else { continue }
+        for p in waited.items_view() { g.work.stale.push((at.0, p)) }
+    }
+}
+
+/// Draws the blocks whose look changed. What is not loaded waits until it is.
+fn repaint(mut g: Game) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.work.stale.len() == 0 { return }
+    for one in std.mem.replace(mut g.work.stale, []) {
+        let (dim, p) = one
+        let (x, y, z) = (p.x.to_i32(), p.y.to_i32(), p.z.to_i32())
+        let .Some(name) = g.work.look(dim, p) else { continue }
+        if !ic_host.is_loaded(dim, x, z) {
+            let at = (dim, ic_work.chunk_of(p))
+            let waits: Set<ic_work.Pos> = g.unpainted.remove(at) ?? Set.new()
+            let _ = waits.insert(p)
+            g.unpainted.insert(at, waits)
+        } else if !ic_host.set_named_block(dim, x, y, z, "indcomplex:${name}") {
+            let .Some(c) = g.work.cell_at(dim, p) else { continue }
+            let at = g.work.place_of(c)
+            let b = if at.pos == p { g.kinds[at.kind.to_u64()] } else { g.part }
+            ic_host.set_content_block(dim, x, y, z, b.hash, b.def)
+        }
+    }
+}
+
+// The six sides as the game counts them: down, up, north, south, west, east.
+const SIDE_FACES: [u8; 6] = [ic_work.FACE_DOWN, ic_work.FACE_UP, 0, 2, 3, 1]
+
+/// Which way a new one looks: at the player, but a belt runs the way they look, and a lamp hangs from what
+/// it was put against. `.None` when it cannot hang there.
+fn face_for(def: ic_work.MachineDef, side: u8, player: u8) -> Option<u8> {
+    let hangs = SIDE_FACES[std.num.min(side, 5).to_u64()]
+    match def.role {
+        .Belt => .Some(ic_work.face_opposite(player)),
+        .Light => .Some(if def.h > 1 { player } else { hangs }),
+        .Switch => if hangs < 4 { .Some(hangs) } else { .None },
+        _ => .Some(player),
+    }
+}
+
+/// A lamp or a switch needs a firm face behind it; a lamp also hangs from a chain.
+fn hangs_well(def: ic_work.MachineDef, ev: ic_host.Event) -> bool needs { marrow.WorldRead } {
+    if !(def.role is .Switch || def.role is .Light && def.h == 1) || ic_host.holds_on(ev.dim, ev.x, ev.y, ev.z, ev.face) { return true }
+    def.role is .Light && ev.face == 0 && ic_host.block_name(ev.dim, ev.x, ev.y + 1, ev.z).contains("chain[")
+}
+
+/// Lamps and switches come off with the block they hang on.
+fn lamps_fall(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for side in 0..6u64 {
+        let (dx, dy, dz) = SIDE_STEPS[side]
+        let p = ic_work.Pos.new(ev.x.to_i64() + dx, ev.y.to_i64() + dy, ev.z.to_i64() + dz)
+        let .Some(c) = g.work.cell_at(ev.dim, p) else { continue }
+        let at = g.work.place_of(c)
+        let hung = c.role is .Switch || c.role is .Light && g.work.t.machines[at.kind.to_u64()].h == 1
+        if hung && at.face == SIDE_FACES[side] { let _ = work_break(mut g, ev.dim, p) }
+    }
+}
+
+fn work_place(mut g: Game, ev: ic_host.Event) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(kind) = kind_of(g, ev.block_hash) else { return }
+    let pos = ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    // Our own controller comes by here a second time while the machine is being put down.
+    if g.work.cell_at(ev.dim, pos) is .Some(_) { return }
+    let looks = face_of(ev.player_id)
+    let face = face_for(g.work.t.machines[kind.to_u64()], ev.face, looks)
+    if face is .Some(_) && !hangs_well(g.work.t.machines[kind.to_u64()], ev) { return refuse(mut g) }
+    if face is .Some(f) && place_machine(mut g, kind, pos, f, ev.dim) {
+        if g.work.cell_at(ev.dim, pos) is .Some(c) { g.work.turn_tube(c, looks % 2 == 1) }
+        g.work.belongs(ev.dim, pos, g.trade.account(ev.player_id))
+        if g.work.t.machines[kind.to_u64()].id == "drone_pad" { ic_host.hint(ev.player_id, "Drone pad registered. Purchases will be flown in here.") }
+        repaint(mut g)
+        if g.work.t.machines[kind.to_u64()].id == "oil_pumpjack" && on_oil_pad(g.work.t, ev.dim, pos.x, pos.z) {
+            let _ = ic_host.tell(ev.player_id, "This is the refinery ground, use the field. A pumpjack here gets no sure oil and stops the builders.")
+        }
+        return
+    }
+    refuse(mut g)
+    let _ = ic_host.tell(ev.player_id, if face is .None { "A switch goes on a wall." } else { ic_work.fit_message(g.work.t.machines[kind.to_u64()]) })
+}
+
+fn work_break(mut g: Game, dim: i32, pos: ic_work.Pos) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(c) = g.work.cell_at(dim, pos) else { return false }
+    g.scene.remove(work_prop_id(g.work.place_of(c)))
+    goods_gone(mut g, c)
+    let gone = g.work.take_down(c)
+    for b in gone.blocks { let _ = ic_host.set_block(dim, b.x.to_i32(), b.y.to_i32(), b.z.to_i32(), 0) }
+    for st in gone.drops { drop_held(dim, pos.x.to_i32(), pos.y.to_i32(), pos.z.to_i32(), held_of(g, st)) }
+    for st in gone.lasting { ic_host.drop_lasting(dim, pos.x.to_i32(), pos.y.to_i32(), pos.z.to_i32(), ic_market.item_key(g.work.t.items.ids[st.id.to_u64()]), held_of(g, st)) }
+    true
+}
+
+fn work_prop_id(at: ic_work.Place) -> u64 {
+    ic_scene.block_prop_id(Area.Work.number(), at.dim, at.pos.x, at.pos.y, at.pos.z)
+}
+
+fn work_use(mut g: Game, ev: ic_host.Event) -> (bool, Option<View>) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let pos = ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    if ev.block_hash == content.id_hash("indcomplex", OIL_DESK) {
+        if ev.dim == 0 && ic_work.plot_row_at(g.work.t, pos.x, pos.z) is .Some(row) { return (true, .Some(plot_view(row))) }
+        let _ = ic_host.tell(ev.player_id, "This desk belongs to no oil plot.")
+        return (true, .None)
+    }
+    if OIL_FIELD_BLOCKS.any({ b => ev.block_hash == content.id_hash("indcomplex", b) }) { return (true, oil_use(mut g, ev)) }
+    let .Some(c) = g.work.cell_at(ev.dim, pos) else { return (false, .None) }
+    // The missile truck stands here as a machine, but it is the fight area that knows what it does.
+    let whole = g.work.place_of(c)
+    if g.kinds[whole.kind.to_u64()].hash == item_hash("missile_launcher") { return (true, launcher_use(mut g, ev.player_id, whole)) }
+    if g.kinds[whole.kind.to_u64()].hash == item_hash("launch_pad") { return (true, pad_use(mut g, ev.player_id, whole)) }
+    let slot = ic_host.selected_slot(ev.player_id)
+    let raw = ic_host.player_stack_get(ev.player_id, slot)
+    let sneak = ev.flags & ic_host.FLAG_SNEAK != 0
+    // Sneaking with something in the hand is for building against it.
+    if sneak && raw.count > 0 { return (false, .None) }
+    let held = stack_of(g, raw)
+    let did = g.work.touch(c, ic_work.Hand { who: "${ev.player_id}", key: g.trade.account(ev.player_id), held: held, sneak: sneak })
+    if did.then == .Pass { return (false, .None) }
+    // A generator shows at once how far it reaches.
+    if did.then == .Open && c.role == .Generator { let _ = range_ask(mut g, ev.player_id, c.idx) }
+    if did.then == .Open { return (true, .Some(View { area: .Work, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z })) }
+    if did.take > 0 {
+        let left = held.count - did.take
+        let next = if left > 0 { held.with_count(left) } else { did.back }
+        let h = held_of(g, next)
+        let _ = ic_host.set_player_stack_meta(ev.player_id, slot, h.bits, h.count, h.meta)
+        if left > 0 && !did.back.is_empty() { drop_held(ev.dim, ev.x, ev.y, ev.z, held_of(g, did.back)) }
+    }
+    if did.noise != "" { ic_host.noise(did.noise, ev.dim, ev.x.to_f64() + 0.5, ev.y.to_f64() + 0.5, ev.z.to_f64() + 0.5, did.volume, did.pitch) }
+    let _ = ic_host.tell(ev.player_id, did.said)
+    repaint(mut g)
+    (true, .None)
+}
+
+fn Crowd.near(c: Crowd, dim: i32, p: ic_work.Pos) -> bool {
+    for i in 0..c.count {
+        let (dx, dy, dz) = (p.x - c.xs[i], p.y - c.ys[i], p.z - c.zs[i])
+        if dim == c.dims[i] && dx * dx + dy * dy + dz * dz <= TICK_RADIUS * TICK_RADIUS { return true }
+    }
+    false
+}
+
+/// Whose ground is whose, for power, racks and robots.
+fn know_land(mut g: Game) {
+    if g.work.time % 40 == 5 { know_reactors(mut g) }
+    if g.work.time % 40 != 5 || g.work.claims.len() == 0 && g.realty.land.deeds.len() == 0 { return }
+    grid_claims(mut g)
+    know_site_power(mut g)
+}
+
+const SMALL_LOT_SAID: i64 = 640
+/// A static fire stand may also stand on a deed, this close to a flame deflector of its owner.
+const STAND_BLOCKS: i64 = 16
+
+/// Tells the aerospace machines how big the lot is that they stand on, and players near why one does not start.
+fn know_lots(mut g: Game) {
+    if g.work.time % 40 != 6 { return }
+    for i in 0..g.work.machines.len() {
+        let def = g.work.t.machines[g.work.machines[i].kind.to_u64()]
+        if def.lot_rank == 0 { continue }
+        let (dim, pos) = (g.work.machines[i].dim, g.work.machines[i].pos)
+        let have: i64 = -1
+        let on = "no lot"
+        for lot in g.realty.land.lots {
+            if !lot.area.has(pos.x, pos.z) { continue }
+            have = if lot.tier >= 0 { lot.tier } else { lot_rank(lot.kind) }
+            on = "a lot that is too small"
+            break
+        }
+        // inside a finished plant it runs without such a lot
+        if dim == 0 { have = std.num.max(have, ic_build.rank_at(g.build.firms.jobs, ic_build.Place { x: pos.x, y: pos.y, z: pos.z }).to_i64()) }
+        if def.id == "static_fire_stand" && have < def.lot_rank.to_i64() && dim == 0 && g.work.lot_of(g.work.place_of(ic_work.Cell { role: .Machine, idx: i })) is .Some(claim) {
+            if g.cosmos.space.site.count(ic_space.Pos { x: pos.x, y: pos.y, z: pos.z }, g.work.claims[claim].owner, .Deflector, 0, STAND_BLOCKS) > 0 { have = def.lot_rank.to_i64() }
+        }
+        g.work.machines[i].lot_rank = std.num.max(have, 0).to_u8()
+        if have < def.lot_rank.to_i64() && g.work.machines[i].status == ic_work.ST_LOT_SMALL && g.work.time % SMALL_LOT_SAID == 6 {
+            g.work.notices.push(ic_work.Notice { to: "", dim: dim, pos: pos, range: 24, text: "The ${def.display} stands on ${on}. ${def.lot_text}." })
+        }
+    }
+}
+
+/// Does what stands there run: near a player, or on a site kept awake?
+fn runs(c: Crowd, awake: Map<ic_work.Chunk, bool>, dim: i32, p: ic_work.Pos) -> bool {
+    c.near(dim, p) || dim == 0 && awake.len() > 0 && awake.lookup(ic_work.chunk_of(p)) == .Some(true)
+}
+
+/// Asks for the chunks where work goes on without a player near, every second for as long as it does.
+fn hold_sites(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.work.time % 20 != 3 { return }
+    g.awake = Map.new()
+    for c in sites_of(g.work, g.trade) {
+        ic_host.keep_chunk(0, c.x, c.z)
+        if ic_host.is_loaded(0, c.x << 4, c.z << 4) { g.awake.insert(c, true) }
+    }
+    for c in depot_chunks(g) { ic_host.keep_chunk(0, c.x, c.z) }
+    for c in oil_chunks(g) { ic_host.keep_chunk(0, c.x, c.z) }
+}
+
+fn sites_of(w: ic_work.Work, t: Trade) -> Vec<ic_work.Chunk> {
+    w.awake({ who => {
+        for player in t.accounts.keys_view() { if t.accounts.lookup(player) is .Some(key) && w.same_side(key, who) { return true } }
+        false
+    } })
+}
+
+fn Crowd.place(c: Crowd, who: str) -> Option<(i32, ic_work.Pos)> {
+    for i in 0..c.count { if "${c.ids[i]}" == who { return .Some((c.dims[i], ic_work.Pos.new(c.xs[i], c.ys[i], c.zs[i]))) } }
+    .None
+}
+
+fn tell_notices(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.work.notices.len() == 0 { return }
+    for n in std.mem.replace(mut g.work.notices, []) {
+        for i in 0..c.count {
+            let hears = if n.to.contains(":") { g.trade.rank(n.to, g.trade.accounts.lookup(c.ids[i]) ?? 0) >= ic_market.PARTNER } else if n.to.len() > 0 { "${c.ids[i]}" == n.to } else { c.dims[i] == n.dim && n.pos.dist_sqr(ic_work.Pos.new(c.xs[i], c.ys[i], c.zs[i])) < n.range * n.range }
+            if hears { let _ = ic_host.tell(c.ids[i], n.text) }
+            if hears && n.win { ring(c.ids[i], true) }
+        }
+    }
+}
+
+fn work_tick(mut g: Game, c: Crowd) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if !g.items_known { learn_items(mut g) }
+    g.work.time += 1
+    g.work.day_time += 1
+    if ic_host.sky() is .Some((time, rain, thunder)) {
+        g.work.day_time = time
+        g.work.raining = rain
+        g.work.thundering = thunder
+    }
+    work_purses(mut g)
+    let unit = state_of(mut g, AIR_UNIT) ?? ic_host.UNLOADED - 1 // before the game told us its blocks: none
+    know_land(mut g)
+    know_lots(mut g)
+    hold_sites(mut g)
+    learn_chests(mut g)
+    let awake = std.mem.replace(mut g.awake, Map.new())
+    for (dim, p) in g.work.chests_due({ dim, p => runs(c, awake, dim, p) }) { open_chest(mut g, dim, p) }
+    g.work.tick({ dim, p => runs(c, awake, dim, p) }, { dim, p => ic_host.get_block(dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32()) == 0 },
+        { dim, p => ic_host.sees_sky(dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32()) }, { dim, p, far => clean_room(dim, p, far, unit) },
+        { t, x, z => biome_worth(t, x, z, (x, z)) })
+    g.awake = awake
+    close_chests(mut g)
+    plots_time(mut g, c)
+    host_servers(mut g.work, g.trade)
+    robots_go(mut g, c)
+    kits_go(mut g)
+    staff_go(mut g, c)
+    work_books(mut g, 0)
+    for s in ic_work.sabotage_tick(mut g.work, { who => c.place(who) }) { town_cut(mut g, c, s) }
+    tell_notices(mut g, c)
+    if g.work.time % 40 == 0 { paint_loaded(mut g) }
+    repaint(mut g)
+    show_all(mut g)
+    store_signals(mut g)
+    for n in g.work.noises {
+        let (x, y, z) = (n.pos.x.to_f64() + 0.5, n.pos.y.to_f64() + 0.5, n.pos.z.to_f64() + 0.5)
+        let (sound, puff) = (n.sound.name(), n.puff.name())
+        if sound.len() > 0 { ic_host.noise(sound, n.dim, x, y, z, n.volume, n.pitch, if n.sound is .Rotors { .Neutral } else { .Blocks }) }
+        if puff.len() > 0 { ic_host.puff(puff, n.dim, (x, y - 0.1, z), (0.3, 0.1, 0.3), 0.02, if sound.len() > 0 { 8 } else { 2 }) }
+    }
+    g.work.noises.clear()
+    belts_pick(mut g, c)
+    if g.work.dropped.len() == 0 { return }
+    for d in std.mem.replace(mut g.work.dropped, []) { drop_held(d.dim, d.pos.x.to_i32(), d.pos.y.to_i32(), d.pos.z.to_i32(), held_of(g, d.stack)) }
+}
+
+/// Belts take up what lies on them, a tray at a time. The world is asked once for all belts of a chunk.
+fn belts_pick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.work.belts.len() == 0 { return }
+    g.work.know_belt_areas()
+    for i in 0..g.work.belt_areas.len() {
+        let a = g.work.belt_areas[i]
+        if (g.work.time + i.to_i64()) % 5 != 0 || !runs(c, g.awake, a.dim, ic_work.Pos.new(a.x + 8, (a.low + a.high) / 2, a.z + 8)) { continue }
+        for f in ic_host.fallen(a.dim, [a.x.to_f64(), a.low.to_f64(), a.z.to_f64()], [a.x.to_f64() + 16.0, a.high.to_f64() + 1.45, a.z.to_f64() + 16.0]) {
+            let .Some((belt, start)) = g.work.belt_under(a.dim, f.at) else { continue }
+            let st = stack_of(g, f.what)
+            if st.is_empty() { continue }
+            // Only what the world really gave up is put on the belt.
+            let got = ic_host.fallen_take(f.id, std.num.min(st.count, ic_work.TRAY))
+            if got.count > 0 { g.work.belts[belt].lay(st.with_count(got.count), start) }
+        }
+    }
+}
+
+/// Puts everything that is drawn as a model on the stage, a quarter of it each tick.
+fn show_all(mut g: Game) {
+    for role in ic_work.ROLES {
+        for i in 0..g.work.count_of(role) {
+            if g.clock == 1 || (g.clock + i) % SHOW_TICKS == 0 { show_one(mut g, ic_work.Cell { role: role, idx: i }) }
+        }
+    }
+}
+
+/// A machine as a prop: it stands on the middle of its controller, `yaw` is its face, flag 1 means it works
+/// and 2 that it has power. `look` is its brand, and from bit 3 on what a 3D printer or a big machine makes. `phase` is the count of cycles so far, its fraction how far this one is.
+fn show_one(mut g: Game, c: ic_work.Cell) {
+    let at = g.work.place_of(c)
+    let block = g.kinds[at.kind.to_u64()]
+    if block.model == 0 { return }
+    let m = g.work.motion(c) ?? ic_work.Motion {}
+    let id = work_prop_id(at)
+    let part = 0u32
+    if c.role == .Machine {
+        let job = g.work.machines[c.idx].job_of(g.work.t)
+        if job != u32.MAX { part = ic_mesh.made_number(g.work.t.jobs[job.to_u64()].id) }
+    }
+    // What is no machine to the scene but a thing looks the other way and has a thing's flags.
+    let thing = block.turn != 0.0
+    g.scene.put(id, dressed(g, c, at, id, ic_scene.Prop {
+        model: block.model, look: m.brand.to_u32() | (part << 3u32),
+        flags: (if thing { if m.on { ic_mesh.MF_ENGINE } else { 0 } } else { (if m.on { 1 } else { 0 }) | (if m.powered { 2 } else { 0 }) }) | m.metal.to_u32() << METAL_BITS,
+        dim: at.dim, x: at.pos.x.to_f64() + 0.5, y: at.pos.y.to_f64(), z: at.pos.z.to_f64() + 0.5,
+        yaw: at.face.to_f64() / 4.0 + block.turn, phase: m.cycles,
+        spin: if m.on && m.ticks > 0 { 20.0 / m.ticks.to_f64() } else { 0.0 },
+    }))
+    if c.role == .Belt { show_trays(mut g, c.idx, at) } else if c.role == .Store { show_stock(mut g, c.idx, at) }
+}
+
+fn work_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let t = load_embedded_tables(ic_work.saved_items(data)?)
+    g.work = ic_work.Work.load(move t, move data)?
+    g.item_of = items_by_hash(g.work.t)
+    g.items_known = false
+}
+
+fn items_by_hash(t: ic_work.Tables) -> Map<u64, u32> {
+    let out: Map<u64, u32> = Map.new()
+    for i in 1..t.items.hashes.len() {
+        let h = t.items.hashes[i]
+        out.insert(h, i.to_u32())
+        // The packed form the game uses for stacks it has not seen a name for.
+        out.insert(content.canonical_fold_id28(h).to_u64() << 32, i.to_u32())
+    }
+    out
+}
+
+/// The machine a screen is about, looked up afresh each time: numbers shift when another one is broken.
+fn work_cell(g: Game, v: View) -> Option<ic_work.Cell> { if v.kind == APP_BAG { g.work.cell_at(ic_work.BAG_DIM, ic_work.Pos.new(v.id, 0, 0)) } else { g.work.cell_at(v.dim, ic_work.Pos.new(v.x.to_i64(), v.y.to_i64(), v.z.to_i64())) } }
+
+fn work_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == APP_PLOT { return plot_page(mut g, player, v) }
+    if v.kind == APP_OIL { return oil_app(mut g, player, v) }
+    if v.kind == APP_BOT || v.kind == APP_SHOP || v.kind == APP_STAFF { return robot_page(mut g, player, v) }
+    let .Some(c) = work_cell(g, v) else { return .None }
+    if v.kind == APP_BAG && !has_bag(g, player, v.id) { return .None }
+    if c.role == .Arm { arm_looks(mut g, c.idx) }
+    let page = g.work.page(c, v.tab)
+    if v.anchored { office_buttons(mut g, player, v, c, mut page) }
+    if c.role == .Machine {
+        let job = g.work.machines[c.idx].job_of(g.work.t)
+        let need = if job == u32.MAX { 0 } else { g.trade.market.job_rep(g.work.t.items.ids[g.work.t.jobs[job.to_u64()].output.to_u64()]) }
+        let has = g.trade.market.rep(g.trade.account(player))
+        if need > 0 { page.row("Reputation needed", "$need (${g.trade.market.tier_name(need)}+), you have $has", if need > has { .Bad } else { .Good }) }
+        crew_page(mut g, player, c.idx, mut page)
+    }
+    arm_looked(mut g)
+    craft_page(g, v, mut page)
+    .Some(page)
+}
+
+fn work_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == APP_PLOT { return plot_act(mut g, player, v, act) }
+    if v.kind == APP_OIL { return oil_app_act(mut g, player, v, act) }
+    if v.kind == APP_BOT || v.kind == APP_SHOP || v.kind == APP_STAFF { return robot_act(mut g, player, v, act) }
+    let .Some(c) = work_cell(g, v) else { return "" }
+    if c.role == .Generator && act.verb == ic_work.DO_SHOW_RANGE { return range_ask(mut g, player, c.idx) }
+    if office_button(mut g, player, v, act) { return "" }
+    if c.role == .Cnc {
+        if files_act(mut g, player, v, act) is .Some(said) { return said }
+        if act.verb == ic_work.DO_BOOK { return match carried_book(player) { .Some(text) => g.work.write_program(c.idx, "", text), .None => NO_BOOK } }
+    }
+    if c.role != .Machine {
+        if c.role == .Arm { arm_looks(mut g, c.idx) }
+        if c.role == .Node && act.verb == ic_work.DO_ASSEMBLE { return bench_done(mut g, player, c.idx) }
+        let said = g.work.act(c, act)
+        arm_looked(mut g)
+        return said
+    }
+    if act.verb == ic_work.DO_HIRE_CREW { return if act.a == ic_work.WELDER.to_i64() || act.a == ic_work.TECH.to_i64() { hire_crew(mut g, player, c.idx, act.a.to_u64()) } else { "" } }
+    let was = g.work.machines[c.idx].job
+    let said = g.work.act(c, act)
+    let why = licence_stops(mut g, player, v.dim, ic_work.Pos.new(v.x.to_i64(), v.y.to_i64(), v.z.to_i64()), c.idx, was)
+    if why == "" { said } else { why }
+}
+
+/// From far away a screen shows what lies in it, and nothing can be moved.
+fn work_slots(g: Game, v: View) -> u64 {
+    if !v.anchored && v.kind != APP_BAG { return 0 }
+    let .Some(c) = work_cell(g, v) else { return 0 }
+    g.work.slot_count(c)
+}
+
+fn work_get(g: Game, v: View, slot: u64) -> ic_host.StackInfo needs { marrow.WorldWrite } {
+    let .Some(c) = work_cell(g, v) else { return ic_host.StackInfo {} }
+    if craft_place(g, v, slot) is .Some((bin, k)) { return held_of(g, in_place(g, bin, k)) }
+    if slot >= g.work.slot_count(c) { return ic_host.StackInfo {} }
+    held_of(g, g.work.slot(c, slot))
+}
+
+fn work_set(mut g: Game, v: View, slot: u64, h: ic_host.StackInfo) needs { marrow.WorldRead } {
+    let .Some(c) = work_cell(g, v) else { return }
+    let st = stack_of(g, h)
+    if craft_place(g, v, slot) is .Some((bin, k)) { set_place(mut g, bin, k, st) } else { g.work.set_slot(c, slot, st) }
+}
+
+fn work_room(g: Game, v: View, slot: u64, h: ic_host.StackInfo) -> u32 needs { marrow.WorldRead } {
+    let .Some(c) = work_cell(g, v) else { return 0 }
+    let st = stack_of(g, h)
+    if craft_place(g, v, slot) is .Some(_) { return if st.is_empty() { 0 } else { g.work.t.items.max_stack[st.id.to_u64()] } }
+    g.work.slot_room(c, slot, st)
+}
+
+fn work_first(g: Game, v: View, h: ic_host.StackInfo) -> u64 needs { marrow.WorldRead } {
+    let .Some(c) = work_cell(g, v) else { return 0 }
+    g.work.first_slot(c, stack_of(g, h))
+}
+
+// ---- our items and the game's ----
+
+fn held_of(g: Game, s: ic_work.Stack) -> ic_host.StackInfo needs { marrow.WorldWrite } {
+    if s.is_empty() { return ic_host.StackInfo {} }
+    ic_host.StackInfo { bits: g.work.t.items.hashes[s.id.to_u64()], count: s.count, meta: ic_host.stack_meta_about(s.grade, s.inspected, s.wear, g.work.about(s)) }
+}
+
+/// The data of an item that was kept outside of `work`, by its hash.
+fn meta_of(g: Game, item: u64, grade: i8, inspected: bool, wear: u16) -> u32 needs { marrow.WorldWrite } {
+    let .Some(id) = g.item_of.lookup(item) else { return ic_host.stack_meta_write(grade, inspected, wear) }
+    ic_host.stack_meta_about(grade, inspected, wear, g.work.about(ic_work.Stack { wear: wear, ..ic_work.Stack.of(id, 1) }))
+}
+
+/// What fell out of wrecked vehicles and ships since the last tick.
+fn spill_cargo(mut g: Game) needs { marrow.WorldWrite } {
+    if g.garage.spilled.len() == 0 { return }
+    for (dim, x, y, z, c) in std.mem.take(mut g.garage.spilled) { ic_host.drop_item_meta(dim, x, y, z, c.item, c.count, meta_of(g, c.item, c.grade, c.inspected, c.wear)) }
+}
+
+/// Empty for anything a machine could not give back as it was: items we do not know, or with data of their own.
+fn stack_of(g: Game, h: ic_host.StackInfo) -> ic_work.Stack needs { marrow.WorldRead } {
+    let .Some(id) = g.item_of.lookup(h.bits) else { return ic_work.Stack.empty() }
+    if h.meta == 0 { return ic_work.Stack.of(id, h.count) }
+    match ic_host.stack_meta_read(h.meta) {
+        .Some((grade, inspected, wear)) => ic_work.Stack { id: id, count: h.count, wear: wear, grade: grade, inspected: inspected },
+        .None => ic_work.Stack.empty(),
+    }
+}
+
+/// The same, and empty too for a graded part with a price, a brand or a name on it that `held_of` would not write again.
+fn whole_of(g: Game, h: ic_host.StackInfo) -> ic_work.Stack needs { marrow.WorldRead } {
+    let s = stack_of(g, h)
+    if s.is_empty() || ic_host.stack_meta_is(h.meta, s.grade, s.inspected, s.wear, g.work.about(s)) { s } else { ic_work.Stack.empty() }
+}
+
+/// How a stack of the player's looks on a screen, ours or not.
+fn look_of(g: Game, h: ic_host.StackInfo) -> ic_ui.Stack needs { marrow.WorldRead } {
+    if h.count == 0 { return ic_ui.Stack {} }
+    let s = stack_of(g, h)
+    if s.is_empty() { return ic_ui.Stack { item: h.bits, count: h.count } }
+    g.work.t.shown(s)
+}

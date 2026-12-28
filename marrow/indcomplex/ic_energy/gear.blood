@@ -1,0 +1,307 @@
+namespace ic_energy
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Mining gear: what a blast clears, the vein a jackhammer takes, what the ore scanner tells, and the drill rig.
+// Blocks are asked for by name, so nothing here needs the game.
+
+// ---- blasting ----
+
+pub const STICK_RADIUS: f64 = 3.2
+pub const CHARGE_RADIUS: f64 = 5.4
+pub const STICK_FUSE: i64 = 50
+/// A detonator holds this many charges, reaches this far, and fires them one after the other.
+pub const MOST_CHARGES: u64 = 8
+pub const FIRE_BLOCKS: i64 = 96
+pub const FIRST_CHARGE: i64 = 4
+pub const NEXT_CHARGE: i64 = 6
+
+/// Suspicious sand stays: what is buried in it would be gone.
+const SOFT: [str; 23] = ["dirt", "grass_block", "podzol", "coarse_dirt", "mycelium", "rooted_dirt", "moss_block", "mud", "muddy_mangrove_roots", "sand", "red_sand", "gravel", "clay",
+    "calcite", "dripstone_block", "sandstone", "red_sandstone", "terracotta", "stone", "granite", "diorite", "andesite", "tuff"]
+
+/// Rock and earth go in a blast. Ore never does.
+pub fn breakable(name: str) -> bool {
+    if !name.starts_with("minecraft:") { return false }
+    let id = name.replace("minecraft:", "")
+    id == "deepslate" || SOFT.any({ s => id == s }) || id.ends_with("_terracotta") && !id.ends_with("_glazed_terracotta")
+}
+
+/// The places a blast of this size reaches, from its middle; its edge is ragged.
+pub fn blast_cells(radius: f64, mut rng: ic_core.Rng) -> Vec<(i64, i64, i64)> {
+    let out: Vec<(i64, i64, i64)> = []
+    let r = std.f64.ceil(radius).to_i64()
+    for x in -r..r + 1 {
+        for y in -r..r + 1 {
+            for z in -r..r + 1 { if std.f64.sqrt((x * x + y * y + z * z).to_f64()) <= radius - rng.next_f64() * 0.7 { out.push((x, y, z)) } }
+        }
+    }
+    out
+}
+
+/// What a blast does to somebody this far from it.
+pub fn blast_harm(far: f64, radius: f64) -> f64 {
+    let harm = std.num.clamp(10.0 * (1.0 - far / (radius + 1.5)), 0.0, 10.0)
+    if harm > 0.5 { harm } else { 0.0 }
+}
+
+// ---- the jackhammer ----
+
+pub const HAMMER_FULL: i64 = 3000
+pub const HAMMER_COST: i64 = 12
+/// One hit on ore takes this many blocks of the vein, the one that was hit among them.
+const VEIN: u64 = 5
+
+fn ore_kind(name: str) -> str { name.replace("deepslate_", "") }
+
+/// The other blocks of the vein that come with the one at `start`, nearest first.
+pub fn vein(start: ic_work.Pos, name: str, charge: i64, name_at: (ic_work.Pos) -> str) -> Vec<ic_work.Pos> {
+    let out: Vec<ic_work.Pos> = []
+    if !is_ore_block(name) { return out }
+    let seen: Vec<ic_work.Pos> = [start]
+    let next: u64 = 0
+    while next < seen.len() {
+        let at = seen[next]
+        next += 1
+        for z in -1i64..2 {
+            for y in -1i64..2 {
+                for x in -1i64..2 {
+                    if out.len() + 1 >= VEIN || charge <= (out.len().to_i64() + 1) * HAMMER_COST { return out }
+                    let q = at.offset(x, y, z)
+                    if seen.contains(q) || ore_kind(name_at(q)) != ore_kind(name) { continue }
+                    seen.push(q)
+                    out.push(q)
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---- the ore scanner ----
+
+pub const SCAN_BLOCKS: i64 = 14
+pub const SCAN_COST: i64 = 150
+const SCAN_LINES: u64 = 8
+
+struct Found { name: str, count: i64, far: i64, at: (i64, i64, i64) }
+
+/// What the scanner writes: each ore, how much of it, and where the nearest is. `title` is what a block is called, "" for one of the game itself.
+pub fn scan(from: ic_work.Pos, name_at: (ic_work.Pos) -> str, title: (str) -> str) -> Vec<str> {
+    let found: Vec<Found> = []
+    for x in -SCAN_BLOCKS..SCAN_BLOCKS + 1 {
+        for y in -SCAN_BLOCKS..SCAN_BLOCKS + 1 {
+            for z in -SCAN_BLOCKS..SCAN_BLOCKS + 1 {
+                let name = name_at(from.offset(x, y, z))
+                if !is_ore_block(name) { continue }
+                let far = x * x + y * y + z * z
+                let i = found.find_index({ f => f.name == name }) ?? found.len()
+                if i == found.len() { found.push(Found { name: name, count: 0, far: far, at: (x, y, z) }) }
+                found[i].count += 1
+                if far < found[i].far {
+                    found[i].far = far
+                    found[i].at = (x, y, z)
+                }
+            }
+        }
+    }
+    if found.is_empty() { return ["Ore scan ($SCAN_BLOCKS blocks): nothing here."] }
+    found.sort_by() { a, b => a.far.cmp(b.far) }
+    let out: Vec<str> = ["Ore scan ($SCAN_BLOCKS blocks):"]
+    for i in 0..std.num.min(found.len(), SCAN_LINES) {
+        let f = found[i]
+        let (x, y, z) = f.at
+        let way = "${if z < -1 { "N" } else if z > 1 { "S" } else { "" }}${if x > 1 { "E" } else if x < -1 { "W" } else { "" }}"
+        let high = if y > 1 { "$y up" } else if y < -1 { "${-y} down" } else { "level" }
+        let known = title(f.name)
+        out.push(" ${f.count}x ${if known == "" { nice(f.name.replace("indcomplex:", "")) } else { known }}: nearest ${round(std.f64.sqrt(f.far.to_f64()))} blocks ${if way == "" { "" } else { "$way " }}$high")
+    }
+    out
+}
+
+// ---- thrown dynamite ----
+
+/// A lit stick in the air or on the ground.
+@derive(Copy)
+pub struct Stick {
+    pub id: u64
+    pub dim: i32
+    pub owner: u32
+    pub at: [f64; 3]
+    pub speed: [f64; 3]
+    pub fuse: i64
+}
+
+const THROW: f64 = 0.9
+const SCATTER: f64 = 0.0172275
+
+/// How a stick leaves the hand: four degrees above the look, never exactly the same way, and with the speed of who throws it.
+pub fn thrown(look: [f64; 3], moves: [f64; 3], grounded: bool, mut rng: ic_core.Rng) -> [f64; 3] {
+    let flat = std.f64.sqrt(look[0] * look[0] + look[2] * look[2])
+    let up = std.f64.sin(std.f64.atan2(look[1], flat) + 4.0 / 57.29577951308232)
+    let long = std.f64.sqrt(flat * flat + up * up)
+    let way: [f64; 3] = if long < 0.001 { [0.0, -1.0, 0.0] } else { [look[0] / long, up / long, look[2] / long] }
+    for k in 0..3u64 { way[k] = (way[k] + SCATTER * (rng.next_f64() - rng.next_f64())) * THROW + if k == 1 && grounded { 0.0 } else { moves[k] } }
+    way
+}
+
+/// One tick. `face` is the way the block looks that it runs into, if it does; water slows it. True when it bounced.
+pub fn Stick.fly(mut s: Stick, face: Option<[f64; 3]>, wet: bool) -> bool {
+    s.fuse -= 1
+    let hard = false
+    if face is .Some(n) {
+        let into = s.speed[0] * n[0] + s.speed[1] * n[1] + s.speed[2] * n[2]
+        hard = std.f64.abs(into) > 0.06
+        for k in 0..3u64 { s.speed[k] = (s.speed[k] - n[k] * 2.0 * into) * 0.3 }
+        if n[1] != 0.0 && std.f64.abs(s.speed[1]) < 0.06 { s.speed = [s.speed[0] * 0.5, 0.0, s.speed[2] * 0.5] }
+    }
+    for k in 0..3u64 {
+        s.at[k] += s.speed[k]
+        s.speed[k] *= if wet { 0.8 } else { 0.99 }
+    }
+    s.speed[1] -= 0.05
+    hard
+}
+
+// ---- the detonator ----
+
+@derive(Copy, Eq, bind.Pack)
+pub struct ChargeSpot { pub dim: i32, pub x: i64, pub y: i64, pub z: i64 }
+
+/// The charges one detonator is linked to; its number is on the item.
+@derive(Eq, bind.Pack)
+pub struct Detonator { pub id: i64, pub links: Vec<ChargeSpot> }
+
+pub fn Detonator.link(mut d: Detonator, at: ChargeSpot) -> str {
+    if d.links.contains(at) { return "Charge already linked (${d.links.len()}/$MOST_CHARGES)" }
+    if d.links.len() >= MOST_CHARGES { return "Detonator full ($MOST_CHARGES charges)" }
+    d.links.push(at)
+    "Charge linked (${d.links.len()}/$MOST_CHARGES)"
+}
+
+/// The charges that go off now, each with its wait in ticks. Those too far away stay linked, those that are gone do not.
+pub fn Detonator.fire(mut d: Detonator, from: ChargeSpot, there: (ChargeSpot) -> bool) -> Vec<(ChargeSpot, i64)> {
+    let out: Vec<(ChargeSpot, i64)> = []
+    let kept: Vec<ChargeSpot> = []
+    let wait = FIRST_CHARGE
+    for s in d.links {
+        let (x, y, z) = (s.x - from.x, s.y - from.y, s.z - from.z)
+        if s.dim != from.dim || x * x + y * y + z * z > FIRE_BLOCKS * FIRE_BLOCKS {
+            kept.push(s)
+            continue
+        }
+        if !there(s) { continue }
+        out.push((s, wait))
+        wait += NEXT_CHARGE
+    }
+    d.links = kept
+    out
+}
+
+/// What mining gear has to remember between games.
+@derive(Eq, bind.Pack)
+pub struct GearSave { pub detonators: Vec<Detonator>, pub rigs: Vec<Rig>, pub made: i64 }
+
+/// The two blocks beside the one that was hit, as seen by who hit it.
+pub fn beside(at: ic_work.Pos, eye: [f64; 3], look: [f64; 3]) -> [ic_work.Pos; 2] {
+    let low: [f64; 3] = [at.x.to_f64(), at.y.to_f64(), at.z.to_f64()]
+    // The side the look comes in through is the one it reaches last.
+    let (axis, last) = (1u64, -1.0e9f64)
+    for k in 0..3u64 {
+        if std.f64.abs(look[k]) < 1.0e-9 { continue }
+        let t = (low[k] + (if look[k] > 0.0 { 0.0 } else { 1.0 }) - eye[k]) / look[k]
+        if t > last {
+            axis = k
+            last = t
+        }
+    }
+    let along_x = if axis == 1 { std.f64.abs(look[2]) >= std.f64.abs(look[0]) } else { axis == 2 }
+    if along_x { [at.offset(-1, 0, 0), at.offset(1, 0, 0)] } else { [at.offset(0, 0, -1), at.offset(0, 0, 1)] }
+}
+
+// ---- the drill rig ----
+
+/// It waits 14 ticks between two blocks.
+pub const RIG_PERIOD: i64 = 15
+pub const RIG_COST: i64 = 25
+/// The original gives its bit no life of its own, so the first wear finishes it.
+pub const BIT_USES: i64 = 1
+const RIG_DEPTH: i64 = 120
+const RIG_LOOKS: i64 = 40
+/// Blocks a bit drills before it wears by one.
+const RIG_WEAR: i64 = 8
+
+/// What a block left, by the number of its item.
+@derive(Copy, Eq, bind.Pack)
+pub struct Spoil { pub item: u64, pub count: i64 }
+
+pub fn add_spoil(mut list: Vec<Spoil>, item: u64, count: i64) {
+    match list.find_index({ s => s.item == item }) { .Some(i) => list[i].count += count, .None => list.push(Spoil { item: item, count: count }) }
+}
+
+@derive(Eq, bind.Pack)
+pub struct Rig {
+    pub dim: i32
+    pub x: i64, pub y: i64, pub z: i64
+    /// How worn the bit is, -1 for no bit.
+    pub bit: i64
+    /// Charge in its power cell, -1 for no cell.
+    pub cell: i64
+    /// Drilled goods that found no room yet.
+    pub pending: Vec<Spoil>
+    pub step: i64
+    pub wear: i64
+    pub why: str
+}
+
+pub enum Dig {
+    /// It stands still and says why.
+    Rest
+    /// Still going down through air.
+    Air
+    Block { at: ic_work.Pos }
+}
+
+pub fn Rig.new(dim: i32, at: ic_work.Pos) -> Rig { Rig { dim: dim, x: at.x, y: at.y, z: at.z, bit: -1, cell: -1, pending: [], step: 0, wear: 0, why: "idle" } }
+
+fn Rig.rest(mut r: Rig, why: str) -> Dig {
+    r.why = why.clone()
+    .Rest
+}
+
+/// The next block it takes out, going down layer by layer under itself. `solid` says whether a place can be drilled.
+pub fn Rig.next(mut r: Rig, grid: bool, allowed: bool, floor: i64, solid: (ic_work.Pos) -> bool) -> Dig {
+    if !allowed { return r.rest("not allowed here (protected town)") }
+    if r.bit < 0 { return r.rest("needs a carbide bit") }
+    if !grid && r.cell < RIG_COST { return r.rest(if r.cell < 0 { "needs a Power Cell or grid power" } else { "cell empty" }) }
+    if !r.pending.is_empty() { return r.rest("output full: put a chest next to it") }
+    for _i in 0..RIG_LOOKS {
+        let (layer, column) = (r.step / 9, r.step % 9)
+        if layer >= RIG_DEPTH { return r.rest("finished (max depth)") }
+        let at = ic_work.Pos.new(r.x + column % 3 - 1, r.y - 1 - layer, r.z + column / 3 - 1)
+        if at.y <= floor { return r.rest("finished (bedrock)") }
+        r.step += 1
+        if solid(at) {
+            r.why = "drilling"
+            return .Block { at: at }
+        }
+    }
+    r.why = "drilling (clearing air)"
+    .Air
+}
+
+/// A block was drilled: power and the bit go down. True when the bit broke.
+pub fn Rig.drilled(mut r: Rig, grid: bool, bit_uses: i64) -> bool {
+    if !grid { r.cell -= RIG_COST }
+    r.wear += 1
+    if r.wear < RIG_WEAR { return false }
+    r.wear = 0
+    r.bit += 1
+    if r.bit < bit_uses { return false }
+    r.bit = -1
+    true
+}
+
+pub fn Rig.status(r: Rig, grid: bool, bit_uses: i64, cell_full: i64) -> str {
+    let bit = if r.bit < 0 { "none" } else { "${bit_uses - r.bit} left" }
+    let power = if grid { "town grid" } else if r.cell < 0 { "no cell" } else { "${round(100.0 * r.cell.to_f64() / cell_full.to_f64())}% cell" }
+    "Drill rig: ${r.why} | depth ${r.step / 9} | bit $bit | power $power"
+}

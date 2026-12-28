@@ -1,0 +1,654 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What army vehicles fire, for players and for crews alike: who has which gun, what is loaded, and what a shot does.
+// Shells, rockets and missiles fly in ic_fight. The guns of boats are elsewhere.
+
+const NO_GUN: u8 = 0
+const TANK_GUNS: u8 = 1
+const AUTOCANNON: u8 = 2
+const CHAIN_GUN: u8 = 3
+const SIDE_GUNS: u8 = 4
+const JET_CANNON: u8 = 5
+/// As JET_CANNON, with the missiles behind doors.
+const BAY_CANNON: u8 = 6
+
+/// First byte of what a gunner sends; the second one is the buttons that are down.
+pub const GUNNER_BITS: u8 = 0x10
+const USE_DOWN: u8 = 1
+const MISSILE_DOWN: u8 = 2
+const ATTACK_DOWN: u8 = 4
+
+/// What a kind of vehicle carries: rounds, tank shells or rockets, and guided missiles.
+@derive(Copy)
+struct Mount { gun: u8 = 0, rounds: u32 = 0, second: u32 = 0, missiles: u32 = 0 }
+
+fn rack_of(id: str) -> Mount {
+    match id {
+        "tank" => Mount { gun: TANK_GUNS, rounds: 600, second: 20 },
+        "apc" => Mount { gun: AUTOCANNON, rounds: 300 },
+        "attack_helicopter" => Mount { gun: CHAIN_GUN, rounds: 300, second: 14, missiles: 2 },
+        "transport_helicopter" => Mount { gun: SIDE_GUNS },
+        "fighter_jet" => Mount { gun: JET_CANNON, rounds: 400, missiles: 2 },
+        "stealth_jet" => Mount { gun: BAY_CANNON, rounds: 400, missiles: 4 },
+        _ => Mount {},
+    }
+}
+
+/// What is left in one vehicle, and from which tick on each gun may fire again.
+@derive(Copy, bind.Pack)
+struct Arms { rounds: u32 = 0, second: u32 = 0, missiles: u32 = 0, loose: u32 = 0, gun: u64 = 0, side: u64 = 0, big: u64 = 0, guided: u64 = 0, bay_until: u64 = 0, bay_shots: u64 = 0, bay_by: u32 = 0 }
+
+fn full_arms(r: Mount) -> Arms { Arms { rounds: r.rounds, second: r.second, missiles: r.missiles } }
+
+/// The buttons a gunner holds, and those pressed since the last tick.
+@derive(Copy)
+struct Grip { player: u32, held: u8, pressed: u8 }
+
+const RELOAD_WAIT: u64 = 10
+const ROUNDS_AN_ITEM: u32 = 24
+const MISSILE_REGROW: u64 = 400
+
+fn Garage.rack(g: Garage, i: u64) -> Mount { g.racks[g.m.v[i].profile.to_u64()] }
+
+/// Whether whoever has this seat fires something.
+fn Garage.gun_seat(g: Garage, i: u64, seat: u64) -> bool {
+    let gun = g.rack(i).gun
+    if gun == TANK_GUNS || gun == AUTOCANNON { seat == (if g.m.v[i].extra.passengers.len() > 1 { 1 } else { 0 }) }
+    else if gun == CHAIN_GUN { seat < 2 }
+    else if gun == SIDE_GUNS { seat == 2 || seat == 3 }
+    else { gun != NO_GUN && seat == 0 }
+}
+
+pub fn Garage.gripped(mut g: Garage, player: u32, bits: u8) {
+    for k in 0..g.grips.len() {
+        if g.grips[k].player != player { continue }
+        g.grips[k].pressed |= bits & (bits ^ g.grips[k].held)
+        g.grips[k].held = bits
+        return
+    }
+    if bits != 0 { g.grips.push(Grip { player: player, held: bits, pressed: bits }) }
+}
+
+/// What the instruments say about it, "" for what has no magazines.
+fn Garage.ammo_line(g: Garage, i: u64) -> str {
+    let r = g.rack(i)
+    let a = g.stands[i].arms
+    if r.rounds == 0 { return "" }
+    let line = if r.gun == TANK_GUNS { "SHELLS ${a.second}   MG ${a.rounds}" } else { "ROUNDS ${a.rounds}" }
+    if r.gun == CHAIN_GUN { line.push("   RKT ${a.second}") }
+    if r.missiles > 0 { line.push("   MSL ${a.missiles}") }
+    line
+}
+
+/// A place on the vehicle in blocks of its model: to the left, up and ahead.
+fn Garage.spot_on(g: Garage, i: u64, left: f64, up: f64, ahead: f64) -> ic_fight.Vec3 {
+    let s = g.m.t.model_scale[g.m.v[i].profile.to_u64()]
+    from_hull(ic_fight.vec3(g.m.v[i].x, g.m.v[i].y, g.m.v[i].z), g.m.v[i].yaw, left * s, up * s, ahead * s)
+}
+
+fn from_hull(at: ic_fight.Vec3, yaw: f64, left: f64, up: f64, ahead: f64) -> ic_fight.Vec3 {
+    let (sin, cos) = ic_core.sin_cos(yaw * 0.017453292519943295)
+    ic_fight.vec3(at.x + left * cos - ahead * sin, at.y + up, at.z + left * sin + ahead * cos)
+}
+
+/// The tip of a tank's barrel, and where it points.
+fn Garage.tank_muzzle(g: Garage, i: u64, mth: ic_core.MthTable) -> (ic_fight.Vec3, ic_fight.Vec3) {
+    let world = g.stands[i].turret ?? g.m.v[i].yaw
+    let way = ic_fight.view_vector(mth, (-g.stands[i].aim_pitch).to_f32(), world.to_f32())
+    let hinge = from_hull(g.spot_on(i, 0.0, 1.625, -0.25), world, 0.0, 0.5, 1.25)
+    (ic_fight.vec_add(hinge, ic_fight.vec_scale(way, 5.0)), way)
+}
+
+/// Where a gun that follows its gunner's eyes turns.
+fn Garage.gun_mount(g: Garage, i: u64) -> ic_fight.Vec3 { if g.rack(i).gun == AUTOCANNON { g.spot_on(i, 0.0, 2.25, 0.2) } else { g.spot_on(i, 0.0, 0.33, 2.4) } }
+
+fn Garage.nose(g: Garage, i: u64, mth: ic_core.MthTable) -> ic_fight.Vec3 { ic_fight.view_vector(mth, g.m.v[i].pitch.to_f32(), g.m.v[i].yaw.to_f32()) }
+
+/// One round for a player's gun; `per` is what one item of ammunition gives a gun without a magazine.
+fn Garage.spend(mut g: Garage, i: u64, r: ic_host.Rider, per: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if r.creative { return true }
+    let mag = g.rack(i).rounds > 0
+    let left = if mag { g.stands[i].arms.rounds } else { g.stands[i].arms.loose }
+    if left == 0 {
+        if !has_one(r, our("rifle_ammo"), true) {
+            ic_host.say_bar(r.id, "Out of rifle ammo")
+            return false
+        }
+        left = if mag { std.num.max(per, ROUNDS_AN_ITEM) } else { per }
+    }
+    if mag { g.stands[i].arms.rounds = left - 1 } else { g.stands[i].arms.loose = left - 1 }
+    true
+}
+
+// ---- what a shot hits ----
+
+@derive(Copy)
+struct Shot {
+    /// The vehicle that fires, and the player who does, 0 for a crew.
+    i: u64
+    by: u32
+    from: ic_fight.Vec3
+    way: ic_fight.Vec3
+    far: f64
+    damage: f32
+    pitch: f64
+    /// Too light for a tank's armor.
+    light: bool = false
+}
+
+/// `Hull` is a warship of a nation, which has no entity.
+@derive(Copy, Eq)
+enum Struck { Nothing, Body { id: u64 }, Vehicle { i: u64 }, Hull { id: u64 } }
+
+/// The first thing in the way before `far`, and how far that is.
+fn Game.first_struck(mut g: Game, i: u64, from: ic_fight.Vec3, way: ic_fight.Vec3, far: f64) -> (Struck, f64) needs { marrow.WorldRead } {
+    let dim = g.garage.m.v[i].dim
+    let end = ic_fight.vec_add(from, ic_fight.vec_scale(way, far))
+    let (a, b) = (at3(from), at3(end))
+    let (min, max) = ([0.0f64; 3], [0.0f64; 3])
+    for k in 0..3 {
+        min[k] = std.num.min(a[k], b[k]) - 1.0
+        max[k] = std.num.max(a[k], b[k]) + 1.0
+    }
+    let best = far
+    let out: Struck = .Nothing
+    for j in 0..g.garage.stands.len() {
+        if j == i || g.garage.stands[j].entity == 0 || g.garage.m.v[j].dim != dim || g.garage.same_army(i, j) { continue }
+        let s = g.garage.m.body(j)
+        if line_meets(ic_fight.ClipBox { min_x: s.lo[0], min_y: s.lo[1], min_z: s.lo[2], max_x: s.hi[0], max_y: s.hi[1], max_z: s.hi[2] }, from, way) is .Some(t) && t < best {
+            best = t
+            out = .Vehicle { i: j }
+        }
+        for p in g.garage.stands[j].parts {
+            let b = g.garage.part_box(j, p.row)
+            if line_meets(ic_fight.ClipBox { min_x: b.lo[0], min_y: b.lo[1], min_z: b.lo[2], max_x: b.hi[0], max_y: b.hi[1], max_z: b.hi[2] }, from, way) is .Some(t) && t < best {
+                best = t
+                out = .Vehicle { i: j }
+            }
+        }
+    }
+    ic_host.bodies(dim, min, max, mut g.combat.bodies)
+    for x in g.combat.bodies {
+        if x.dead || !(x.health > 0.0 || g.combat.solid.contains(x.kind)) || (x.player != 0 && g.garage.sits_in(i, x.player)) { continue }
+        let box = ic_fight.ClipBox { min_x: x.min[0], min_y: x.min[1], min_z: x.min[2], max_x: x.max[0], max_y: x.max[1], max_z: x.max[2] }
+        if line_meets(box, from, way) is .Some(t) && t < best && !g.garage.carries(x.id) {
+            best = t
+            out = .Body { id: x.id }
+        }
+    }
+    for h in g.combat.hulls {
+        if h.dim != dim { continue }
+        let box = ic_fight.ClipBox { min_x: h.min[0], min_y: h.min[1], min_z: h.min[2], max_x: h.max[0], max_y: h.max[1], max_z: h.max[2] }
+        if line_meets(box, from, way) is .Some(t) && t < best {
+            best = t
+            out = .Hull { id: h.id }
+        }
+    }
+    (out, best)
+}
+
+/// Whether an entity is one of a vehicle of ours.
+fn Garage.carries(g: Garage, id: u64) -> bool {
+    for s in g.stands {
+        if s.entity == id || s.live == id { return true }
+        for p in s.parts { if p.entity == id || p.live == id { return true } }
+    }
+    false
+}
+
+fn Garage.sits_in(g: Garage, i: u64, player: u32) -> bool {
+    for key in g.m.v[i].extra.passengers { if g.rider_of(key) is .Some(r) && r.id == player { return true } }
+    false
+}
+
+fn Garage.same_army(g: Garage, i: u64, j: u64) -> bool {
+    g.m.v[i].extra.faction.len() > 0 && !g.m.v[j].extra.stolen && g.m.v[j].extra.faction == g.m.v[i].extra.faction
+}
+
+/// One bullet: as far as the first block, and hurts the first thing before it.
+fn Game.bullet(mut g: Game, s: Shot, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let dim = g.garage.m.v[s.i].dim
+    let (far, what): (f64, u8) = (s.far, 0)
+    if ic_host.block_ray(dim, at3(s.from), at3(s.way), far) is .Some((p, _face)) {
+        far = ic_fight.vec_len(ic_fight.vec_sub(v3(p), s.from))
+        what = 1
+    }
+    let (struck, near) = g.first_struck(s.i, s.from, s.way, far)
+    match struck {
+        .Nothing => {},
+        .Body { id } => {
+            what = 2
+            g.combat.strike(id, ic_host.player_of(id), "indcomplex:bullet", s.damage, s.by, .Nobody)
+            if s.by != 0 { g.combat.hitters.push(s.by) }
+            if s.by != 0 { g.combat.marks.push(Mark { player: s.by, target: id, head: false, until: g.clock + MARK_TICKS }) }
+        },
+        .Vehicle { i } => {
+            what = 2
+            let _ = g.garage.harm(mut g.scene, i, s.damage.to_f64(), s.by, .Some((s.from.x, s.from.y, s.from.z)), s.light)
+        },
+        .Hull { id } => {
+            what = 2
+            g.combat.hull_hits.push((id, s.damage, s.by))
+        },
+    }
+    let to = ic_fight.vec_add(s.from, ic_fight.vec_scale(s.way, near))
+    if what == 2 { ic_host.puff("minecraft:crit", dim, (to.x, to.y, to.z), (0.1, 0.1, 0.1), 0.1, 4) }
+    ic_host.puff("minecraft:flame", dim, (s.from.x, s.from.y, s.from.z), (0.05, 0.05, 0.05), 0.01, 2)
+    ic_host.noise("indcomplex:gun_rifle", dim, s.from.x, s.from.y, s.from.z, 1.5, s.pitch + g.garage.rng.next_f64() * 0.1, .Neutral)
+    tell_near(who, who.ids[0..who.count], dim, at3(s.from), 0, .Turret { gun: 0, what: what, x: s.from.x, y: s.from.y, z: s.from.z, tx: to.x, ty: to.y, tz: to.z })
+}
+
+/// Sends off a rocket, missile or shell.
+fn Game.send_off(mut g: Game, i: u64, by: u32, kind: u8, from: ic_fight.Vec3, speed: ic_fight.Vec3, target: u64, who: Crowd) needs { marrow.Net } {
+    g.combat.launch(kind, g.garage.m.v[i].dim, by, from, speed, target, who, who.ids[0..who.count])
+    let n = g.combat.rules.projectiles.len() - 1
+    // Who fired it is left alone by it, see `crews_in_flight`.
+    g.combat.rules.projectiles[n].fuse = g.garage.m.v[i].uid.to_i64()
+    let breaks = if kind == ic_fight.PROJ_SHELL { by != 0 && g.settings.on(ic_core.TANK_SHELL_BLOCK_DAMAGE) } else { g.settings.on(ic_core.VEHICLES_MISSILE_BLOCK_DAMAGE) }
+    g.combat.rules.projectiles[n].payload_item = if breaks { ic_fight.BREAKS } else { 0 }
+}
+
+/// For each shell in the air the bodies it flies through: the vehicle it came from, those aboard, and its army's others.
+fn Game.crews_in_flight(mut g: Game) {
+    g.combat.own_crews.clear()
+    g.combat.bystanders.clear()
+    g.combat.own_parts.clear()
+    for i in 0..g.garage.stands.len() {
+        for part in g.garage.stands[i].parts {
+            for key in g.garage.m.v[i].extra.passengers { if g.garage.rider_of(key) is .Some(r) { g.combat.own_parts.push((r.id, part.live)) } }
+        }
+    }
+    for k in 0..g.combat.rules.projectiles.len() {
+        let p = g.combat.rules.projectiles[k]
+        if !from_vehicle(p.kind) || g.garage.m.find(p.fuse.to_u32()) is .None { continue }
+        let i = g.garage.m.find(p.fuse.to_u32()) ?? 0
+        for j in 0..g.garage.stands.len() {
+            if g.garage.stands[j].entity == 0 || (j != i && (p.owner != 0 || !g.garage.same_army(i, j))) { continue }
+            // A tank's shell spares the other tanks only.
+            if j != i && p.kind == ic_fight.PROJ_SHELL && g.garage.rack(j).gun != TANK_GUNS { continue }
+            g.combat.own_crews.push((p.fuse, g.garage.stands[j].entity))
+            if g.garage.stands[j].live != 0 { g.combat.own_crews.push((p.fuse, g.garage.stands[j].live)) }
+            for part in g.garage.stands[j].parts {
+                g.combat.own_crews.push((p.fuse, part.entity))
+                g.combat.own_crews.push((p.fuse, part.live))
+            }
+        }
+        for key in g.garage.m.v[i].extra.passengers { if g.garage.rider_of(key) is .Some(r) { g.combat.own_crews.push((p.fuse, ic_host.player_body(r.id))) } }
+        if p.owner != 0 || p.kind != ic_fight.PROJ_SHELL { continue }
+        for r in g.garage.riders { if !g.hated_by(i, r) { g.combat.bystanders.push((p.fuse, ic_host.player_body(r.id))) } }
+    }
+}
+
+/// Leaves, saplings, flowers, grass and berries just ahead of a tank that moves break, but not on protected land.
+fn crush_tick(mut g: Game) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.garage.stands.len() {
+        if g.garage.stands[i].entity != 0 && g.garage.rack(i).gun == TANK_GUNS && g.garage.m.v[i].wrecked == 0 { g.crush_plants(i) }
+    }
+}
+
+fn Game.crush_plants(mut g: Game, i: u64) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let (vx, vz) = (g.garage.m.v[i].vx, g.garage.m.v[i].vz)
+    let speed = ic_core.hypot(vx, vz)
+    if speed < 0.02 { return }
+    let (dim, s) = (g.garage.m.v[i].dim, g.garage.m.body(i))
+    let (ax, az) = (vx / speed * 1.5, vz / speed * 1.5)
+    let base = [cell(s.lo[0] + ax - 0.1), cell(s.lo[1] + 0.15), cell(s.lo[2] + az - 0.1)]
+    let top = [cell(s.hi[0] + ax + 0.1), cell(s.hi[1]), cell(s.hi[2] + az + 0.1)]
+    let side = (std.num.max(std.num.max(top[0] - base[0], top[1] - base[1]), top[2] - base[2]) + 1).to_u64()
+    ic_host.read_box(dim, base, side, mut g.combat.ground)
+    for x in base[0]..top[0] + 1 { for y in base[1]..top[1] + 1 { for z in base[2]..top[2] + 1 {
+        let state = g.combat.ground[box_cell(base, side, x, y, z)]
+        if state == 0 || state == ic_host.BLOCK_MISSING || !plant_in_the_way(mut g.garage.plants, state) { continue }
+        let kept = dim == 0 && (g.combat.keeps.any({ k => y >= k.1 && k.0.has(x, z) }) || blast_proof(g, [x, y, z]))
+        if !kept { ic_host.crush(dim, [x, y, z], state) }
+    } } }
+}
+
+fn plant_in_the_way(mut known: Map<u32, bool>, state: u32) -> bool needs { marrow.Data, marrow.WorldRead } {
+    if known.lookup(state) is .Some(plant) { return plant }
+    let k = ic_host.block_kind(state)
+    let plant = false
+    for tag in ["minecraft:leaves", "minecraft:flowers", "minecraft:saplings", "minecraft:replaceable_by_trees"] { plant = plant || ic_host.has_tag(k.name, tag) }
+    for name in ["minecraft:short_grass", "minecraft:tall_grass", "minecraft:fern", "minecraft:large_fern", "minecraft:sweet_berry_bush"] { plant = plant || k.name == name }
+    // The game counts water among what trees grow through.
+    plant = plant && !k.fluid
+    known.insert(state, plant)
+    plant
+}
+
+fn from_vehicle(kind: u8) -> bool { kind >= ic_fight.PROJ_ROCKET && kind <= ic_fight.PROJ_SHELL }
+
+// ---- the guns ----
+
+/// Every tick after the vehicles have moved: crews think, triggers are pulled, and seekers learn what is in the air.
+fn guns_tick(mut g: Game, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.answer_for_crimes()
+    let n = g.garage.stands.len()
+    for i in 0..n {
+        // A shot may take a vehicle out of the list; the rest shoot in the next tick.
+        if g.garage.stands.len() != n { break }
+        if g.garage.stands[i].entity == 0 { continue }
+        if g.garage.stands[i].crew.on { g.crew_tick(i, who) }
+        if g.garage.stands.len() == n && g.garage.rack(i).gun != NO_GUN { g.man_guns(i, who) }
+    }
+    for k in 0..g.garage.grips.len() { g.garage.grips[k].pressed = 0 }
+    g.garage.grips.retain { p => p.held != 0 }
+    g.garage.getaways_tick(g.clock)
+    g.in_the_air()
+    g.crews_in_flight()
+}
+
+fn Game.man_guns(mut g: Game, i: u64, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let gun = g.garage.rack(i).gun
+    if gun == CHAIN_GUN && g.garage.stands[i].arms.missiles < g.garage.rack(i).missiles && (g.clock + g.garage.m.v[i].uid.to_u64()) % MISSILE_REGROW == 0 { g.garage.stands[i].arms.missiles += 1 }
+    if gun == BAY_CANNON { g.bay_doors(i, who) }
+    for seat in 0..std.num.min(g.garage.m.v[i].extra.passengers.len(), 4) {
+        if !g.garage.gun_seat(i, seat) { continue }
+        let .Some(r) = g.garage.rider_of(g.garage.m.v[i].extra.passengers[seat]) else { continue }
+        for k in 0..g.garage.grips.len() {
+            let p = g.garage.grips[k]
+            if p.player != r.id { continue }
+            g.fire_seat(i, seat, r, p.held | p.pressed, p.pressed, who)
+            break
+        }
+        if g.garage.m.v[i].removed != 0 { return }
+    }
+}
+
+fn Game.fire_seat(mut g: Game, i: u64, seat: u64, r: ic_host.Rider, held: u8, pressed: u8, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let gun = g.garage.rack(i).gun
+    if gun == TANK_GUNS {
+        if held & ATTACK_DOWN != 0 { g.main_gun(i, .Some(r), who) }
+        if held & USE_DOWN != 0 { g.coax(i, .Some(r), who) }
+    } else if gun == JET_CANNON || gun == BAY_CANNON {
+        if held & USE_DOWN != 0 { g.cannon(i, .Some(r), ic_fight.vec3(0.0, 0.0, 0.0), who) }
+        if pressed & MISSILE_DOWN != 0 { g.jet_missile(i, .Some(r), who) }
+    } else if gun == SIDE_GUNS {
+        if held & USE_DOWN != 0 { g.side_gun(i, seat, r, who) }
+    } else {
+        if gun == CHAIN_GUN && seat == 0 && pressed & MISSILE_DOWN != 0 { g.guided(i, r, who) }
+        // Alone aboard, the driver has the gun as well; rockets take a second one.
+        if seat == 0 && g.garage.m.v[i].extra.passengers.len() > 1 { return }
+        let look = ic_fight.view_vector(g.combat.rules.t.mth, r.pitch, r.yaw)
+        if held & USE_DOWN != 0 { g.cannon(i, .Some(r), look, who) }
+        if gun == CHAIN_GUN && seat == 1 && pressed & MISSILE_DOWN != 0 { g.rocket(i, .Some(r), look, who) }
+    }
+}
+
+fn who_fires(r: Option<ic_host.Rider>) -> u32 { match r { .Some(p) => p.id, .None => 0 } }
+
+/// The one gun of an APC, attack helicopter or jet. A jet's points where the nose does.
+fn Game.cannon(mut g: Game, i: u64, r: Option<ic_host.Rider>, look: ic_fight.Vec3, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.clock < g.garage.stands[i].arms.gun { return }
+    let gun = g.garage.rack(i).gun
+    let crew = r is .None
+    if r is .Some(p) && !g.garage.spend(i, p, if gun == AUTOCANNON { 8 } else { 12 }) {
+        g.garage.stands[i].arms.gun = g.clock + RELOAD_WAIT
+        return
+    }
+    let by = who_fires(r)
+    let jet = gun == JET_CANNON || gun == BAY_CANNON
+    let way = if jet { g.garage.nose(i, g.combat.rules.t.mth) } else { look }
+    let (wait, far, damage, pitch): (u64, f64, f32, f64) = if gun == AUTOCANNON { if crew { (8, 70.0, 3.0, 0.75) } else { (3, 96.0, 8.0, 0.75) } }
+        else if gun == CHAIN_GUN { if crew { (6, 100.0, 3.0, 1.2) } else { (3, 100.0, 5.0, 1.2) } }
+        else if crew { (5, 110.0, 3.0, 1.35) } else { (2, 110.0, 6.0, 1.35) }
+    let from = if jet { ic_fight.vec_add3(ic_fight.vec_scale(way, 4.0), g.garage.m.v[i].x, g.garage.m.v[i].y + 0.55, g.garage.m.v[i].z) }
+        else { ic_fight.vec_add(g.garage.gun_mount(i), ic_fight.vec_scale(way, if gun == AUTOCANNON { 2.4 } else { 1.2 })) }
+    g.garage.stands[i].arms.gun = g.clock + wait
+    g.bullet(Shot { i: i, by: by, from: from, way: way, far: far, damage: ic_fight.dmg_gun(damage, !crew), pitch: pitch }, who)
+}
+
+/// The door guns of a transport helicopter, one on each side, only with the doors open.
+fn Game.side_gun(mut g: Game, i: u64, seat: u64, r: ic_host.Rider, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let ready = if seat == 2 { g.garage.stands[i].arms.gun } else { g.garage.stands[i].arms.side }
+    if g.clock < ready || g.garage.m.v[i].flags & DOORS_OPEN == 0 { return }
+    let paid = g.garage.spend(i, r, 14)
+    let next = g.clock + (if paid { 3 } else { RELOAD_WAIT })
+    if seat == 2 { g.garage.stands[i].arms.gun = next } else { g.garage.stands[i].arms.side = next }
+    if !paid { return }
+    let from = g.garage.spot_on(i, if seat == 2 { 0.8 } else { -0.8 }, 1.3, 0.5)
+    g.bullet(Shot { i: i, by: r.id, from: from, way: ic_fight.view_vector(g.combat.rules.t.mth, r.pitch, r.yaw), far: 90.0, damage: ic_fight.dmg_gun(5.0, true), pitch: 1.1 }, who)
+}
+
+fn Game.main_gun(mut g: Game, i: u64, r: Option<ic_host.Rider>, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.clock < g.garage.stands[i].arms.big || g.garage.m.v[i].wrecked != 0 { return }
+    if r is .Some(p) && !p.creative {
+        if g.garage.stands[i].arms.second > 0 { g.garage.stands[i].arms.second -= 1 } else if !has_one(p, our("tank_shell"), true) {
+            ic_host.say_bar(p.id, "Out of tank shells")
+            g.garage.stands[i].arms.big = g.clock + RELOAD_WAIT
+            return
+        }
+    }
+    g.garage.stands[i].arms.big = g.clock + (if r is .Some(_) { 80 } else { 110 })
+    g.garage.stands[i].flash = g.clock + 2
+    let (m, way) = g.garage.tank_muzzle(i, g.combat.rules.t.mth)
+    g.send_off(i, who_fires(r), ic_fight.PROJ_SHELL, m, ic_fight.vec_scale(way, 2.6), 0, who)
+    // The hull rocks back.
+    g.garage.m.v[i].vx -= way.x * 0.02
+    g.garage.m.v[i].vz -= way.z * 0.02
+    let dim = g.garage.m.v[i].dim
+    ic_host.puff("minecraft:flash", dim, (m.x, m.y, m.z), (0.0, 0.0, 0.0), 0.0, 1)
+    ic_host.puff("minecraft:flame", dim, (m.x, m.y, m.z), (0.15, 0.15, 0.15), 0.25, 24)
+    ic_host.puff("minecraft:campfire_cosy_smoke", dim, (m.x + way.x * 0.6, m.y + way.y * 0.6, m.z + way.z * 0.6), (0.4, 0.4, 0.4), 0.05, 20)
+    ic_host.puff("minecraft:cloud", dim, (g.garage.m.v[i].x - way.x * 1.5, g.garage.m.v[i].y + 0.4, g.garage.m.v[i].z - way.z * 1.5), (2.2, 0.1, 2.2), 0.05, 24)
+    ic_host.noise("indcomplex:explosion_big", dim, m.x, m.y, m.z, 2.2, 1.35, .Neutral)
+    ic_host.noise("indcomplex:gun_rail", dim, m.x, m.y, m.z, 2.0, 0.55, .Neutral)
+}
+
+/// The machine gun beside a tank's barrel.
+fn Game.coax(mut g: Game, i: u64, r: Option<ic_host.Rider>, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.clock < g.garage.stands[i].arms.gun || g.garage.m.v[i].wrecked != 0 { return }
+    if r is .Some(p) && !g.garage.spend(i, p, 10) {
+        g.garage.stands[i].arms.gun = g.clock + RELOAD_WAIT
+        return
+    }
+    g.garage.stands[i].arms.gun = g.clock + 2
+    let (m, way) = g.garage.tank_muzzle(i, g.combat.rules.t.mth)
+    let side = ic_fight.vec_norm(ic_fight.vec_cross(way, ic_fight.vec3(0.0, 1.0, 0.0)))
+    let from = ic_fight.vec_add3(ic_fight.vec_add(ic_fight.vec_sub(m, ic_fight.vec_scale(way, 2.4)), ic_fight.vec_scale(side, 0.45)), 0.0, -0.05, 0.0)
+    if r is .None { way = ic_fight.vec_norm(ic_fight.vec_add3(way, g.garage.off(0.015), g.garage.off(0.015), g.garage.off(0.015))) }
+    g.bullet(Shot { i: i, by: who_fires(r), from: from, way: way, far: 80.0, damage: ic_fight.dmg_gun(5.0, r is .Some(_)), pitch: 0.6, light: true }, who)
+}
+
+/// Anything up to `by` to either side.
+fn Garage.off(mut g: Garage, by: f64) -> f64 { (g.rng.next_f64() * 2.0 - 1.0) * by }
+
+/// An unguided rocket from the pods, from either side in turn.
+fn Game.rocket(mut g: Game, i: u64, r: Option<ic_host.Rider>, look: ic_fight.Vec3, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.clock < g.garage.stands[i].arms.big { return }
+    if r is .Some(p) && !p.creative {
+        if g.garage.stands[i].arms.second == 0 {
+            ic_host.say_bar(p.id, "Out of rockets - rearm at an ammunition crate")
+            g.garage.stands[i].arms.big = g.clock + RELOAD_WAIT
+            return
+        }
+        g.garage.stands[i].arms.second -= 1
+    }
+    g.garage.stands[i].arms.big = g.clock + 5
+    g.loose_rocket(i, who_fires(r), look, (g.clock / 5 + g.garage.stands[i].arms.second.to_u64()) % 2 == 0, who)
+}
+
+fn Game.loose_rocket(mut g: Game, i: u64, by: u32, look: ic_fight.Vec3, left: bool, who: Crowd) needs { marrow.WorldWrite, marrow.Net } {
+    let from = g.garage.spot_on(i, if left { 1.2 } else { -1.2 }, 0.56, 1.0)
+    let way = ic_fight.vec_norm(ic_fight.vec_add3(look, g.garage.off(0.02), g.garage.off(0.02), g.garage.off(0.02)))
+    g.send_off(i, by, ic_fight.PROJ_ROCKET, from, ic_fight.vec_scale(way, 1.7), 0, who)
+    g.garage.sound(i, "indcomplex:missile_launch", 0.9, 1.7)
+}
+
+/// The attack helicopter's pilot: a missile that goes for whatever is ahead of the nose.
+fn Game.guided(mut g: Game, i: u64, r: ic_host.Rider, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.clock < g.garage.stands[i].arms.guided { return }
+    if !r.creative {
+        if g.garage.stands[i].arms.missiles == 0 {
+            ic_host.say_bar(r.id, "Out of missiles")
+            return
+        }
+        g.garage.stands[i].arms.missiles -= 1
+    }
+    g.garage.stands[i].arms.guided = g.clock + 30
+    let way = ic_fight.view_vector(g.combat.rules.t.mth, (std.num.max(g.garage.m.v[i].pitch, 0.0) + 5.0).to_f32(), g.garage.m.v[i].yaw.to_f32())
+    let from = g.garage.spot_on(i, if g.garage.stands[i].arms.missiles % 2 == 0 { 1.9 } else { -1.9 }, 0.7, 0.2)
+    let target: u64 = match g.first_struck(i, from, way, 120.0).0 { .Nothing => 0, .Body { id } => id, .Vehicle { i: j } => g.garage.stands[j].entity, .Hull { .. } => 0 }
+    g.send_off(i, r.id, ic_fight.PROJ_MISSILE, from, ic_fight.vec_scale(way, 1.5), target, who)
+    g.garage.sound(i, "indcomplex:missile_launch", 1.4, 1.1)
+}
+
+/// A jet's missile flies straight ahead. The stealth jet opens its bay for it first.
+fn Game.jet_missile(mut g: Game, i: u64, r: Option<ic_host.Rider>, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.clock < g.garage.stands[i].arms.guided { return }
+    if r is .Some(p) && !p.creative {
+        if g.garage.stands[i].arms.missiles == 0 {
+            ic_host.say_bar(p.id, "Out of missiles. Right-click the jet with a tactical missile to reload.")
+            return
+        }
+        g.garage.stands[i].arms.missiles -= 1
+    }
+    if g.garage.rack(i).gun == BAY_CANNON {
+        let open = g.garage.m.v[i].flags & DOORS_OPEN != 0
+        g.garage.m.v[i].flags |= DOORS_OPEN
+        g.garage.stands[i].arms.bay_until = g.clock + 50
+        g.garage.stands[i].arms.bay_shots = g.clock + (if open { 1 } else { 12 })
+        g.garage.stands[i].arms.bay_by = who_fires(r)
+        g.garage.stands[i].arms.guided = g.clock + 37
+        return
+    }
+    g.loose_missile(i, who_fires(r), who)
+}
+
+fn Game.bay_doors(mut g: Game, i: u64, who: Crowd) needs { marrow.WorldWrite, marrow.Net } {
+    let a = g.garage.stands[i].arms
+    if a.bay_until == 0 { return }
+    if a.bay_shots != 0 && g.clock >= a.bay_shots {
+        g.garage.stands[i].arms.bay_shots = 0
+        g.loose_missile(i, a.bay_by, who)
+    }
+    if g.clock >= a.bay_until {
+        g.garage.stands[i].arms.bay_until = 0
+        g.garage.m.v[i].flags &= 255 - DOORS_OPEN
+    }
+}
+
+fn Game.loose_missile(mut g: Game, i: u64, by: u32, who: Crowd) needs { marrow.WorldWrite, marrow.Net } {
+    g.garage.stands[i].arms.guided = g.clock + 25
+    let way = g.garage.nose(i, g.combat.rules.t.mth)
+    let s = g.garage.m.t.model_scale[g.garage.m.v[i].profile.to_u64()]
+    let left = g.garage.stands[i].arms.missiles % 2 == 0
+    let (side, up, ahead) = if g.garage.rack(i).gun == BAY_CANNON { (0.45f64, 0.9f64, 1.0f64) } else { (0.8 * s, 0.2 * s, 1.2 * s) }
+    let from = ic_fight.vec_add(from_hull(ic_fight.vec3(g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z), g.garage.m.v[i].yaw, if left { side } else { -side }, up, 0.0), ic_fight.vec_scale(way, ahead))
+    g.send_off(i, by, ic_fight.PROJ_MISSILE, from, ic_fight.vec_scale(way, std.num.max(1.9, g.garage.m.v[i].speed + 1.2)), 0, who)
+    g.garage.sound(i, "indcomplex:missile_launch", 1.6, 1.2)
+}
+
+// ---- what flies, for seekers on the ground ----
+
+/// Apart from entity numbers and from drones.
+const AIR_ID: u64 = 1u64 << 61
+/// With this one as well a helicopter of the police.
+const COPTER: u64 = 1u64 << 60
+
+/// What seekers hit since the last tick is paid for, and they learn anew what is in the air.
+fn Game.in_the_air(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    while g.combat.shot_down.len() > 0 {
+        let (id, damage, by) = g.combat.shot_down.pop() ?? return
+        if id & COPTER != 0 {
+            let _ = patrol_struck(mut g, patrol_prop(id & 0xFFFF_FFFF), damage, by)
+            continue
+        }
+        if g.garage.m.find((id & 0xFFFF_FFFF).to_u32()) is .Some(i) { let _ = g.garage.harm(mut g.scene, i, damage.to_f64(), by, .None, false) }
+    }
+    g.combat.aircraft.clear()
+    g.combat.air_parts.clear()
+    for i in 0..g.garage.stands.len() {
+        let kind = g.garage.m.t.hot[g.garage.m.v[i].profile.to_u64()].kind
+        if (kind != 2 && kind != 3) || g.garage.stands[i].entity == 0 || g.garage.m.v[i].on_ground != 0 { continue }
+        let s = g.garage.m.body(i)
+        let pilot = if g.garage.m.v[i].extra.passengers.len() > 0 { who_fires(g.garage.rider_of(g.garage.m.v[i].extra.passengers[0])) } else { 0 }
+        let name = g.garage.m.t.ids[g.garage.m.v[i].profile.to_u64()]
+        let gun = g.garage.rack(i).gun
+        let class: ic_fight.TargetClass = if !name.contains("jet") && !name.contains("heli") { .Other }
+            else if pilot == 0 && (gun == CHAIN_GUN || gun == JET_CANNON || gun == BAY_CANNON) { .Raider } else { .Aircraft }
+        g.combat.aircraft.push(Aircraft { id: AIR_ID | g.garage.m.v[i].uid.to_u64(), dim: g.garage.m.v[i].dim, min: s.lo, max: s.hi, pilot: pilot, class: class })
+        for part in g.garage.stands[i].parts {
+            let b = g.garage.part_box(i, part.row)
+            g.combat.air_parts.push(Aircraft { id: AIR_ID | g.garage.m.v[i].uid.to_u64(), dim: g.garage.m.v[i].dim, min: b.lo, max: b.hi, pilot: pilot })
+        }
+    }
+}
+
+// ---- loading ----
+
+/// Loads what the player holds, by a click on the vehicle.
+fn Garage.load_arms(mut g: Garage, i: u64, r: ic_host.Rider, item: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let k = g.rack(i)
+    let a = g.stands[i].arms
+    let line = ""
+    if item == our("rifle_ammo") && a.rounds < k.rounds {
+        g.stands[i].arms.rounds = std.num.min(k.rounds, a.rounds + ROUNDS_AN_ITEM)
+        let name = if k.gun == TANK_GUNS { "COAX MG" } else if k.gun == AUTOCANNON { "AUTOCANNON" } else if k.gun == CHAIN_GUN { "CHAIN GUN" } else { "CANNON" }
+        line = "${name}: ${g.stands[i].arms.rounds}/${k.rounds}"
+    } else if item == our("tank_shell") && k.gun == TANK_GUNS && a.second < k.second {
+        g.stands[i].arms.second += 1
+        line = "MAIN GUN: ${g.stands[i].arms.second}/${k.second}"
+    } else if item == our("tactical_missile") && (k.gun == JET_CANNON || k.gun == BAY_CANNON) && a.missiles < k.missiles {
+        g.stands[i].arms.missiles += 1
+        line = "Missile loaded: ${g.stands[i].arms.missiles}/${k.missiles}"
+    }
+    if line.len() == 0 { return false }
+    let _ = has_one(r, item, true)
+    g.sound(i, "minecraft:block.iron_door.close", 0.8, 1.4)
+    ic_host.say_bar(r.id, line)
+    true
+}
+
+const AMMO_CRATE: str = "indcomplex:ammo_crate"
+
+fn Garage.rearm_cost(g: Garage, i: u64) -> i64 {
+    let r = g.rack(i)
+    let a = g.stands[i].arms
+    let missing = (r.rounds - a.rounds).to_i64()
+    (missing * 2 + 4) / 5 + (r.second - a.second).to_i64() * (if r.gun == TANK_GUNS { 18 } else { 9 }) + (r.missiles - a.missiles).to_i64() * 120
+}
+
+/// A click on an ammunition crate fills every magazine within seven blocks.
+fn Game.rearm(mut g: Game, ev: ic_host.Event, r: ic_host.Rider) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (x, y, z) = (ev.x.to_f64(), ev.y.to_f64(), ev.z.to_f64())
+    let area = ic_move.Solid { lo: [x - 7.0, y - 4.0, z - 7.0], hi: [x + 8.0, y + 5.0, z + 8.0] }
+    let (cost, any): (i64, bool) = (0, false)
+    let found: Vec<u64> = []
+    for i in 0..g.garage.stands.len() {
+        if g.garage.m.v[i].dim != ev.dim || !g.garage.m.body(i).meets(area) { continue }
+        any = true
+        let c = g.garage.rearm_cost(i)
+        if c == 0 || g.garage.m.v[i].flags & 64 != 0 || g.garage.is_armys(i) { continue }
+        cost += c
+        found.push(i)
+    }
+    if found.len() == 0 {
+        ic_host.say_bar(r.id, if any { "Everything nearby is already fully armed" } else { "Park a vehicle within 7 blocks of the crate" })
+        return
+    }
+    if !r.creative && !g.pays(r, cost, "Ammunition") {
+        ic_host.say_bar(r.id, "Rearming costs $$${cost} - not enough money")
+        return
+    }
+    for i in found { g.garage.stands[i].arms = Arms { loose: g.garage.stands[i].arms.loose, ..full_arms(g.garage.rack(i)) } }
+    ic_host.noise("minecraft:block.iron_trapdoor.open", ev.dim, x + 0.5, y + 0.5, z + 0.5, 0.9, 0.8)
+    ic_host.noise("minecraft:block.chain.place", ev.dim, x + 0.5, y + 0.5, z + 0.5, 0.9, 1.0)
+    ic_host.say_bar(r.id, "Rearmed ${found.len()} vehicle(s)  ${if r.creative { "free" } else { "$$${cost}" }}")
+}
+
+// ---- the gunner's client ----
+
+/// The buttons the server has to hear of, when they changed and this seat has a gun.
+pub fn DriveView.grip(mut d: DriveView, busy: bool) -> Option<u8> needs { marrow.Input } {
+    let k = ic_host.gun_keys()
+    let bits: u8 = if busy || !d.armed() { 0 } else { (if k.aim { USE_DOWN } else { 0 }) | (if k.fire { ATTACK_DOWN } else { 0 }) | (ic_host.vehicle_stick(false).2 & MISSILE_DOWN) }
+    if bits == d.gripped { return .None }
+    d.gripped = bits
+    .Some(bits)
+}
+
+pub fn DriveView.armed(d: DriveView) -> bool { d.dash is .Some(s) && s.armed }
+
+/// At a gun both buttons are the gun's.
+pub fn DriveView.swallows(d: DriveView, p: ic_host.Press) -> bool { d.armed() && (p.attack || p.use) }

@@ -1,0 +1,322 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Computers set down on a desk: sign in, choose a company, open the pages of the office. Also the headquarters desk,
+// which opens the same pages at once, and the screens of its wall, which only show pictures.
+
+const COMPUTER: u32 = 6
+
+const DO_SIGN: u32 = 22
+const DO_COMPANY: u32 = 23
+const DO_CONTROLS: u32 = 24
+const DO_TOOL: u32 = 25
+const DO_NEED: u32 = 26
+
+const LOOK_EVERY: u64 = 40
+const OFFICE_SAVE: u16 = 1
+const PICTURES: u64 = 4
+
+/// The item, the kind of the block, and what the screen calls it.
+const COMPUTERS: [(str, str, str); 4] = [("desktop_computer", "desktop", "Desktop computer"), ("laptop", "laptop", "Laptop"),
+    ("gaming_desktop", "gaming", "Gaming desktop"), ("workstation", "workstation", "Workstation")]
+const LAPTOP: u64 = 1
+
+/// Apps of the tablet that the desk and a computer have on their first page.
+const TOOLS: [str; 6] = ["Shop floor", "Market", "Bank", "Shipping", "Shares", "Buy land"]
+
+/// The company a player looked at last on one computer, "" for all together.
+@derive(bind.Pack)
+pub struct Pick { pub who: u64, pub firm: str }
+
+/// A computer that was set down. `owner` is 0 for one that a command put there; `paid` goes back onto the item.
+@derive(bind.Pack)
+pub struct OfficeDesk { pub owner: u64, pub name: str, pub kind: u64, pub paid: u32, pub dim: i32, pub x: i32, pub y: i32, pub z: i32, pub picks: Vec<Pick> }
+
+fn office_blocks() -> Vec<u64> {
+    [content.id_hash("indcomplex", b) for b in ["office_computer", "hq_desk", "hq_wall_screen", "certificate_frame", "mech_keyboard", "espresso_machine", "mri_scanner"]]
+}
+
+fn Offices.desk_at(o: Offices, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    for i in 0..o.desks.len() { if o.desks[i].x == x && o.desks[i].z == z && o.desks[i].y == y && o.desks[i].dim == dim { return .Some(i) } }
+    .None
+}
+
+fn OfficeDesk.pick(d: OfficeDesk, who: u64) -> str {
+    for p in d.picks { if p.who == who { return p.firm.clone() } }
+    ""
+}
+
+fn has_current(g: Game, d: OfficeDesk) -> bool { g.work.grid_powered(d.dim, ic_work.Pos.new(d.x.to_i64(), d.y.to_i64(), d.z.to_i64())) }
+
+fn is_owner_of_land(g: Game, key: u64, d: OfficeDesk) -> bool {
+    match g.realty.land.at(d.x.to_i64(), d.z.to_i64()) { .Owned { deed } => d.dim == 0 && g.realty.land.deeds[deed].owner.key == key, _ => false }
+}
+
+/// Whether this land lets the player in, `.None` where it belongs to nobody.
+fn shares_land(g: Game, player: u32, key: u64, dim: i32, x: i64, z: i64) -> Option<bool> needs { marrow.WorldRead } {
+    match g.realty.land.at(x, z) { .Owned { .. } => if dim == 0 { .Some(g.realty.land.refuses(who_is(g, player, key), x, z) == "") } else { .None }, _ => .None }
+}
+
+fn whose_desk(d: OfficeDesk) -> str { "This computer belongs to ${if d.name == "" { "someone else" } else { d.name }}." }
+
+/// Why the player cannot use it now, "" when they can.
+fn desk_refuses(g: Game, player: u32, key: u64, d: OfficeDesk) -> str needs { marrow.WorldRead } {
+    let colleagues = g.trade.market.biz.list.any({ b => b.role(d.owner) >= 0 && b.role(key) >= 0 })
+    if d.owner != 0 && d.owner != key && !colleagues && !ic_host.operator(player) && shares_land(g, player, key, d.dim, d.x.to_i64(), d.z.to_i64()) != .Some(true) { return whose_desk(d) }
+    if d.kind != LAPTOP && !has_current(g, d) {
+        return "The computer has no power. Run a generator near it, or order town power for this property in the tablet's Town power app. A laptop works without power."
+    }
+    ""
+}
+
+/// Back into the world as the item that was set down.
+fn desk_falls(d: OfficeDesk) needs { marrow.WorldWrite } {
+    if d.owner == 0 { return }
+    ic_host.drop_item_meta(d.dim, d.x, d.y, d.z, content.id_hash("indcomplex", COMPUTERS[d.kind].0), 1, ic_host.marks_write(ic_host.Marks { paid: d.paid }) ?? 0)
+}
+
+// ---- setting down, using, taking ----
+
+fn office_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let item = g.trade.name_of(ev.item_hash)
+    if item == "electric_guitar" {
+        strum(g, ev)
+        return true
+    }
+    if item == "partnership_agreement" {
+        open_companies(mut g, ev.player_id, ic_market.V_PAPERS)
+        return true
+    }
+    if ev.at is .None { return false }
+    if item == "business_certificate" {
+        hang(mut g, ev)
+        return true
+    }
+    if item == "mri_scanner" { return scanner_stuck(ev) }
+    let kind = COMPUTERS.len()
+    for k in 0..COMPUTERS.len() { if COMPUTERS[k].0 == item { kind = k } }
+    let key = g.trade.account(ev.player_id)
+    if kind == COMPUTERS.len() || key == 0 { return false }
+    let why = put_computer(mut g, ev, key, kind)
+    if why != "" { let _ = ic_host.hint(ev.player_id, why) }
+    true
+}
+
+fn put_computer(mut g: Game, ev: ic_host.Event, key: u64, kind: u64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.face != 1 { return "Click the top of a desk, table or floor to set the computer down." }
+    let (x, y, z) = (ev.x, ev.y + 1, ev.z)
+    if !ic_host.is_free(ev.dim, x, y, z) { return "There is no room for the computer there." }
+    if g.realty.asked && ev.dim == 0 && g.realty.land.refuses(who_is(g, ev.player_id, key), x.to_i64(), z.to_i64()) != "" { return "You cannot place things here." }
+    let .Some((_dim, _x, _y, _z, yaw)) = ic_host.server_player_pose(ev.player_id) else { return "" }
+    let slot: u16 = if ev.flags & ic_host.FLAG_OFFHAND != 0 { OFF_HAND } else { ic_host.selected_slot(ev.player_id) }
+    let held = ic_host.player_stack_get(ev.player_id, slot)
+    let d = OfficeDesk { owner: key, name: ic_host.player_name(ev.player_id), kind: kind, paid: ic_host.marks_read(held.meta).0.paid, dim: ev.dim, x: x, y: y, z: z, picks: [] }
+    let facing = TOWARDS[way_of_yaw(yaw.to_f64()).to_u64()]
+    if !ic_host.set_named_block(ev.dim, x, y, z, "indcomplex:office_computer[facing=$facing,kind_desktop=${COMPUTERS[kind].1},lit=${kind == LAPTOP || has_current(g, d)}]") { return "You cannot place things here." }
+    if ev.flags & ic_host.FLAG_CREATIVE == 0 { let _ = take_stack(ev.player_id, slot.to_u64(), 1) }
+    ic_host.sound(content.id_hash("minecraft", "block.metal.place"), ev.dim, [x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5], 1.0, 1.0, .Blocks)
+    g.offices.desks.push(d)
+    ""
+}
+
+fn office_use(mut g: Game, ev: ic_host.Event) -> (bool, Option<View>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let v = View { area: .Office, kind: MINE, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+    let name = ic_host.block_name(ev.dim, ev.x, ev.y, ev.z)
+    if name.starts_with("indcomplex:hq_desk") { return (true, .Some(v)) }
+    if name.starts_with("indcomplex:certificate_frame") { return (false, .None) }
+    if goods_use(mut g, ev, name) { return (true, .None) }
+    if name.starts_with("indcomplex:hq_wall_screen") {
+        for n in 0..PICTURES { if name.contains("view=$n") {
+            let _ = ic_host.set_state(ev.dim, ev.x, ev.y, ev.z, "view", "${(n + 1) % PICTURES}")
+            return (true, .None)
+        } }
+        return (true, .None)
+    }
+    if g.offices.desk_at(ev.dim, ev.x, ev.y, ev.z) is .None {
+        let kind: u64 = 0
+        for k in 0..COMPUTERS.len() { if name.contains("=${COMPUTERS[k].1}") { kind = k } }
+        g.offices.desks.push(OfficeDesk { owner: 0, name: "", kind: kind, paid: 0, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z, picks: [] })
+    }
+    let .Some(at) = g.offices.desk_at(ev.dim, ev.x, ev.y, ev.z) else { return (true, .None) }
+    let why = desk_refuses(g, ev.player_id, g.trade.account(ev.player_id), g.offices.desks[at])
+    if why == "" { return (true, .Some(View { kind: COMPUTER, ..v })) }
+    let _ = ic_host.tell(ev.player_id, why)
+    (true, .None)
+}
+
+/// Only who set it down and the owner of the land may take it. True when this one stays.
+fn office_break(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if frame_break(mut g, ev) { return true }
+    let .Some(at) = g.offices.desk_at(ev.dim, ev.x, ev.y, ev.z) else { return false }
+    let d = g.offices.desks[at].clone()
+    let key = g.trade.account(ev.player_id)
+    if ev.player_id != 0 && d.owner != 0 && d.owner != key && !ic_host.operator(ev.player_id) && !is_owner_of_land(g, key, d) {
+        ic_host.cancel()
+        let _ = ic_host.hint(ev.player_id, "${whose_desk(d)} Only they or the owner of the land can take it.")
+        return true
+    }
+    let _ = g.offices.desks.swap_remove(at) ?? return false
+    desk_falls(d)
+    false
+}
+
+/// Their screens are lit while they have power, and one that a blast or a command took away falls out as an item.
+fn desks_tick(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.clock % LOOK_EVERY != 21 { return }
+    let i = g.offices.desks.len()
+    while i > 0 {
+        i -= 1
+        let d = g.offices.desks[i].clone()
+        if !ic_host.is_loaded(d.dim, d.x, d.z) { continue }
+        if ic_host.block_name(d.dim, d.x, d.y, d.z).starts_with("indcomplex:office_computer") {
+            let _ = ic_host.set_state(d.dim, d.x, d.y, d.z, "lit", "${d.kind == LAPTOP || has_current(g, d)}")
+        } else {
+            let _ = g.offices.desks.swap_remove(i) ?? return
+            desk_falls(d)
+        }
+    }
+}
+
+// ---- its screen ----
+
+fn page_computer(mut g: Game, player: u32, key: u64, i: u64, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = g.offices.desk_at(v.dim, v.x, v.y, v.z)?
+    let d = g.offices.desks[at].clone()
+    let why = desk_refuses(g, player, key, d)
+    if why != "" {
+        g.offices.sheets[i].signed = .None
+        let _ = ic_host.tell(player, why)
+        return .None
+    }
+    let p = ic_ui.Page.new(COMPUTERS[d.kind].2)
+    p.row("Power", if !has_current(g, d) { "Running on battery" } else if d.kind == LAPTOP { "Plugged in, battery full" } else { "Power on" }, .Good)
+    // Nothing about money before signing in.
+    if g.offices.sheets[i].signed != .Some((v.dim, v.x, v.y, v.z)) {
+        p.heading("Hello, ${ic_host.player_name(player)}")
+        p.button(DO_SIGN, 1, 0, "Sign in")
+        p.text("You only see your own companies.", .Muted)
+        return .Some(p)
+    }
+    let pick = d.pick(key)
+    let all = g.trade.market.companies_of(key)
+    let lines: Vec<ic_ui.Line> = [ic_ui.Line { a: 0, cells: [] }]
+    let (total, found) = (0i64, false)
+    for k in 0..all.len() {
+        let b = g.trade.market.biz.list[all[k]]
+        total += b.balance
+        if b.id == pick { found = true }
+        lines.push(ic_ui.Line { a: k.to_i64() + 1, cells: ["${b.name} (${["Employee", "Partner", "Owner"][std.num.clamp(b.role(key), 0, 2).to_u64()]})", ic_core.money(b.balance)],
+            item: ic_ui.item_id("indcomplex:${b.icon}"), plate: b.plate(), chosen: b.id == pick })
+    }
+    lines[0] = ic_ui.Line { a: 0, cells: ["All my companies together", if all.len() == 0 { "" } else { ic_core.money(total) }], chosen: !found }
+    p.widgets.push(.List { verb: DO_COMPANY, heads: ["Which company?", ""], widths: [4, 1], lines: lines, show: 6 })
+    if all.len() == 0 { p.text("You have no company yet. Open to start one.", .Muted) }
+    p.button(DO_CONTROLS, 0, 0, "Open control screens")
+    p.button(DO_SIGN, 0, 0, "Sign out")
+    .Some(p)
+}
+
+fn computer_act(mut g: Game, player: u32, key: u64, i: u64, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(at) = g.offices.desk_at(v.dim, v.x, v.y, v.z) else { return "That computer is gone." }
+    let here = (v.dim, v.x, v.y, v.z)
+    if act.verb == DO_SIGN { g.offices.sheets[i].signed = if act.a == 1 { .Some(here) } else { .None } }
+    if act.verb != DO_COMPANY && act.verb != DO_CONTROLS { return "" }
+    if g.offices.sheets[i].signed != .Some(here) { return "Sign in first." }
+    let all = g.trade.market.companies_of(key)
+    if act.verb == DO_COMPANY {
+        if act.a < 0 || act.a > all.len().to_i64() { return "You are not in that company." }
+        let firm = if act.a == 0 { "" } else { g.trade.market.biz.list[all[act.a.to_u64() - 1]].id.clone() }
+        g.offices.desks[at].picks.retain({ p => p.who != key })
+        g.offices.desks[at].picks.push(Pick { who: key, firm: firm })
+        return ""
+    }
+    let pick = g.offices.desks[at].pick(key)
+    let to = View { kind: MINE, ..v }
+    for k in 0..all.len() { if g.trade.market.biz.list[all[k]].id == pick { to = View { kind: FIRM, id: k.to_i64() + 1, ..v } } }
+    g.go(player, to)
+    ""
+}
+
+// ---- what the desk adds to My Businesses ----
+
+/// Something that stands still or that nobody works on; `tab` is where My Businesses has it.
+struct Need { account: str, what: str, why: str, wrong: bool, tab: u32 = 0, view: Option<View> }
+
+/// `own` leaves out what belongs to a company or to somebody else.
+fn needs_of(mut g: Game, player: u32, key: u64, own: bool, mut known: Vec<Known>) -> Vec<Need> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let accounts: Vec<str> = ["p:$key"]
+    if !own { for at in g.trade.market.companies_of(key) { accounts.push("b:${g.trade.market.biz.list[at].id}") } }
+    let out: Vec<Need> = []
+    for w in g.camp.war.warnings(key, g.lands.t) { out.push(Need { account: "", what: "Attack warning", why: w.words.clone(), wrong: true, view: .Some(war_view(ic_war.PAGE_WAR)) }) }
+    for h in holdings(g, player, key) {
+        if !accounts.contains(h.account) {
+            if own { continue }
+            accounts.push(h.account.clone())
+        }
+        let l = if h.shop > 0 { place_light(mut g, player, key, h, mut known) } else { (ic_ui.LIGHT_GREY, "") }
+        if l.0 > ic_ui.LIGHT_AMBER { continue }
+        out.push(Need { account: h.account.clone(), what: h.name.clone(), why: l.1.clone(), wrong: l.0 == ic_ui.LIGHT_RED, view: .Some(View { id: place_id(h.key), ..office_app(PLACE) }) })
+    }
+    for account in accounts {
+        for c in known_rows(mut g, player, key, account, mut known) {
+            let wrong = c.duty.alert != ""
+            if !wrong && c.duty.stir != .Idle || out.len() >= MAX_ROWS { continue }
+            out.push(Need { account: account.clone(), what: c.duty.title.clone(), why: if wrong { c.duty.alert.clone() } else { "Nobody on it" }, wrong: wrong, tab: c.duty.tab, view: c.view })
+        }
+    }
+    out
+}
+
+/// Everything of theirs that has something wrong or waits with nobody on it.
+fn needs_tab(mut g: Game, player: u32, key: u64, i: u64, mut known: Vec<Known>, mut p: ic_ui.Page) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let all = needs_of(mut g, player, key, false, mut known)
+    let lines: Vec<ic_ui.Line> = []
+    for n in all { lines.push(ic_ui.Line { a: lines.len().to_i64(), cells: [if n.account == "" { "" } else { owner_label(g.trade, key, n.account) }, n.what.clone(), n.why.clone()], tone: if n.wrong { .Bad } else { .Warn } }) }
+    g.offices.sheets[i].opens = [n.view for n in all]
+    if lines.len() == 0 { p.text("Nothing needs you.", .Good) }
+    else { p.widgets.push(.List { verb: DO_NEED, heads: ["Of", "What", "Why"], widths: [2, 4, 6], lines: lines, show: 12 }) }
+}
+
+/// For the page of the parent company: what stands still of the player's own, and the pages with its buttons.
+fn loose_needs(mut g: Game, stall: u64, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let known: Vec<Known> = []
+    let loose: Vec<(str, str)> = []
+    let opens: Vec<View> = []
+    for n in needs_of(mut g, player, g.trade.stalls[stall].look.player, true, mut known) {
+        if !n.wrong || opens.len() >= 30 { continue }
+        loose.push((n.what.clone(), n.why.clone()))
+        opens.push(n.view ?? View { tab: n.tab, ..office_app(FIRM) })
+    }
+    g.trade.stalls[stall].look.loose = loose
+    g.trade.stalls[stall].opens = opens
+}
+
+/// The other pages, for who sits at a desk without a tablet.
+fn tool_buttons(g: Game, key: u64, mut p: ic_ui.Page) {
+    let apps = all_apps(g, key)
+    for k in 0..TOOLS.len() { if apps.any({ a => a.label == TOOLS[k] }) { p.button(DO_TOOL, k.to_i64(), 0, TOOLS[k]) } }
+}
+
+fn open_tool(mut g: Game, player: u32, key: u64, k: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if k < 0 || k.to_u64() >= TOOLS.len() { return }
+    for a in all_apps(g, key) { if a.label == TOOLS[k.to_u64()] {
+        g.go(player, a.view)
+        return
+    } }
+}
+
+// ---- save ----
+
+fn office_save(g: Game) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(OFFICE_SAVE).finish()
+    bind.Pack.pack(g.offices.desks, mut out.items)
+    bind.Pack.pack(g.offices.frames, mut out.items)
+    bind.Pack.pack(g.offices.scans, mut out.items)
+    out
+}
+
+fn office_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let (desks, frames, scans): (Vec<OfficeDesk>, Vec<Hung>, Vec<Scan>) = ic_core.unpacked(ic_core.SaveReader.new(move data, OFFICE_SAVE)?)?
+    g.offices.desks = desks
+    g.offices.frames = frames
+    g.offices.scans = scans
+}

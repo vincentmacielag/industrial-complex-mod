@@ -1,0 +1,1057 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A whole campus, or one big building, as one order. The ground is surveyed for nothing, then cleared, levelled, paved,
+// built on and fenced, and each step is paid out of the site account before it starts. Its buildings are ordinary jobs.
+
+const ground_per_block: f64 = 3.0
+const clear_share: f64 = 0.35
+const level_share: f64 = 0.30
+const paving_share: f64 = 0.20
+const fence_share: f64 = 0.15
+const foundation_share: f64 = 0.10
+const deposit_share: f64 = 0.20
+/// Blocks at the rim over which the ground slopes back to what it was: of a layout, and of a single building.
+const slope: i64 = 8
+const rim: i64 = 3
+const fill_deep: i64 = 12
+const ground_ticks: i64 = 600
+const most_columns: i64 = 64
+const build_ticks: i64 = 2400
+const left_limit: i64 = 24
+
+// ---- layouts ----
+
+pub struct Part { pub piece: str, pub x: i64, pub z: i64, pub rot: i64, pub decoration: bool }
+
+pub struct Layout {
+    pub id: str, pub label: str, pub side: i64, pub water: bool, pub fence: bool
+    /// 0 to 3 for south, west, north, east, as everything that is turned here.
+    pub gate: i64
+    pub parts: Vec<Part>
+    pub paved: Vec<(Step, ic_site.Area)>
+}
+
+pub const FRONTS: [str; 4] = ["south", "west", "north", "east"]
+/// What can be ordered as a single building.
+pub const SINGLES: [str; 5] = ["hq_small", "hq_medium", "hq_large", "warehouse", "gatehouse"]
+
+/// Out of data/building/campuses.tsv.
+pub fn read_layouts(text: str) -> Vec<Layout> {
+    let t = ic_core.Table.parse(text)
+    let out: Vec<Layout> = []
+    for r in 0..t.len() {
+        let parts: Vec<Part> = []
+        for line in words(t.text(r, 6).to_owned()) {
+            let f = line.split(",")
+            let n = numbers(line[f[0].len()..line.len()], ",")
+            parts.push(Part { piece: f[0].clone(), x: n[0], z: n[1], rot: n[2], decoration: n[3] == 1 })
+        }
+        let paved: Vec<(Step, ic_site.Area)> = []
+        for (step, column) in [(Step.Road, 7u64), (Step.Parking, 8u64), (Step.Power, 9u64)] {
+            for line in words(t.text(r, column).to_owned()) {
+                let n = numbers(line, ",")
+                paved.push((step, ic_site.Area { x0: n[0], z0: n[1], x1: n[2], z1: n[3] }))
+            }
+        }
+        let gate = t.text(r, 5).to_owned()
+        out.push(Layout { id: t.text(r, 0).to_owned(), label: t.text(r, 1).to_owned(), side: t.int(r, 2), water: t.int(r, 3) == 1, fence: t.int(r, 4) == 1,
+            gate: (index_by(FRONTS.to_vec(), { f => f == gate }) ?? 0).to_i64(), parts: parts, paved: paved })
+    }
+    out
+}
+
+/// A point of a layout, turned so that its front faces that side.
+pub fn faced(x: i64, z: i64, side: i64, front: i64) -> (i64, i64) {
+    match front & 3 {
+        0 => (x, z),
+        1 => (side - 1 - z, x),
+        2 => (side - 1 - x, side - 1 - z),
+        _ => (z, side - 1 - x),
+    }
+}
+
+pub fn faced_area(a: ic_site.Area, side: i64, front: i64) -> ic_site.Area {
+    let (ax, az) = faced(a.x0, a.z0, side, front)
+    let (bx, bz) = faced(a.x1, a.z1, side, front)
+    ic_site.Area { x0: std.num.min(ax, bx), z0: std.num.min(az, bz), x1: std.num.max(ax, bx), z1: std.num.max(az, bz) }
+}
+
+/// A part that is one block of ours instead of a building.
+pub fn is_block(piece: str) -> bool { piece.starts_with("indcomplex:") }
+
+pub fn block_title(piece: str) -> str {
+    let from = if (try piece.find(":")) is .Ok(at) { at + 1 } else { 0 }
+    let bare = piece[from..piece.len()].clone()
+    ic_site.nation_name(bare)
+}
+
+// ---- an order ----
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Step { Clear, Level, Road, Parking, Power, Foundation, Building, Block, Fence }
+
+pub const STAGES: [str; 6] = ["survey and clearing", "levelling", "roads, parking and power yard", "foundations", "buildings", "fence, gates, lights and signs"]
+
+pub fn Step.stage(s: Step) -> u64 {
+    match s {
+        .Clear => 0,
+        .Level => 1,
+        .Foundation => 3,
+        .Building => 4,
+        .Block => 4,
+        .Fence => 5,
+        _ => 2,
+    }
+}
+
+pub fn Step.is_paving(s: Step) -> bool { s.stage() == 2 }
+
+/// Whether it is a part that can be left out.
+pub fn Step.is_piece(s: Step) -> bool { s == .Foundation || s.stage() == 4 }
+
+/// Its name on the page, and in the crew's sentences.
+fn Step.names(s: Step) -> (str, str) {
+    match s {
+        .Clear => ("Clearing", "clear"),
+        .Level => ("Levelling", "level"),
+        .Road => ("Road", "road"),
+        .Parking => ("Parking", "parking"),
+        .Power => ("Power yard", "power yard"),
+        .Fence => ("Fence and gate", "fence"),
+        _ => ("", ""),
+    }
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum SlotState { Planned, Waiting, Working, Done, Skipped }
+
+@derive(bind.Pack)
+pub struct Slot {
+    pub step: Step
+    pub piece: str
+    pub look: i64
+    /// Of a fence: the side its gate is on.
+    pub rot: i64
+    pub x: i64
+    pub z: i64
+    pub area: ic_site.Area
+    pub price: i64
+    pub paid: i64
+    pub state: SlotState
+    pub waiting: str
+    /// How many of its `size` steps are done.
+    pub cursor: i64
+    pub size: i64
+    /// Columns passed over because something stood there, still to do.
+    pub left: Vec<i64>
+    /// The job that builds it, and once it stands the building.
+    pub job: u64
+    /// Tells whether the design is still the surveyed one.
+    pub design: u64
+}
+
+pub fn Slot.is_over(s: Slot) -> bool { s.state == .Done || s.state == .Skipped }
+
+pub fn Slot.percent(s: Slot) -> i64 { if s.state == .Done { 100 } else if s.size > 0 { s.cursor * 100 / s.size } else { 0 } }
+
+/// The part of it that `steps` steps are.
+fn Slot.share(s: Slot, steps: i64) -> f64 { if s.size > 0 { std.f64.min(1.0, steps.to_f64() / s.size.to_f64()) } else { 0.0 } }
+
+/// What comes back for a piece the crew has started: nine tenths of the part not done, columns passed over among it.
+pub fn Slot.undone(s: Slot) -> i64 {
+    if s.is_over() || s.paid <= 0 { return 0 }
+    rounded(s.paid.to_f64() * (1.0 - s.share(s.cursor - s.left.len().to_i64())) * back_share)
+}
+
+fn rounded(v: f64) -> i64 { std.f64.floor(v + 0.5).to_i64() }
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Phase { Survey, Review, Active, Done, Cancelled }
+
+/// What gets removed: a block and how many. `tall` ones only go when the owner says so.
+@derive(bind.Pack)
+pub struct Removal { pub block: str, pub count: i64, pub tall: bool }
+
+@derive(bind.Pack)
+pub struct Order {
+    pub id: u64
+    pub owner: u64
+    /// The company that paid, "" for the owner's own money.
+    pub company: str
+    pub firm: str
+    /// "" for a single building.
+    pub layout: str
+    pub deed: u64
+    pub front: i64
+    pub phase: Phase
+    pub slots: Vec<Slot>
+    pub total: i64
+    /// Paid in and not used yet; used; given back.
+    pub account: i64
+    pub spent: i64
+    pub refunded: i64
+    /// "" or the one sentence it waits for.
+    pub waiting: str
+    pub remove_tall: bool
+    pub removals: Vec<Removal>
+    pub cursor: i64
+    pub area: ic_site.Area
+    pub floor: i64
+    /// By column, x fastest: the height of the natural ground, and the marks below. Empty once it is over.
+    pub columns: Vec<u32>
+    /// Logs of wild trees.
+    pub logs: Vec<u64>
+    pub note: str
+    pub seen: bool
+    /// Taken off the owner's list.
+    pub cleared: bool
+    pub crane: Vec<Place>
+    /// An add-on: the finished building that kept the ground free for it.
+    pub over: u64
+}
+
+/// Something here is not the crew's to remove; natural blocks stand above the natural ground.
+const hard_mark: u32 = 65536
+const tall_mark: u32 = 131072
+const height_mask: u32 = 65535
+const height_base: i64 = 4096
+
+pub fn Order.is_open(o: Order) -> bool { o.phase != .Done && o.phase != .Cancelled }
+
+/// A dock is never cleared or levelled: its deck is the floor.
+pub fn Order.is_on_dock(o: Order) -> bool { !o.slots.any({ s => s.step == .Level }) }
+
+fn Order.band(o: Order) -> i64 { if o.layout == "" { rim } else { slope } }
+
+fn Order.index(o: Order, x: i64, z: i64) -> u64 { ((z - o.area.z0) * o.area.width() + x - o.area.x0).to_u64() }
+
+fn Order.mark(mut o: Order, x: i64, z: i64, mark: u32) {
+    let i = o.index(x, z)
+    o.columns[i] |= mark
+}
+
+/// The natural ground of a column. Outside the surveyed ground it is the floor.
+pub fn Order.natural(o: Order, x: i64, z: i64) -> i64 {
+    if !o.area.has(x, z) || o.columns.is_empty() { return o.floor }
+    (o.columns[o.index(x, z)] & height_mask).to_i64() - height_base
+}
+
+/// The crew leaves this column as it is.
+pub fn Order.keeps(o: Order, x: i64, z: i64) -> bool {
+    let marks = o.columns[o.index(x, z)]
+    marks & hard_mark != 0 || (!o.remove_tall && marks & tall_mark != 0)
+}
+
+/// The height the ground is brought to: the floor, sloping back to the natural ground at the rim.
+pub fn Order.target(o: Order, x: i64, z: i64) -> i64 {
+    let a = o.area
+    let far = std.num.min(std.num.min(x - a.x0, a.x1 - x), std.num.min(z - a.z0, a.z1 - z))
+    if far >= o.band() { return o.floor }
+    let t = std.num.max(0, far).to_f64() / o.band().to_f64()
+    rounded(o.natural(x, z).to_f64() * (1.0 - t) + o.floor.to_f64() * t)
+}
+
+// ---- making one ----
+
+fn ground_slot(step: Step, a: ic_site.Area) -> Slot {
+    let (x, z) = a.middle()
+    Slot { step: step, piece: "", look: 0, rot: 0, x: x, z: z, area: a, price: 0, paid: 0, state: .Planned, waiting: "", cursor: 0, size: 0, left: [], job: 0, design: 0 }
+}
+
+/// The look asked for where the piece has it, else the style of the nation it stands in.
+fn Piece.dressed(p: Piece, look: i64, nation: str) -> i64 {
+    if look >= first_look && p.looks.contains(look) { return look }
+    (index_by(p.styles, { s => s == nation }) ?? 0).to_i64()
+}
+
+/// The foundation and the building of a piece, empty when there are no plans for it.
+fn Book.halves(b: Book, firm: u64, id: str, x: i64, z: i64, rot: i64, look: i64, nation: str) -> Vec<Slot> {
+    let .Some(at) = b.piece(id) else { return [] }
+    let p = b.pieces[at]
+    let worn = p.dressed(look, nation)
+    let .Some((wide, deep, _)) = b.size(id, 0, worn) else { return [] }
+    let (w, d) = if rot & 1 == 1 { (deep, wide) } else { (wide, deep) }
+    let price = b.firms[firm].price(p, 0)
+    let low = rounded(price.to_f64() * foundation_share)
+    let out: Vec<Slot> = []
+    for (step, cost) in [(Step.Foundation, low), (Step.Building, price - low)] {
+        let s = ground_slot(step, ic_site.Area { x0: x - w / 2, z0: z - d / 2, x1: x - w / 2 + w - 1, z1: z - d / 2 + d - 1 })
+        s.piece = id.clone()
+        s.x = x
+        s.z = z
+        s.rot = rot & 3
+        s.look = worn
+        s.price = cost
+        out.push(s)
+    }
+    out
+}
+
+fn Order.blank(id: u64, owner: u64, firm: str, layout: str, deed: u64, front: i64, a: ic_site.Area) -> Order {
+    Order { id: id, owner: owner, company: "", firm: firm.clone(), layout: layout.clone(), deed: deed, front: front & 3, phase: .Survey,
+        slots: [ground_slot(.Clear, a), ground_slot(.Level, a)], total: 0, account: 0, spent: 0, refunded: 0, waiting: "", remove_tall: false, removals: [],
+        cursor: 0, area: a, floor: 0, columns: [], logs: [], note: "", seen: false, cleared: false, crane: [], over: 0 }
+}
+
+/// Splits the price of the site works over the ground slots.
+fn Order.price_ground(mut o: Order, f: Firm) {
+    let works = o.area.size().to_f64() * ground_per_block * f.mult
+    let paved: f64 = 0.0
+    for s in o.slots { if s.step.is_paving() { paved += s.area.size().to_f64() } }
+    for i in 0..o.slots.len() {
+        let share = match o.slots[i].step {
+            .Clear => clear_share,
+            .Level => level_share,
+            .Fence => fence_share,
+            _ => if o.slots[i].step.is_paving() { paving_share * o.slots[i].area.size().to_f64() / paved } else { 0.0 },
+        }
+        if share > 0.0 { o.slots[i].price = to_tens(works * share) }
+    }
+    o.total = 0
+    for s in o.slots { o.total += s.price }
+}
+
+/// Who wants something built, by whom and where; `dock` says that the land is a dock.
+pub struct Wish { pub id: u64, pub owner: u64, pub firm: u64, pub deed: u64, pub land: ic_site.Area, pub front: i64, pub look: i64, pub dock: bool = false }
+
+const too_small: str = "This land is too small for that layout."
+
+/// A layout in the middle of a piece of land, or the sentence that says why not. `list_price` is the shop's for a block,
+/// `.None` when nobody sells it; `taken` tells whether something is built there.
+pub fn Book.layout_order(b: Book, l: Layout, w: Wish, nation: str, list_price: (str) -> Option<i64>, taken: (ic_site.Area) -> bool) -> Result<Order, str> {
+    if w.dock { return .Err(too_small) }
+    let (wide, deep) = (w.land.width(), w.land.depth())
+    if wide < l.side || deep < l.side {
+        return .Err("The ${l.label} needs ${l.side} by ${l.side} blocks and this land is $wide by $deep. Buy a bigger parcel or pick a smaller layout.")
+    }
+    let (x0, z0) = (w.land.x0 + (wide - l.side) / 2, w.land.z0 + (deep - l.side) / 2)
+    let o = Order.blank(w.id, w.owner, b.firms[w.firm].id, l.id, w.deed, w.front, ic_site.Area { x0: x0, z0: z0, x1: x0 + l.side - 1, z1: z0 + l.side - 1 })
+    for (step, a) in l.paved {
+        let r = faced_area(a, l.side, w.front)
+        o.slots.push(ground_slot(step, ic_site.Area { x0: x0 + r.x0, z0: z0 + r.z0, x1: x0 + r.x1, z1: z0 + r.z1 }))
+    }
+    let note = ""
+    let any = false
+    for part in l.parts {
+        let (px, pz) = faced(part.x, part.z, l.side, w.front)
+        let (x, z) = (x0 + px, z0 + pz)
+        if is_block(part.piece) {
+            let .Some(price) = list_price(part.piece) else {
+                note.push("The ${block_title(part.piece)} is left out: it is not on this server. ")
+                continue
+            }
+            let s = ground_slot(.Block, ic_site.Area { x0: x, z0: z, x1: x, z1: z })
+            s.piece = part.piece.clone()
+            s.price = price
+            o.slots.push(s)
+            continue
+        }
+        let built = b.halves(w.firm, part.piece, x, z, part.rot + w.front, w.look, nation)
+        let name = part.piece.replace("_", " ")
+        if built.is_empty() {
+            note.push("The $name is left out: it is not on this server. ")
+        } else if taken(built[0].area) {
+            note.push("The $name is left out: something is already built on its spot. ")
+        } else {
+            any = true
+            for s in built { o.slots.push(s.clone()) }
+        }
+    }
+    if !any { return .Err("Nothing of this layout can be built here. $note") }
+    if l.fence {
+        let s = ground_slot(.Fence, o.area.grow(-slope))
+        s.rot = (l.gate + w.front) & 3
+        o.slots.push(s)
+    }
+    o.note = note.trim().clone()
+    o.price_ground(b.firms[w.firm])
+    .Ok(o)
+}
+
+/// One building at x, z.
+pub fn Book.single_order(b: Book, id: str, w: Wish, x: i64, z: i64, nation: str, taken: (ic_site.Area) -> bool) -> Result<Order, str> {
+    if w.dock && !id.starts_with("hq_") { return .Err("Only a headquarters can go on a dock lot. Other buildings need deeded land.") }
+    let built = b.halves(w.firm, id, x, z, w.front, w.look, nation)
+    if built.is_empty() { return .Err("There are no plans for that building.") }
+    let a = built[0].area
+    if !a.inside(w.land) {
+        return .Err("The building needs ${a.width()} by ${a.depth()} blocks around you and does not fit on your land there. Stand further from the edge.")
+    }
+    if taken(a) { return .Err("Something is already built on that spot.") }
+    .Ok(b.rimmed(w, built))
+}
+
+/// An add-on on the ground a finished building keeps free for it, with the same middle and turn.
+pub fn Book.addon_order(b: Book, id: str, w: Wish, ground: Job, nation: str, taken: (ic_site.Area) -> bool) -> Result<Order, str> {
+    let built = b.halves(w.firm, id, ground.x, ground.z, ground.rot, w.look, nation)
+    if built.is_empty() { return .Err("There are no plans for that building.") }
+    if !built[0].area.inside(w.land) { return .Err("The add-on does not fit on your land there.") }
+    if taken(built[0].area) { return .Err("Something else is built on the reserved ground.") }
+    let o = b.rimmed(w, built)
+    o.over = ground.id
+    .Ok(o)
+}
+
+fn Book.rimmed(b: Book, w: Wish, built: Vec<Slot>) -> Order {
+    let a = built[0].area.grow(rim)
+    let on = ic_site.Area { x0: std.num.max(w.land.x0, a.x0), z0: std.num.max(w.land.z0, a.z0), x1: std.num.min(w.land.x1, a.x1), z1: std.num.min(w.land.z1, a.z1) }
+    let o = Order.blank(w.id, w.owner, b.firms[w.firm].id, "", w.deed, built[0].rot, on)
+    if w.dock { o.slots.clear() }
+    for s in built { o.slots.push(s.clone()) }
+    o.price_ground(b.firms[w.firm])
+    o
+}
+
+// ---- money ----
+
+pub fn Order.deposit(o: Order) -> i64 {
+    std.num.min(o.total, std.num.max(if o.slots.is_empty() { 0 } else { o.slots[0].price }, rounded(o.total.to_f64() * deposit_share)))
+}
+
+/// What the site account still lacks for the whole order.
+pub fn Order.still_needed(o: Order) -> i64 {
+    let need: i64 = 0
+    for s in o.slots { if !s.is_over() { need += s.price - s.paid } }
+    std.num.max(0, need - o.account)
+}
+
+/// What the next step nobody has paid for still lacks.
+pub fn Order.next_needed(o: Order) -> i64 {
+    for stage in 0..STAGES.len() {
+        for s in o.slots { if !s.is_over() && s.step.stage() == stage && s.paid < s.price && s.price > o.account { return s.price - o.account } }
+    }
+    0
+}
+
+/// What Cancel gives back right now.
+pub fn Order.refundable(o: Order) -> i64 {
+    let back = o.account
+    for s in o.slots { back += s.undone() }
+    back
+}
+
+fn Order.pay(mut o: Order, i: u64) {
+    let due = o.slots[i].price - o.slots[i].paid
+    if due <= 0 { return }
+    o.account -= due
+    o.spent += due
+    o.slots[i].paid = o.slots[i].price
+}
+
+/// The deposit is in: the work may start. `company` paid, or the owner themselves.
+pub fn Order.confirm(mut o: Order, company: str, remove_tall: bool) {
+    o.company = company.clone()
+    o.account = o.deposit()
+    o.remove_tall = remove_tall
+    o.phase = .Active
+    o.waiting = ""
+}
+
+/// Leaves a piece out, its foundation and building together, and tells what comes back for it.
+pub fn Order.skip(mut o: Order, slot: u64) -> i64 {
+    let (piece, x, z) = (o.slots[slot].piece.clone(), o.slots[slot].x, o.slots[slot].z)
+    let back: i64 = 0
+    for i in 0..o.slots.len() {
+        if o.slots[i].is_over() || o.slots[i].x != x || o.slots[i].z != z || o.slots[i].piece != piece { continue }
+        back += o.slots[i].undone()
+        o.slots[i].state = .Skipped
+        o.slots[i].waiting = ""
+    }
+    o.returned(back)
+    o.waiting = ""
+    back
+}
+
+fn Order.returned(mut o: Order, back: i64) {
+    o.refunded += back
+    o.spent -= back
+}
+
+/// Ends a running order and tells what comes back.
+pub fn Order.cancel(mut o: Order) -> i64 {
+    let back = o.refundable()
+    o.returned(back)
+    o.spent += o.account
+    o.end(.Cancelled)
+    back
+}
+
+/// All is built; what is left of the money comes back.
+pub fn Order.finish(mut o: Order) -> i64 {
+    let back = o.account
+    o.refunded += back
+    o.end(.Done)
+    back
+}
+
+fn Order.end(mut o: Order, phase: Phase) {
+    o.account = 0
+    o.phase = phase
+    o.waiting = ""
+    o.columns = []
+    o.logs = []
+}
+
+// ---- the survey ----
+
+/// More of what the crew has to know of a block: goes without asking, natural ground, laid by the crew itself, a log as trees grow it,
+/// what else the top of a dock is made of.
+pub const SOFT: u32 = 1024
+pub const EARTH: u32 = 2048
+pub const LAID: u32 = 4096
+pub const WILD_LOG: u32 = 8192
+pub const DECK: u32 = 32768
+
+const all_around: i64 = 1
+const tree_blocks: u64 = 200
+const tree_columns: u64 = 24
+const tree_reach: i64 = 8
+
+@overflow(wrap)
+pub fn place_key(p: Place) -> u64 { ((p.x + 33554432).to_u64() << 38) | ((p.z + 33554432).to_u64() << 12) | (p.y + 2048).to_u64() }
+
+/// The blocks a crew met, so that each is asked about once.
+pub struct Sense { pub bits: Map<u32, u32> }
+
+pub fn Sense.of(mut s: Sense, state: u32) -> u32 needs { Ground } {
+    if s.bits.lookup(state) is .Some(b) { return b }
+    let b = Ground.bits(state)
+    s.bits.insert(state, b)
+    b
+}
+
+/// The wild tree a log belongs to, or nothing when it is somebody's: joined logs that touch wild leaves and stay narrow.
+pub fn wild_tree(start: Place, mut sense: Sense) -> Vec<Place> needs { Ground } {
+    let seen: Set<u64> = Set.new()
+    let columns: Set<u64> = Set.new()
+    let tree: Vec<Place> = [start]
+    let _ = seen.insert(place_key(start))
+    let green = false
+    let next: u64 = 0
+    while next < tree.len() {
+        let at = tree[next]
+        next += 1
+        let _ = columns.insert(place_key(Place { y: 0, ..at }))
+        if tree.len() > tree_blocks || columns.len() > tree_columns || std.i64.abs(at.x - start.x) > tree_reach || std.i64.abs(at.z - start.z) > tree_reach { return [] }
+        let low = Place { x: at.x - all_around, y: at.y - all_around, z: at.z - all_around }
+        let near = Ground.states(low, 3, 3, 3)
+        for i in 0..near.len() {
+            let n = i.to_i64()
+            let q = Place { x: low.x + n % 3, y: low.y + n / 9, z: low.z + n / 3 % 3 }
+            let b = sense.of(near[i])
+            if has(b, WILD_LEAVES) { green = true } else if has(b, WILD_LOG) && seen.insert(place_key(q)) { tree.push(q) }
+        }
+    }
+    if green { tree } else { [] }
+}
+
+pub fn Order.survey_percent(o: Order) -> i64 {
+    let columns = o.area.size()
+    std.num.min(99, if o.cursor < columns { o.cursor * 50 / columns } else { 50 + (o.cursor - columns) * 50 / o.chunks() })
+}
+
+fn Order.chunks_wide(o: Order) -> i64 { (o.area.x1 >> 4) - (o.area.x0 >> 4) + 1 }
+fn Order.chunks(o: Order) -> i64 { o.chunks_wide() * ((o.area.z1 >> 4) - (o.area.z0 >> 4) + 1) }
+
+/// Column `n` of the ground, x fastest.
+pub fn Order.spot(o: Order, n: i64) -> (i64, i64) { (o.area.x0 + n % o.area.width(), o.area.z0 + n / o.area.width()) }
+
+/// Takes down the natural ground of the next columns. Once all are known the floor is their middle one, never under the sea;
+/// an add-on and a dock keep the floor `kept`.
+pub fn Order.measure(mut o: Order, heights: Vec<i64>, sea: i64, kept: Option<i64>) {
+    for y in heights { o.columns.push((y + height_base).to_u32() & height_mask) }
+    o.cursor = o.columns.len().to_i64()
+    if o.cursor < o.area.size() { return }
+    let sorted = o.columns.clone()
+    sorted.sort()
+    o.floor = kept ?? std.num.max(sorted[sorted.len() / 2].to_i64() - height_base, sea)
+}
+/// The chunk to look at next, `.None` while the ground is still measured.
+pub fn Order.next_chunk(o: Order) -> Option<ic_site.Area> {
+    let n = o.cursor - o.area.size()
+    if n < 0 { return .None }
+    let (cx, cz) = ((o.area.x0 >> 4) + n % o.chunks_wide(), (o.area.z0 >> 4) + n / o.chunks_wide())
+    .Some(ic_site.Area { x0: std.num.max(o.area.x0, cx << 4), z0: std.num.max(o.area.z0, cz << 4), x1: std.num.min(o.area.x1, (cx << 4) + 15), z1: std.num.min(o.area.z1, (cz << 4) + 15) })
+}
+
+fn Order.note_removal(mut o: Order, block: str, tall: bool, count: i64) {
+    for i in 0..o.removals.len() {
+        if o.removals[i].block == block && o.removals[i].tall == tall {
+            o.removals[i].count += count
+            return
+        }
+    }
+    o.removals.push(Removal { block: block.clone(), count: count, tall: tall })
+}
+
+/// Looks at one chunk of the ground: what is somebody's, and what would be removed. `standing` are the buildings here, `spare` tells the
+/// blocks of the one an add-on goes on. True when the survey is over.
+pub fn Order.survey(mut o: Order, a: ic_site.Area, water: bool, sea: i64, standing: Vec<ic_site.Area>, mut logs: Set<u64>, mut sense: Sense, spare: (Place, u32) -> bool) -> bool needs { Ground } {
+    let (low, high) = (o.floor, o.floor)
+    for z in a.z0..a.z1 + 1 {
+        for x in a.x0..a.x1 + 1 {
+            low = std.num.min(low, o.natural(x, z))
+            high = std.num.max(high, Ground.top(x, z))
+        }
+    }
+    let base = Place { x: a.x0, y: low - 4, z: a.z0 }
+    let (wide, deep) = (a.width(), a.depth())
+    let states = Ground.states(base, wide, high - base.y + 1, deep)
+    let gone: Map<(u32, bool), i64> = Map.new()
+    for z in a.z0..a.z1 + 1 {
+        for x in a.x0..a.x1 + 1 {
+            let ground = o.natural(x, z)
+            let hard = (water && ground < sea - 2) || standing.any({ s => s.has(x, z) })
+            let tall = false
+            let here: Vec<(u32, bool)> = []
+            let y = high
+            while y >= std.num.min(ground, o.floor) - 4 {
+                let at = Place { x: x, y: y, z: z }
+                let state = states[(((y - base.y) * deep + z - base.z) * wide + x - base.x).to_u64()]
+                let b = sense.of(state)
+                y -= 1
+                if has(b, AIR) || spare(at, state) { continue }
+                if has(b, SOFT) {
+                    if at.y > ground && !has(b, FLUID) { here.push((state, false)) }
+                } else if has(b, HOLDS) {
+                    hard = true
+                } else if has(b, LOG) {
+                    if !logs.contains(place_key(at)) && has(b, WILD_LOG) { for p in wild_tree(at, mut sense) { let _ = logs.insert(place_key(p)) } }
+                    if logs.contains(place_key(at)) { here.push((state, false)) } else { hard = true }
+                } else if !has(b, EARTH) {
+                    hard = true
+                } else if at.y > ground {
+                    tall = true
+                    here.push((state, true))
+                } else if at.y > o.floor {
+                    here.push((state, false))
+                }
+            }
+            if hard {
+                o.mark(x, z, hard_mark)
+                continue
+            }
+            if tall { o.mark(x, z, tall_mark) }
+            for k in here { if k.1 == tall { gone.insert(k, (gone.lookup(k) ?? 0) + 1) } }
+        }
+    }
+    let found: Vec<((u32, bool), i64)> = []
+    gone.for_each { k, n => found.push((k, n)) }
+    for (k, n) in found { o.note_removal(Ground.block(k.0), k.1, n) }
+    o.cursor += 1
+    if o.cursor - o.area.size() < o.chunks() { return false }
+    o.logs = logs.items_view().to_vec()
+    o.removals.sort_by { l, r => if l.count > r.count { .Less } else if l.count < r.count { .Greater } else { .Equal } }
+    o.phase = .Review
+    o.cursor = 0
+    o.waiting = "Waiting: look at what gets removed and the price, then press Confirm."
+    o.note = "${o.note} ${o.left_alone()}".trim().clone()
+    true
+}
+
+/// "", or how many columns the crew works around and where the first one is.
+pub fn Order.left_alone(o: Order) -> str {
+    if o.is_on_dock() { return "" }
+    let n: i64 = 0
+    let first: i64 = 0
+    for i in 0..o.columns.len() {
+        if o.columns[i] & hard_mark == 0 { continue }
+        if n == 0 { first = i.to_i64() }
+        n += 1
+    }
+    if n == 0 { return "" }
+    let (x, z) = o.spot(first)
+    "$n ${if n == 1 { "spot of ground has" } else { "spots of ground have" }} something of yours, a building or deep water on it and is left as it is, the first at $x, $z."
+}
+
+// ---- ground work ----
+
+/// Water and lava; with SOFT it goes without being counted.
+pub const FLUID: u32 = 16384
+
+/// What the crew itself puts down.
+pub const STUFF: [str; 11] = ["minecraft:air", "minecraft:dirt", "minecraft:grass_block", "minecraft:yellow_concrete", "minecraft:gray_concrete", "minecraft:white_concrete",
+    "minecraft:light_gray_concrete", "minecraft:smooth_stone", "minecraft:iron_bars", "minecraft:andesite_wall", "minecraft:lantern"]
+pub const AIR_STUFF: u32 = 0
+const dirt_stuff: u32 = 1
+pub const GRASS_STUFF: u32 = 2
+pub const LINE_STUFF: u32 = 3
+const road_stuff: u32 = 4
+const mark_stuff: u32 = 5
+const parking_stuff: u32 = 6
+const slab_stuff: u32 = 7
+const bars_stuff: u32 = 8
+const post_stuff: u32 = 9
+const lamp_stuff: u32 = 10
+
+/// A block of STUFF to put somewhere.
+@derive(Copy, Eq)
+pub struct Change { pub at: Place, pub stuff: u32 }
+
+/// The columns of a ground slot, chunk by chunk. A fence only has those of its ring.
+pub fn Slot.columns(s: Slot) -> Vec<(i64, i64)> {
+    let a = s.area
+    let out: Vec<(i64, i64)> = []
+    for cx in (a.x0 >> 4)..(a.x1 >> 4) + 1 {
+        for cz in (a.z0 >> 4)..(a.z1 >> 4) + 1 {
+            for x in std.num.max(a.x0, cx << 4)..std.num.min(a.x1, (cx << 4) + 15) + 1 {
+                for z in std.num.max(a.z0, cz << 4)..std.num.min(a.z1, (cz << 4) + 15) + 1 {
+                    if s.step != .Fence || x == a.x0 || x == a.x1 || z == a.z0 || z == a.z1 { out.push((x, z)) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How many columns the crew does in a tick.
+pub fn columns_due(all: u64) -> u64 { std.num.min(most_columns, std.num.max(4, all.to_i64() / ground_ticks)).to_u64() }
+
+/// The blocks of a road, a parking lot, a power yard or a fence in one column, by height over the ground.
+pub fn Order.pieces(o: Order, i: u64, x: i64, z: i64) -> Vec<(i64, u32)> {
+    let (step, a) = (o.slots[i].step, o.slots[i].area)
+    let (mx, mz) = a.middle()
+    match step {
+        .Road => {
+            let line = if a.depth() >= a.width() { x == mx && wrapped(z, 6) < 3 } else { z == mz && wrapped(x, 6) < 3 }
+            [(0, if line { LINE_STUFF } else { road_stuff })]
+        },
+        .Parking => [(0, if (x - a.x0) % 4 == 0 && std.i64.abs(z - mz) > 3 { mark_stuff } else { parking_stuff })],
+        .Power => {
+            let edge = x == a.x0 || x == a.x1 || z == a.z0 || z == a.z1
+            if edge && !(z == a.z1 && std.i64.abs(x - mx) <= 1) { [(0, slab_stuff), (1, bars_stuff)] } else { [(0, slab_stuff)] }
+        },
+        .Fence => {
+            let along = x - a.x0 + z - a.z0
+            if along % 6 != 0 || o.is_gate(i, x, z) { return [(1, bars_stuff), (2, bars_stuff)] }
+            let post: Vec<(i64, u32)> = [(1, post_stuff), (2, post_stuff), (3, post_stuff)]
+            if along % 12 == 0 { post.push((4, lamp_stuff)) }
+            post
+        },
+        _ => [],
+    }
+}
+
+fn wrapped(n: i64, by: i64) -> i64 { ((n % by) + by) % by }
+
+/// A fence opens where a road crosses its gate side, else in the middle of it.
+pub fn Order.is_gate(o: Order, i: u64, x: i64, z: i64) -> bool {
+    let (rot, a) = (o.slots[i].rot, o.slots[i].area)
+    if !(match rot { 1 => x == a.x0, 2 => z == a.z0, 3 => x == a.x1, _ => z == a.z1 }) { return false }
+    let along_x = rot & 1 == 0
+    let road = false
+    for r in o.slots {
+        if r.step != .Road || !(if along_x { r.area.z0 <= z && r.area.z1 >= z } else { r.area.x0 <= x && r.area.x1 >= x }) { continue }
+        road = true
+        if r.area.has(x, z) { return true }
+    }
+    let (mx, mz) = a.middle()
+    !road && std.i64.abs(if along_x { x - mx } else { z - mz }) <= 2
+}
+
+/// One column of the world from `low` up.
+struct Shaft { x: i64, z: i64, low: i64, states: Vec<u32> }
+
+fn Shaft.read(x: i64, z: i64, low: i64) -> Shaft needs { Ground } {
+    Shaft { x: x, z: z, low: low, states: Ground.states(Place { x: x, y: low, z: z }, 1, std.num.max(1, Ground.top(x, z) - low + 1), 1) }
+}
+
+fn Shaft.top(s: Shaft) -> i64 { s.low + s.states.len().to_i64() - 1 }
+
+fn Shaft.bits(s: Shaft, y: i64, mut sense: Sense) -> u32 needs { Ground } { if y > s.top() { AIR | LOOSE | SOFT } else { sense.of(s.states[(y - s.low).to_u64()]) } }
+
+/// Whether something from `from` up is not the crew's to remove. Such a column is left alone from then on.
+fn Order.is_theirs(mut o: Order, s: Shaft, from: i64, laid: bool, logs: Set<u64>, mut sense: Sense) -> bool needs { Ground } {
+    let (ground, target) = (o.natural(s.x, s.z), o.target(s.x, s.z))
+    let y = s.top()
+    while y >= from {
+        let b = s.bits(y, mut sense)
+        let fine = has(b, SOFT) || !has(b, HOLDS) && (has(b, LOG) && logs.contains(place_key(Place { x: s.x, y: y, z: s.z })) || laid && y == target && has(b, LAID))
+        if !fine {
+            let earth = has(b, EARTH) && !has(b, HOLDS)
+            if !earth || y > ground && !o.remove_tall {
+                o.mark(s.x, s.z, if earth { tall_mark } else { hard_mark })
+                return true
+            }
+        }
+        y -= 1
+    }
+    false
+}
+
+/// Everything above `y` goes.
+fn Shaft.cut(s: Shaft, y: i64, mut sense: Sense, mut out: Vec<Change>) needs { Ground } {
+    let at = s.top()
+    while at > y {
+        if !has(s.bits(at, mut sense), AIR | HOLDS) { out.push(Change { at: Place { x: s.x, y: at, z: s.z }, stuff: AIR_STUFF }) }
+        at -= 1
+    }
+}
+
+/// Earth from `y` down to the first thing that holds.
+fn Shaft.fill(s: Shaft, y: i64, mut sense: Sense, mut out: Vec<Change>) needs { Ground } {
+    for k in 0..fill_deep + 1 {
+        if y - k < s.low { return }
+        let b = s.bits(y - k, mut sense)
+        if !has(b, AIR | LOOSE) || has(b, HOLDS) { return }
+        out.push(Change { at: Place { x: s.x, y: y - k, z: s.z }, stuff: if k == 0 { GRASS_STUFF } else { dirt_stuff } })
+    }
+}
+
+/// What the crew changes in one column for ground slot `i`. Nothing where it has to leave the column alone.
+pub fn Order.column(mut o: Order, i: u64, x: i64, z: i64, logs: Set<u64>, mut sense: Sense) -> Vec<Change> needs { Ground } {
+    let out: Vec<Change> = []
+    if !o.area.has(x, z) || o.keeps(x, z) { return out }
+    let (ground, target, step) = (o.natural(x, z), o.target(x, z), o.slots[i].step)
+    if step == .Clear {
+        let s = Shaft.read(x, z, ground + 1)
+        if !o.is_theirs(s, ground + 1, false, logs, mut sense) { s.cut(ground, mut sense, mut out) }
+        return out
+    }
+    if step == .Level {
+        let from = std.num.min(target, ground) - fill_deep
+        let s = Shaft.read(x, z, from)
+        if o.is_theirs(s, from, false, logs, mut sense) { return out }
+        s.cut(target, mut sense, mut out)
+        s.fill(target, mut sense, mut out)
+        if target <= s.top() && Ground.block(s.states[(target - s.low).to_u64()]) == STUFF[dirt_stuff.to_u64()] { out.push(Change { at: Place { x: x, y: target, z: z }, stuff: GRASS_STUFF }) }
+        return out
+    }
+    let s = Shaft.read(x, z, target - 1 - fill_deep)
+    if o.is_theirs(s, target - 4, true, logs, mut sense) { return out }
+    if step != .Fence {
+        s.cut(target, mut sense, mut out)
+        s.fill(target - 1, mut sense, mut out)
+    }
+    for (up, stuff) in o.pieces(i, x, z) {
+        let y = target + up
+        let b = s.bits(y, mut sense)
+        if has(b, HOLDS) || up > 0 && !has(b, SOFT) { continue }
+        if y <= s.top() && Ground.block(s.states[(y - s.low).to_u64()]) == STUFF[stuff.to_u64()] { continue }
+        out.push(Change { at: Place { x: x, y: y, z: z }, stuff: stuff })
+    }
+    out
+}
+
+// ---- buildings ----
+
+pub fn Slot.sketch(s: Slot, floor: i64) -> Sketch { Sketch.new(s.piece, 0, s.look, s.rot, s.x, s.z, .Some(floor), true) }
+
+/// A number that changes when the design changes: begun with its size and palette, gone on with cell by cell.
+@overflow(wrap)
+fn Plan.design_head(p: Plan) -> u64 {
+    let sum: u64 = 14695981039346656037
+    for n in [p.wide, p.tall, p.deep] { sum = (sum ^ n.to_u64()) * 1099511628211 }
+    for s in p.palette { sum = (sum ^ std.hash.xxh64(ic_site.state_block(s), 0)) * 1099511628211 }
+    sum
+}
+
+@overflow(wrap)
+fn Plan.design_on(p: Plan, sum: u64, from: u64, to: u64) -> u64 {
+    let out = sum
+    for i in from..to { out = (out ^ p.cells[i].to_u64()) * 1099511628211 }
+    out
+}
+
+/// May the building put something else where this block stands?
+fn Order.may_replace(o: Order, at: Place, bits: u32, logs: Set<u64>) -> bool {
+    if has(bits, HOLDS) { return false }
+    if has(bits, SOFT) { return true }
+    if has(bits, LOG) { return logs.contains(place_key(at)) }
+    if !o.area.has(at.x, at.z) { return false }
+    if at.y == o.floor && o.is_on_dock() { return has(bits, LAID | DECK) }
+    let marks = o.columns[o.index(at.x, at.z)]
+    if marks & hard_mark != 0 { return false }
+    if has(bits, LAID) { return at.y <= o.floor }
+    has(bits, EARTH) && (o.remove_tall || at.y <= o.natural(at.x, at.z) || at.y <= o.target(at.x, at.z) && marks & tall_mark == 0)
+}
+
+/// The empty job of a foundation or a building. Nobody owns it while it goes up, so that the Builders app offers no cancel for it.
+pub fn Order.job(o: Order, i: u64, id: u64) -> Job {
+    let s = o.slots[i]
+    Job { id: id, owner: 0, firm: o.firm.clone(), what: s.piece.clone(), run: .None, grounds: [], tier: 0, look: s.look, rot: s.rot, x: s.x, z: s.z, floor: o.floor,
+        area: s.area, paid: 0, before: .None, done: false, gates: [], open: false, low: Place { x: 0, y: 0, z: 0 }, wide: 1, deep: 1,
+        palette: [], cells: [], kinds: [], next: 0, steps: 0, ticks: 0, elapsed: 0, scaffold: [] }
+}
+
+/// How far an order is with sifting a job.
+pub struct Sifting { next: u64, cells: Vec<u32>, kinds: Vec<u16>, blocked: i64, first: str }
+
+pub fn Sifting.new() -> Sifting { Sifting { next: 0, cells: [], kinds: [], blocked: 0, first: "" } }
+
+/// Keeps of a job what belongs to this slot and may be changed. `.None` while it goes on, then what is in the way or "".
+pub fn Order.sift(o: Order, i: u64, b: Book, s: Survey, mut job: Job, logs: Set<u64>, mut sense: Sense, mut t: Sifting, mut room: Budget) -> Option<str> needs { Ground } {
+    let (low, dock) = (o.slots[i].step == .Foundation, o.is_on_dock())
+    while t.next < job.cells.len() {
+        if room.left == 0 { return .None }
+        room.spend(1)
+        let n = t.next
+        t.next += 1
+        let at = job.place(n)
+        // no earth goes into a dock
+        if (at.y <= o.floor) != low || dock && low && s.sketch.plan.at(at) == NOTHING { continue }
+        let state = s.now[job.cells[n].to_u64()]
+        let bits = sense.of(state)
+        if !o.may_replace(at, bits, logs) {
+            room.spend(ASK)
+            if Ground.block(state) == ic_site.state_ns_block(job.palette[job.kinds[n].to_u64()]) { continue }
+            if has(bits, HOLDS) { return .Some("Waiting: there is a ${Ground.label(state)} at ${place_text(at)} on the plot of the ${b.crew_name(o.slots[i])}. Move it or press Skip.") }
+            if t.blocked == 0 { t.first = place_text(at) }
+            t.blocked += 1
+            continue
+        }
+        t.cells.push(job.cells[n])
+        t.kinds.push(job.kinds[n])
+    }
+    if t.blocked > left_limit { return .Some("Waiting: ${t.blocked} of your own blocks stand where the ${b.crew_name(o.slots[i])} goes, the first at ${t.first}. Remove them or press Skip.") }
+    job.cells = std.mem.take(mut t.cells)
+    job.kinds = std.mem.take(mut t.kinds)
+    job.steps = job.cells.len().to_i64()
+    let pace = std.num.max(2, job.steps / build_ticks)
+    job.ticks = std.num.max(1, (job.steps + pace - 1) / pace)
+    .Some("")
+}
+
+// ---- the next step ----
+
+/// What the crew says of a slot: "gatehouse", "power yard".
+pub fn Book.crew_name(b: Book, s: Slot) -> str {
+    if s.step == .Block { return block_title(s.piece) }
+    if b.piece(s.piece) is .Some(p) { return b.pieces[p].label.lower() }
+    s.step.names().1
+}
+
+pub fn Book.slot_name(b: Book, s: Slot) -> str {
+    if s.step == .Block { return block_title(s.piece) }
+    if b.piece(s.piece) is .Some(p) { return "${if s.step == .Foundation { "Foundation: " } else { "" }}${b.pieces[p].label}" }
+    s.step.names().0
+}
+
+/// A slot may start when what it stands on is finished.
+fn Order.is_unlocked(o: Order, i: u64) -> bool {
+    let s = o.slots[i]
+    let stage = s.step.stage()
+    for k in 0..o.slots.len() {
+        let b = o.slots[k]
+        if k == i || b.is_over() { continue }
+        let under = b.step.stage()
+        if stage >= 1 && under == 0 || stage >= 2 && under == 1 { return false }
+        if s.step == .Building && b.step == .Foundation && b.x == s.x && b.z == s.z { return false }
+    }
+    true
+}
+
+/// The slots left to do that may start, by stage.
+pub fn Order.ready_slots(o: Order) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for stage in 0..STAGES.len() { for i in 0..o.slots.len() { if o.slots[i].step.stage() == stage && !o.slots[i].is_over() && o.is_unlocked(i) { out.push(i) } } }
+    out
+}
+
+/// "" when the site account has the price of a slot, else what is missing.
+pub fn Order.afford(o: Order, i: u64) -> str {
+    let s = o.slots[i]
+    if s.paid >= s.price || o.account >= s.price { return "" }
+    "Waiting: stage ${s.step.stage() + 1} (${STAGES[s.step.stage()]}) needs ${ic_core.money(s.price)} and the site account has ${ic_core.money(o.account)}."
+}
+
+/// The crew starts on a slot, or goes on: it is paid now and has `size` steps.
+pub fn Order.begin(mut o: Order, i: u64, size: i64) {
+    o.pay(i)
+    o.slots[i].size = size
+    o.slots[i].state = .Working
+    o.slots[i].waiting = ""
+}
+
+pub fn Order.stage(o: Order) -> u64 {
+    let least = STAGES.len() - 1
+    for s in o.slots { if !s.is_over() { least = std.num.min(least, s.step.stage()) } }
+    least
+}
+
+pub fn Order.percent(o: Order) -> i64 {
+    if o.phase == .Done { return 100 }
+    let (done, all): (f64, f64) = (0.0, 0.0)
+    for s in o.slots {
+        if s.state == .Skipped { continue }
+        all += s.price.to_f64()
+        done += s.price.to_f64() * (if s.state == .Done { 1.0 } else { s.share(s.cursor) })
+    }
+    if all <= 0.0 { 0 } else { (done * 100.0 / all).to_i64() }
+}
+
+/// How it ended. A foundation goes with its building and is not counted.
+fn Order.ending(o: Order) -> str {
+    let (built, left) = (0i64, 0i64)
+    for s in o.slots {
+        if s.step == .Foundation { continue }
+        if s.state == .Skipped { left += 1 } else if s.step.stage() == 4 { built += 1 }
+    }
+    if left == 0 { return "Finished." }
+    "${if built == 0 { "Closed: nothing was built," } else { "Finished, but" }} $left ${if left == 1 { "part was" } else { "parts were" }} skipped. The money for skipped parts went back."
+}
+
+pub fn Order.status(o: Order) -> str {
+    match o.phase {
+        .Survey => "Surveying the ground, ${o.survey_percent()}% done.",
+        .Active => if o.waiting == "" { "Working: ${STAGES[o.stage()]}." } else { o.waiting.clone() },
+        .Review => o.waiting.clone(),
+        .Done => o.ending(),
+        .Cancelled => "Cancelled.",
+    }
+}
+
+// ---- the crane ----
+
+/// How high over the floor the crane's arm goes.
+pub fn Order.crane_height(o: Order, b: Book) -> i64 {
+    let high: i64 = 12
+    for s in o.slots { if s.step == .Building && b.size(s.piece, 0, s.look) is .Some((_, _, tall)) { high = std.num.max(high, tall + 4) } }
+    std.num.min(high, 56)
+}
+
+const crane_back: i64 = 4
+const crane_reach: i64 = 12
+const hook_at: i64 = 10
+const hook_long: i64 = 6
+
+/// Where a crane may stand: a column every four blocks that no road or building needs.
+pub fn Order.crane_spots(o: Order) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    if o.layout == "" { return out }
+    let a = o.area
+    let x = a.x0 + crane_reach
+    while x <= a.x1 - 24 {
+        let z = a.z0 + crane_reach
+        while z <= a.z1 - crane_reach {
+            let free = !o.keeps(x, z)
+            for s in o.slots { if s.step.stage() >= 2 && s.step != .Fence && s.area.grow(1).has(x, z) { free = false } }
+            if free { out.push((x, z)) }
+            z += 4
+        }
+        x += 4
+    }
+    out
+}
+
+/// The crane's mast and arm, all of which has to be air; after them the places where its hook hangs, from the top down.
+pub fn crane_cells(floor: i64, x: i64, z: i64, high: i64) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for y in 1..high + 1 { out.push(Place { x: x, y: floor + y, z: z }) }
+    for dx in -crane_back..crane_reach + 1 { if dx != 0 { out.push(Place { x: x + dx, y: floor + high, z: z }) } }
+    for y in 1..hook_long + 1 { out.push(Place { x: x + hook_at, y: floor + high - y, z: z }) }
+    out
+}
+
+/// How high the crane with these cells is.
+pub fn crane_high(cells: Vec<Place>) -> i64 { std.num.max(cells.len().to_i64() - crane_back - crane_reach - hook_long, 0) }
+
+/// The mast, from the ground up: only there the crane has blocks in the world.
+pub fn crane_mast(cells: Vec<Place>) -> Vec<Place> { cells.slice(0, crane_high(cells).to_u64()) }
+
+/// Ground that is promised: the area and the turn of every building of an open order that is not standing yet.
+pub fn promised(orders: Vec<Order>) -> Vec<(ic_site.Area, i64)> {
+    let out: Vec<(ic_site.Area, i64)> = []
+    for o in orders { if o.is_open() { for s in o.slots { if s.step == .Building && !s.is_over() { out.push((s.area, s.rot)) } } } }
+    out
+}

@@ -1,0 +1,138 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// How far a generator reaches, drawn in the world: for twenty seconds after "Show range", and while a player holds one.
+
+pub const CH_RANGE: str = "indcomplex:range"
+const RANGE_TICKS: i64 = 400
+const RING: u64 = 96
+const POST_HIGH: f64 = 5.0
+
+/// `dim` and the block a generator counts from, how far it reaches, and whether it runs.
+@derive(Copy, Eq)
+pub struct RangeShow { pub dim: i32, pub x: i32, pub y: i32, pub z: i32, pub range: i64, pub on: bool }
+
+const SHOW_BYTES: u64 = 19
+
+pub fn range_pack(s: RangeShow) -> Vec<u8> {
+    let out: [u8; 19] = [0; 19]
+    std.bytes.store_u32_le_slice(mut out, 0, s.dim.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 4, s.x.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 8, s.y.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 12, s.z.to_u32())
+    std.bytes.store_u16_le_slice(mut out, 16, s.range.to_u16())
+    out[18] = if s.on { 1 } else { 0 }
+    out.to_vec()
+}
+
+pub fn range_unpack(raw: [u8]) -> Option<RangeShow> {
+    if raw.len() != SHOW_BYTES { return .None }
+    .Some(RangeShow { dim: std.bytes.load_u32_le(raw, 0).to_i32(), x: std.bytes.load_u32_le(raw, 4).to_i32(), y: std.bytes.load_u32_le(raw, 8).to_i32(), z: std.bytes.load_u32_le(raw, 12).to_i32(),
+        range: std.bytes.load_u16_le(raw, 16).to_i64(), on: raw[18] != 0 })
+}
+
+// ---- the server's half ----
+
+/// Whom a range is shown to. `sent` is what their client knows of it.
+struct RangeShown { player: u32, gen: ic_work.Pos, dim: i32, left: i64, sent: Option<bool> }
+
+fn show_of(g: Game, i: u64) -> RangeShow {
+    let n = g.work.gens[i]
+    RangeShow { dim: n.dim, x: n.pos.x.to_i32(), y: n.pos.y.to_i32(), z: n.pos.z.to_i32(), range: g.work.gen_reach(n), on: n.running }
+}
+
+/// The button on a generator's screen; the next tick sends it.
+fn range_ask(mut g: Game, player: u32, i: u64) -> str {
+    let (gen, dim) = (g.work.gens[i].pos, g.work.gens[i].dim)
+    g.grid.shown.retain({ s => s.player != player })
+    g.grid.shown.push(RangeShown { player: player, gen: gen, dim: dim, left: RANGE_TICKS, sent: .None })
+    "Its range is drawn around it for 20 seconds."
+}
+
+/// Sends new ranges, and again when the generator starts or stops: the color says which.
+fn range_tick(mut g: Game) needs { marrow.Net } {
+    let n = g.grid.shown.len()
+    while n > 0 {
+        n -= 1
+        let s = g.grid.shown[n]
+        let i = g.work.gens.find_index({ q => q.pos == s.gen && q.dim == s.dim })
+        if s.left <= 0 || i is .None {
+            let _ = g.grid.shown.swap_remove(n) ?? return
+            continue
+        }
+        g.grid.shown[n].left -= 1
+        let show = show_of(g, i ?? 0)
+        if s.sent == .Some(show.on) { continue }
+        g.grid.shown[n].sent = .Some(show.on)
+        let _ = ic_host.send_player(s.player, ic_host.channel_hash(CH_RANGE), range_pack(show))
+    }
+}
+
+// ---- the client's half ----
+
+pub struct RangeView {
+    /// How far each generator item reaches, by both forms of its name.
+    reach: Map<u64, i64>
+    /// The corners of a ring around nothing, one long.
+    ring: Vec<(f64, f64)>
+    shown: Option<RangeShow>
+    until: f64
+    lines: Vec<marrow.BeamSegment>
+}
+
+pub fn RangeView.new() -> RangeView {
+    let v = RangeView { reach: Map.new(), ring: [], shown: .None, until: 0.0, lines: [] }
+    let t = ic_core.Table.parse(work_table("energy/generators.tsv"))
+    for r in 0..t.len() { for bits in item_bits(t.text(r, t.col("machine"))) { v.reach.insert(bits, t.int(r, t.col("range"))) } }
+    for i in 0..RING + 1 {
+        let a = std.f64.TAU * i.to_f64() / RING.to_f64()
+        v.ring.push((std.f64.cos(a), std.f64.sin(a)))
+    }
+    v
+}
+
+pub fn RangeView.told(mut v: RangeView, s: RangeShow, now: f64) {
+    // The same one again only changes its color.
+    let same = match v.shown { .Some(o) => o.x == s.x && o.y == s.y && o.z == s.z && o.dim == s.dim && now < v.until && o.on != s.on, .None => false }
+    if !same { v.until = now + 20.0 }
+    v.shown = .Some(s)
+}
+
+/// Three rings around a block, and posts on the one that lies flat.
+fn RangeView.add(mut v: RangeView, eye: [f64; 3], x: i64, y: i64, z: i64, range: i64, rgba: u32) {
+    let (cx, cy, cz, r) = (x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5, range.to_f64())
+    for i in 0..RING {
+        let ((a0, b0), (a1, b1)) = (v.ring[i], v.ring[i + 1])
+        v.lines.push(ic_host.line(eye, [cx + a0 * r, cy, cz + b0 * r], [cx + a1 * r, cy, cz + b1 * r], rgba))
+        v.lines.push(ic_host.line(eye, [cx + a0 * r, cy + b0 * r, cz], [cx + a1 * r, cy + b1 * r, cz], rgba))
+        v.lines.push(ic_host.line(eye, [cx, cy + a0 * r, cz + b0 * r], [cx, cy + a1 * r, cz + b1 * r], rgba))
+        if i % 2 == 0 { v.lines.push(ic_host.line(eye, [cx + a0 * r, cy - 0.5, cz + b0 * r], [cx + a0 * r, cy - 0.5 + POST_HIGH, cz + b0 * r], rgba)) }
+    }
+}
+
+/// The reach of the generator in either hand, 0 for none.
+fn RangeView.in_hand(v: RangeView) -> i64 needs { marrow.WorldRead } {
+    for slot in [ic_host.my_slot(), OFF_HAND] {
+        let st = ic_host.player_stack_get(0, slot)
+        if st.count > 0 && v.reach.lookup(st.bits) is .Some(r) { return r }
+    }
+    0
+}
+
+pub fn RangeView.draw(mut v: RangeView, now: f64) needs { marrow.Gpu, marrow.WorldRead } {
+    let held = v.in_hand()
+    if v.shown is .Some(_) && now >= v.until { v.shown = .None }
+    if held == 0 && v.shown is .None { return }
+    let cam = marrow.Gpu.camera_pose()
+    let eye: [f64; 3] = [cam.x, cam.y, cam.z]
+    v.lines.clear()
+    if v.shown is .Some(s) && s.dim == cam.dim { v.add(eye, s.x.to_i64(), s.y.to_i64(), s.z.to_i64(), s.range, if s.on { 0x59E673E6 } else { 0xF2B333E6 }) }
+    if held > 0 && ic_host.sight(0) is .Some((dim, from, way)) {
+        // Around the block it would stand on, as far as a hand reaches.
+        if ic_host.block_ray(dim, [from.0, from.1, from.2], [way.0, way.1, way.2], 5.0) is .Some((at, face)) {
+            let spot: [i64; 3] = [0; 3]
+            for n in 0..3u64 { spot[n] = std.f64.floor(at[n] + face[n] * 0.01).to_i64() }
+            v.add(eye, spot[0], spot[1], spot[2], held, 0x80CCFFE6)
+        }
+    }
+    ic_host.draw_lines(v.lines)
+}

@@ -1,0 +1,342 @@
+namespace ic_mesh
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Fire and smoke of rockets. Marrow has no colours per corner, so a flame is a few shells of revolution around +z,
+// one unit wide and long, whose texture fades from the engine to the end; each shell has its own column of the picture.
+
+pub const FLAME_W: u32 = 64u32
+pub const FLAME_H: u32 = 64u32
+const COLUMNS: u64 = 8
+const SIDES: u64 = 18
+
+const FL_CORE: u64 = 0
+const FL_JET: u64 = 1
+const FL_SKIRT: u64 = 2
+const FL_HOT: u64 = 3
+const FL_FIRE: u64 = 4
+const FL_SPLASH: u64 = 5
+const FL_NOZZLE: u64 = 6
+const FL_BEAM: u64 = 7
+
+/// Colour and strength at the engine, on the way and at the end, which is clear but for a beam of light.
+@derive(Copy)
+struct Fade { from: u32, mid: u32, at: f32, end: u32 }
+
+const FADES: [Fade; 8] = [
+    Fade { from: 0xFFFAE8FFu32, mid: 0xFFE9A8D0u32, at: 0.5f32, end: 0xFFE08A00u32 },
+    Fade { from: 0xFFC45AE6u32, mid: 0xFF962A96u32, at: 0.5f32, end: 0xFF7A1200u32 },
+    Fade { from: 0xFF8420AAu32, mid: 0xF2601050u32, at: 0.5f32, end: 0xE0400A00u32 },
+    Fade { from: 0xFFE2B0C8u32, mid: 0xFFA878A0u32, at: 0.3f32, end: 0x9070C000u32 },
+    Fade { from: 0xFFA85A78u32, mid: 0xE8807C50u32, at: 0.3f32, end: 0x8068C000u32 },
+    Fade { from: 0xFFECC8F0u32, mid: 0xFF9030BEu32, at: 0.5f32, end: 0xC0401000u32 },
+    Fade { from: 0xFFFAECF0u32, mid: 0xFFEAB480u32, at: 0.5f32, end: 0xFFD89000u32 },
+    Fade { from: 0xFFF4C055u32, mid: 0xFFF4C03Cu32, at: 0.5f32, end: 0xFFF4C020u32 },
+]
+
+priv fn blend(a: u32, b: u32, k: f32) -> u32 {
+    let out: u32 = 0u32
+    for shift in [24u32, 16u32, 8u32, 0u32] {
+        let x = ((a >> shift) & 255u32).to_f32()
+        let y = ((b >> shift) & 255u32).to_f32()
+        out |= (x + (y - x) * k + 0.5f32).to_u32() << shift
+    }
+    out
+}
+
+pub fn flame_pixels() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>((FLAME_W * FLAME_H * 4u32).to_u64())
+    for y in 0..FLAME_H.to_u64() {
+        let v = y.to_f32() / (FLAME_H - 1u32).to_f32()
+        for x in 0..FLAME_W.to_u64() {
+            let f = FADES[x * COLUMNS / FLAME_W.to_u64()]
+            let c = if v < f.at { blend(f.from, f.mid, v / f.at) } else { blend(f.mid, f.end, (v - f.at) / (1.0f32 - f.at)) }
+            for shift in [24u32, 16u32, 8u32, 0u32] { out.push(((c >> shift) & 255u32).to_u8()) }
+        }
+    }
+    out
+}
+
+/// One shell: rings of (z, radius, how far through its colours).
+priv fn shell(mut g: Geometry, column: u64, rings: [[f32; 3]]) {
+    let first = (g.verts.len() / 32).to_u32()
+    let u = (column.to_f32() + 0.5f32) / COLUMNS.to_f32()
+    for ring in rings {
+        for i in 0..SIDES + 1 {
+            let a = (i % SIDES).to_f32() * 6.2831853f32 / SIDES.to_f32()
+            let c = std.f32.cos(a)
+            let s = std.f32.sin(a)
+            let n = mesh.oct_encode_snorm16(c, s, 0.0f32)
+            let raw: [u8; 32] = [0u8; 32]
+            let _ = mesh.write_vertex32_le(mut raw, 0, mesh.Vertex32 {
+                pos: [c * ring[1], s * ring[1], ring[0]], oct_norm_tan: [n.0, n.1, 0i16, 32767i16],
+                uv: [(u * 65535.0f32).to_u16(), (math.clamp01(ring[2]) * 65535.0f32).to_u16()], joints: [0u8; 4], weights: [255u8, 0u8, 0u8, 0u8] })
+            for b in raw { g.verts.push(b) }
+        }
+    }
+    let step = (SIDES + 1).to_u32()
+    for r in 0..(rings.len() - 1).to_u32() {
+        for i in 0..SIDES.to_u32() {
+            let a = first + r * step + i
+            for k in [a, a + 1u32, a + step + 1u32, a, a + step + 1u32, a + step] { g.indices.push(k) }
+        }
+    }
+}
+
+/// A jet: swells a little below the engine and closes at its end.
+priv fn tongue(mut g: Geometry, column: u64, r0: f32, r1: f32, long: f32) {
+    let rings: Vec<[f32; 3]> = []
+    for i in 0..7u64 {
+        let a = i.to_f32() / 6.0f32
+        let r = (r0 + (r1 - r0) * a) * (1.0f32 + 0.3f32 * std.f32.sin(a * 3.1415927f32))
+        rings.push([a * long, if i == 6 { r * 0.3f32 } else { r }, a])
+    }
+    shell(mut g, column, rings)
+}
+
+/// 0 the jet of one engine, 1..4 the fire of all together from thick air to none, 5 fire that spreads over the ground,
+/// which lies flat and looks up, 6 the beam of a searchlight. Inner shells come first, since those are further from the eye.
+pub fn flame_shape(which: u64) -> Geometry {
+    let g = Geometry { verts: [], indices: [] }
+    if which == 0 {
+        // Looking up into the bell.
+        shell(mut g, FL_NOZZLE, [[-0.02f32, 0.95f32, 0.0f32], [-0.02f32, 0.001f32, 0.0f32]])
+        tongue(mut g, FL_CORE, 0.78f32, 0.3f32, 0.5f32)
+        tongue(mut g, FL_JET, 0.96f32, 0.45f32, 0.78f32)
+        tongue(mut g, FL_SKIRT, 1.08f32, 0.5f32, 1.0f32)
+    } else if which <= 4 {
+        let thin = (which - 1).to_f32() / 3.0f32
+        tongue(mut g, FL_NOZZLE, 0.8f32, 0.4f32, 0.3f32)
+        for (s, column) in [(0.5f32, FL_HOT), (0.74f32, FL_HOT), (0.98f32, FL_FIRE), (1.2f32, FL_FIRE)] {
+            let r0 = std.f32.min(1.02f32, 0.35f32 + 0.67f32 * s)
+            let r1 = (1.9f32 + 3.9f32 * thin) * s
+            let rings: Vec<[f32; 3]> = []
+            for i in 0..9u64 {
+                let u = i.to_f32() / 8.0f32
+                rings.push([u, r0 + (r1 - r0) * (1.0f32 - std.f32.pow(1.0f32 - u, 1.35f32)), u])
+            }
+            shell(mut g, column, rings)
+        }
+    } else if which == 6 {
+        for i in 0..3u64 { shell(mut g, FL_BEAM, [[0.0f32, 0.02f32 + i.to_f32() * 0.025f32, 0.0f32], [0.5f32, 0.26f32 + i.to_f32() * 0.1525f32, 0.5f32], [1.0f32, 0.5f32 + i.to_f32() * 0.28f32, 1.0f32]]) }
+    } else {
+        shell(mut g, FL_SPLASH, [[0.0f32, 1.0f32, 1.0f32], [0.02f32, 0.55f32, 0.5f32], [0.04f32, 0.12f32, 0.0f32], [0.05f32, 0.001f32, 0.0f32]])
+    }
+    g
+}
+
+/// How thin the air is: 0 on the ground, 1 where there is none.
+pub fn thin_at(y: f64) -> f32 { math.clamp01(((y - 400.0) / 1600.0).to_f32()) }
+
+/// The engines that burn: their middle beside the hull's axis, how far they reach from it, and the largest one's exit.
+priv fn cluster(m: Model, lit: u64) -> [f32; 5] {
+    let out: [f32; 5] = [0.0f32; 5]
+    let n: f32 = 0.0f32
+    let bit: u64 = 0
+    for fx in m.name_fxs {
+        if fx.kind != FX_FLAME { continue }
+        if (lit >> bit & 1) != 0 {
+            n += 1.0f32
+            for k in 0..3u64 { out[k] += fx.pos[k] }
+        }
+        bit += 1
+    }
+    if n == 0.0f32 { return out }
+    for k in 0..3u64 { out[k] /= n }
+    bit = 0
+    for fx in m.name_fxs {
+        if fx.kind != FX_FLAME { continue }
+        if (lit >> bit & 1) != 0 {
+            let dx = fx.pos[0] - out[0]
+            let dz = fx.pos[2] - out[2]
+            out[3] = std.f32.max(out[3], std.f32.sqrt(dx * dx + dz * dz) + fx.name_dir[0])
+            out[4] = std.f32.max(out[4], fx.name_dir[0])
+        }
+        bit += 1
+    }
+    out
+}
+
+priv fn body_turn(v: MachineView) -> anim.Quat { fqmul(rotq(1u8, v.name_yaw), fqmul(rotq(0u8, v.pitch), rotq(2u8, v.roll))) }
+
+/// The fire of every rocket whose engines burn. Its light is full and it has no glow: glow on top clips orange to yellow.
+pub fn draw_flames(lib: MeshLib, views: [MachineView], view: View, mut items: Vec<DrawItem>) {
+    if lib.flames[0] == 0u32 { return }
+    for v in views {
+        if !v.far_seen || v.lit == 0 || v.model.to_u64() >= lib.models.len() { continue }
+        let m = lib.models[v.model.to_u64()]
+        let c = cluster(m, v.lit)
+        if c[3] <= 0.0f32 { continue }
+        let q = body_turn(v)
+        let x = (v.x - view.cam_x).to_f32()
+        let y = (v.y - view.cam_y).to_f32()
+        let z = (v.z - view.cam_z).to_f32()
+        let pull = pulled(x, y, z)
+        let thin = thin_at(v.y)
+        let power = math.clamp01(0.3f32 + v.age_val * 0.7f32)
+        // Along the hull's axis; it only matters while the rocket stands nearly upright.
+        let room = if v.pitch > 60.0f32 || v.pitch < -60.0f32 { 9999.0f32 } else { std.f32.max(0.4f32, (v.y - v.ground).to_f32() + c[1]) }
+        let down = fqmul(q, rotq(0u8, 90.0f32))
+        let fade = (1.0f32 - 0.5f32 * thin) * power
+        let t = v.time_t
+        let bit: u64 = 0
+        for fx in m.name_fxs {
+            if fx.kind != FX_FLAME { continue }
+            let burns = (v.lit >> bit & 1) != 0
+            bit += 1
+            if !burns { continue }
+            let e = fx.name_dir[0]
+            let flicker = 1.0f32 + 0.09f32 * fast_sin(t * 47.0f32 + bit.to_f32() * 2.1f32) + 0.05f32 * fast_sin(t * 83.0f32 + bit.to_f32())
+            let long = std.f32.min((e * 15.0f32 + 0.8f32) * power * flicker * (1.0f32 + 0.8f32 * thin), room)
+            push_flame(lib.flames[0], q, down, fx.pos, e, long, fade, x, y, z, pull, mut items)
+        }
+        let r = c[3]
+        let long = (r * 17.0f32 + 3.0f32) * power * (1.0f32 + 1.1f32 * thin) * (1.0f32 + 0.04f32 * fast_sin(t * 29.0f32))
+        let shape = 1 + (thin * 3.0f32 + 0.5f32).to_u64()
+        push_flame(lib.flames[shape], q, down, [c[0], c[1], c[2]], r * (1.0f32 + 0.03f32 * fast_sin(t * 37.0f32)), std.f32.min(long, room), fade, x, y, z, pull, mut items)
+        if room < long * 0.8f32 {
+            let hit = 1.0f32 - room / long
+            let wide = r * (1.8f32 + 5.0f32 * hit) * (0.93f32 + 0.07f32 * fast_sin(t * 31.0f32))
+            let flat = [c[0], c[1] - room + 0.15f32, c[2]]
+            items.push(DrawItem { mesh: lib.flames[5], x: (x + flat[0]) * pull, y: (y + flat[1]) * pull, z: (z + flat[2]) * pull, quat_q: rotq(0u8, -90.0f32),
+                scale: wide * pull, tint: pack_rgba(255u8, 255u8, 255u8, (hit * power * 255.0f32).to_u8()), light_blk: 240u8, light_sky: 240u8, emissive: 0u8,
+                flags: DI_TRANSLUCENT | DI_UNSHADED })
+        }
+    }
+}
+
+priv fn push_flame(mesh: u32, q: anim.Quat, down: anim.Quat, at: [f32; 3], wide: f32, long: f32, fade: f32, x: f32, y: f32, z: f32, pull: f32, mut items: Vec<DrawItem>) {
+    let p = qrot(q, at[0], at[1], at[2])
+    items.push(DrawItem { mesh: mesh, x: (x + p[0]) * pull, y: (y + p[1]) * pull, z: (z + p[2]) * pull, quat_q: down, scale: wide * pull,
+        tint: pack_rgba(255u8, 255u8, 255u8, (math.clamp01(fade) * 255.0f32).to_u8()), light_blk: 240u8, light_sky: 240u8, emissive: 0u8,
+        flags: DI_TRANSLUCENT | DI_UNSHADED, long: long / wide })
+}
+
+// ---- the police helicopter's searchlight
+
+/// Its lamp, in blocks from the middle of the skids.
+const LAMP: [f32; 3] = [0.0f32, 0.9f32, 3.52f32]
+const BEAM_LEAST: f32 = 2.0
+const BEAM_MOST: f32 = 80.0
+
+fn searches(lib: MeshLib, v: MachineView) -> bool {
+    v.motion.flags & MF_HEAD != 0u32 && lib.model_map.lookup_str("police_helicopter") == .Some(v.model)
+}
+
+/// The light in the air: from the lamp to where the way of `aim_yaw` (in the world) and `aim_pitch` (down) meets the ground.
+pub fn draw_searchlights(lib: MeshLib, views: [MachineView], view: View, mut items: Vec<DrawItem>) {
+    if lib.flames[6] == 0u32 { return }
+    for v in views {
+        if !searches(lib, v) { continue }
+        let way = qrot(fqmul(rotq(1u8, -v.motion.turret_yaw), rotq(0u8, v.motion.gun_pitch)), 0.0f32, 0.0f32, 1.0f32)
+        if way[1] > -0.05f32 { continue }
+        let far = (v.y - v.ground).to_f32() / -way[1]
+        let lamp = qrot(body_turn(v), LAMP[0], LAMP[1], LAMP[2])
+        let d: [f32; 3] = [way[0] * far - lamp[0], way[1] * far - lamp[1], way[2] * far - lamp[2]]
+        let long = std.f32.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+        if long <= BEAM_LEAST || long >= BEAM_MOST { continue }
+        let q = fqmul(rotq(1u8, std.f32.atan2(d[0], d[2]) * 57.29578f32), rotq(0u8, std.f32.asin(-d[1] / long) * 57.29578f32))
+        push_flame(lib.flames[6], anim.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }, q, lamp, long * 0.11f32, long, 1.0f32, (v.x - view.cam_x).to_f32(), (v.y - view.cam_y).to_f32(), (v.z - view.cam_z).to_f32(), 1.0f32, mut items)
+    }
+}
+
+// ---- smoke
+
+const PUFFS: u64 = 420
+const PUFF_EVERY: f64 = 0.1
+
+@derive(Copy)
+struct Puff { x: f64, y: f64, z: f64, vx: f32, vy: f32, vz: f32, born: f64, life: f32, size: f32, grow: f32, tint: u32, glow: u8 }
+
+/// What hangs in the air behind rockets. It is made here from what is seen, so it is gone for who comes later.
+pub struct Smoke { puffs: Vec<Puff>, next: u64, due: f64, count: u32 }
+
+pub fn Smoke.new() -> Smoke {
+    Smoke { puffs: Vec.filled<Puff>(PUFFS, Puff { x: 0.0, y: 0.0, z: 0.0, vx: 0.0f32, vy: 0.0f32, vz: 0.0f32, born: -1000.0, life: 1.0f32, size: 1.0f32, grow: 0.0f32,
+        tint: 0u32, glow: 0u8 }), next: 0, due: 0.0, count: 0u32 }
+}
+
+priv fn Smoke.add(mut s: Smoke, p: Puff) {
+    s.puffs[s.next] = p
+    s.next = (s.next + 1) % PUFFS
+}
+
+priv fn Smoke.roll(mut s: Smoke) -> f32 {
+    s.count = (s.count + 1u32) % 1000003u32
+    (p_hash(77u32, s.count, 3u32) & 1023u32).to_f32() / 1023.0f32
+}
+
+/// Lets rockets smoke, at most ten times a second however fast frames come.
+pub fn Smoke.follow(mut s: Smoke, lib: MeshLib, views: [MachineView], now: f64) {
+    if now < s.due && s.due - now < 1.0 { return }
+    s.due = now + PUFF_EVERY
+    for v in views {
+        if !v.far_seen || v.model.to_u64() >= lib.models.len() { continue }
+        let m = lib.models[v.model.to_u64()]
+        if v.phase == PH_COUNTDOWN && s.roll() < 0.6f32 {
+            // Boiled off oxygen, let out at the side.
+            let r = m.max_p[0] * 0.8f32
+            let up = m.max_p[1] * (0.55f32 + 0.1f32 * s.roll())
+            let along = s.roll() - 0.5f32
+            s.add(Puff { x: v.x + r.to_f64(), y: v.y + up.to_f64(), z: v.z + along.to_f64(), vx: 1.6f32, vy: -0.7f32, vz: along, born: now, life: 1.6f32,
+                size: 0.3f32 + r * 0.12f32, grow: 1.0f32, tint: 0xF2F6FA70u32, glow: 0u8 })
+        }
+        if v.lit == 0 { continue }
+        let c = cluster(m, v.lit)
+        let g = c[3]
+        let thin = thin_at(v.y)
+        if g <= 0.0f32 || thin >= 1.0f32 { continue }
+        let room = (v.y - v.ground).to_f32() + c[1]
+        let bottom = v.y + c[1].to_f64()
+        if room < g * 9.0f32 + 6.0f32 {
+            for _i in 0..4 {
+                let a = s.roll() * 6.2831853f32
+                let fast = (2.5f32 + 6.0f32 * s.roll()) * (0.6f32 + 0.5f32 * g)
+                let cx = std.f32.cos(a)
+                let cz = std.f32.sin(a)
+                let rise = 0.3f32 + 0.9f32 * s.roll()
+                s.add(Puff { x: v.x + (cx * g * 1.5f32).to_f64(), y: v.ground + 0.5, z: v.z + (cz * g * 1.5f32).to_f64(), vx: cx * fast, vy: rise, vz: cz * fast, born: now,
+                    life: 6.0f32 + 3.0f32 * s.roll(), size: 0.8f32 + 0.7f32 * g, grow: 0.5f32 + 0.35f32 * g, tint: 0xDEDCD8A0u32, glow: 0u8 })
+            }
+        } else {
+            let away = 4.0f32 + g * 9.0f32
+            let back = qrot(body_turn(v), 0.0f32, -away, 0.0f32)
+            let side = s.roll() - 0.5f32
+            let other = s.roll() - 0.5f32
+            s.add(Puff { x: v.x + back[0].to_f64(), y: bottom + back[1].to_f64(), z: v.z + back[2].to_f64(), vx: side * 0.6f32 + 0.25f32, vy: 0.12f32, vz: other * 0.6f32, born: now,
+                life: 11.0f32, size: 0.9f32 + 1.3f32 * g, grow: 0.4f32, tint: pack_rgba(216u8, 212u8, 206u8, (130.0f32 * (1.0f32 - thin)).to_u8()), glow: 0u8 })
+        }
+    }
+}
+
+pub fn Smoke.draw(s: Smoke, lib: MeshLib, view: View, now: f64, daylight: u8, mut items: Vec<DrawItem>) {
+    for i in 0..PUFFS {
+        let p = s.puffs[i]
+        let age = (now - p.born).to_f32()
+        if age < 0.0f32 || age >= p.life { continue }
+        let k = age / p.life
+        // Fast at first; the air stops it.
+        let gone = (1.0f32 - std.f32.exp(-age * 0.7f32)) / 0.7f32
+        let x = (p.x - view.cam_x).to_f32() + p.vx * gone
+        let y = (p.y - view.cam_y).to_f32() + p.vy * age
+        let z = (p.z - view.cam_z).to_f32() + p.vz * gone
+        let pull = pulled(x, y, z)
+        let alpha = (p.tint & 255u32).to_f32() * math.clamp01(age * 3.0f32) * (1.0f32 - k)
+        if alpha < 2.0f32 { continue }
+        items.push(DrawItem { mesh: lib.fx_meshes[i & 7], x: x * pull, y: y * pull, z: z * pull, quat_q: anim.quat_identity(),
+            scale: (p.size + p.grow * age) * 6.6f32 * pull, tint: (p.tint & 0xFFFFFF00u32) | alpha.to_u32(), light_blk: 0u8, light_sky: daylight, emissive: p.glow,
+            flags: DI_BILLBOARD | DI_TRANSLUCENT | DI_UNSHADED })
+    }
+}
+
+/// A soft round puff that somebody else worked out: `size` is half as wide as it is; `hot` ones shine by themselves.
+@derive(Copy)
+pub struct Fog { pub x: f64, pub y: f64, pub z: f64, pub size: f32, pub tint: u32, pub hot: bool }
+
+pub fn draw_fog(lib: MeshLib, fog: Vec<Fog>, view: View, mut items: Vec<DrawItem>) {
+    for i in 0..fog.len() {
+        let f = fog[i]
+        let (x, y, z) = ((f.x - view.cam_x).to_f32(), (f.y - view.cam_y).to_f32(), (f.z - view.cam_z).to_f32())
+        let pull = pulled(x, y, z)
+        items.push(DrawItem { mesh: lib.fx_meshes[i & 7], x: x * pull, y: y * pull, z: z * pull, quat_q: anim.quat_identity(), scale: f.size * 6.6f32 * pull, tint: f.tint,
+            light_blk: if f.hot { 240u8 } else { 0u8 }, light_sky: 240u8, emissive: 0u8, flags: DI_BILLBOARD | DI_TRANSLUCENT | DI_UNSHADED })
+    }
+}

@@ -1,0 +1,107 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Players' ships do not break like cars: nothing but hull plates mends them, no part of them fails, and at the last hit they blow up.
+
+const SHIP_KIND: u8 = 4
+/// How many hull plates a class has to lose; between half and all of them float up when it goes down.
+const PLATES: [(str, u64); 3] = [("patrol_boat", 4), ("gunboat", 10), ("cargo_freighter", 12)]
+const HORN_WAIT: u64 = 30
+
+fn Garage.is_ship(g: Garage, i: u64) -> bool { g.m.t.hot[g.m.v[i].profile.to_u64()].kind == SHIP_KIND }
+
+/// Whether an account may steer a ship, load it and open its hold: one that nobody owns is open to all, any other to its owner and
+/// their friends. Whoever asks about a ship asks here.
+fn Game.ship_open_to(g: Game, i: u64, key: u64) -> bool {
+    let owner = g.garage.m.v[i].extra.owner
+    owner == 0 || owner == key || g.friends(owner, key)
+}
+
+/// Two in one company or group of companies, or one a partner on the other's land or on their guest list.
+fn Game.friends(g: Game, a: u64, b: u64) -> bool {
+    for one in g.trade.market.biz.list {
+        if one.role(a) < 0 { continue }
+        for two in g.trade.market.biz.list { if two.role(b) >= 0 && (one.id == two.id || top_firm(one) != "" && top_firm(one) == top_firm(two)) { return true } }
+    }
+    for d in g.realty.land.deeds {
+        for p in d.partners { if d.owner.key == a && p.key == b || d.owner.key == b && p.key == a { return true } }
+    }
+    g.camp.war.is_guest(a, g.trade.market.player_name(b)) || g.camp.war.is_guest(b, g.trade.market.player_name(a))
+}
+
+fn top_firm(b: ic_market.Biz) -> str { if b.holding { b.id.clone() } else { b.parent.clone() } }
+
+/// A stranger's click on somebody's ship, which gets them neither its wheel nor its hold. They may mend it, and ride along
+/// behind one of its crew.
+fn Game.ship_click(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = g.garage.stand_of(ev.entity) else { return false }
+    let .Some(r) = ic_host.rider(ev.player_id) else { return false }
+    if !g.garage.is_ship(i) || ev.flags & OFF_HAND_USE != 0 || r.watching || g.ship_open_to(i, r.key) { return false }
+    if ev.item_hash == our("hull_plate") && g.garage.m.v[i].health < g.garage.m.t.max_health[g.garage.m.v[i].profile.to_u64()] { return false }
+    if ev.flags & SNEAKING_USE == 0 && g.garage.m.v[i].extra.passengers.len() > 0 && g.ship_open_to(i, g.garage.m.v[i].extra.passengers[0]) { return false }
+    g.not_crew(i, r)
+    true
+}
+
+fn Game.not_crew(g: Game, i: u64, r: ic_host.Rider) needs { marrow.WorldWrite } {
+    ic_host.say_bar(r.id, "This ship belongs to ${g.trade.market.player_name(g.garage.m.v[i].extra.owner)}. You are not on the crew.")
+}
+
+/// The wheel falls to whoever sits first: a stranger is put off.
+fn Game.guard_wheels(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.garage.stands.len() {
+        if g.garage.m.v[i].extra.passengers.len() == 0 || g.garage.m.v[i].extra.owner == 0 || !g.garage.is_ship(i) { continue }
+        let first = g.garage.m.v[i].extra.passengers[0]
+        if g.garage.stands[i].wheel == first && (g.clock + g.garage.m.v[i].uid.to_u64()) % 100 != 0 { continue }
+        if g.ship_open_to(i, first) {
+            g.garage.stands[i].wheel = first
+            continue
+        }
+        let _ = ic_move.vehicle_remove_passenger(mut g.garage.m, i, first)
+        if g.garage.rider_of(first) is .Some(r) {
+            ic_host.seat_leave(r.id)
+            g.garage.step_out(i, 0, r)
+            g.not_crew(i, r)
+        }
+        g.garage.sit(i, g.clock)
+    }
+}
+
+/// A freighter shows how full its hold is, and its deck has as many containers to walk around.
+fn Garage.show_load(mut g: Garage, i: u64) {
+    if g.m.t.ids[g.m.v[i].profile.to_u64()] != FREIGHTER { return }
+    let used: u32 = 0
+    for c in g.m.v[i].extra.cargo { if c.count > 0 { used += 1 } }
+    let seen = ic_sea.cargo_freighter_stacks(used)
+    if g.m.v[i].look == seen { return }
+    g.m.v[i].look = seen
+    g.stands[i].drawn = false
+}
+
+fn Garage.mend_ship(mut g: Garage, i: u64, r: ic_host.Rider, item: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let whole = g.m.t.max_health[g.m.v[i].profile.to_u64()]
+    if item != our("hull_plate") || g.m.v[i].health >= whole { return false }
+    g.m.v[i].health = ic_sea.mended(g.m.v[i].health, whole)
+    if !r.creative { let _ = has_one(r, item, true) }
+    g.sound(i, "minecraft:block.anvil.use", 0.6, 1.2)
+    ic_host.say_bar(r.id, ic_sea.mended_says(g.m.v[i].health, whole))
+    true
+}
+
+fn Garage.hurt_ship(mut g: Garage, mut scene: ic_scene.Scene, i: u64, amount: f64, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if player != 0 && ic_host.rider(player) is .Some(r) && r.creative {
+        g.remove(mut scene, i)
+        return
+    }
+    g.m.v[i].health = ic_sea.struck(g.m.v[i].health, amount, g.m.t.max_health[g.m.v[i].profile.to_u64()])
+    g.sound(i, "minecraft:block.anvil.land", 0.3, 1.4 + g.rng.next_f64() * 0.3)
+    if g.m.v[i].health > 0.0 { return }
+    let (dim, x, y, z) = (g.m.v[i].dim, g.m.v[i].x, g.m.v[i].y, g.m.v[i].z)
+    ic_host.puff("minecraft:explosion_emitter", dim, (x, y + 1.0, z), (0.0, 0.0, 0.0), 0.0, 1)
+    ic_host.puff("minecraft:large_smoke", dim, (x, y + 1.0, z), (1.5, 0.8, 1.5), 0.05, 40)
+    g.sound(i, "indcomplex:explosion_big", 1.4, 1.0)
+    let (bx, by, bz) = (cell(x).to_i32(), cell(y).to_i32(), cell(z).to_i32())
+    for c in std.mem.take(mut g.m.v[i].extra.cargo) { if c.count > 0 { g.spilled.push((dim, bx, by, bz, c)) } }
+    let id = g.m.t.ids[g.m.v[i].profile.to_u64()]
+    for p in PLATES { if p.0 == id { ic_host.drop_item_meta(dim, bx, by, bz, our("hull_plate"), ic_sea.plates_left(p.1, mut g.rng).to_u32(), 0) } }
+    g.remove(mut scene, i)
+}

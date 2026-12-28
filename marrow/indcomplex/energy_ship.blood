@@ -1,0 +1,522 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Containers on players' land, and what is carried there: the loads of their mines and the ingots of the mill. The game
+// cannot list the chests of an area, so each is remembered when somebody puts it up or opens it on land of theirs. A part
+// bin is ours, its goods are ic_work's; a Loading Bay's are the shipping company's.
+
+const CHESTS: [str; 3] = ["chest", "trapped_chest", "barrel"]
+const DEPOTS_SHOWN: u64 = 40
+/// Ticks until a container that was full or gone is tried again.
+const ORDER_WAIT: i64 = 200
+
+fn chest_named(hash: u64) -> str {
+    for id in CHESTS { if content.id_hash("minecraft", id) == hash { return id.clone() } }
+    if hash == our(LOADING_BAY) { return LOADING_BAY.clone() }
+    if content.id_hash("indcomplex", "part_bin") == hash { "part_bin" } else { "" }
+}
+
+/// Whose Loading Bay stands there, and its place.
+fn depot_bay(g: Game, at: ic_energy.Spot) -> Option<(str, u32)> {
+    if g.waters.company.bays.is_empty() { return .None }
+    g.waters.company.bay_at(at.x, at.y, at.z)
+}
+
+/// Goods without marks, as a store of the shipping company keeps them.
+fn plain_goods(g: Game, item: str, count: i64) -> ic_sea.Goods {
+    let bits = item_bits(item)[0]
+    let most = match g.trade.by_bits.lookup(bits) { .Some(n) => g.trade.piles[n], .None => 64 }
+    ic_sea.Goods { item: bits, count: count.to_u32(), most: std.num.max(1, most) }
+}
+
+/// The part bin there, by its number among ic_work's containers.
+fn bin_at(g: Game, at: ic_energy.Spot) -> Option<ic_work.Cell> {
+    let c = g.work.cell_at(0, ic_work.Pos { x: at.x, y: at.y, z: at.z })?
+    if c.role == .Store && g.work.t.machines[g.work.containers[c.idx].at.kind.to_u64()].id == "part_bin" { .Some(c) } else { .None }
+}
+
+/// Remembers a container somebody puts up or opens.
+fn depot_sees(mut g: Game, ev: ic_host.Event, placed: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.dim != 0 { return }
+    let what = chest_named(ev.block_hash)
+    if what == "" { return }
+    let key = g.trade.account(ev.player_id)
+    if key == 0 { return }
+    let at = ic_energy.Spot { x: ev.x.to_i64(), y: ev.y.to_i64(), z: ev.z.to_i64() }
+    let one = ic_energy.Depot { at: at, what: what, by: if placed { key } else { 0 } }
+    if g.grid.depots.find_index({ d => d.at == at }) is .Some(i) {
+        if placed { g.grid.depots[i] = one }
+        return
+    }
+    if placed || deed_under(g, at) is .Some(d) && deed_lets(g, d, key) { g.grid.depots.push(one) }
+}
+
+fn deed_under(g: Game, at: ic_energy.Spot) -> Option<u64> { g.realty.land.deeds.find_index({ d => d.area.has(at.x, at.z) }) }
+
+/// Does this player belong to the land?
+fn deed_lets(g: Game, deed: u64, key: u64) -> bool {
+    let d = g.realty.land.deeds[deed]
+    d.owner.key == key || d.partners.any({ p => p.key == key }) || d.company != "" && g.trade.rank("b:${d.company}", key) >= 0
+}
+
+/// May the mill use this container for this player? Never another person's, and on land several share only their own.
+fn depot_open(g: Game, key: u64, d: ic_energy.Depot) -> bool {
+    if d.by != key && d.by != 0 { return false }
+    if depot_bay(g, d.at) is .Some((whose, _place)) && whose != ic_sea.player_account(key) { return false }
+    let .Some(i) = deed_under(g, d.at) else { return d.by == key }
+    if !deed_lets(g, i, key) { return false }
+    let deed = g.realty.land.deeds[i]
+    let crew = match g.trade.company("b:${deed.company}") { .Some(at) => g.trade.market.biz.list[at].members.len(), .None => 0 }
+    d.by == key || d.by == 0 && deed.owner.key == key && deed.partners.is_empty() && crew <= 1
+}
+
+/// Does it stand on this account's own land? A plot at a mine does not count: that is where the ore comes from. A Loading
+/// Bay has to serve the account too.
+fn depot_held(g: Game, account: str, at: ic_energy.Spot) -> bool {
+    if depot_bay(g, at) is .Some((whose, _place)) && whose != account { return false }
+    let .Some(i) = deed_under(g, at) else { return false }
+    let d = g.realty.land.deeds[i]
+    if d.what is .Lot { key } && g.grid.mines.t.pads.any({ p => p.id == key }) { return false }
+    deed_account(d) == account
+}
+
+fn depot_loaded(at: ic_energy.Spot) -> bool needs { marrow.WorldRead } { ic_host.is_loaded(0, at.x.to_i32(), at.z.to_i32()) }
+
+fn depot_whole(g: Game, at: ic_energy.Spot) -> Option<(i32, i32, i32, u16)> needs { marrow.WorldRead } {
+    if bin_at(g, at) is .Some(c) { return .Some((at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), g.work.containers[c.idx].items.len().to_u16())) }
+    if depot_bay(g, at) is .Some((whose, place)) {
+        let slots = std.num.max(g.waters.company.capacity(whose, place), g.waters.company.slots(whose, place))
+        return .Some((at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), slots.to_u16()))
+    }
+    ic_host.storage_whole(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+}
+
+/// Containers to choose from, the nearest first: those on an account's land, or with "" those the mill may use for a player.
+fn depots_of(mut g: Game, account: str, key: u64, near: (i64, i64)) -> Vec<ic_energy.Place> needs { marrow.WorldRead } {
+    let found: Vec<(i64, ic_energy.Place)> = []
+    let wholes: Vec<(i32, i32, i32, u16)> = []
+    // The list has the containers of everybody: those on other land go first, without a question about each.
+    let lands: Vec<ic_site.Area> = []
+    if account != "" { for d in g.realty.land.deeds { if deed_account(d) == account { lands.push(d.area) } } }
+    let i = g.grid.depots.len()
+    while i > 0 {
+        i -= 1
+        let at = g.grid.depots[i].at
+        if !(if account == "" { depot_open(g, key, g.grid.depots[i]) } else { lands.any({ a => a.has(at.x, at.z) }) && depot_held(g, account, at) }) { continue }
+        let d = g.grid.depots[i].clone()
+        if depot_loaded(d.at) {
+            let .Some(w) = depot_whole(g, d.at) else {
+                let _ = g.grid.depots.try_remove(i)
+                continue
+            }
+            // Both halves of a double chest are one.
+            if wholes.contains(w) { continue }
+            wholes.push(w)
+        }
+        let land = match deed_under(g, d.at) { .Some(n) => g.realty.land.title(g.realty.land.deeds[n]), .None => "Open land" }
+        let (dx, dz) = (d.at.x - near.0, d.at.z - near.1)
+        found.push((dx * dx + dz * dz, ic_energy.Place { at: d.at, name: "$land: ${ic_site.nation_name(d.what)} at ${d.at.text()}" }))
+    }
+    found.sort_by() { a, b => a.0.cmp(b.0) }
+    let out: Vec<ic_energy.Place> = []
+    for n in 0..std.num.min(found.len(), DEPOTS_SHOWN) { out.push(found[n].1.clone()) }
+    out
+}
+
+/// What is in each slot. A stack that is marked, or that we do not know, takes its slot for good.
+fn depot_slots(g: Game, at: ic_energy.Spot) -> Option<Vec<ic_energy.Goods>> needs { marrow.WorldRead } {
+    let (x, y, z, slots) = depot_whole(g, at)?
+    let out: Vec<ic_energy.Goods> = []
+    if bin_at(g, at) is .Some(c) {
+        for st in g.work.containers[c.idx].items {
+            let name = if st.same(ic_work.Stack.of(st.id, 1)) { g.trade.name_of(g.work.t.item_hash(st.id)) } else { "" }
+            out.push(if st.is_empty() { ic_energy.Goods { item: "", count: 0 } } else if name == "" { ic_energy.Goods { item: "?", count: 64 } } else { ic_energy.Goods { item: name, count: st.count.to_i64() } })
+        }
+        return .Some(out)
+    }
+    if depot_bay(g, at) is .Some((whose, place)) {
+        for s in 0..slots {
+            let h = g.waters.company.look(whose, place, s.to_u64())
+            let name = if h == (ic_sea.Goods { item: h.item, count: h.count, most: h.most }) { g.trade.name_of(h.item) } else { "" }
+            out.push(if h.count == 0 { ic_energy.Goods { item: "", count: 0 } } else if name == "" { ic_energy.Goods { item: "?", count: 64 } } else { ic_energy.Goods { item: name, count: h.count.to_i64() } })
+        }
+        return .Some(out)
+    }
+    for s in 0..slots {
+        let h = ic_host.storage_get(0, x, y, z, s)
+        let name = if h.meta == 0 { g.trade.name_of(h.bits) } else { "" }
+        out.push(if h.count == 0 { ic_energy.Goods { item: "", count: 0 } } else if name == "" { ic_energy.Goods { item: "?", count: 64 } } else { ic_energy.Goods { item: name, count: h.count.to_i64() } })
+    }
+    .Some(out)
+}
+
+/// How many of an item would go in.
+fn depot_room(g: Game, at: ic_energy.Spot, item: str, count: i64) -> i64 needs { marrow.WorldWrite } {
+    if bin_at(g, at) is .Some(c) { return g.work.takes(c, bin_stack(g, item, count), 0.0).to_i64() }
+    if depot_bay(g, at) is .Some((whose, place)) { return std.num.min(count, g.waters.company.room_for(whose, place, plain_goods(g, item, count)).to_i64()) }
+    ic_host.storage_put(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), ic_host.StackInfo { bits: item_bits(item)[0], count: count.to_u32(), meta: 0 }, true).to_i64()
+}
+
+fn bin_stack(g: Game, item: str, count: i64) -> ic_work.Stack {
+    if g.item_of.lookup(item_bits(item)[0]) is .Some(id) { ic_work.Stack.of(id, count.to_u32()) } else { ic_work.Stack.empty() }
+}
+
+/// Puts goods in and gives how many went.
+fn depot_put(mut g: Game, at: ic_energy.Spot, item: str, count: i64) -> i64 needs { marrow.WorldWrite } {
+    if count <= 0 { return 0 }
+    if bin_at(g, at) is .Some(c) {
+        let st = bin_stack(g, item, count)
+        return if st.is_empty() { 0 } else { count - g.work.give(c, st, 0.0).count.to_i64() }
+    }
+    if depot_bay(g, at) is .Some((whose, place)) {
+        let goods = plain_goods(g, item, count)
+        return g.waters.company.fill(whose, place, goods).to_i64()
+    }
+    ic_host.storage_put(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), ic_host.StackInfo { bits: item_bits(item)[0], count: count.to_u32(), meta: 0 }, false).to_i64()
+}
+
+fn depot_take(mut g: Game, at: ic_energy.Spot, item: str, count: i64) -> i64 needs { marrow.WorldWrite } {
+    if count <= 0 { return 0 }
+    if bin_at(g, at) is .Some(c) {
+        let (want, left) = (bin_stack(g, item, 1), count)
+        for i in 0..g.work.containers[c.idx].items.len() {
+            if left > 0 && !want.is_empty() && g.work.containers[c.idx].items[i].same(want) { left -= g.work.draw(c, i, left.to_u32()).count.to_i64() }
+        }
+        return count - left
+    }
+    if depot_bay(g, at) is .Some((whose, place)) {
+        let (want, left) = (plain_goods(g, item, 1), count)
+        for s in 0..g.waters.company.slots(whose, place) {
+            let h = g.waters.company.look(whose, place, s)
+            if left <= 0 || h.count == 0 || h != (ic_sea.Goods { count: h.count, most: h.most, ..want }) { continue }
+            left -= g.waters.company.take_some(whose, place, s, left.to_u32()).to_i64()
+        }
+        return count - left
+    }
+    ic_host.storage_take(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), ic_host.StackInfo { bits: item_bits(item)[0], count: count.to_u32(), meta: 0 }).to_i64()
+}
+
+/// Chunks somebody is on their way to: `hold_sites` keeps them loaded until the goods are in.
+fn depot_chunks(g: Game) -> Vec<ic_work.Chunk> {
+    let out: Vec<ic_work.Chunk> = []
+    let now = g.trade.market.now
+    for o in g.grid.mill.orders { if o.spot is .Some(at) && o.arrive <= now && o.retry <= now { add_chunk(mut out, at) } }
+    for p in g.grid.mines.plots {
+        if !p.route.due { continue }
+        if !p.route.owed.is_empty() && p.route.spot is .Some(at) { add_chunk(mut out, at) }
+        if !p.route.to_mill.is_empty() && p.route.back is .Some(at) { add_chunk(mut out, at) }
+    }
+    out
+}
+
+fn add_chunk(mut list: Vec<ic_work.Chunk>, at: ic_energy.Spot) {
+    let c = ic_work.chunk_of(ic_work.Pos.new(at.x, at.y, at.z))
+    if !list.contains(c) { list.push(c) }
+}
+
+// ---- loads of a mine ----
+
+const ON_THE_WAY: str = "The carrier is on the way."
+
+/// Has everybody who is to go reached loaded land?
+fn route_ready(r: ic_energy.Route) -> bool needs { marrow.WorldRead } {
+    if !r.owed.is_empty() && r.spot is .Some(at) && !depot_loaded(at) { return false }
+    if !r.to_mill.is_empty() && r.back is .Some(at) && !depot_loaded(at) { return false }
+    true
+}
+
+/// Carries what a plot owes to its container and to the mill, once the land there is loaded.
+fn ship_out(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !g.grid.mines.plots[i].route.due || !route_ready(g.grid.mines.plots[i].route) { return }
+    g.grid.mines.plots[i].route.due = false
+    let said = if g.grid.mines.plots[i].route.owed.is_empty() { "" } else { carry_out(mut g, i, 0) }
+    if !g.grid.mines.plots[i].route.to_mill.is_empty() {
+        g.grid.mines.plots[i].route.to_mill = ic_energy.clipped(g.grid.mines.plots[i].route.to_mill, g.grid.mines.ore(i))
+        let want = g.grid.mines.plots[i].route.to_mill.clone()
+        let (_ok, more) = melt_out(mut g, i, 0, want, .None)
+        said = if said == "" { more } else { "$said $more" }
+    }
+    let before = g.grid.mines.plots[i].route.note.clone()
+    g.grid.mines.plots[i].route.note = if before == "" || before == ON_THE_WAY { said } else { "$before $said" }
+    g.grid.mines.tell_waiting(i)
+}
+
+/// Takes what the plot owes from the warehouse to the chosen container, for one carrier's fee. What does not fit stays.
+fn carry_out(mut g: Game, i: u64, key: u64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let account = g.grid.mines.plots[i].account.clone()
+    let mine = g.grid.mines.t.pads[g.grid.mines.plots[i].pad].mine
+    let want = ic_energy.clipped(g.grid.mines.plots[i].route.owed, g.grid.mines.ore(i))
+    g.grid.mines.plots[i].route.owed = want.clone()
+    if want.is_empty() { return "Nothing to deliver." }
+    let .Some(at) = g.grid.mines.plots[i].route.spot else { return "No container is chosen." }
+    if !depot_held(g, account, at) || depot_whole(g, at) is .None { return "The chosen container is gone: the goods wait in the warehouse. Choose another one." }
+    if !want.any({ w => depot_room(g, at, w.item, 1) == 1 }) { return "The chosen container is full: the goods wait in the warehouse." }
+    let away = g.grid.mines.t.mines[mine].away(at)
+    let most = ic_energy.carrier_fee(want, away)
+    if g.trade.purse(account, key) < most { return "The delivery fee of ${ic_core.money(most)} was not paid: the goods wait in the warehouse." }
+    let moved: Vec<ic_energy.Goods> = []
+    let count: i64 = 0
+    for w in want {
+        let n = depot_put(mut g, at, w.item, w.count)
+        if n <= 0 { continue }
+        let _ = g.grid.mines.take(account, mine, w.item, n)
+        ic_energy.add_goods(mut moved, w.item, n)
+        count += n
+    }
+    g.grid.mines.plots[i].route.owed = ic_energy.without(want, moved)
+    let cost = ic_energy.carrier_fee(moved, away)
+    g.trade.post(account, key, -cost, "Ore delivery: ${g.grid.mines.t.mines[mine].name}", false)
+    "Delivered $count items for ${ic_core.money(cost)}${if g.grid.mines.plots[i].route.owed.is_empty() { "." } else { "; the container is full, the rest waits in the warehouse." }}"
+}
+
+/// What the mill would do with ore of a plot, whether only a part of it goes for want of room, and why none can.
+fn melt_quote(mut g: Game, i: u64, want: Vec<ic_energy.Goods>) -> (ic_energy.MillQuote, bool, str) needs { marrow.WorldRead } {
+    mill_prices(mut g)
+    let account = g.grid.mines.plots[i].account.clone()
+    let route = g.grid.mines.plots[i].route.clone()
+    let middle = g.grid.mines.t.mines[g.grid.mines.t.pads[g.grid.mines.plots[i].pad].mine].middle
+    let from = (middle.x, middle.z)
+    let .Some(at) = route.back else {
+        let q = g.grid.mill.quote(account, want, route.ingot, from, from, false)
+        let why = q.why.clone()
+        return (q, false, why)
+    }
+    let whole = g.grid.mill.quote(account, want, route.ingot, from, (at.x, at.z), false)
+    if !depot_loaded(at) {
+        let why = whole.why.clone()
+        return (whole, false, why)
+    }
+    if !depot_held(g, account, at) { return (whole, false, "The chosen container is gone.") }
+    let .Some(slots) = depot_slots(g, at) else { return (whole, false, "The chosen container is gone.") }
+    let part = g.grid.mill.fit(account, want, route.ingot, from, slots, at)
+    let q = g.grid.mill.quote(account, part, route.ingot, from, (at.x, at.z), false)
+    let why = if q.why != "" { q.why.clone() } else if !g.grid.mill.has_room(slots, at, q.out) { "The chosen container is full." } else { "" }
+    (q, part != want, why)
+}
+
+/// Sends ore of a plot to the mill. Nothing is taken and nothing charged unless the order is booked. With `agreed` the price
+/// has to be the one the player saw.
+fn melt_out(mut g: Game, i: u64, key: u64, want: Vec<ic_energy.Goods>, agreed: Option<i64>) -> (bool, str) needs { marrow.WorldRead } {
+    let (q, part, why) = melt_quote(mut g, i, want)
+    let stays = "The ore waits in the warehouse."
+    if why != "" { return (false, "Not sent to the mill: $why $stays") }
+    if agreed is .Some(stamp) && stamp != q.stamp() { return (false, "Prices changed. Check the new numbers.") }
+    let account = g.grid.mines.plots[i].account.clone()
+    if g.trade.purse(account, key) < q.cash { return (false, "Not sent to the mill: not enough money (${ic_core.money(q.cash)}). $stays") }
+    let mine = g.grid.mines.t.pads[g.grid.mines.plots[i].pad].mine
+    for t in q.take { let _ = g.grid.mines.take(account, mine, t.item, t.count) }
+    if q.cash > 0 { g.trade.post(account, key, -q.cash, "Mill: fee and delivery", false) }
+    let route = g.grid.mines.plots[i].route.clone()
+    let to = if g.trade.rank(account, route.by) >= ic_market.PARTNER { route.by } else { g.grid.mines.plots[i].payer }
+    let _ = g.grid.mill.book(account, to, q, g.trade.market.now, route.back, route.back_name)
+    g.grid.mines.plots[i].route.to_mill = ic_energy.without(route.to_mill, q.take)
+    let place = if route.back is .None { "you" } else { route.back_name }
+    (true, "Sent to the mill: ${ic_energy.metal_text(q.out)} back to $place for ${ic_core.money(q.fee + q.delivery)}.${if part { " The container takes no more: the rest waits in the warehouse." } else { "" }}")
+}
+
+/// Ore of the plot the mill takes.
+fn melting(g: Game, i: u64) -> Vec<ic_energy.Goods> { g.grid.mines.loose(i).filter({ o => g.grid.mill.melt(o.item) is .Some(_) }) }
+
+/// What the last load sells for, or the stock before there was one.
+fn load_worth(mut g: Game, i: u64) -> i64 {
+    let usual = if g.grid.mines.plots[i].last.is_empty() { g.grid.mines.ore(i) } else { g.grid.mines.plots[i].last.clone() }
+    ore_pay(mut g, usual, false)
+}
+
+/// The pages behind "Deliver to..." and "Send to the mill...".
+fn ship_page(mut g: Game, i: u64, key: u64, tab: u32) -> ic_ui.Page needs { marrow.WorldRead } {
+    let account = g.grid.mines.plots[i].account.clone()
+    let places = depots_of(mut g, account, 0, g.grid.mines.t.mines[g.grid.mines.t.pads[g.grid.mines.plots[i].pad].mine].store)
+    if tab == ic_energy.TAB_SHIP {
+        return g.grid.mines.page_ship(i, places, load_worth(mut g, i), hauls_of(g, i))
+    }
+    let want = melting(g, i)
+    let (q, part, why) = melt_quote(mut g, i, want)
+    q.why = why
+    let raw = ore_pay(mut g, q.take, false)
+    g.grid.mines.page_melt(i, places, mill_makes(g, key), q, raw, part, g.grid.mill.orders.filter({ o => o.account == account }), g.trade.market.now)
+}
+
+// ---- by road, with the shipping company ----
+
+const HAULS_SHOWN: u64 = 6
+
+/// The ore of a plot that may go, as stacks.
+fn ore_stacks(g: Game, i: u64) -> (Vec<ic_energy.Goods>, Vec<ic_sea.Goods>) {
+    let (names, stacks): (Vec<ic_energy.Goods>, Vec<ic_sea.Goods>) = ([], [])
+    for o in g.grid.mines.loose(i) {
+        let bits = item_bits(o.item)[0]
+        let most: i64 = if g.trade.by_bits.lookup(bits) is .Some(n) { std.num.max(1, g.trade.piles[n]).to_i64() } else { 64 }
+        let left = o.count
+        while left > 0 {
+            let n = std.num.min(left, most)
+            names.push(ic_energy.Goods { item: o.item.clone(), count: n })
+            stacks.push(ic_sea.Goods { item: bits, count: n.to_u32(), most: most.to_u32() })
+            left -= n
+        }
+    }
+    (names, stacks)
+}
+
+fn mine_dock(g: Game, i: u64) -> Option<u32> { g.waters.company.mine_place(g.grid.mines.t.mines[g.grid.mines.t.pads[g.grid.mines.plots[i].pad].mine].id) }
+
+fn hauls_of(g: Game, i: u64) -> Vec<ic_energy.Haul> {
+    let out: Vec<ic_energy.Haul> = []
+    let .Some(from) = mine_dock(g, i) else { return out }
+    let all = std.num.max(1, ore_stacks(g, i).1.len())
+    for to in g.waters.company.haul_goals(g.grid.mines.plots[i].account, from, HAULS_SHOWN) {
+        let (fee, minutes) = g.waters.company.haul_fee(from, to, all)
+        out.push(ic_energy.Haul { place: to, name: g.waters.company.atlas.store_name(to), fee: fee, minutes: minutes })
+    }
+    out
+}
+
+fn haul_off(mut g: Game, i: u64, key: u64, to: i64, own: bool) -> str {
+    let .Some(from) = mine_dock(g, i) else { return "" }
+    if to < 0 || to >= g.waters.company.atlas.places.len().to_i64() { return "" }
+    let (account, mine) = (g.grid.mines.plots[i].account.clone(), g.grid.mines.t.pads[g.grid.mines.plots[i].pad].mine)
+    let (names, stacks) = ore_stacks(g, i)
+    let got = g.waters.company.haul(mut g.trade.market, account, key, from, to.to_u32(), stacks, own)
+    for o in names[0..got.stacks] { let _ = g.grid.mines.take(account, mine, o.item, o.count) }
+    got.says
+}
+
+/// A truck that was turned round has unloaded at the mine it came from.
+fn mines_get_back(mut g: Game) {
+    for (account, id, goods) in g.waters.company.brought_back() {
+        let .Some(mine) = g.grid.mines.t.mines.find_index({ m => m.id == id }) else { continue }
+        for o in goods { g.grid.mines.put_back(account, mine, g.trade.name_of(o.item), o.count.to_i64()) }
+    }
+}
+
+/// A container of this account's land somebody clicked: what it is called, or .None when it is not there.
+fn depot_picked(mut g: Game, account: str, key: u64, at: ic_energy.Spot) -> Option<str> needs { marrow.WorldRead } {
+    for o in depots_of(mut g, account, key, (at.x, at.z)) { if o.at == at { return .Some(o.name.clone()) } }
+    .None
+}
+
+fn ship_act(mut g: Game, player: u32, i: u64, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let account = g.grid.mines.plots[i].account.clone()
+    let key = g.trade.account(player)
+    match act.verb {
+        ic_energy.SHIP_VIEW => { if act.a >= 0 && act.a <= ic_energy.TAB_MILL.to_i64() { g.turn(player, View { tab: act.a.to_u32(), ..v }) } },
+        ic_energy.SHIP_TO => {
+            let at = ic_energy.spot_from(act.a, act.b)
+            let .Some(name) = depot_picked(mut g, account, key, at) else { return "That container is not there any more." }
+            g.grid.mines.plots[i].route.mode = .Deliver
+            g.grid.mines.plots[i].route.spot = .Some(at)
+            g.grid.mines.plots[i].route.spot_name = name.clone()
+            g.grid.mines.plots[i].route.note = ""
+            g.grid.mines.plots[i].route.forget_others()
+            g.turn(player, View { tab: ic_energy.TAB_PLOT, ..v })
+            return "Each new load goes to $name."
+        },
+        ic_energy.SHIP_NOW => {
+            let want = g.grid.mines.loose(i)
+            if want.is_empty() { return "Nothing to deliver." }
+            g.grid.mines.plots[i].route.owed = want
+            if !route_ready(g.grid.mines.plots[i].route) {
+                g.grid.mines.plots[i].route.due = true
+                g.grid.mines.plots[i].route.note = ON_THE_WAY
+                return ON_THE_WAY
+            }
+            let said = carry_out(mut g, i, key)
+            // What did not fit is still in the warehouse; only loads that are to go there are tried again.
+            g.grid.mines.plots[i].route.owed = []
+            g.grid.mines.plots[i].route.note = said.clone()
+            return said
+        },
+        ic_energy.HAUL_OWN => { return haul_off(mut g, i, key, act.a, true) },
+        ic_energy.HAUL_FIRM => { return haul_off(mut g, i, key, act.a, false) },
+        ic_energy.ITEM_MODE => {
+            let ore = g.grid.mines.ore(i)
+            if act.a < 0 || act.a.to_u64() >= ore.len() { return "" }
+            let item = ore[act.a.to_u64()].item.clone()
+            let melts = g.grid.mill.melt(item) is .Some(_)
+            g.grid.mines.plots[i].route.turn(item, melts)
+            if g.grid.mines.plots[i].route.by == 0 { g.grid.mines.plots[i].route.by = key }
+            return "Changed. It counts from the next load."
+        },
+        ic_energy.MILL_METAL => {
+            let id = if act.a >= 0 && act.a.to_u64() < ic_energy.INGOTS.len() { ic_energy.INGOTS[act.a.to_u64()].clone() } else { "" }
+            if id != "" && !mill_makes(g, key).contains(id) { return "The mill does not make that." }
+            g.grid.mines.plots[i].route.ingot = id
+            g.grid.mines.plots[i].route.by = key
+        },
+        ic_energy.MILL_BACK_ME => {
+            g.grid.mines.plots[i].route.back = .None
+            g.grid.mines.plots[i].route.by = key
+            return "Ingots go to you."
+        },
+        ic_energy.MILL_BACK_TO => {
+            let at = ic_energy.spot_from(act.a, act.b)
+            let .Some(name) = depot_picked(mut g, account, key, at) else { return "That container is not there any more." }
+            g.grid.mines.plots[i].route.back = .Some(at)
+            g.grid.mines.plots[i].route.back_name = name.clone()
+            g.grid.mines.plots[i].route.by = key
+            return "Ingots go to $name."
+        },
+        ic_energy.MILL_EACH => {
+            g.grid.mines.plots[i].route.mode = .Mill
+            g.grid.mines.plots[i].route.by = key
+            g.grid.mines.plots[i].route.note = ""
+            g.grid.mines.plots[i].route.forget_others()
+            return "Each new load goes to the mill. Stone, coal and gems stay here."
+        },
+        ic_energy.MILL_NOW => {
+            g.grid.mines.plots[i].route.by = key
+            let want = melting(g, i)
+            if g.grid.mines.plots[i].route.back is .Some(at) && !depot_loaded(at) {
+                g.grid.mines.plots[i].route.to_mill = want
+                g.grid.mines.plots[i].route.due = true
+                g.grid.mines.plots[i].route.note = ON_THE_WAY
+                return ON_THE_WAY
+            }
+            let (ok, said) = melt_out(mut g, i, key, want, .Some(act.a))
+            if ok { g.grid.mines.plots[i].route.note = said.clone() }
+            return said
+        },
+        _ => {},
+    }
+    ""
+}
+
+// ---- ingots into a container ----
+
+/// Puts orders of the mill that have arrived into their containers. What cannot go in waits, with one message.
+fn mill_unload(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.trade.market.now
+    let i = g.grid.mill.orders.len()
+    while i > 0 {
+        i -= 1
+        if g.grid.mill.orders[i].arrive > now || g.grid.mill.orders[i].retry > now { continue }
+        let .Some(at) = g.grid.mill.orders[i].spot else { continue }
+        if !depot_loaded(at) { continue }
+        let o = g.grid.mill.orders[i].clone()
+        let known = g.grid.depots.find_index({ d => d.at == at })
+        let theirs = depot_held(g, o.account, at) || known is .Some(n) && depot_open(g, o.to, g.grid.depots[n])
+        if !theirs || depot_whole(g, at) is .None {
+            mill_waits(mut g, i, "the container is gone", "The container at ${at.text()} is gone. Order ${o.id} waits: pick another place in the Mill app.")
+            continue
+        }
+        let left: Vec<ic_energy.Goods> = []
+        for x in o.out { ic_energy.add_goods(mut left, x.item, x.count - depot_put(mut g, at, x.item, x.count)) }
+        if left.is_empty() {
+            let _ = g.grid.mill.orders.try_remove(i)
+            tell_later(mut g, o.to, "[Mill] Order ${o.id} was delivered to ${o.place}.")
+            g.trade.market.chime(o.to, true)
+            continue
+        }
+        g.grid.mill.orders[i].out = left
+        mill_waits(mut g, i, "the container is full", "The container at ${at.text()} is full. The rest of order ${o.id} waits: make room.")
+    }
+}
+
+fn mill_waits(mut g: Game, i: u64, note: str, say: str) {
+    g.grid.mill.orders[i].retry = g.trade.market.now + ORDER_WAIT
+    if g.grid.mill.orders[i].note != "" { return }
+    g.grid.mill.orders[i].note = note.clone()
+    tell_later(mut g, g.grid.mill.orders[i].to, "[Mill] $say")
+}
+
+/// A line for a player, now or when they are back.
+fn tell_later(mut g: Game, key: u64, text: str) { g.grid.mines.notes.push(ic_energy.Note { account: "p:$key", text: text.clone() }) }

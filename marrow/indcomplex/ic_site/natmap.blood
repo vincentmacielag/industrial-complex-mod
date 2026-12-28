@@ -1,0 +1,216 @@
+namespace ic_site
+// The nation map: who owns the land, how high it is, and where sites, roads and rails are.
+// mod/assets/indcomplex/data/site/natmap.bin comes from tools/natmap_pack.py. Tiles of the map unpack when first asked for.
+
+const nat_cells: i64 = 4096
+pub const nat_edge: i64 = 16384
+const nat_tile: i64 = 64
+
+pub struct NatSite {
+    pub id: str, pub kind: str, pub nation: str, pub variant: str, pub name: str
+    pub x: i64, pub z: i64, pub y: i64, pub size: i64, pub rot: u8, pub w: i64, pub d: i64
+    pub landmass: i64
+    /// Where ships dock, and which way they face: 0 to 3 for north, east, south, west.
+    pub harbour: Option<(i64, i64, u8)>
+}
+/// A road, a track or a railway between two sites.
+pub struct NatLine {
+    pub id: str, pub nation: str, pub kind: str, pub from: str, pub to: str, pub points: Vec<(i64, i64)>
+    priv low: (i64, i64), priv high: (i64, i64)
+}
+/// Where a road enters a site: `at` blocks along that side.
+pub struct NatGate { pub side: str, pub at: i64, pub w: i64, pub x: i64, pub z: i64 }
+pub struct NatMap {
+    pub nations: Vec<str>, pub sites: Vec<NatSite>, pub lines: Vec<NatLine>
+    /// The middle of the spawn town: x, z, then the height.
+    pub spawn: (i64, i64, i64)
+    pub mainland: i64
+    priv data: Vec<u8>, priv tiles_at: u64, priv tiles: Vec<Vec<u8>>
+}
+
+fn nat_points(text: str) -> Vec<(i64, i64)> {
+    let points: Vec<(i64, i64)> = []
+    if text.is_empty() { return points }
+    for pair in text.split(";") {
+        let parts = pair.split(",")
+        points.push((std.num.parse_i64(parts[0]) ?? 0, std.num.parse_i64(parts[1]) ?? 0))
+    }
+    points
+}
+
+pub fn NatMap.none() -> NatMap {
+    NatMap { nations: [], sites: [], lines: [], spawn: (0, 0, 0), mainland: 0, data: [], tiles_at: 0, tiles: [] }
+}
+
+/// Another world than the map's: only its sites and nations stay, for the places of the map that are copied there.
+pub fn NatMap.leave(mut map: NatMap) {
+    map.lines = []
+    map.spawn = (0, 0, 0)
+    map.mainland = 0
+    map.data = []
+    map.tiles_at = 0
+    map.tiles = []
+}
+
+/// False in a world of the game's own making.
+pub fn NatMap.is_there(map: NatMap) -> bool { !map.data.is_empty() }
+
+pub fn NatMap.load(move data: Vec<u8>) -> NatMap {
+    let size = std.bytes.load_u32_be(data, 0).to_u64()
+    let raw = std.compress.deflate.inflate_zlib(data[4..4 + size], std.compress.deflate.Options.default()) ?? []
+    let table = ic_core.Table.parse(std.text.from_utf8(raw) ?? "")
+    let map = NatMap { nations: [], sites: [], lines: [], spawn: (0, 0, 0), mainland: 0, data: data,
+        tiles_at: 4 + size, tiles: [] }
+    for _ in 0..4096 { map.tiles.push([]) }
+    for row in 0..table.len() {
+        let id = table.text(row, 1).to_owned()
+        let nation = table.text(row, 2).to_owned()
+        let kind = table.text(row, 3).to_owned()
+        let from = table.text(row, 4).to_owned()
+        let to = table.text(row, 5).to_owned()
+        let points = nat_points(table.text(row, 14))
+        let what = table.text(row, 0)
+        if what == "site" {
+            map.sites.push(NatSite { id: id, kind: kind, nation: nation, variant: from, name: to,
+                x: table.int(row, 6), z: table.int(row, 7), y: table.int(row, 8), size: table.int(row, 9),
+                rot: table.int(row, 10).to_u8(), w: table.int(row, 11), d: table.int(row, 12),
+                landmass: table.int(row, 13),
+                harbour: if points.is_empty() { .None } else { .Some((points[0].0, points[0].1, points[1].0.to_u8())) } })
+        } else if what == "line" {
+            map.lines.push(NatLine.new(id, nation, kind, from, to, points))
+        } else if what == "nation" {
+            map.nations.push(id)
+        } else {
+            map.spawn = (table.int(row, 6), table.int(row, 7), table.int(row, 8))
+            map.mainland = table.int(row, 13)
+        }
+    }
+    map
+}
+
+/// A line of the map between two sites; its points must not be empty.
+pub fn NatLine.new(id: str, nation: str, kind: str, from: str, to: str, points: Vec<(i64, i64)>) -> NatLine {
+    let (low, high) = (points[0], points[0])
+    for p in points {
+        low = (std.num.min(low.0, p.0), std.num.min(low.1, p.1))
+        high = (std.num.max(high.0, p.0), std.num.max(high.1, p.1))
+    }
+    NatLine { id: id.clone(), nation: nation.clone(), kind: kind.clone(), from: from.clone(), to: to.clone(), points: points.clone(), low: low, high: high }
+}
+
+/// The height (layer 0) or nation number (layer 1) of a cell. Beyond the map, the cell at its edge; 0 before a map is read.
+fn NatMap.cell(mut map: NatMap, i: i64, j: i64, layer: i64) -> i64 {
+    if map.tiles.is_empty() { return 0 }
+    let column = std.num.clamp(i, 0, nat_cells - 1)
+    let line = std.num.clamp(j, 0, nat_cells - 1)
+    let tile = (line / nat_tile * (nat_cells / nat_tile) + column / nat_tile).to_u64()
+    if map.tiles[tile].is_empty() {
+        let first = map.tiles_at + 4096 * 4
+        let start = if tile == 0 { 0 } else { std.bytes.load_u32_be(map.data, map.tiles_at + tile * 4 - 4).to_u64() }
+        let end = std.bytes.load_u32_be(map.data, map.tiles_at + tile * 4).to_u64()
+        let cells = std.compress.deflate.inflate_zlib(map.data[first + start..first + end],
+            std.compress.deflate.Options.default()) ?? []
+        for at in 1..4096 { cells[at] = ((cells[at].to_u64() + cells[at - 1].to_u64()) & 255).to_u8() }
+        map.tiles[tile] = cells
+    }
+    map.tiles[tile][((layer * nat_tile + line % nat_tile) * nat_tile + column % nat_tile).to_u64()].to_i64()
+}
+
+/// Lets go of the unpacked tiles when there are more than `most`.
+pub fn NatMap.trim(mut map: NatMap, most: u64) {
+    if (map.tiles.filter { t => !t.is_empty() }).len() <= most { return }
+    for i in 0..map.tiles.len() { map.tiles[i] = [] }
+}
+
+/// The natural ground height, between cells as the world generator has it.
+pub fn NatMap.height(mut map: NatMap, x: f64, z: f64) -> f64 {
+    let across = (x + nat_edge.to_f64()) / 8.0 - 0.5
+    let down = (z + nat_edge.to_f64()) / 8.0 - 0.5
+    let i = std.f64.floor(across).to_i64()
+    let j = std.f64.floor(down).to_i64()
+    let tx = across - i.to_f64()
+    let tz = down - j.to_f64()
+    let north = map.cell(i, j, 0).to_f64() * (1.0 - tx) + map.cell(i + 1, j, 0).to_f64() * tx
+    let south = map.cell(i, j + 1, 0).to_f64() * (1.0 - tx) + map.cell(i + 1, j + 1, 0).to_f64() * tx
+    north * (1.0 - tz) + south * tz - 64.0
+}
+
+/// The nation that owns the land here, or "" for neutral land and sea.
+pub fn NatMap.nation(mut map: NatMap, x: i64, z: i64) -> str {
+    let number = map.cell((x + nat_edge) >> 3, (z + nat_edge) >> 3, 1)
+    if number == 0 { "" } else { map.nations[(number - 1).to_u64()].clone() }
+}
+
+/// The ground height of the cell a block lies in; close enough for drawing.
+pub fn NatMap.ground(mut map: NatMap, x: i64, z: i64) -> i64 { map.cell((x + nat_edge) >> 3, (z + nat_edge) >> 3, 0) - 64 }
+/// 0 for neutral, else one more than the owner's place in `nations`.
+pub fn NatMap.owner(mut map: NatMap, x: i64, z: i64) -> i64 { map.cell((x + nat_edge) >> 3, (z + nat_edge) >> 3, 1) }
+
+/// The site with this id, as its place in `sites`.
+pub fn NatMap.site(map: NatMap, id: str) -> Option<u64> {
+    for index in 0..map.sites.len() { if map.sites[index].id == id { return .Some(index) } }
+    .None
+}
+
+/// The first site whose middle is within `slack` blocks both ways.
+pub fn NatMap.site_at(map: NatMap, x: i64, z: i64, slack: i64) -> Option<u64> {
+    for index in 0..map.sites.len() {
+        if (map.sites[index].x - x).abs() <= slack && (map.sites[index].z - z).abs() <= slack { return .Some(index) }
+    }
+    .None
+}
+
+/// The first line whose middle passes within `reach` blocks.
+pub fn NatMap.line_at(map: NatMap, x: i64, z: i64, reach: i64) -> Option<u64> {
+    let limit = (reach * reach).to_f64()
+    for index in 0..map.lines.len() {
+        let low = map.lines[index].low
+        let high = map.lines[index].high
+        if x < low.0 - reach || x > high.0 + reach || z < low.1 - reach || z > high.1 + reach { continue }
+        for next in 1..map.lines[index].points.len() {
+            let a = map.lines[index].points[next - 1]
+            let b = map.lines[index].points[next]
+            let vx = (b.0 - a.0).to_f64()
+            let vz = (b.1 - a.1).to_f64()
+            let length = vx * vx + vz * vz
+            let along = if length == 0.0 { 0.0 } else { ((x - a.0).to_f64() * vx + (z - a.1).to_f64() * vz) / length }
+            let t = if along < 0.0 { 0.0 } else if along > 1.0 { 1.0 } else { along }
+            let dx = (x - a.0).to_f64() - vx * t
+            let dz = (z - a.1).to_f64() - vz * t
+            if dx * dx + dz * dz <= limit { return .Some(index) }
+        }
+    }
+    .None
+}
+
+/// Where a railway, or any other line, first runs through the area.
+pub fn NatMap.crossing(map: NatMap, area: Area, rail: bool) -> Option<(i64, i64)> {
+    for line in map.lines {
+        if (line.kind == "rail") != rail || !area.meets(Area { x0: line.low.0, z0: line.low.1, x1: line.high.0, z1: line.high.1 }) { continue }
+        for next in 1..line.points.len() { if area.crossed(line.points[next - 1], line.points[next]) { return .Some(line.points[next]) } }
+    }
+    .None
+}
+
+/// Where the roads enter a site.
+pub fn NatMap.gates(map: NatMap, site: NatSite) -> Vec<NatGate> {
+    let gates: Vec<NatGate> = []
+    let half_w = site.w / 2
+    let half_d = site.d / 2
+    for line in map.lines {
+        if line.kind == "rail" || line.from != site.id && line.to != site.id { continue }
+        let (x, z) = if line.from == site.id { line.points[0] } else { line.points[line.points.len() - 1] }
+        let dx = x - site.x
+        let dz = z - site.z
+        let sideways = dx.abs() * half_d >= dz.abs() * half_w
+        let side = if sideways { if dx >= 0 { "east" } else { "west" } } else if dz >= 0 { "south" } else { "north" }
+        let at = if sideways { std.num.clamp(dz + half_d, 4, 2 * half_d - 4) }
+            else { std.num.clamp(dx + half_w, 4, 2 * half_w - 4) }
+        gates.push(NatGate { side: side, at: at, w: if line.kind == "track" { 5 } else { 9 }, x: x, z: z })
+    }
+    gates
+}
+
+const NAT_FILE: str = "ic/mod/assets/indcomplex/data/site/natmap.bin"
+
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only

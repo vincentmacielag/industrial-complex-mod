@@ -1,0 +1,264 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Ports that players build: the survey of a spot, the licence, what closes a port and the line that calls once a day.
+// A port is never forgotten, because its warehouse goes by its name: a closed one keeps its goods.
+
+pub const PORT_LICENCE: i64 = 247500
+pub const PORT_CALL: i64 = 10000
+/// Of what a firm asks for a way from or to a private port its owner gets this part, in percent.
+const CALL_SHARE: i64 = 20
+/// An office this near to the closed one is the same port again.
+const SAME_OFFICE: i64 = 64
+/// A survey is good for ten minutes.
+const SURVEY_KEEPS: i64 = 12000
+
+pub const DO_SURVEY: u32 = 50
+pub const DO_OPEN_PORT: u32 = 51
+
+/// Whose it is and whether it is open stands with its place in the atlas.
+@derive(bind.Pack)
+pub struct OwnPort {
+    pub place: u32
+    pub name: str
+    pub office: Pos
+    /// A paid licence goes with this port. The owner's next port takes it over.
+    pub licence: bool = true
+}
+
+// ---- what there is ----
+
+pub fn Cargo.port_owner(c: Cargo, i: u64) -> str { c.atlas.places[c.ports[i].place.to_u64()].owner.clone() }
+pub fn Cargo.port_open(c: Cargo, i: u64) -> bool { !c.atlas.places[c.ports[i].place.to_u64()].closed }
+
+/// The open port of an account; it can have only one.
+pub fn Cargo.port_of(c: Cargo, account: str) -> Option<u64> {
+    for i in 0..c.ports.len() { if c.port_open(i) && c.port_owner(i) == account { return .Some(i) } }
+    .None
+}
+
+/// The open port whose office stands here.
+pub fn Cargo.port_here(c: Cargo, office: Pos) -> Option<u64> {
+    for i in 0..c.ports.len() { if c.port_open(i) && c.ports[i].office == office { return .Some(i) } }
+    .None
+}
+
+/// A closed port whose licence is still good.
+fn Cargo.spare_port(c: Cargo, account: str) -> Option<u64> {
+    for i in 0..c.ports.len() { if !c.port_open(i) && c.ports[i].licence && c.port_owner(i) == account { return .Some(i) } }
+    .None
+}
+
+pub fn Cargo.licence_price(c: Cargo, account: str) -> i64 { if c.spare_port(account) is .Some(_) { 0 } else { PORT_LICENCE } }
+
+fn Cargo.has_port(c: Cargo, i: u64) -> str { "You already run a port at ${c.ports[i].office.x} ${c.ports[i].office.z}. Break its Port Office first; you keep the licence." }
+
+/// By country port, the points of the way there.
+fn Cargo.ways_from(c: Cargo, p: u32) -> Vec<(u32, Vec<(i64, i64)>)> {
+    let out: Vec<(u32, Vec<(i64, i64)>)> = []
+    for i in 0..c.atlas.places.len() {
+        let q = i.to_u32()
+        if !c.atlas.country_port(q) { continue }
+        if c.atlas.lane_at.lookup(pair(p, q)) is .Some(l) { out.push((q, c.atlas.lanes[l].points.clone())) }
+    }
+    out
+}
+
+fn Cargo.set_ways(mut c: Cargo, p: u32, ways: Vec<(u32, Vec<(i64, i64)>)>) {
+    for way in ways {
+        let long: f64 = 0.0
+        for i in 1..way.1.len() { long += way_step(way.1, i) }
+        c.atlas.set_lane(Lane { ends: pair(p, way.0), points: way.1.clone(), long: long })
+    }
+}
+
+/// Brings the port's place up to date.
+fn Cargo.show_port(mut c: Cargo, i: u64) {
+    let at = c.ports[i].place.to_u64()
+    c.atlas.places[at].name = if c.atlas.places[at].closed { "${c.ports[i].name} (closed)" } else { c.ports[i].name.clone() }
+}
+
+// ---- opening and closing ----
+
+/// The licence is paid and the port opens. The caller has looked at the land, the water and the road.
+pub fn Cargo.open_port(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, office: Pos, ways: Vec<(u32, Vec<(i64, i64)>)>) -> Answer {
+    if role_in(m, account, who) < ic_market.PARTNER { return no("Only owners and partners can open a port.") }
+    if c.port_of(account) is .Some(i) { return no(c.has_port(i)) }
+    if ways.is_empty() { return no("No sea route from here, so there is nothing to pay for.") }
+    let spare = c.spare_port(account)
+    if spare is .None {
+        let poor = debit(mut m, account, who, PORT_LICENCE, "Port licence")
+        if poor != "" { return no(poor) }
+    }
+    let at = c.ports.len()
+    if spare is .Some(i) {
+        c.ports[i].licence = false
+        if c.ports[i].office.near(office) { at = i }
+    }
+    if at == c.ports.len() {
+        c.ports.push(OwnPort { place: c.atlas.places.len().to_u32(), name: "", office: office })
+        c.atlas.add(Place { id: "port:own${c.next_port}", kind: .Port, name: "", nation: "", x: 0, z: 0, land: 0, owner: account.clone() })
+        c.next_port += 1
+    }
+    let place = c.ports[at].place
+    c.ports[at].office = office
+    c.ports[at].licence = true
+    c.ports[at].name = "Private port"
+    if c.atlas.town(office.x, office.z, 0) is .Some(t) {
+        c.ports[at].name = "Private port near ${c.atlas.towns[t].name}"
+        c.atlas.places[place.to_u64()].nation = c.atlas.towns[t].nation.clone()
+        c.atlas.places[place.to_u64()].land = c.atlas.towns[t].land
+    }
+    c.atlas.places[place.to_u64()].x = office.x
+    c.atlas.places[place.to_u64()].z = office.z
+    c.atlas.places[place.to_u64()].closed = false
+    c.show_port(at)
+    c.set_ways(place, ways)
+    c.atlas.pair_up()
+    // The first call is tomorrow.
+    let boss = person_of(m, account, who)
+    if !c.calls.any({ x => x.0 == boss }) { c.calls.push((boss, m.now / DAY)) }
+    let paid = if spare is .None { " for ${ic_core.money(PORT_LICENCE)}" } else { ", the licence was already paid" }
+    yes("Your port is open$paid. Your ships and trucks use it without fees, its warehouse holds $OWN_STACKS stacks, and a shipping line pays ${ic_core.money(PORT_CALL)} each game day (20 minutes) while you or a company member is online.")
+}
+
+fn Pos.near(a: Pos, b: Pos) -> bool { (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z) <= SAME_OFFICE * SAME_OFFICE }
+
+pub fn Cargo.close_port(mut c: Cargo, i: u64, why: str) {
+    if !c.port_open(i) { return }
+    c.shut(i)
+    let (account, at) = (c.port_owner(i), c.ports[i].office)
+    c.tell(account, "Your port at ${at.x} ${at.z} is closed: $why. Nothing is lost: send the goods out from a Dispatch Desk or take them out at the spot. A new Port Office on your coast land costs no second licence.")
+}
+
+fn Cargo.shut(mut c: Cargo, i: u64) {
+    c.atlas.places[c.ports[i].place.to_u64()].closed = true
+    c.show_port(i)
+    c.atlas.pair_up()
+}
+
+/// Every few seconds: once a game day a line calls at one port of each person who is here, or whose company has somebody here.
+pub fn Cargo.run_ports(mut c: Cargo, mut m: ic_market.Market) {
+    let day = m.now / DAY
+    for i in 0..c.ports.len() {
+        let account = c.port_owner(i)
+        if !c.port_open(i) || !somebody_here(m, account) { continue }
+        let boss = person_of(m, account, 0)
+        if boss == 0 || c.calls.any({ x => x.0 == boss && x.1 >= day }) { continue }
+        c.calls.retain { x => x.0 != boss }
+        c.calls.push((boss, day))
+        c.count(mut m, boss, account, PORT_CALL, "Shipping line call at your port")
+        let when = if c.waiting(boss) > 0 { ", paid in a later hour because you are at this hour's limit." } else { "." }
+        c.tell(account, "A shipping line called at your port: ${ic_core.money(PORT_CALL)}$when")
+    }
+}
+
+/// A firm that calls at a private port gives its owner a share of the fee, once for each trip.
+fn Cargo.pay_owner(mut c: Cargo, mut m: ic_market.Market, i: u64) {
+    if c.trips[i].kind != .Carried || c.trips[i].called { return }
+    let owner = c.atlas.places[c.trips[i].to.to_u64()].owner.clone()
+    if owner == "" { owner = c.atlas.places[c.trips[i].from.to_u64()].owner.clone() }
+    if owner == "" { return }
+    c.trips[i].called = true
+    c.income(mut m, owner, c.trips[i].cost * CALL_SHARE / 100, "Port call fee at your port")
+}
+
+// ---- the survey ----
+
+@derive(Copy, Eq)
+pub enum SurveyStep { Refused, Busy, Searching, NoWay, Found }
+
+/// A spot as somebody looked at it.
+pub struct Survey {
+    pub key: u64
+    pub office: Pos
+    /// Whose land it is, "" when nobody's, and whether the one who asks decides about it.
+    pub account: str = ""
+    pub may: bool = false
+    /// The nearest deep water, when there is enough.
+    pub water: Option<(i64, i64)> = .None
+    pub road: bool = false
+    pub step: SurveyStep = .Refused
+    pub problem: str = ""
+    pub ways: Vec<(u32, Vec<(i64, i64)>)> = []
+    pub made: i64 = 0
+}
+
+/// Whether all is there but the sea route.
+pub fn Survey.sound(s: Survey) -> bool { s.may && s.water is .Some(_) && s.road }
+
+pub fn Survey.good(s: Survey, now: i64) -> bool { s.step == .Found && now - s.made <= SURVEY_KEEPS }
+
+/// The search is over.
+pub fn Survey.finish(mut s: Survey, move r: SeaRoute, now: i64) {
+    s.step = if r.ways.is_empty() { .NoWay } else { .Found }
+    s.problem = r.problem.clone()
+    s.ways = std.mem.take(mut r.ways)
+    s.made = now
+}
+
+/// The nearest of the ports that were found, and how many kilometres it is away.
+fn Cargo.nearest_way(c: Cargo, s: Survey) -> (str, f64) {
+    let (best, name) = (f64.MAX, "")
+    for way in s.ways {
+        let long: f64 = 0.0
+        for i in 1..way.1.len() { long += way_step(way.1, i) }
+        if long < best {
+            best = long
+            name = c.name(way.0)
+        }
+    }
+    (name, best / 1000.0)
+}
+
+/// What came of the search, also for whoever has closed the page meanwhile.
+pub fn Cargo.route_says(c: Cargo, s: Survey) -> str {
+    if s.step == .NoWay { return "4. Sea route: NO. ${s.problem} Nothing to pay." }
+    let (name, far) = c.nearest_way(s)
+    "4. Sea route: yes, to all ${s.ways.len()} country ports. Nearest: $name, ${km(far)}."
+}
+
+fn point(mut p: ic_ui.Page, what: str, fine: bool, yes: str, bad: str) { p.text("$what: ${if fine { yes } else { "NO. $bad" }}", if fine { .Good } else { .Bad }) }
+
+pub fn Cargo.page_survey(c: Cargo, m: ic_market.Market, s: Survey) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Port Office")
+    p.heading("Survey of ${s.office.x} ${s.office.z}. A port needs four things.")
+    let whose = if s.account == "" { "" } else { account_name(m, s.account) }
+    point(mut p, "1. Your land", s.may, "yes, $whose.", if s.account == "" { "Buy this coast land, or a dry dock, first." } else { "It belongs to $whose, and you must be its owner or partner." })
+    point(mut p, "2. Deep water within 48 blocks", s.water is .Some(_), "yes.", "Ships need a wide stretch of water at sea level, 4 blocks deep or more. Move closer to the sea.")
+    point(mut p, "3. Truck access", s.road, "yes.", "Clear a flat strip 3 wide and 8 long, level with the office, on one side of it.")
+    if !s.sound() {
+        p.text("Nothing to pay. Fix what says NO and survey again.", .Plain)
+        p.button(DO_SURVEY, 0, 0, "Survey again")
+        return p
+    }
+    if c.port_of(s.account) is .Some(i) {
+        p.text(c.has_port(i), .Warn)
+        return p
+    }
+    match s.step {
+        .Searching => p.text("4. Sea route: working it out on the map, this takes a few seconds.", .Accent),
+        .Found => {
+            p.text(c.route_says(s), .Good)
+            let price = c.licence_price(s.account)
+            sure(mut p, DO_OPEN_PORT, price, if price == 0 { "Open the port (licence already paid)" } else { "Pay ${ic_core.money(price)} and open the port" }, "")
+            p.text("Pay here or type /cargoport open within 10 minutes. A shipping line then pays ${ic_core.money(PORT_CALL)} per game day while you are online. A Port Office block must stand on the surveyed spot.", .Muted)
+        },
+        _ => {
+            if s.step == .NoWay { p.text(c.route_says(s), .Bad) } else { p.text("Another survey is running. Try again in a few seconds.", .Warn) }
+            p.button(DO_SURVEY, 0, 0, "Survey again")
+        },
+    }
+    p
+}
+
+/// What /cargoport says of a player's ports, a line for each.
+pub fn Cargo.port_lines(c: Cargo, m: ic_market.Market, who: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..c.ports.len() {
+        let o = c.ports[i]
+        let account = c.port_owner(i)
+        if role_in(m, account, who) < 0 { continue }
+        out.push("${o.name} at ${o.office.x} ${o.office.z} (${account_name(m, account)}): ${if c.port_open(i) { "open" } else { "closed" }}, ${c.used(account, o.place)} of ${c.capacity(account, o.place)} stacks stored.")
+    }
+    out
+}

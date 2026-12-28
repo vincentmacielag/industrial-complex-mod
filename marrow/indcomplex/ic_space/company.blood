@@ -1,0 +1,131 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// What a company's rocket does when it is not simply standing on its mount.
+@derive(Copy, Eq, bind.Pack)
+pub enum CompanyPhase {
+    Standing
+    Flying
+    /// The booster rests on the pad until this game time.
+    Resting(i64)
+    /// Nothing stands there until the next rocket rolls out.
+    Empty(i64)
+}
+
+/// A launch site of a company, with its Heron.
+@derive(bind.Pack)
+pub struct CompanySite {
+    pub company: str
+    pub mount: Pos
+    pub pad: Pos
+    pub next: i64 = 0
+    pub warned: i64 = 0
+    pub flown: i64 = 0
+    pub phase: CompanyPhase = .Standing
+    /// The flight under way, or nothing.
+    pub flight: Vec<Flight> = []
+}
+
+pub const COMPANY_NEAR: i64 = 1500
+/// Where the pad of an unturned site lies from its mount, and what else there is the company's.
+const PAD_FROM_MOUNT: (i64, i64) = (-38, 23)
+const EQUIPMENT: [(PieceKind, i64, i64, i64); 7] = [(PieceKind.Console, 32, 0, -6), (PieceKind.Console, 32, 0, 2), (PieceKind.Dish, 40, 7, 0),
+    (PieceKind.Tank, 13, 0, 28), (PieceKind.Tank, 19, 0, 28), (PieceKind.Tank, 13, 0, 35), (PieceKind.Tank, 19, 0, 35)]
+
+priv fn quarter_turns(way: (i64, i64), turns: i64) -> (i64, i64) {
+    match turns { 0 => way, 1 => (-way.1, way.0), 2 => (-way.0, -way.1), _ => (way.1, -way.0) }
+}
+
+/// Its consoles, dish and tanks; how it is turned shows in where its pad lies.
+pub fn CompanySite.equipment(site: CompanySite) -> Vec<(PieceKind, Pos)> {
+    let out: Vec<(PieceKind, Pos)> = []
+    for turn in 0..4i64 {
+        if quarter_turns(PAD_FROM_MOUNT, turn) != (site.pad.x - site.mount.x, site.pad.z - site.mount.z) { continue }
+        for piece in EQUIPMENT {
+            let way = quarter_turns((piece.1, piece.3), turn)
+            out.push((piece.0, Pos { x: site.mount.x + way.0, y: site.mount.y + piece.2, z: site.mount.z + way.1 }))
+        }
+    }
+    out
+}
+const WARN_TICKS: i64 = 2400
+const REST_TICKS: i64 = 1200
+const ROLL_OUT_TICKS: i64 = 1800
+
+/// Twenty to thirty minutes, unless the server says otherwise.
+priv fn launch_gap(catalog: Catalog, mut rng: ic_core.Rng) -> i64 { catalog.rules.gap_min + (rng.next_f64() * catalog.rules.gap_more.to_f64()).to_i64() }
+
+/// Once a second. `near`: a player is within `COMPANY_NEAR` of the mount; without one the clock only runs.
+/// True when somebody near should be told of the launch now.
+pub fn CompanySite.step(mut site: CompanySite, catalog: Catalog, id: u64, now: i64, near: bool, mut rng: ic_core.Rng) -> bool {
+    match site.phase {
+        .Standing => {},
+        .Flying => {
+            site.fly(catalog, now)
+            return false
+        },
+        .Resting(until) => {
+            if now >= until { site.phase = .Empty(now + ROLL_OUT_TICKS) }
+            return false
+        },
+        .Empty(until) => {
+            if now >= until { site.phase = .Standing }
+            return false
+        },
+    }
+    if !near || !catalog.rules.companies { return false }
+    if site.next == 0 || now > site.next + 100 {
+        // the first time, or the moment passed with nobody there
+        let spread = if site.next == 0 { 6000.0 } else { (launch_gap(catalog, mut rng) - WARN_TICKS).to_f64() }
+        site.next = now + WARN_TICKS + 600 + (rng.next_f64() * spread).to_i64()
+    }
+    if now >= site.next - COUNTDOWN {
+        site.lift(catalog, id, now, mut rng)
+        return false
+    }
+    if now < site.next - WARN_TICKS || site.warned == site.next { return false }
+    site.warned = site.next
+    catalog.rules.company_chat
+}
+
+priv fn CompanySite.lift(mut site: CompanySite, catalog: Catalog, id: u64, now: i64, mut rng: ic_core.Rng) {
+    let flight = Flight {
+        id,
+        owner: site.company.clone(),
+        plan: .Orbit,
+        start: std.num.max(site.next, now + 1),
+        mount: site.mount,
+        pad: site.pad,
+        launcher: 0,
+        kind: .Heron,
+        rockets: [],
+        odds: Odds {},
+        fault: Fault {},
+    }
+    flight.prepare(catalog)
+    site.next = flight.start + launch_gap(catalog, mut rng)
+    site.flown += 1
+    site.phase = .Flying
+    site.flight.push(move flight)
+}
+
+priv fn CompanySite.fly(mut site: CompanySite, catalog: Catalog, now: i64) {
+    let rockets: Vec<Rocket> = []
+    let happened: Vec<u64> = []
+    let _ = site.flight[0].step(catalog, now - site.flight[0].start, Around {}, mut rockets, mut happened)
+    if site.flight[0].active() { return }
+    site.flight.clear()
+    site.phase = .Resting(now + REST_TICKS)
+}
+
+const WINDS: [str; 8] = ["east", "south-east", "south", "south-west", "west", "north-west", "north", "north-east"]
+
+/// `Orbital Launch Services launches a Heron in 2 minutes, 340 m south-west`, for a player at `from`.
+pub fn CompanySite.warning(site: CompanySite, catalog: Catalog, from: Pos, now: i64) -> str {
+    let dx = (site.mount.x - from.x).to_f64()
+    let dz = (site.mount.z - from.z).to_f64()
+    let minutes = std.num.max(1, rounded((site.next - now).to_f64() / 1200.0))
+    let eighth = rounded(ic_core.atan2(dz, dx) / (std.f64.PI / 4.0))
+    let far = rounded(ic_core.hypot(dx, dz) / 10.0) * 10
+    let wait = if minutes == 1 { "1 minute" } else { "$minutes minutes" }
+    catalog.say("company_launch", [site.company.clone(), wait, "$far", WINDS[((eighth + 8) % 8).to_u64()].clone()])
+}

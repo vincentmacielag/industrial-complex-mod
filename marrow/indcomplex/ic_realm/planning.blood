@@ -1,0 +1,699 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Where the nations settle in a world that is not made from the nation map: the original's search (Factions.started, Spots). The
+// planner asks for columns of land that may not be made yet, whoever runs it tells their heights, and with the last answer
+// the plan stands. The same seed over the same land gives the same plan. A height costs the game milliseconds and a biome next to
+// nothing, so the sea is told by its biome, and a closer look at a place takes the columns of the first one again.
+
+const CAPITAL_SIZE: i64 = 208
+const TOWN_SIZE: i64 = 104
+const OUTPOST_SIZE: i64 = 52
+const STATION_SIZE: i64 = 56
+const CASINO_SIZE: i64 = 64
+/// An air base is as wide, and so deep from its gate; the gate is that far off the middle.
+const BASE_SIZE: i64 = 300
+const BASE_DEEP: i64 = 200
+const BASE_GATE: i64 = 10
+const POST_SIZE: i64 = 48
+const CHECKPOINT_SIZE: i64 = 32
+/// A front or a hideout of the Black Ledger, and how much its ground may go up and down (`Ledger.quickSite`).
+const LEDGER_SIZE: i64 = 32
+const LEDGER_SLOPE: i64 = 5
+/// So many spots are asked about for a hideout.
+const HIDEOUT_TRIES: i64 = 40
+/// From the middle of a capital to that of its air base, and from a town's to that of its outpost.
+const BASE_FAR: i64 = 252
+const POST_FAR: i64 = 108
+/// Moving to whole chunks takes up to 8 of it, and no chunk may hold something of two places.
+const LEAST_GAP: i64 = 24
+/// Columns each way of a first look at a place, and of a closer one.
+const COARSE: i64 = 3
+const FINE: i64 = 5
+/// Blocks between the places of a nation that still get a road.
+const ROAD_FAR: f64 = 800.0
+const RADIANS: f64 = 0.017453292519943295
+/// The sides by their numbers: south, west, north and east, each a quarter turn on.
+const SEAWARD: [(i64, i64); 4] = [(0, 1), (-1, 0), (0, -1), (1, 0)]
+/// So far a lot stays off the middle of its capital or town, whose streets go there.
+const STREET_FREE: i64 = 44
+const ESTATE_SPOTS: [(i64, i64); 8] = [(182, 0), (-182, 0), (0, 182), (0, -182), (240, 0), (-240, 0), (0, 240), (0, -240)]
+
+/// A piece of land, its first and last columns.
+@derive(Copy, Eq)
+pub struct Land { pub x0: i64, pub z0: i64, pub x1: i64, pub z1: i64 }
+
+@derive(bind.Pack)
+pub struct Settlement {
+    pub nation: str
+    /// capital, estate, outpost, or what a town lives on: market, mining, industrial, farming, port, blackmarket. Or a lot near a capital:
+    /// station, casino, base. Or what an army has beside a town: post, checkpoint. Or the Black Ledger's: front, hideout.
+    pub kind: str
+    pub name: str
+    /// The middle, and the height of its ground.
+    pub x: i64
+    pub y: i64
+    pub z: i64
+    /// The place of the nation map it is a copy of, and by how many quarter turns.
+    pub like: str
+    pub turn: i64
+    /// The sides (`SEAWARD`) where a street of it ends.
+    pub streets: Vec<i64>
+}
+
+/// A road between two places of the plan, by their numbers.
+@derive(bind.Pack)
+pub struct PlannedRoad { pub from: u64, pub to: u64 }
+
+/// Where a road leaves a place: its first column outside, the block it lies in, and the way it goes there.
+@derive(Copy, Eq)
+pub struct RoadEnd { pub x: i64, pub y: i64, pub z: i64, pub out: (i64, i64) }
+
+@derive(bind.Pack)
+pub struct PlanningState {
+    /// Where the world's spawn is, once that is known, and its seed.
+    pub known: bool
+    pub x: i64
+    pub z: i64
+    pub seed: i64
+    pub done: bool
+    pub places: Vec<Settlement>
+    pub roads: Vec<PlannedRoad>
+}
+
+pub fn PlanningState.new() -> PlanningState { PlanningState { known: false, x: 0, z: 0, seed: 0, done: false, places: [], roads: [] } }
+
+pub fn footprint(kind: str) -> i64 {
+    match kind {
+        "capital" => CAPITAL_SIZE, "outpost" => OUTPOST_SIZE, "station" => STATION_SIZE, "casino" => CASINO_SIZE, "base" => BASE_SIZE, "post" => POST_SIZE, "checkpoint" => CHECKPOINT_SIZE,
+        "front" | "hideout" => LEDGER_SIZE,
+        _ => TOWN_SIZE,
+    }
+}
+
+/// Whether it belongs to a capital or a town and is no place where anybody settles.
+pub fn is_lot(kind: str) -> bool { kind == "station" || kind == "casino" || kind == "base" || by_town(kind) || of_ledger(kind) }
+
+priv fn of_ledger(kind: str) -> bool { kind == "front" || kind == "hideout" }
+
+/// Whether an army has it beside a town.
+priv fn by_town(kind: str) -> bool { kind == "post" || kind == "checkpoint" }
+
+/// The land a place of the nation map covers (`nation_places.tsv`): the place itself, then what stands beside it.
+pub fn lands_of(cell: str) -> Vec<Land> {
+    cell.split("|").map { piece => {
+        let n = piece.split(",").map { c => std.num.parse_i64(c) ?? 0 }
+        Land { x0: n[0], z0: n[1], x1: n[2], z1: n[3] }
+    } }
+}
+
+/// Whether there are fewer blocks than `gap` between them.
+fn Land.near(a: Land, b: Land, gap: i64) -> bool { a.x0 - gap <= b.x1 && a.x1 + gap >= b.x0 && a.z0 - gap <= b.z1 && a.z1 + gap >= b.z0 }
+
+/// Whether these are the columns' heights, their biomes, or nothing any more.
+@derive(Copy, Eq)
+pub enum Asked { Heights, Biomes, Nothing }
+
+priv enum Stage { Flat, Biomes, Centre, Shore, Coarse, Fine, Level, Over }
+
+/// One place to find: for an outpost or a town the direction its search begins at, for what stands beside a town and for the Ledger the
+/// number of the place it belongs to, below 0 for the spawn town.
+priv struct Search { nation: u64, kind: str, name: str, from: i64 }
+
+priv struct Settler { id: str, name: str, coastal: bool, bearing: f64, wants: Vec<str> }
+
+/// A place of the nation map, with the side its harbour or its door looks to, and how many copies the plan has.
+priv struct Pattern { id: str, nation: str, kind: str, middle: (i64, i64), y: i64, front: Option<i64>, streets: Vec<i64>, land: Vec<Land>, copies: u64 }
+
+@derive(Copy)
+priv struct Spot { x: i64, z: i64, turn: i64 }
+
+@derive(Copy)
+priv struct Score { wet: f64, range: i64, cost: f64, ok: bool }
+
+pub struct Planner {
+    pub places: Vec<Settlement>
+    pub roads: Vec<PlannedRoad>
+    /// Places without a spot, by name.
+    pub lacks: Vec<str>
+    priv settlers: Vec<Settler>
+    priv patterns: Vec<Pattern>
+    priv town: (i64, i64)
+    priv distance: i64
+    /// Nothing settles nearer to the spawn town, nor on land that is taken.
+    priv keep_off: i64
+    taken: Vec<Land>
+    priv rng: ic_core.Rng
+    priv errands: Vec<Search>
+    /// What the Ledger wants comes after all else, and rolls dice of its own: the nations settle as they would without it.
+    priv later: Vec<Search>
+    priv dice: ic_core.Rng
+    priv at: u64
+    /// The place of the map this errand copies.
+    priv like: u64
+    /// How often this errand has begun again with looser rules.
+    priv rung: i64
+    priv spots: Vec<(i64, i64)>
+    priv spot: u64
+    priv tried: i64
+    /// The side its harbour or its door is to look to.
+    priv turn: i64
+    priv best: Option<Spot>
+    priv cost: f64
+    priv stage: Stage
+}
+
+priv fn patterns_of(places: ic_core.Table) -> Vec<Pattern> {
+    let out: Vec<Pattern> = []
+    for r in 0..places.len() {
+        let streets: Vec<i64> = []
+        for side in places.text(r, 7).to_owned().split("|") { streets.push(std.num.parse_i64(side) ?? 0) }
+        out.push(Pattern { id: places.text(r, 0).to_owned(), nation: places.text(r, 1).to_owned(), kind: places.text(r, 2).to_owned(), middle: (places.int(r, 3), places.int(r, 5)), y: places.int(r, 4),
+            front: if places.text(r, 6) == "" { .None } else { .Some(places.int(r, 6)) }, streets: streets, land: lands_of(places.text(r, 8)), copies: 0 })
+    }
+    out
+}
+
+/// `sites` is whether banks and casinos are built.
+pub fn Planner.new(t: Tables, town: (i64, i64), seed: i64, distance: i64, taken: Vec<Land>, sites: bool) -> Planner {
+    let p = Planner { places: [], roads: [], lacks: [], settlers: [], patterns: patterns_of(t.nation_places), town: town, distance: distance, keep_off: rule_int(t, "safe_radius", 300) + 100, taken: taken.clone(), rng: ic_core.Rng.new(seed),
+        errands: [], later: [], dice: ic_core.Rng.new(seed ^ 0x4C6564676572), at: 0, like: 0, rung: 0, spots: [], spot: 0, tried: 0, turn: 0, best: .None, cost: 0.0, stage: .Flat }
+    for r in 0..t.nation_spots.len() {
+        let id = t.nation_spots.text(r, 0).to_owned()
+        let n = t.nation_by_id.lookup(id) ?? 0
+        p.settlers.push(Settler { id: id, name: t.nations.text(n, 1).to_owned(), coastal: t.nations.text(n, 8) == "true", bearing: t.nation_spots.num(r, 1), wants: t.nation_spots.text(r, 2).to_owned().split("|") })
+    }
+    let count = p.settlers.len()
+    for n in 0..count { p.want(n, "capital", "capital", 0) }
+    for n in 0..count { p.want(n, "base", "air base", 0) }
+    for n in 0..count { p.want(n, "estate", "estate district", 0) }
+    for i in 0..p.patterns.len() {
+        if !sites { p.patterns[i].land.truncate(1) }
+        let (kind, nation) = (p.patterns[i].kind.clone(), p.patterns[i].nation.clone())
+        if kind == "station" || kind == "casino" && sites { p.want(p.settlers.find_index({ s => s.id == nation }) ?? 0, kind, kind, 0) }
+    }
+    for n in 0..count { for o in 0i64..3 { p.want(n, "outpost", "outpost ${o + 1}", o * 120 + p.below(50)) } }
+    for n in 0..count {
+        let kinds: Vec<str> = ["market", "mining", "industrial", "farming", "market"]
+        if p.settlers[n].coastal { for _i in 0..2 { kinds.push("port") } }
+        if ["red_mesa", "brinehold", "saltmarsh"].to_vec().contains(p.settlers[n].id) { kinds.push("blackmarket") }
+        for left in 0..kinds.len() - 1 {
+            let last = kinds.len() - 1 - left
+            let other = p.rng.next_int(last + 1)
+            let kind = kinds[last].clone()
+            kinds[last] = kinds[other].clone()
+            kinds[other] = kind
+        }
+        let towns = 3 + p.below(4)
+        for i in 0..std.num.min(towns, kinds.len().to_i64()) { p.want(n, kinds[i.to_u64()], "${kinds[i.to_u64()]} town", i * 360 / towns + p.below(40)) }
+    }
+    p.settlers.push(Settler { id: "", name: "Spawn", coastal: false, bearing: 0.0, wants: [] })
+    let many = 2 + p.dice.next_int(2)
+    p.want_hideouts(count, -1, many)
+    p
+}
+
+priv fn Planner.want_hideouts(mut p: Planner, nation: u64, of: i64, many: u64) {
+    for _i in 0..many { p.later.push(Search { nation: nation, kind: "hideout", name: "${p.settlers[nation].name} hideout", from: of }) }
+}
+
+priv fn Planner.below(mut p: Planner, bound: u64) -> i64 { p.rng.next_int(bound).to_i64() }
+
+priv fn Planner.want(mut p: Planner, nation: u64, kind: str, what: str, from: i64) {
+    p.errands.push(Search { nation: nation, kind: kind.clone(), name: "${p.settlers[nation].name} $what", from: from })
+}
+
+// ---- questions and answers ----
+
+pub fn Planner.wants(p: Planner) -> Asked { match p.stage { .Over => .Nothing, .Biomes | .Shore => .Biomes, _ => .Heights } }
+
+/// The columns whose heights or biomes the planner has to know next.
+pub fn Planner.asks(p: Planner) -> Vec<(i64, i64)> {
+    match p.stage {
+        .Over => [],
+        .Flat => {
+            let out: Vec<(i64, i64)> = []
+            for i in 0i64..6 { out.push((p.town.0 + i * 997, p.town.1 + i * i * 131)) }
+            out
+        },
+        .Biomes => p.spots.clone(),
+        .Centre => [p.spots[p.spot]],
+        .Shore => shore(p.spots[p.spot]),
+        .Coarse => raster(p.spots[p.spot], p.size(), COARSE),
+        .Fine => raster(p.spots[p.spot], p.size(), FINE),
+        .Level => {
+            let s = p.best ?? Spot { x: 0, z: 0, turn: 0 }
+            raster((s.x, s.z), p.size(), FINE)
+        },
+    }
+}
+
+/// The biomes at the columns asked for, without the name of their mod; "" for one nobody knows.
+pub fn Planner.hear_biomes(mut p: Planner, biomes: [str]) {
+    if p.stage is .Shore {
+        match seaward(biomes) {
+            .Some(turn) => {
+                p.turn = turn
+                if p.has_room(p.spots[p.spot], p.patterns[p.like].land.len()) { p.stage = .Coarse } else { p.skip() }
+            },
+            .None => p.skip(),
+        }
+        return
+    }
+    let nation = p.errands[p.at].nation
+    let good: Vec<(i64, i64)> = []
+    for i in 0..biomes.len() {
+        let b = biomes[i]
+        let ocean = b.contains("ocean")
+        let fits = if p.rung == 0 { p.settlers[nation].wants.any({ w => b.contains(w) }) && (!ocean || p.settlers[nation].coastal) } else { !ocean }
+        if fits && !b.contains("deep") { good.push(p.spots[i]) }
+    }
+    p.spots = good
+    p.next()
+}
+
+/// The heights of the first free block over the ground, or over the sea's, at the columns asked for.
+pub fn Planner.hear(mut p: Planner, heights: [i64], sea: i64) {
+    match p.stage {
+        .Flat => {
+            if heights.to_vec().all({ h => h == heights[0] }) { p.stage = .Over } else { p.begin() }
+        },
+        .Centre => {
+            if heights[0] < sea { p.skip() } else { p.stage = if p.on_coast() { .Shore } else { .Coarse } }
+        },
+        // nine columns do for one small house, as in the original
+        .Coarse if of_ledger(p.errands[p.at].kind) => {
+            let sorted = heights.to_vec()
+            sorted.sort()
+            if sorted[0] < sea || sorted[sorted.len() - 1] - sorted[0] > LEDGER_SLOPE {
+                p.skip()
+                return
+            }
+            p.best = .Some(Spot { x: p.spots[p.spot].0, z: p.spots[p.spot].1, turn: p.turn })
+            p.settle(heights, sea)
+        },
+        .Coarse => {
+            let s = p.score(heights, sea, COARSE)
+            if s.wet > 0.25 || s.range > p.uneven() * 3 {
+                p.skip()
+            } else if p.best is .Some(_) && s.wet * 400.0 + s.range.to_f64() * 1.5 >= p.cost {
+                p.tried += 1
+                p.skip()
+            } else { p.stage = .Fine }
+        },
+        .Fine => {
+            let s = p.score(heights, sea, FINE)
+            if s.wet > 0.12 || s.range > p.uneven() * 2 {
+                p.skip()
+                return
+            }
+            let cost = s.cost + if s.ok { 0.0 } else { 500.0 }
+            if p.best is .None || cost < p.cost {
+                p.best = .Some(Spot { x: p.spots[p.spot].0, z: p.spots[p.spot].1, turn: p.turn })
+                p.cost = cost
+            }
+            p.tried += 1
+            if s.ok && s.cost < 20.0 { p.stage = .Level } else { p.skip() }
+        },
+        .Level => p.settle(heights, sea),
+        _ => {},
+    }
+}
+
+// ---- one errand after the other ----
+
+/// Lists the spots of the errand that is next.
+priv fn Planner.begin(mut p: Planner) {
+    p.spots = []
+    p.spot = 0
+    p.tried = 0
+    p.best = .None
+    if p.at == p.errands.len() { for s in std.mem.take(mut p.later) { p.errands.push(s.clone()) } }
+    if p.at == p.errands.len() {
+        p.join_up()
+        p.stage = .Over
+        return
+    }
+    let e = p.errands[p.at].clone()
+    p.like = p.pattern_for(p.settlers[e.nation].id, e.kind)
+    if e.kind == "capital" {
+        p.spots = capital_spots(p.town, p.settlers[e.nation].bearing, p.distance, p.rung)
+        p.stage = .Biomes
+        return
+    }
+    if e.kind == "hideout" {
+        let (middle, least, most): ((i64, i64), i64, i64) = match p.home() {
+            .Some(home) => {
+                let (low, high): (i64, i64) = if p.places[home].kind == "capital" { (250, 700) } else { (120, 320) }
+                ((p.places[home].x, p.places[home].z), low, high)
+            },
+            .None => (p.town, 420, 900),
+        }
+        for _i in 0..HIDEOUT_TRIES {
+            let s = around(middle.0, middle.1, p.dice.next_int(360).to_i64(), least + p.dice.next_int((most - least).to_u64()).to_i64())
+            // not where the streets of the place go
+            if std.num.min((s.0 - middle.0).abs(), (s.1 - middle.1).abs()) > STREET_FREE { p.spots.push(s) }
+        }
+        p.next()
+        return
+    }
+    let .Some(home) = p.home() else {
+        p.done_with()
+        return
+    }
+    let (x, z) = (p.places[home].x, p.places[home].z)
+    if by_town(e.kind) {
+        for k in 1i64..5 { for aside in [2 - STREET_FREE, STREET_FREE + 2] {
+            let (dx, dz) = SEAWARD[((x * 31 + z + k) & 3).to_u64()]
+            p.spots.push((x + dx * POST_FAR + dz * aside, z + dz * POST_FAR + dx * aside))
+        } }
+    } else if e.kind == "base" {
+        // rather not before a street
+        for street in [false, true] { for extra in [0i64, 70, 150] { for side in 0i64..4 {
+            if p.places[home].streets.contains(side) != street { continue }
+            let (dx, dz) = SEAWARD[side.to_u64()]
+            p.spots.push((x + dx * (BASE_FAR + extra), z + dz * (BASE_FAR + extra)))
+        } } }
+        if p.rung > 0 { p.spots = [around(x, z, i * 47, BASE_FAR + 40 + i * 6 * p.rung) for i in 0i64..40] }
+    } else if is_lot(e.kind) {
+        let from = p.below(360)
+        for i in 0i64..60 {
+            let s = around(x, z, from + i * 47, 130 + i * 4 + p.rung * 60)
+            if std.num.min((s.0 - x).abs(), (s.1 - z).abs()) > STREET_FREE { p.spots.push(s) }
+        }
+    } else if p.rung > 0 {
+        let least: i64 = if e.kind == "estate" { 100 } else { 150 }
+        let most: i64 = if p.rung == 1 { 700 } else { 1100 }
+        let many: u64 = if p.rung == 1 { 40 } else { 70 }
+        for _i in 0..many { p.spots.push(around(x, z, p.below(360), least + p.below((most - least).to_u64()))) }
+    } else if e.kind == "estate" {
+        for o in ESTATE_SPOTS { p.spots.push((x + o.0, z + o.1)) }
+    } else if e.kind == "outpost" {
+        for i in 0i64..24 { p.spots.push(around(x, z, e.from + i * 31, 280 + p.below(260))) }
+    } else {
+        for i in 0i64..30 { p.spots.push(around(x, z, e.from + i * 17, 300 + p.below(280))) }
+    }
+    p.next()
+}
+
+/// Goes on to the next spot with room, or ends the errand.
+priv fn Planner.next(mut p: Planner) {
+    while p.spot < p.spots.len() && p.tried < p.patience() {
+        let at = p.spots[p.spot]
+        p.turn = if is_lot(p.errands[p.at].kind) && p.errands[p.at].kind != "hideout" { p.towards_home(at) } else { 0 }
+        // where a harbour comes to lie is not known yet
+        if p.has_room(at, if p.on_coast() { 1 } else { p.patterns[p.like].land.len() }) {
+            p.stage = .Centre
+            return
+        }
+        p.spot += 1
+    }
+    if p.best is .Some(_) {
+        p.stage = .Level
+        return
+    }
+    let e = p.errands[p.at].clone()
+    if p.rung < (if e.kind == "capital" { 1 } else if by_town(e.kind) || e.kind == "hideout" { 0 } else { 2 }) {
+        p.rung += 1
+        p.begin()
+    } else if e.kind == "port" {
+        p.rung = 0
+        p.errands[p.at] = Search { kind: "market", name: e.name.replace("port", "market"), from: e.from + 5, ..e }
+        p.begin()
+    } else {
+        p.lacks.push(e.name.clone())
+        p.done_with()
+    }
+}
+
+priv fn Planner.skip(mut p: Planner) {
+    p.spot += 1
+    p.next()
+}
+
+priv fn Planner.done_with(mut p: Planner) {
+    p.at += 1
+    p.rung = 0
+    p.begin()
+}
+
+priv fn Planner.settle(mut p: Planner, heights: [i64], sea: i64) {
+    let s = p.best ?? Spot { x: 0, z: 0, turn: 0 }
+    let e = p.errands[p.at].clone()
+    let sorted = heights.to_vec()
+    sorted.sort()
+    p.patterns[p.like].copies += 1
+    p.turn = s.turn
+    let (like, turn) = (p.patterns[p.like].clone(), p.quarters())
+    // A harbour is as high over the sea as on the map, whose sea is as high as here at 63.
+    let ground = if p.on_coast() { sea + like.y - 64 } else { std.num.max(sorted[sorted.len() / 2], sea + 1) - 1 }
+    let (x, z) = by_chunks(ic_core.turned_column(like.middle, turn), (s.x, s.z))
+    p.places.push(Settlement { nation: like.nation.clone(), kind: e.kind.clone(), name: e.name.clone(), x: x, y: ground, z: z, like: like.id.clone(), turn: turn,
+        streets: like.streets.map { side => (side + turn) & 3 } })
+    for a in p.land_at((x, z)) { p.taken.push(a) }
+    let here = p.places.len().to_i64() - 1
+    if e.kind == "capital" {
+        p.later.push(Search { nation: e.nation, kind: "front", name: "${p.settlers[e.nation].name} pawn shop", from: here })
+        let many = 2 + p.dice.next_int(2)
+        p.want_hideouts(e.nation, here, many)
+    } else if kind_of_place(e.kind) == "town" { p.want_hideouts(e.nation, here, 1) }
+    if kind_of_place(e.kind) == "town" { p.errands.push(Search { nation: e.nation, kind: if e.kind == "farming" { "checkpoint" } else { "post" }, name: "${e.name} post", from: p.places.len().to_i64() - 1 }) }
+    p.done_with()
+}
+
+/// The place of the map to copy: one of the same kind, for a town otherwise one inland, and of those the one with the fewest copies.
+priv fn Planner.pattern_for(p: Planner, nation: str, kind: str) -> u64 {
+    let best = (std.u64.MAX, 0u64)
+    for i in 0..p.patterns.len() {
+        let o = p.patterns[i]
+        if o.nation != nation || kind_of_place(o.kind) != kind_of_place(kind) { continue }
+        let odd: u64 = if o.kind == kind { 0 } else if o.kind != "port" { 1000 } else { 2000 }
+        if odd + o.copies < best.0 { best = (odd + o.copies, i) }
+    }
+    best.1
+}
+
+/// The quarter turns that bring its harbour or its door to the side it is to look to; any other place stands as on the map.
+priv fn Planner.quarters(p: Planner) -> i64 { match p.patterns[p.like].front { .Some(side) if p.on_coast() || is_lot(p.errands[p.at].kind) => (p.turn - side) & 3, _ => 0 } }
+
+/// The land the place takes with its middle at this spot.
+priv fn Planner.land_at(p: Planner, at: (i64, i64)) -> Vec<Land> {
+    let turn = p.quarters()
+    let middle = ic_core.turned_column(p.patterns[p.like].middle, turn)
+    let (dx, dz) = (at.0 - middle.0, at.1 - middle.1)
+    p.patterns[p.like].land.map { a => {
+        let (b, c) = (ic_core.turned_column((a.x0, a.z0), turn), ic_core.turned_column((a.x1, a.z1), turn))
+        Land { x0: std.num.min(b.0, c.0) + dx, z0: std.num.min(b.1, c.1) + dz, x1: std.num.max(b.0, c.0) + dx, z1: std.num.max(b.1, c.1) + dz }
+    } }
+}
+
+/// The place the errand belongs to: its capital, for what stands beside a town that.
+priv fn Planner.home(p: Planner) -> Option<u64> {
+    let e = p.errands[p.at]
+    if by_town(e.kind) || of_ledger(e.kind) { if e.from < 0 { .None } else { .Some(e.from.to_u64()) } } else { p.capital_of(e.nation) }
+}
+
+/// The side of a spot where the place it belongs to lies.
+priv fn Planner.towards_home(p: Planner, at: (i64, i64)) -> i64 {
+    let home = p.places[p.home() ?? 0]
+    let (dx, dz) = (home.x - at.0, home.z - at.1)
+    if dx.abs() > dz.abs() { if dx < 0 { 1 } else { 3 } } else if dz > 0 { 0 } else { 2 }
+}
+
+/// The spot nearest to `to` that is whole chunks away from `from`.
+priv fn by_chunks(from: (i64, i64), to: (i64, i64)) -> (i64, i64) { (from.0 + ((to.0 - from.0 + 8) >> 4) * 16, from.1 + ((to.1 - from.1 + 8) >> 4) * 16) }
+
+/// Every place gets a road to the nearest one of its nation that has one already, the capital first; the air base gets one to the capital.
+priv fn Planner.join_up(mut p: Planner) {
+    for n in 0..p.settlers.len() {
+        let .Some(home) = p.capital_of(n) else { continue }
+        let rest: Vec<(f64, u64)> = []
+        for i in 0..p.places.len() { if i != home && p.places[i].nation == p.settlers[n].id && !is_lot(p.places[i].kind) { rest.push((p.apart(i, home), i)) } }
+        rest.sort_by { a, b => a.0.cmp(b.0) }
+        let linked = [home].to_vec()
+        for r in rest {
+            let nearest = home
+            for l in linked { if p.apart(r.1, l) < p.apart(r.1, nearest) { nearest = l } }
+            if p.apart(r.1, nearest) > ROAD_FAR { continue }
+            p.roads.push(PlannedRoad { from: nearest, to: r.1 })
+            linked.push(r.1)
+        }
+        if p.places.find_index({ s => s.kind == "base" && s.nation == p.settlers[n].id }) is .Some(base) { p.roads.push(PlannedRoad { from: home, to: base }) }
+    }
+}
+
+fn Planner.apart(p: Planner, a: u64, b: u64) -> f64 { far_between((p.places[a].x, p.places[a].z), (p.places[b].x, p.places[b].z)) }
+
+priv fn Planner.capital_of(p: Planner, nation: u64) -> Option<u64> { p.places.find_index({ s => s.kind == "capital" && s.nation == p.settlers[nation].id }) }
+
+// ---- rules ----
+
+priv fn Planner.size(p: Planner) -> i64 { footprint(p.errands[p.at].kind) }
+
+/// Whether the place has a harbour, so that only its landward part has to be dry.
+priv fn Planner.on_coast(p: Planner) -> bool {
+    let e = p.errands[p.at]
+    e.kind == "port" || e.kind == "capital" && p.settlers[e.nation].coastal
+}
+
+/// How many good spots are compared.
+priv fn Planner.patience(p: Planner) -> i64 {
+    let n: i64 = match p.errands[p.at].kind { "capital" => return 24, "station" | "casino" | "post" | "checkpoint" | "front" | "hideout" => return 1, "base" => 3, "outpost" => 5, _ => 6 }
+    if p.rung == 0 { n } else { n * 2 + 4 }
+}
+
+/// How much the ground may go up and down.
+priv fn Planner.uneven(p: Planner) -> i64 {
+    let n: i64 = match p.errands[p.at].kind { "capital" => return 30, "station" | "casino" => 10, "outpost" | "post" | "checkpoint" => 16, _ => 22 }
+    match p.rung { 0 => n, 1 => n * 8 / 5, _ => n * 5 / 2 }
+}
+
+/// All land keeps a gap, looked at for so many pieces of the place; capitals, towns and outposts keep a distance besides.
+priv fn Planner.has_room(p: Planner, at: (i64, i64), pieces: u64) -> bool {
+    if far_between(at, p.town) < p.keep_off.to_f64() { return false }
+    let kind = kind_of_place(p.errands[p.at].kind)
+    let loose = p.rung > 0 && (kind == "town" || kind == "outpost")
+    let gap: i64 = if loose { 96 } else { LEAST_GAP }
+    let share = if !loose { 1.0 } else if p.rung == 1 { 0.6 } else { 0.4 }
+    for a in p.land_at(at)[0..pieces] { if p.taken.any({ b => a.near(b, gap) }) { return false } }
+    if is_lot(kind) { return true }
+    for s in p.places {
+        let other = kind_of_place(s.kind)
+        if is_lot(other) { continue }
+        let apart = if kind == "outpost" || other == "outpost" { 250.0 } else if kind != other { 0.0 } else if kind == "capital" { 900.0 } else if kind == "town" { 170.0 } else { 0.0 }
+        if far_between(at, (s.x, s.z)) < apart * share { return false }
+    }
+    true
+}
+priv fn kind_of_place(kind: str) -> str { if is_lot(kind) || ["capital", "estate", "outpost"].to_vec().contains(kind) { kind.clone() } else { "town" } }
+
+/// How wet and how steep the ground of a place is. Of one with a harbour only the landward part counts.
+priv fn Planner.score(p: Planner, heights: [i64], sea: i64, cells: i64) -> Score {
+    let size = p.size()
+    let land_share = if !p.on_coast() { 1.0 } else if size >= 140 { 0.66 } else { 0.55 }
+    let (margin, step, n) = raster_of(size, cells)
+    let (land, wet, edge, edge_wet, steepest) = (0i64, 0i64, 0i64, 0i64, 0i64)
+    let dry: Vec<i64> = []
+    for i in 0..heights.len() {
+        let (a, b) = (i.to_i64() / n, i.to_i64() % n)
+        let (x, z) = (a * step - margin, b * step - margin)
+        let inside = x >= 0 && x < size && z >= 0 && z < size
+        let counts = !inside || depth(p.turn, x, z, size).to_f64() <= land_share * size.to_f64()
+        let h = heights[i]
+        let drop: i64 = if h < sea { 1 } else { 0 }
+        if !inside {
+            edge += 1
+            edge_wet += drop
+        } else if counts {
+            land += 1
+            wet += drop
+        }
+        if h < sea { continue }
+        if counts { dry.push(h) }
+        if a + 1 < n && heights[i + n.to_u64()] >= sea { steepest = std.num.max(steepest, (h - heights[i + n.to_u64()]).abs()) }
+        if b + 1 < n && heights[i + 1] >= sea { steepest = std.num.max(steepest, (h - heights[i + 1]).abs()) }
+    }
+    let range: i64 = 0
+    if dry.len() > 3 {
+        dry.sort()
+        let high = (dry.len().to_f64() * 0.92).to_i64() - 1
+        range = dry[std.num.max(high, 0).to_u64()] - dry[(dry.len().to_f64() * 0.08).to_u64()]
+    }
+    let wet_share = if land == 0 { 1.0 } else { wet.to_f64() / land.to_f64() }
+    let slope = steepest.to_f64() / step.to_f64()
+    let wet_edge = if edge == 0 { 0.0 } else { edge_wet.to_f64() / edge.to_f64() }
+    Score { wet: wet_share, range: range, cost: wet_share * 400.0 + range.to_f64() * 1.5 + slope * 40.0 + wet_edge * if land_share == 1.0 { 60.0 } else { 15.0 },
+        ok: wet_share <= 0.03 && range <= p.uneven() && slope <= 1.6 }
+}
+
+// ---- columns ----
+
+/// The edge looked at round a place, the step between columns and how many there are each way.
+priv fn raster_of(size: i64, cells: i64) -> (i64, i64, i64) {
+    let quarter = (size + 2 * std.num.max(size / 8, 10)) / 4
+    (2 * quarter - size / 2, quarter * 4 / (cells - 1), cells)
+}
+
+priv fn raster(at: (i64, i64), size: i64, cells: i64) -> Vec<(i64, i64)> {
+    let (margin, step, n) = raster_of(size, cells)
+    let out: Vec<(i64, i64)> = []
+    for a in 0..n { for b in 0..n { out.push((at.0 - size / 2 - margin + a * step, at.1 - size / 2 - margin + b * step)) } }
+    out
+}
+
+/// How far a column of the footprint lies from the landward edge.
+priv fn depth(turn: i64, x: i64, z: i64, size: i64) -> i64 { match turn { 0 => z, 1 => size - 1 - x, 2 => size - 1 - z, _ => x } }
+
+/// Three rows of six columns towards each side.
+priv fn shore(at: (i64, i64)) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for (dx, dz) in SEAWARD { for i in 0i64..6 { for w in -1i64..2 {
+        let far = 55 + i * 15
+        out.push((at.0 + dx * far + dz * w * 20, at.1 + dz * far + dx * w * 20))
+    } } }
+    out
+}
+
+/// The turn that brings the harbour to the side with the most sea.
+priv fn seaward(biomes: [str]) -> Option<i64> {
+    let most: i64 = 3
+    let best: Option<i64> = .None
+    for side in 0u64..4 {
+        let wet: i64 = 0
+        for b in biomes[side * 18..side * 18 + 18] { if b.contains("ocean") { wet += 1 } }
+        if wet > most {
+            most = wet
+            best = .Some(side.to_i64())
+        }
+    }
+    best
+}
+
+priv fn capital_spots(town: (i64, i64), bearing: f64, distance: i64, pass: i64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for ring in 0i64..if pass == 0 { 5 } else { 8 } {
+        for k in 0i64..if pass == 0 { 17 } else { 37 } {
+            let side = if k % 2 == 0 { 7.5 } else { -7.5 }
+            out.push(towards(town.0, town.1, bearing + side * ((k + 1) / 2).to_f64(), distance + ring * 300))
+        }
+    }
+    out
+}
+
+priv fn around(x: i64, z: i64, degrees: i64, far: i64) -> (i64, i64) { towards(x, z, degrees.to_f64(), far) }
+
+priv fn towards(x: i64, z: i64, degrees: f64, far: i64) -> (i64, i64) {
+    let a = degrees * RADIANS
+    (x + std.f64.floor(ic_core.cos(a) * far.to_f64() + 0.5).to_i64(), z + std.f64.floor(ic_core.sin(a) * far.to_f64() + 0.5).to_i64())
+}
+
+fn far_between(a: (i64, i64), b: (i64, i64)) -> f64 {
+    let (dx, dz) = ((a.0 - b.0).to_f64(), (a.1 - b.1).to_f64())
+    ic_core.sqrt(dx * dx + dz * dz)
+}
+
+// ---- what comes of it ----
+
+/// The places of the plan are the land of their nations. Estates and lots belong to their capital's.
+pub fn Realm.settle(mut realm: Realm, places: Vec<Settlement>, roads: Vec<PlannedRoad>) {
+    realm.sites = places.filter { p => p.kind != "estate" && !is_lot(p.kind) }.map { p => Site { nation: p.nation.clone(), capital: p.kind == "capital", x: p.x, y: p.y, z: p.z, name: p.name.clone() } }
+    realm.planning.places = places.clone()
+    realm.planning.roads = roads.clone()
+    realm.planning.done = true
+}
+
+/// Where a road might leave the place: two blocks before the middle of each side with a street, or before the gate of an air base.
+priv fn Settlement.gates(s: Settlement) -> Vec<RoadEnd> {
+    let (far, aside): (i64, i64) = if s.kind == "base" { (BASE_DEEP / 2 + 2, BASE_GATE) } else { (footprint(s.kind) / 2 + 2, 0) }
+    s.streets.map { side => {
+        let out = SEAWARD[side.to_u64()]
+        RoadEnd { x: s.x + out.0 * far - out.1 * aside, y: s.y, z: s.z + out.1 * far + out.0 * aside, out: out }
+    } }
+}
+
+/// Where this road leaves the place it comes from and the one it leads to, by the shortest way between two of their streets.
+pub fn Realm.road_ends(realm: Realm, road: PlannedRoad) -> (RoadEnd, RoadEnd) {
+    let (from, to) = (realm.planning.places[road.from].gates(), realm.planning.places[road.to].gates())
+    let best = (from[0], to[0])
+    for a in from { for b in to { if far_between((a.x, a.z), (b.x, b.z)) < far_between((best.0.x, best.0.z), (best.1.x, best.1.z)) { best = (a, b) } } }
+    best
+}

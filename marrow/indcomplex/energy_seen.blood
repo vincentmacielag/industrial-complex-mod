@@ -1,0 +1,259 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What is seen of the power plants from outside: turning blades, steam and smoke, fire where one was hit, and the parts
+// that were delivered. And the showpieces players put up, and the pumpjacks of the oil fields.
+
+const PLUME_TICKS: u64 = 10
+/// Smoke is made for players this near to a plant, fire for those this near to it.
+const PLUME_BLOCKS: i64 = 200
+const FIRE_BLOCKS: i64 = 150
+/// Blades are seen from this far, and go round in fifteen seconds.
+const ROTOR_FAR: f64 = 256.0
+const ROTOR_SPIN: f64 = 1.0 / 15.0
+/// Props of the energy area: rotors have small numbers, showpieces theirs by their block.
+const ENERGY_PROPS: u8 = 14
+const SHOW_PROPS: u8 = 141
+const SHOW_FAR: f64 = 128.0
+/// Turns a second of a showpiece's slowest wheel; its model knows how much faster the others are.
+const SHOW_SPIN: f64 = 1.0 / 30.0
+
+const SHOW_FILLER: str = "display_filler"
+const DISPLAY_BLOCKS: [str; 9] = ["display_turbine_rotor", "display_wind_blade", "display_stator", "display_wind_turbine_set", "display_condenser", "display_transformer",
+    "display_core_barrel", "display_circuit_breaker", SHOW_FILLER]
+
+/// Is somebody within `far` blocks of this place, seen from above?
+fn Crowd.any_near(c: Crowd, x: i64, z: i64, far: i64) -> bool {
+    for i in 0..c.count {
+        let (dx, dz) = (c.xs[i] - x, c.zs[i] - z)
+        if c.dims[i] == 0 && dx * dx + dz * dz <= far * far { return true }
+    }
+    false
+}
+
+fn plants_seen(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !g.grid.shows_out {
+        g.grid.shows_out = true
+        for s in g.grid.shows { display_prop_put(g.grid.energy.t, s, mut g.scene) }
+        for j in g.grid.jacks { j.show(mut g.scene) }
+    }
+    if !g.grid.ready { return }
+    rotors_turn(mut g)
+    parts_lay(mut g)
+    for p in 0..g.grid.energy.plants.len() {
+        let site = g.grid.energy.t.sites[p]
+        match g.grid.energy.plants[p].state {
+            .Running => { for s in site.steam { if c.any_near(s.at.x, s.at.z, PLUME_BLOCKS) { plume_of(s) } } },
+            .Down { x, y, z, .. } => {
+                if !c.any_near(x, z, FIRE_BLOCKS) { continue }
+                let (fx, fy, fz) = (x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5)
+                ic_host.plume("minecraft:large_smoke", 0, (fx, fy + 1.0, fz), (1.5, 1.0, 1.5), 0.02, 6)
+                ic_host.plume("minecraft:flame", 0, (fx, fy + 0.6, fz), (1.0, 0.3, 1.0), 0.01, 3)
+            },
+        }
+    }
+}
+
+fn plume_of(s: ic_energy.Steam) needs { marrow.WorldWrite } {
+    let at = (s.at.x.to_f64() + 0.5, s.at.y.to_f64(), s.at.z.to_f64() + 0.5)
+    match s.kind {
+        2 => ic_host.plume("minecraft:campfire_signal_smoke", 0, at, (4.5, 0.3, 4.5), 0.012, 3),
+        1 => {
+            ic_host.plume("minecraft:campfire_signal_smoke", 0, at, (0.6, 0.1, 0.6), 0.02, 1)
+            ic_host.plume("minecraft:large_smoke", 0, at, (0.5, 0.3, 0.5), 0.02, 2)
+        },
+        3 => ic_host.plume("minecraft:campfire_cosy_smoke", 0, at, (0.4, 0.1, 0.4), 0.01, 1),
+        _ => ic_host.plume("minecraft:campfire_cosy_smoke", 0, at, (0.8, 0.2, 0.8), 0.02, 2),
+    }
+}
+
+/// Puts the blades of a plant on the scene once, and again when it stops or starts.
+fn rotors_turn(mut g: Game) {
+    let known = g.grid.turning.len() == g.grid.energy.plants.len()
+    if !known { g.grid.turning = Vec.filled<bool>(g.grid.energy.plants.len(), false) }
+    for p in 0..g.grid.energy.plants.len() {
+        let runs = g.grid.energy.plants[p].state == .Running
+        if known && runs == g.grid.turning[p] { continue }
+        g.grid.turning[p] = runs
+        let site = g.grid.energy.t.sites[p]
+        for i in 0..site.rotors.len() {
+            let r = site.rotors[i]
+            g.scene.put(ic_scene.prop_id(ENERGY_PROPS, p * 16 + i), ic_scene.Prop { model: ic_scene.model_key("plant_rotor"), x: r.hub.x.to_f64() + 0.5, y: r.hub.y.to_f64() + 0.5, z: r.hub.z.to_f64() + 0.5,
+                yaw: if r.along_z { 0.0 } else { 0.25 }, phase: i.to_f64() * 0.11, spin: if runs { ROTOR_SPIN } else { 0.0 }, far: ROTOR_FAR })
+        }
+    }
+}
+
+/// Lays newly delivered parts out in their hall, as soon as it is loaded.
+fn parts_lay(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.grid.energy.laid.is_empty() { return }
+    let later: Vec<(u64, u64)> = []
+    for (p, n) in std.mem.replace(mut g.grid.energy.laid, []) {
+        let t = g.grid.energy.t
+        let slot = t.sites[p].slots[n]
+        if !area_loaded(ic_site.Area { x0: slot.0.x - 13, z0: slot.0.z - 13, x1: slot.0.x + 13, z1: slot.0.z + 13 }) {
+            later.push((p, n))
+            continue
+        }
+        let .Some((family, size)) = t.part(g.grid.energy.plants[p].shown[n]) else { continue }
+        for b in ic_energy.part_blocks(ic_energy.shape_of(t.families[family].id), size) {
+            let at = ic_energy.part_place(slot, b)
+            let state = if b.block == "" { 0 } else { state_number("minecraft:${b.block}") }
+            let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+            if ic_host.get_block(0, x, y, z) != state { ic_host.set_block(0, x, y, z, state) }
+        }
+    }
+    g.grid.energy.laid = move later
+}
+
+const PART_LABEL_NEAR: i64 = 26
+
+/// Over every part laid out in a hall near this place: its size and what it is.
+fn part_labels(g: Game, px: i64, pz: i64, mut out: SignSet) {
+    if !g.grid.ready { return }
+    let e = g.grid.energy
+    for p in 0..e.plants.len() {
+        let site = e.t.sites[p]
+        let round = site.half + PART_LABEL_NEAR
+        if std.i64.abs(site.middle.x - px) > round || std.i64.abs(site.middle.z - pz) > round { continue }
+        for n in 0..std.num.min(site.slots.len(), e.plants[p].shown.len()) {
+            let at = site.slots[n].0
+            if std.i64.abs(at.x - px) > PART_LABEL_NEAR || std.i64.abs(at.z - pz) > PART_LABEL_NEAR || e.laid.contains((p, n)) { continue }
+            let .Some(text) = e.t.part_label(e.plants[p].shown[n]) else { continue }
+            // Over the middle of the part, five blocks along it.
+            let over = ic_energy.part_place(site.slots[n], ic_energy.PartBlock { u: 5, v: 0, y: 5, block: "" })
+            out.letters.push(Letters { text: text, x: over.x.to_f64() + 0.5, y: over.y.to_f64() + 0.4, z: over.z.to_f64() + 0.5, size: 0.02, turn: TURNS_TO_READER, rgba: 0xE8F4FFFF })
+        }
+    }
+}
+
+// ---- showpieces ----
+
+fn show_id(s: ic_energy.Showpiece) -> u64 { ic_scene.block_prop_id(SHOW_PROPS, s.dim, s.x, s.y, s.z) }
+
+fn display_prop_put(t: ic_energy.Tables, s: ic_energy.Showpiece, mut scene: ic_scene.Scene) {
+    let .Some(d) = t.display(s.id) else { return }
+    let (wide, deep) = t.displays[d].ground(s.along_z)
+    scene.put(show_id(s), ic_scene.Prop { model: ic_scene.model_key(s.id), dim: s.dim, x: s.x.to_f64() + wide.to_f64() / 2.0, y: s.y.to_f64(), z: s.z.to_f64() + deep.to_f64() / 2.0,
+        yaw: if s.along_z { -0.25 } else { 0.0 }, spin: SHOW_SPIN, far: SHOW_FAR })
+}
+
+fn show_at(g: Game, ev: ic_host.Event) -> Option<u64> {
+    g.grid.shows.find_index({ s => match g.grid.energy.t.display(s.id) { .Some(d) => g.grid.energy.t.displays[d].covers(s, ev.dim, ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64()), .None => false } })
+}
+
+/// Fills the place of a showpiece, or clears it.
+fn show_fill(t: ic_energy.Tables, s: ic_energy.Showpiece, state: u32, corner: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(d) = t.display(s.id) else { return }
+    let (wide, deep) = t.displays[d].ground(s.along_z)
+    for y in 0..t.displays[d].high { for z in 0..deep { for x in 0..wide {
+        if (x, y, z) == (0, 0, 0) && !corner { continue }
+        ic_host.set_block(s.dim, (s.x + x).to_i32(), (s.y + y).to_i32(), (s.z + z).to_i32(), state)
+    } } }
+}
+
+/// The showpiece a player is about to put up here, and its number in the table.
+fn show_new(g: Game, ev: ic_host.Event) -> Option<(u64, ic_energy.Showpiece)> needs { marrow.WorldRead } {
+    let .Some(d) = g.grid.energy.t.displays.find_index({ q => is_gear(ev, q.id) }) else { return .None }
+    if show_at(g, ev) is .Some(_) { return .None }
+    .Some((d, ic_energy.Showpiece { id: g.grid.energy.t.displays[d].id.clone(), dim: ev.dim, x: ev.x.to_i64(), y: ev.y.to_i64(), z: ev.z.to_i64(), along_z: face_of(ev.player_id) % 2 == 0 }))
+}
+
+/// A showpiece goes up only where its whole size is free, on land the player may build on; else it stays in the hand.
+fn show_refused(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((d, s)) = show_new(g, ev) else { return false }
+    let show = g.grid.energy.t.displays[d]
+    let (wide, deep) = show.ground(s.along_z)
+    let why = ""
+    for y in 0..show.high { for z in 0..deep { for x in 0..wide {
+        if why == "" && (x, y, z) != (0, 0, 0) && !ic_host.is_free(ev.dim, ev.x + x.to_i32(), ev.y + y.to_i32(), ev.z + z.to_i32()) { why = show.no_room(s.along_z) }
+    } } }
+    if why == "" { why = g.ground_refused(ev.player_id, ev.dim, ic_site.Area { x0: s.x, z0: s.z, x1: s.x + wide - 1, z1: s.z + deep - 1 }) }
+    if why == "" { return false }
+    let _ = ic_host.tell(ev.player_id, why)
+    true
+}
+
+/// The first block stands already, the game put it down before this.
+fn show_place(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((_, s)) = show_new(g, ev) else { return }
+    display_prop_put(g.grid.energy.t, s, mut g.scene)
+    show_fill(g.grid.energy.t, s, state_number("indcomplex:$SHOW_FILLER"), false)
+    g.grid.shows.push(s)
+}
+
+/// Breaking any block of a showpiece takes all of it away; true when it was one.
+fn show_break(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = show_at(g, ev) else { return false }
+    let s = g.grid.shows[i].clone()
+    let _ = g.grid.shows.swap_remove(i) ?? s.clone()
+    g.scene.remove(show_id(s))
+    show_fill(g.grid.energy.t, s, 0, true)
+    if ev.player_id == 0 || !ic_host.is_creative(ev.player_id) { ic_host.drop_item(s.dim, s.x.to_i32(), s.y.to_i32(), s.z.to_i32(), content.id_hash("indcomplex", s.id), 1) }
+    ic_host.cancel()
+    true
+}
+
+fn show_use(g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldWrite } {
+    let .Some(i) = show_at(g, ev) else { return false }
+    let .Some(d) = g.grid.energy.t.display(g.grid.shows[i].id) else { return false }
+    ic_host.tell(ev.player_id, g.grid.energy.t.displays[d].size_text())
+}
+
+// ---- pumpjacks of oil fields ----
+
+/// One block that only shows a pumpjack at work (regions\Pumpjack.java); `oil_pumpjack` is the machine that finds oil.
+const JACK: str = "pumpjack"
+const JACK_PROPS: u8 = 144
+/// Turns a second: a stroke takes 72 ticks.
+const JACK_SPIN: f64 = 20.0 / 72.0
+
+/// `own`: somebody put it down, so the map does not tell of it when its chunk loads.
+@derive(Copy, Eq, bind.Pack)
+struct Jack { dim: i32, x: i32, y: i32, z: i32, face: u8, own: bool }
+
+fn Jack.prop(j: Jack) -> u64 { ic_scene.block_prop_id(JACK_PROPS, j.dim, j.x.to_i64(), j.y.to_i64(), j.z.to_i64()) }
+
+/// The model is the machine's, which stands on its front left corner and has the horse head at its back. This one has its middle on
+/// the block and the head to where that looks. It works, or its beam would stand still; `MachineFx.tick` keeps it silent.
+fn Jack.show(j: Jack, mut scene: ic_scene.Scene) {
+    let face = ic_work.face_opposite(j.face)
+    let (ahead, right) = (ic_work.dir_vec(face), ic_work.dir_vec(ic_work.face_right(face)))
+    scene.put(j.prop(), ic_scene.Prop { model: ic_scene.model_key("oil_pumpjack"), dim: j.dim, x: j.x.to_f64() + 0.5 + ahead.x.to_f64() * 4.0 - right.x.to_f64(), y: j.y.to_f64(),
+        z: j.z.to_f64() + 0.5 + ahead.z.to_f64() * 4.0 - right.z.to_f64(), yaw: face.to_f64() / 4.0, flags: 1, phase: ((j.x * 7 + j.z * 13) & 255).to_f64() / 255.0, spin: JACK_SPIN, far: SHOW_FAR })
+}
+
+fn is_jack(state: str) -> bool { bare_name(state) == "indcomplex:$JACK" }
+
+fn jack_add(mut g: Game, j: Jack) {
+    if g.grid.jacks.any({ o => (o.dim, o.x, o.y, o.z) == (j.dim, j.x, j.y, j.z) }) { return }
+    j.show(mut g.scene)
+    g.grid.jacks.push(j)
+}
+
+/// One of the map or of a building; false for any other block.
+fn jack_stands(mut g: Game, x: i32, y: i32, z: i32, state: str) -> bool {
+    if !is_jack(state) { return false }
+    jack_add(mut g, Jack { dim: 0, x: x, y: y, z: z, face: state_face(state) ?? 2, own: false })
+    true
+}
+
+fn jack_place(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead } {
+    if is_gear(ev, JACK) { jack_add(mut g, Jack { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z, face: face_of(ev.player_id), own: true }) }
+}
+
+fn jack_gone(mut g: Game, i: u64) {
+    g.scene.remove(g.grid.jacks[i].prop())
+    let _ = g.grid.jacks.swap_remove(i) ?? return
+}
+
+fn jack_break(mut g: Game, ev: ic_host.Event) {
+    if g.grid.jacks.find_index({ j => (j.dim, j.x, j.y, j.z) == (ev.dim, ev.x, ev.y, ev.z) }) is .Some(i) { jack_gone(mut g, i) }
+}
+
+/// Looks at one of them each tick: its block may have been blown up, or gone with a building.
+fn jacks_tick(mut g: Game) needs { marrow.WorldRead } {
+    if g.grid.jacks.is_empty() { return }
+    let i = g.clock % g.grid.jacks.len()
+    let j = g.grid.jacks[i]
+    if ic_host.is_loaded(j.dim, j.x, j.z) && !is_jack(ic_host.block_name(j.dim, j.x, j.y, j.z)) { jack_gone(mut g, i) }
+}

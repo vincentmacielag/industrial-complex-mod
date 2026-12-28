@@ -1,0 +1,618 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Sentries as placed blocks. The rules are ic_fight's; here they get their targets, their rounds and a screen,
+// and what they do is shown.
+
+const POST_VERB: u32 = 10
+const POST_MODE: u32 = 10
+const POST_POLICE: u32 = 11
+const POST_RANGE: u32 = 12
+const POST_ADD: u32 = 13
+const POST_REMOVE: u32 = 14
+const POST_GROUND: u32 = 15
+// How often it is looked up which sentries stand on loaded land, and which stand close together.
+const POST_LOOK_TICKS: u64 = 20
+// Sentries whose views overlap look for targets together, over a place no wider than this.
+const CREW_WIDE: f64 = 192.0
+// Marks a target that is one of our projectiles and no entity of the game.
+const FLYING: u64 = 1u64 << 63
+
+pub struct Post {
+    pub s: ic_fight.Sentry
+    loaded: bool
+    /// Where the gun points on screen; it follows the wanted aim as the original's client does.
+    yaw: f32
+    pitch: f32
+    fired: i32
+    recoil: u32
+}
+
+/// Sentries that share one look around.
+struct Crew { dim: i32, min: [f64; 3], max: [f64; 3], posts: Vec<u64> }
+
+pub struct Posts {
+    pub all: Vec<Post>
+    crews: Vec<Crew>
+    /// Something was placed or removed, so the crews are out of date.
+    stale: bool
+    grid: ic_fight.TargetGrid
+    /// Players near the sentries that are looked at, with their names, while anybody has guests.
+    visitors: Vec<(u64, str)>
+    work: ic_fight.SentryWork
+    blocks: Vec<u64>
+    models: Vec<u32>
+}
+
+pub fn Posts.new(t: ic_fight.Tables) -> Posts {
+    let blocks: Vec<u64> = []
+    let models: Vec<u32> = []
+    for k in t.sentry_kinds {
+        blocks.push(content.id_hash("indcomplex", k.id))
+        models.push(ic_scene.model_key(k.id))
+    }
+    Posts { all: [], crews: [], stale: true, grid: ic_fight.TargetGrid.new(), visitors: [], work: ic_fight.SentryWork { rng: ic_fight.LegacyRng.from_seed(20), hits: [], fx: [] }, blocks: blocks, models: models }
+}
+
+fn Posts.at(p: Posts, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    for i in 0..p.all.len() {
+        let s = p.all[i].s
+        if s.x == x && s.y == y && s.z == z && s.dim == dim { return .Some(i) }
+    }
+    .None
+}
+
+fn post_spot(s: ic_fight.Sentry) -> ic_war.Spot { ic_war.Spot { x: s.x.to_i64(), y: s.y.to_i64(), z: s.z.to_i64() } }
+
+fn post_prop_id(s: ic_fight.Sentry) -> u64 { ic_scene.block_prop_id(Area.Fight.number(), s.dim, s.x.to_i64(), s.y.to_i64(), s.z.to_i64()) }
+
+/// Land with a sentry or drone on it, and everybody it belongs to.
+pub struct PostLand { land: ic_fight.Land, members: Vec<u64> }
+
+/// Looks up whose land sentries and drones are on: owner and partners, and the company, or for land that is no building
+/// everybody in a company with the owner.
+fn claims_read(mut g: Game) {
+    g.combat.claims.clear()
+    if g.realty.land.deeds.len() == 0 { return }
+    let places: Vec<(i32, i32, i32)> = []
+    for p in g.combat.posts.all { places.push((p.s.dim, p.s.x, p.s.z)) }
+    for r in g.combat.drones.all { places.push((r.d.dim, ic_fight.floor_i64(r.d.pos.x).to_i32(), ic_fight.floor_i64(r.d.pos.z).to_i32())) }
+    for (dim, x, z) in places {
+        if dim != 0 || land_at(g.combat.claims, dim, x, z).id != 0 { continue }
+        let .Owned { deed } = g.realty.land.at(x.to_i64(), z.to_i64()) else { continue }
+        let d = g.realty.land.deeds[deed].clone()
+        let members: Vec<u64> = [d.owner.key]
+        for p in d.partners { members.push(p.key) }
+        for biz in g.trade.market.biz.list {
+            if if d.company != "" { biz.id == d.company } else { !(d.what is .Lot { .. }) && biz.role(d.owner.key) >= 0 } { for m in biz.members { members.push(m.u) } }
+        }
+        g.combat.claims.push(PostLand { land: ic_fight.Land { id: d.id.to_u32() + 1, x0: d.area.x0.to_i32(), z0: d.area.z0.to_i32(), x1: d.area.x1.to_i32(), z1: d.area.z1.to_i32(), company: d.company != "" }, members: members })
+    }
+}
+
+/// Is a player or a drone where a sentry could shoot it? Then who belongs to the land has to be known at once: a new
+/// partner would be shot until the next look.
+fn Combat.in_reach(c: Combat, who: Crowd) -> bool {
+    for w in c.posts.crews {
+        // whole blocks, so a little wider
+        for i in 0..who.count { if who.dims[i] == w.dim && in_box(w.min, w.max, [who.xs[i].to_f64(), who.ys[i].to_f64(), who.zs[i].to_f64()]) { return true } }
+        for r in c.drones.all { if r.d.dim == w.dim && !r.d.landed && in_box(w.min, w.max, at3(r.d.pos)) { return true } }
+    }
+    false
+}
+
+fn in_box(min: [f64; 3], max: [f64; 3], p: [f64; 3]) -> bool {
+    for k in 0..3u64 { if p[k] < min[k] - 2.0 || p[k] > max[k] + 2.0 { return false } }
+    true
+}
+
+fn land_at(claims: [PostLand], dim: i32, x: i32, z: i32) -> ic_fight.Land {
+    if dim != 0 { return ic_fight.Land.none() }
+    for c in claims { if x >= c.land.x0 && x <= c.land.x1 && z >= c.land.z0 && z <= c.land.z1 { return c.land } }
+    ic_fight.Land.none()
+}
+
+/// Whose guests a sentry leaves alone: the owner of the land's, else its own owner's.
+fn host_of(claims: [PostLand], s: ic_fight.Sentry) -> u64 {
+    let land = land_at(claims, s.dim, s.x, s.z).id
+    for c in claims { if land != 0 && c.land.id == land { return c.members[0] } }
+    s.owner
+}
+
+fn land_member(claims: [PostLand], land: u32, player: u64) -> bool {
+    for c in claims { if c.land.id == land { return c.members.contains(player) } }
+    false
+}
+
+// ---- blocks ----
+
+/// The item a sentry was placed with.
+fn post_item(kind: str) -> u64 { item_hash(if kind == "sentry_post" { "sentry_robot" } else { kind }) }
+
+fn fight_blocks(g: Game) -> Vec<u64> {
+    let all = g.combat.posts.blocks.clone()
+    for b in g.combat.fixtures.blocks { all.push(b) }
+    all
+}
+
+fn post_add(mut g: Game, ev: ic_host.Event, owner: u64, name: str) -> Option<u64> {
+    for k in 0..g.combat.posts.blocks.len() {
+        if g.combat.posts.blocks[k] != ev.block_hash { continue }
+        g.combat.posts.all.push(Post { s: ic_fight.Sentry.new(k.to_i32(), ev.dim, ev.x, ev.y, ev.z, owner, name), loaded: true, yaw: 0.0, pitch: 0.0, fired: 0, recoil: 0 })
+        g.combat.posts.stale = true
+        return .Some(g.combat.posts.all.len() - 1)
+    }
+    .None
+}
+
+fn fight_place(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.combat.fixtures.kind(ev.block_hash) is .Some(k) {
+        g.combat.fixtures.place(k, ev)
+        return
+    }
+    if g.combat.posts.at(ev.dim, ev.x, ev.y, ev.z) is .Some(_) { return }
+    let owner = ic_host.account_key(ev.player_id)
+    let .Some(i) = post_add(mut g, ev, owner, ic_host.player_name(ev.player_id)) else { return }
+    let title = g.combat.rules.t.sentry_kinds[g.combat.posts.all[i].s.kind.to_u64()].title.clone()
+    claims_read(mut g)
+    let land = land_at(g.combat.claims, ev.dim, ev.x, ev.z)
+    ic_host.say_bar(ev.player_id, if land.id != 0 && land_member(g.combat.claims, land.id, owner) { "$title placed on your property. Right-click it to load ammo and pick a mode." }
+        else { "$title placed outside your property: it will only shoot hostile mobs." })
+}
+
+/// Everything loaded, as items; what is left of a can is lost.
+fn post_ammo(t: ic_fight.Tables, s: ic_fight.Sentry) -> Vec<ic_host.StackInfo> {
+    let out: Vec<ic_host.StackInfo> = []
+    for a in s.slots { if a.count > 0 { out.push(round_stack(t, s.kind, a)) } }
+    let k = t.sentry_kinds[s.kind.to_u64()]
+    let cans = if k.store > 0 { s.store / k.per } else { 0 }
+    while cans > 0 {
+        let n = std.num.min(cans, 16)
+        out.push(round_stack(t, s.kind, ic_fight.Ammo { round: .Can, count: n }))
+        cans -= n
+    }
+    out
+}
+
+fn round_stack(t: ic_fight.Tables, kind: i32, a: ic_fight.Ammo) -> ic_host.StackInfo {
+    if a.count <= 0 { return ic_host.StackInfo {} }
+    ic_host.StackInfo { bits: item_hash(ic_fight.round_item(t, kind, a.round)), count: a.count.to_u32(), meta: 0 }
+}
+
+fn post_remove(mut g: Game, i: u64) {
+    g.scene.remove(post_prop_id(g.combat.posts.all[i].s))
+    let _ = g.combat.posts.all.swap_remove(i) ?? return
+    g.combat.posts.stale = true
+}
+
+/// Broken or blown up: the sentry and its rounds spill out. The game takes the block away itself.
+fn fight_break(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    // A blast has no hand that could be a creative one.
+    let kept = ev.hook != 0 && ic_host.aim(ev.player_id) is .Some(a) && a.creative
+    if g.combat.fixtures.kind(ev.block_hash) is .Some(k) {
+        g.combat.fixtures.gone(mut g.scene, k, ev, kept)
+        return
+    }
+    let .Some(i) = g.combat.posts.at(ev.dim, ev.x, ev.y, ev.z) else { return }
+    if !kept {
+        let t = g.combat.rules.t
+        ic_host.drop_item(ev.dim, ev.x, ev.y, ev.z, post_item(t.sentry_kinds[g.combat.posts.all[i].s.kind.to_u64()].id), 1)
+        for st in post_ammo(t, g.combat.posts.all[i].s) { drop_held(ev.dim, ev.x, ev.y, ev.z, st) }
+    }
+    post_remove(mut g, i)
+}
+
+/// Puts a stack into the player's own slots, and before their feet when they are full.
+fn hand_items(player: u32, bits: u64, count: u32, pile: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let left = count
+    for onto in [true, false] {
+        for s in 0u16..36u16 {
+            let there = ic_host.player_stack_get(player, s)
+            if left == 0 || (there.count > 0) != onto || there.count >= pile || (onto && (there.meta != 0 || !is_item(there.bits, bits))) { continue }
+            let more = std.num.min(left, pile - there.count)
+            if ic_host.set_player_stack_meta(player, s, bits, there.count + more, 0) { left -= more }
+        }
+    }
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    if left > 0 { ic_host.drop_item(dim, std.f64.floor(x).to_i32(), std.f64.floor(y).to_i32(), std.f64.floor(z).to_i32(), bits, left) }
+}
+
+fn round_pile(r: ic_fight.Round) -> u32 { if r == .Can { 16 } else { 64 } }
+
+/// Is the player one who may change what the sentry does?
+fn post_owner(claims: [PostLand], s: ic_fight.Sentry, player: u32) -> bool needs { marrow.WorldRead } {
+    s.is_owner(ic_host.account_key(player), ic_host.operator_in_creative(player), { l, p => land_member(claims, l, p) })
+}
+
+fn fight_use(mut g: Game, ev: ic_host.Event) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.combat.fixtures.kind(ev.block_hash) is .Some(k) { return fixture_use(mut g, k, ev) }
+    let player = ev.player_id
+    let me = ic_host.account_key(player)
+    let found = g.combat.posts.at(ev.dim, ev.x, ev.y, ev.z)
+    claims_read(mut g)
+    // One that came from /setblock had no player to place it: whoever uses it first owns it.
+    if found is .None { found = post_add(mut g, ev, me, ic_host.player_name(player)) }
+    let .Some(i) = found else { return .None }
+    let s = g.combat.posts.all[i].s.clone()
+    if ic_host.motion(player) is .Some(m) && m.sneaking {
+        if !post_owner(g.combat.claims, s, player) {
+            ic_host.say_bar(player, "Only ${s.owner_name} can pick this sentry up (or break it).")
+            return .None
+        }
+        let kind = g.combat.rules.t.sentry_kinds[s.kind.to_u64()].clone()
+        let ammo = post_ammo(g.combat.rules.t, s)
+        post_remove(mut g, i)
+        ic_host.set_block(ev.dim, ev.x, ev.y, ev.z, 0)
+        hand_items(player, post_item(kind.id), 1, 64)
+        for a in ammo { hand_items(player, a.bits, a.count, if kind.store > 0 { 16 } else { 64 }) }
+        ic_host.say_bar(player, "${kind.title} picked up with its ammo.")
+        return .None
+    }
+    if !s.can_open(me, ic_host.operator_in_creative(player), { l, p => land_member(g.combat.claims, l, p) }) {
+        ic_host.say_bar(player, "This sentry belongs to ${s.owner_name}.")
+        return .None
+    }
+    .Some(View { area: .Fight, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z })
+}
+
+// ---- the screen ----
+
+const MODE_NAMES: [str; 4] = ["Off", "Hostile mobs", "Trespassers", "Everyone not friendly"]
+
+fn ammo_words(kind: str) -> str {
+    match kind {
+        "sentry_heavy" => "rifle / sniper ammo", "sentry_rifle" => "7.62 boxes", "sentry_50" => ".50 BMG cans", "sentry_cram" => "20 mm belts",
+        "sentry_bofors" => "50 mm flak cans", _ => "pistol / rifle ammo",
+    }
+}
+
+fn fight_page(g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead } {
+    if v.kind == VIEW_BENCH { return if ic_host.block_kind(ic_host.get_block(v.dim, v.x, v.y, v.z)).name == "indcomplex:gunsmith_bench" { .Some(bench_page(g.combat, player)) } else { .None } }
+    if v.kind == VIEW_LAUNCHER { return launcher_page(g.combat, v) }
+    let .Some(i) = g.combat.posts.at(v.dim, v.x, v.y, v.z) else { return .None }
+    let t = g.combat.rules.t
+    let s = g.combat.posts.all[i].s
+    let k = t.sentry_kinds[s.kind.to_u64()]
+    let why = if post_owner(g.combat.claims, s, player) { "" } else { t.message("cmd_owner_only") }
+    let p = ic_ui.Page.new(k.title)
+    p.widgets.push(.Split { shares: [1, 1] })
+    let rounds = s.rounds(t)
+    match ic_fight.sentry_status(s.eff_mode, rounds, s.engaged) {
+        0 => p.row("State", "Off", .Muted),
+        1 => p.row("State", "No ammo", .Bad),
+        3 => p.row("State", "Engaging", .Warn),
+        _ => p.row("State", "Ready", .Good),
+    }
+    p.row("Rounds", "$rounds", .Plain)
+    let shown: Vec<ic_ui.Stack> = []
+    for a in s.slots { shown.push(ic_ui.Stack { item: round_stack(t, s.kind, a).bits, count: a.count.to_u32() }) }
+    p.grid(ammo_words(k.id), 0, 4, shown)
+    p.text(if k.store > 0 { "One can holds ${k.per} rounds." } else { "One item is one shot." }, .Muted)
+    p.widgets.push(.Inventory)
+    p.widgets.push(.Next)
+    p.heading("Shoots at")
+    for m in 0..4u64 {
+        p.widgets.push(.Button { verb: POST_MODE, a: m.to_i64(), b: 0, label: MODE_NAMES[m].clone(), why: why.clone(), ask: false, tone: if m.to_i32() == s.mode { .Accent } else { .Plain } })
+    }
+    p.text(if s.own_land { "On your property: all modes work." } else { "Not on your property: hostile mobs only." }, if s.own_land { .Good } else { .Warn })
+    if k.shots > 1 { p.button_if(POST_GROUND, 0, 0, if s.ground { "Ground targets too: on" } else { "Ground targets too: off" }, why) }
+    else { p.button_if(POST_POLICE, 0, 0, if s.police { "Police too: on" } else { "Police too: off" }, why) }
+    p.row("Range", "${s.max_range(t)} of ${k.range} m", .Plain)
+    p.button_if(POST_RANGE, -4, 0, "Range -4 m", why)
+    p.button_if(POST_RANGE, 4, 0, "Range +4 m", why)
+    p.heading("Friends, never shot")
+    for n in 0..s.friends.len() { p.button_if(POST_REMOVE, n.to_i64(), 0, "${s.friends[n].name}: remove", why) }
+    if why.len() == 0 {
+        p.field(POST_ADD, 0, "player name", "", 16)
+        p.button(POST_ADD, 0, 0, "Add friend")
+    }
+    p.widgets.push(.End)
+    .Some(p)
+}
+
+/// An online player by name, as the server knows them.
+fn find_player(name: str) -> Option<ic_fight.Friend> needs { marrow.WorldRead } {
+    let ids: [u32; 1024] = [0; 1024]
+    let n = ic_host.player_list(mut ids).to_u64()
+    let want = std.text.lower(name)
+    for id in ids[0..n] {
+        let own = ic_host.player_name(id)
+        if std.text.lower(own) == want { return .Some(ic_fight.Friend { id: ic_host.account_key(id), name: own }) }
+    }
+    .None
+}
+
+fn fight_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == VIEW_BENCH { return bench_act(mut g.combat, player, act) }
+    if v.kind == VIEW_LAUNCHER { return launcher_act(mut g.combat, player, v, act) }
+    if act.verb < POST_VERB || act.verb > POST_GROUND { return "" }
+    let .Some(i) = g.combat.posts.at(v.dim, v.x, v.y, v.z) else { return "" }
+    let t = g.combat.rules.t
+    let s = g.combat.posts.all[i].s.clone()
+    let owner = post_owner(g.combat.claims, s, player)
+    let arg = std.num.clamp(act.a, -64, 64).to_i32()
+    let friend: Option<ic_fight.Friend> = if owner && act.verb == POST_ADD { find_player(act.text.trim()) } else { .None }
+    if friend is .Some(f) && s.listed(f.id) && f.id != s.owner { return "" }
+    let o = ic_fight.sentry_command(t, s.kind, owner, match act.verb { POST_MODE => 0, POST_POLICE => 1, POST_RANGE => 2, POST_ADD => 3, POST_REMOVE => 4, _ => 5 }, arg, act.text,
+        s.mode, s.police, s.range, s.ground, s.friends.len().to_i32(), friend is .Some(_), friend is .Some(f) && f.id == s.owner)
+    if !owner { return o.message }
+    s.mode = o.mode
+    s.police = o.police
+    s.range = o.range
+    s.ground = o.ground
+    if o.friends_count.to_u64() > s.friends.len() { if friend is .Some(f) { s.friends.push(f) } }
+    else if o.friends_count.to_u64() < s.friends.len() { let _ = s.friends.remove(arg.to_u64()) ?? return "" }
+    s.target = 0
+    s.changed = true
+    g.combat.posts.all[i].s = s
+    o.message
+}
+
+fn fight_slots(g: Game, v: View) -> u64 { if v.kind == VIEW_LAUNCHER { 1 } else if v.kind == 0 && g.combat.posts.at(v.dim, v.x, v.y, v.z) is .Some(_) { ic_fight.AMMO_SLOTS } else { 0 } }
+
+fn fight_get(g: Game, v: View, slot: u64) -> ic_host.StackInfo {
+    if launcher_at(g.combat, v.dim, v.x, v.y, v.z) is .Some(k) { return if g.combat.launchers[k].loaded { ic_host.StackInfo { bits: item_hash("tactical_missile"), count: 1, meta: 0 } } else { ic_host.StackInfo {} } }
+    let .Some(i) = g.combat.posts.at(v.dim, v.x, v.y, v.z) else { return ic_host.StackInfo {} }
+    round_stack(g.combat.rules.t, g.combat.posts.all[i].s.kind, g.combat.posts.all[i].s.slots[slot])
+}
+
+const ROUND_ITEMS: [str; 7] = ["pistol_ammo", "rifle_ammo", "sniper_ammo", "ammo_762_box", "ammo_50bmg_can", "ammo_20mm_belt", "ammo_50mm_flak_can"]
+
+/// What a stack is to this sentry, `Empty` when it does not take it.
+fn round_for(t: ic_fight.Tables, kind: i32, h: ic_host.StackInfo) -> ic_fight.Round {
+    if h.count == 0 || h.meta != 0 { return .Empty }
+    for id in ROUND_ITEMS { if is_item(h.bits, item_hash(id)) { return ic_fight.round_of(t, kind, id) } }
+    .Empty
+}
+
+fn fight_set(mut g: Game, v: View, slot: u64, h: ic_host.StackInfo) {
+    if launcher_at(g.combat, v.dim, v.x, v.y, v.z) is .Some(k) {
+        g.combat.launchers[k].loaded = h.count > 0
+        return
+    }
+    let .Some(i) = g.combat.posts.at(v.dim, v.x, v.y, v.z) else { return }
+    let round = round_for(g.combat.rules.t, g.combat.posts.all[i].s.kind, h)
+    g.combat.posts.all[i].s.slots[slot] = if round == .Empty { ic_fight.Ammo { round: .Empty, count: 0 } } else { ic_fight.Ammo { round: round, count: h.count.to_i32() } }
+}
+
+fn fight_room(g: Game, v: View, h: ic_host.StackInfo) -> u32 {
+    if launcher_at(g.combat, v.dim, v.x, v.y, v.z) is .Some(_) { return if h.meta == 0 && is_item(h.bits, item_hash("tactical_missile")) { 1 } else { 0 } }
+    let .Some(i) = g.combat.posts.at(v.dim, v.x, v.y, v.z) else { return 0 }
+    let round = round_for(g.combat.rules.t, g.combat.posts.all[i].s.kind, h)
+    if round == .Empty { 0 } else { round_pile(round) }
+}
+
+// ---- time ----
+
+fn Posts.gather(mut p: Posts, t: ic_fight.Tables) needs { marrow.WorldRead } {
+    p.stale = false
+    p.crews.clear()
+    for i in 0..p.all.len() {
+        let s = p.all[i].s
+        p.all[i].loaded = ic_host.loaded(s.dim, s.x.to_f64(), s.z.to_f64())
+        if !p.all[i].loaded { continue }
+        let far = t.sentry_kinds[s.kind.to_u64()].range.to_f64() + 4.0
+        let at: [f64; 3] = [s.x.to_f64() + 0.5, s.y.to_f64() + 1.0, s.z.to_f64() + 0.5]
+        let joined = false
+        for c in mut p.crews {
+            if joined || c.dim != s.dim { continue }
+            let fits = true
+            for k in 0..3u64 { if at[k] < c.min[k] || at[k] > c.max[k] || std.num.max(c.max[k], at[k] + far) - std.num.min(c.min[k], at[k] - far) > CREW_WIDE { fits = false } }
+            if !fits { continue }
+            for k in 0..3u64 {
+                c.min[k] = std.num.min(c.min[k], at[k] - far)
+                c.max[k] = std.num.max(c.max[k], at[k] + far)
+            }
+            c.posts.push(i)
+            joined = true
+        }
+        if !joined { p.crews.push(Crew { dim: s.dim, min: [at[0] - far, at[1] - far, at[2] - far], max: [at[0] + far, at[1] + far, at[2] + far], posts: [i] }) }
+    }
+}
+
+fn target_of(b: ic_host.Body, class: ic_fight.TargetClass, owner: u64, creative: bool) -> ic_fight.SentryTarget {
+    ic_fight.SentryTarget { id: b.id, class: class, owner: owner, box: ic_fight.ClipBox { min_x: b.min[0], min_y: b.min[1], min_z: b.min[2], max_x: b.max[0], max_y: b.max[1], max_z: b.max[2] },
+        pos: v3(b.at), alive: true, creative: creative, raider_tag: false }
+}
+
+/// Who of the cast this body is.
+fn cast_there(f: Folk, dim: i32, b: ic_host.Body) -> Option<u64> {
+    let id = who_at(f, dim, b.at[0], b.at[1], b.at[2])?
+    f.cast.find(id)
+}
+
+/// Something in the air, for the sentries that shoot there.
+fn sky_target(id: u64, class: ic_fight.TargetClass, owner: u64, b: ic_fight.ClipBox) -> ic_fight.SentryTarget {
+    ic_fight.SentryTarget { id: id, class: class, owner: owner, box: b, pos: ic_fight.vec3((b.min_x + b.max_x) / 2.0, b.min_y, (b.min_z + b.max_z) / 2.0), alive: true, creative: false, raider_tag: false }
+}
+
+fn stood_on(at: ic_fight.Vec3, wide: f64, high: f64) -> ic_fight.ClipBox {
+    ic_fight.ClipBox { min_x: at.x - wide / 2.0, min_y: at.y, min_z: at.z - wide / 2.0, max_x: at.x + wide / 2.0, max_y: at.y + high, max_z: at.z + wide / 2.0 }
+}
+
+/// Fills the grid with everything in the box that a sentry could care about.
+fn Combat.watch(mut c: Combat, f: Folk, w: ic_war.War, dim: i32, min: [f64; 3], max: [f64; 3]) needs { marrow.WorldRead } {
+    ic_host.bodies(dim, min, max, mut c.bodies)
+    c.posts.grid.targets.clear()
+    c.posts.visitors.clear()
+    for b in c.bodies {
+        if b.dead || b.health <= 0.0 || c.solid.contains(b.kind) { continue }
+        if b.player != 0 {
+            let .Some(a) = ic_host.aim(b.player) else { continue }
+            if !a.alive { continue }
+            c.posts.grid.targets.push(target_of(b, .Player, ic_host.account_key(b.player), a.creative))
+            if w.book.guests.len() > 0 { c.posts.visitors.push((ic_host.account_key(b.player), ic_host.player_name(b.player))) }
+        } else if !b.hostile && cast_there(f, dim, b) is .Some(m) {
+            let who = f.cast.members[m]
+            let owner = c.guards.owner_of(w, who.area, who.key)
+            let t = target_of(b, if who.attacker { .Attacker } else if who.guard || who.area == Area.Fight.number() { .Police } else { .Animal }, owner, false)
+            t.raider_tag = who.raider
+            c.posts.grid.targets.push(t)
+        } else { c.posts.grid.targets.push(target_of(b, if b.hostile { .Hostile } else if b.tamed { .Other } else { .Animal }, 0, false)) }
+    }
+    for p in c.rules.projectiles {
+        if p.dim.to_i32() != dim { continue }
+        let (wide, high): (f64, f64) = match p.kind { ic_fight.PROJ_RPG | ic_fight.PROJ_MISSILE => (0.4f64, 0.4f64), ic_fight.PROJ_TACTICAL => (0.8, 0.8), ic_fight.PROJ_ORBITAL => (3.6, 40.0), _ => continue }
+        c.posts.grid.targets.push(sky_target(FLYING | p.id, .Missile, if p.owner == 0 { 0 } else { ic_host.account_key(p.owner.to_u32()) }, stood_on(ic_fight.vec3(p.x, p.y, p.z), wide, high)))
+    }
+    let area = ic_fight.ClipBox { min_x: min[0], min_y: min[1], min_z: min[2], max_x: max[0], max_y: max[1], max_z: max[2] }
+    for f in c.aircraft {
+        let b = ic_fight.ClipBox { min_x: f.min[0], min_y: f.min[1], min_z: f.min[2], max_x: f.max[0], max_y: f.max[1], max_z: f.max[2] }
+        if f.dim == dim && f.class != .Other && boxes_meet(b, area) { c.posts.grid.targets.push(sky_target(f.id, f.class, if f.pilot == 0 { 0 } else { ic_host.account_key(f.pilot) }, b)) }
+    }
+    if dim == 0 { for p in c.police.copters {
+        let b = stood_on(p.h.at, 3.0, 3.0)
+        if boxes_meet(b, area) { c.posts.grid.targets.push(sky_target(AIR_ID | COPTER | p.id, .PoliceHeli, 0, b)) }
+    } }
+    for r in c.drones.all {
+        let b = r.d.box()
+        if r.d.dim == dim && !r.d.landed && boxes_meet(b, area) { c.posts.grid.targets.push(sky_target(DRONE | r.d.id, .Drone, r.d.owner, b)) }
+    }
+    c.posts.grid.build()
+}
+
+/// Who owns it, if they are here: kills count for them.
+fn online(players: [u32], owner: u64) -> u32 needs { marrow.WorldRead } {
+    if owner == 0 { return 0 }
+    for p in players { if ic_host.account_key(p) == owner { return p } }
+    0
+}
+
+/// One tick of every sentry on loaded land.
+pub fn Combat.guard(mut c: Combat, f: Folk, w: ic_war.War, now: u64, who: Crowd, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if c.posts.stale || now % POST_LOOK_TICKS == 0 { c.posts.gather(c.rules.t) }
+    let claims = std.mem.replace(mut c.claims, [])
+    for k in 0..c.posts.crews.len() {
+        let dim = c.posts.crews[k].dim
+        c.watch(f, w, dim, c.posts.crews[k].min, c.posts.crews[k].max)
+        for n in 0..c.posts.crews[k].posts.len() {
+            let i = c.posts.crews[k].posts[n]
+            if c.posts.visitors.len() + c.posts.all[i].s.guests.len() > 0 {
+                let host = host_of(claims, c.posts.all[i].s)
+                let guests: Vec<u64> = []
+                for v in c.posts.visitors { if w.is_guest(host, v.1) { guests.push(v.0) } }
+                c.posts.all[i].s.guests = guests
+            }
+            let off = dim == 0 && w.knocked(post_spot(c.posts.all[i].s))
+            c.posts.all[i].s.tick(c.rules.t, now.to_i64(), off, c.posts.grid, { a, b => clip_blocks(dim, a, b) }, { d, x, z => land_at(claims, d, x, z) }, { l, p => land_member(claims, l, p) }, mut c.posts.work)
+            c.carry_out(who, players)
+        }
+    }
+    c.claims = move claims
+}
+
+/// What the last sentry did: hurt, shoot out of the sky, and tell everyone near.
+fn Combat.carry_out(mut c: Combat, who: Crowd, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for k in 0..c.posts.work.hits.len() {
+        let h = c.posts.work.hits[k]
+        let by = online(players, h.owner)
+        if by != 0 {
+            // shooting police or villagers is the owner's crime
+            let stars = match h.class {
+                .Police | .PoliceHeli => 3i64,
+                .Animal => match ic_host.body(h.target) { .Some(b) => if b.kind == ic_host.hash_of("minecraft:villager") || b.kind == ic_host.hash_of("minecraft:wandering_trader") { 2 } else { 0 }, .None => 0 },
+                _ => 0,
+            }
+            if stars > 0 { c.crimes.push((by, stars)) }
+        }
+        if h.class == .Raider || h.class == .Aircraft || h.class == .PoliceHeli {
+            c.shot_down.push((h.target, h.damage, by))
+            continue
+        }
+        if h.target & FLYING == 0 && h.target & DRONE != 0 {
+            c.hurt_drone(h.target ^ DRONE, h.damage, 0, true, players)
+            continue
+        }
+        if !h.destroy {
+            c.strike(h.target, ic_host.player_of(h.target), "indcomplex:bullet", h.damage, by, if h.on_land { .Sentry } else { .Nobody })
+            continue
+        }
+        for i in 0..c.rules.projectiles.len() {
+            let p = c.rules.projectiles[i]
+            if FLYING | p.id != h.target { continue }
+            tell_near(who, players, p.dim.to_i32(), [p.x, p.y, p.z], 0, .Blast { id: p.id.to_u32(), power: 0.5, x: p.x, y: p.y, z: p.z })
+            c.landed.push(p.id)
+            let _ = c.rules.projectiles.swap_remove(i) ?? return
+            break
+        }
+    }
+    for f in c.posts.work.fx {
+        let boom = f.kind == .Flak || f.kind == .Destroyed
+        tell_near(who, players, f.dim, at3(f.from), 0, .Turret { gun: f.gun, what: match f.kind { .Shot => 0, .ShotBlock => 1, .ShotBody => 2, .Flak => 3, .Destroyed => 4 },
+            x: f.from.x, y: f.from.y, z: f.from.z, tx: f.to.x, ty: f.to.y, tz: f.to.z })
+        if boom { ic_host.sound(ic_host.hash_of("minecraft:entity.generic.explode"), f.dim, at3(f.from), if f.kind == .Flak { 1.0 } else { 0.9 }, if f.kind == .Flak { 1.2 } else { 1.5 }, .Blocks) }
+        else if !f.quiet {
+            let (name, volume, pitch) = shot_sound(c.rules.t.sentry_kinds[f.gun.to_u64()].id)
+            ic_host.sound(ic_host.hash_of(name), f.dim, at3(f.from), volume, pitch, .Blocks)
+        }
+    }
+    c.posts.work.hits.clear()
+    c.posts.work.fx.clear()
+}
+
+fn shot_sound(kind: str) -> (str, f32, f32) {
+    match kind {
+        "sentry_heavy" => ("indcomplex:gun_rifle", 1.6, 0.7), "sentry_50" => ("indcomplex:gun_rifle", 2.2, 0.5), "sentry_bofors" => ("indcomplex:gun_rifle", 2.4, 0.45),
+        "sentry_cram" => ("indcomplex:gun_rifle", 1.4, 1.7), "sentry_rifle" => ("indcomplex:gun_rifle", 1.3, 0.95), _ => ("indcomplex:gun_pistol", 1.1, 1.0),
+    }
+}
+
+/// The nearest way from one angle to another, in degrees.
+fn way_round(from: f32, to: f32) -> f32 {
+    let d = (to - from) / 360.0
+    (d - std.f32.floor(d + 0.5)) * 360.0
+}
+
+/// Brings the props up to date: the gun goes a third of the way to its aim every tick. The lamps and the flash
+/// are switches of the model, see tools/mesh/capture.py.
+pub fn Posts.show(mut p: Posts, mut scene: ic_scene.Scene) {
+    for i in 0..p.all.len() {
+        if !p.all[i].loaded { continue }
+        let s = p.all[i].s
+        let turn = way_round(p.all[i].yaw, s.aim_yaw)
+        let tip = s.aim_pitch - p.all[i].pitch
+        p.all[i].yaw += if std.f32.abs(turn) < 0.2 { turn } else { std.f32.clamp(turn * 0.3, -22.0, 22.0) }
+        p.all[i].pitch += if std.f32.abs(tip) < 0.2 { tip } else { std.f32.clamp(tip * 0.3, -14.0, 14.0) }
+        if s.last_fire != p.all[i].fired {
+            p.all[i].fired = s.last_fire
+            p.all[i].recoil = 5
+        } else if p.all[i].recoil > 0 { p.all[i].recoil -= 1 }
+        let kick = p.all[i].recoil
+        let lamp = if s.eff_mode == ic_fight.SENTRY_OFF { 0u32 } else if s.no_ammo || s.engaged { ic_mesh.MF_BRAKE } else { ic_mesh.MF_ENGINE }
+        scene.put(post_prop_id(s), ic_scene.Prop { model: p.models[s.kind.to_u64()], look: kick, flags: lamp | (if kick >= 3 { ic_mesh.MF_REVERSE } else { 0 }) | (if s.no_ammo && lamp != 0 { POST_EMPTY } else { 0 }),
+            dim: s.dim, x: s.x.to_f64() + 0.5, y: s.y.to_f64(), z: s.z.to_f64() + 0.5, aim_yaw: p.all[i].yaw.to_f64() / 360.0, aim_pitch: p.all[i].pitch.to_f64() / -360.0 })
+    }
+}
+
+/// A prop's switch that no model has: the words NO AMMO float over it.
+pub const POST_EMPTY: u32 = 1u32 << 12
+
+/// How high the words float over each kind.
+const EMPTY_HEIGHTS: [(str, f64); 7] = [("sentry_light", 1.65), ("sentry_heavy", 1.95), ("sentry_post", 1.75), ("sentry_rifle", 1.75), ("sentry_50", 2.05), ("sentry_cram", 3.35), ("sentry_bofors", 2.45)]
+
+/// Client: NO AMMO over every empty sentry near the camera.
+pub fn posts_draw(stage: ic_scene.Stage, mut words: ic_host.FloatWords, now: f64) needs { marrow.Gpu } {
+    words.clear()
+    let (_dim, cx, cy, cz) = ic_host.camera_at()
+    for i in 0..stage.len() {
+        let p = stage.at(i, now)
+        if p.flags & POST_EMPTY == 0 { continue }
+        let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
+        if dx * dx + dy * dy + dz * dz > 4096.0 { continue }
+        for k in EMPTY_HEIGHTS { if p.model == ic_scene.model_key(k.0) { words.add("NO AMMO", p.x, p.y + k.1, p.z, 0.025, 0xFF5050FF) } }
+    }
+    words.draw()
+}
+
+// ---- keeping them ----
+
+pub fn Posts.save(p: Posts, mut out: Vec<u8>) {
+    bind.Pack.pack(p.all.len(), mut out.items)
+    for a in p.all { a.s.save(mut out) }
+}
+
+pub fn Posts.load(mut p: Posts, bytes: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    let n: u64 = bind.Pack.unpack(bytes, mut r)?
+    p.all = []
+    p.stale = true
+    for _i in 0..n { p.all.push(Post { s: ic_fight.Sentry.load_saved(bytes, mut r, p.blocks.len())?, loaded: false, yaw: 0.0, pitch: 0.0, fired: 0, recoil: 0 }) }
+}

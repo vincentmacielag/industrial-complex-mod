@@ -1,0 +1,309 @@
+namespace ic_mesh
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Reads the packed models of tools/mesh/build.py, which also says how they are laid out.
+
+const HEAD_BYTES: u64 = 48
+const JOINT_BYTES: u64 = 16
+const CHANNEL_BYTES: u64 = 60
+const PART_BYTES: u64 = 20
+const PUFF_BYTES: u64 = 28
+pub const SHADOW_SIZE: u64 = 64
+const SHADOW_BYTES: u64 = 4112
+const VERTEX_BYTES: u64 = 12
+/// No file is larger than this when open.
+const MOST_BYTES: u64 = 16777216
+const MOST_BLOCKS: u64 = 65536
+
+/// Every file of the folder is packed: the length it has when open, then DEFLATE. Empty when it is damaged.
+pub fn inflated(file: [u8]) -> Vec<u8> {
+    if file.len() < 5 { return [] }
+    let size = std.bytes.load_u32_le(file, 0).to_u64()
+    if size > MOST_BYTES { return [] }
+    let limits = std.compress.deflate.Options { max_out: size, max_blocks: MOST_BLOCKS, size_hint: size }
+    let out = try { std.compress.deflate.inflate(file[4..file.len()], limits)? } catch { _ => return [] }
+    if out.len() == size { out } else { [] }
+}
+
+/// Where one mesh lies in a file.
+@derive(Copy)
+pub struct Packed { pub at: u64, pub verts: u64, pub indices: u64 }
+
+pub struct Geometry { pub verts: Vec<u8>, pub indices: Vec<u32> }
+
+fn f32_at(raw: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(raw, at)) }
+fn vec3_at(raw: [u8], at: u64) -> [f32; 3] { [f32_at(raw, at), f32_at(raw, at + 4), f32_at(raw, at + 8)] }
+fn count_at(raw: [u8], at: u64) -> u64 { std.bytes.load_u16_le(raw, at).to_u64() }
+
+/// The list of models, without their files.
+pub fn MeshLib.new() -> MeshLib {
+    let lib = MeshLib { models: [], model_map: Map.new(), fx_meshes: [0u32; 8], flames: [0u32; 7] }
+    for line in models_text().lines() {
+        let t = line.split(" ")
+        if t.len() < 9 { continue }
+        lib.model_map.insert(t[0].clone(), lib.models.len().to_u16())
+        lib.models.push(Model {
+            ident_id: t[0].clone(), file: t[1].clone(),
+            w: parse_int(t[2], 1).to_u8(), depth_d: parse_int(t[3], 1).to_u8(), height_h: parse_int(t[4], 1).to_u8(),
+            kind: if t.len() > 9 { parse_int(t[9], 0).to_u8() } else { MK_THING },
+            scale: parse_float(t[5], 1.0f32), offset: [parse_float(t[6], 0.0f32), parse_float(t[7], 0.0f32), parse_float(t[8], 0.0f32)],
+            min_p: [0.0f32; 3], max_p: [0.0f32; 3], center: [0.0f32; 3], radius: 0.0f32, origin_radius: 0.0f32,
+            joints: [], channels: [], draw_parts: [], name_fxs: [], far_part: u16.MAX, far_dist: 0.0f32,
+            draw_joint_mask: 0, draw_joint_order: [], loaded: false,
+        })
+    }
+    lib
+}
+
+/// Fills in a model from its file and says where its meshes are: near and middle for every part in turn,
+/// the last part being its shadow, which has none.
+pub fn Model.read(mut m: Model, raw: [u8]) -> Vec<Packed> {
+    m.loaded = true
+    if raw.len() < HEAD_BYTES || std.bytes.load_u32_le(raw, 0) != 0x33504349u32 { return [] }
+    let joints = count_at(raw, 4)
+    let channels = count_at(raw, 6)
+    let parts = count_at(raw, 8)
+    let puffs = count_at(raw, 10)
+    let body = HEAD_BYTES + joints * JOINT_BYTES + channels * CHANNEL_BYTES + parts * PART_BYTES + puffs * PUFF_BYTES + SHADOW_BYTES
+    if joints > MAX_JOINTS || raw.len() < body { return [] }
+    if m.file == m.ident_id { m.scale = f32_at(raw, 16) }
+    m.far_dist = f32_at(raw, 20)
+    m.min_p = vec3_at(raw, 24)
+    m.max_p = vec3_at(raw, 36)
+    m.set_bounds()
+    m.joints = []
+    m.channels = []
+    m.draw_parts = []
+    m.name_fxs = []
+    let at = HEAD_BYTES
+    for _i in 0..joints {
+        m.joints.push(JointDef { parent: raw[at], axis: raw[at + 1], pivot: vec3_at(raw, at + 4) })
+        at += JOINT_BYTES
+    }
+    for _i in 0..channels {
+        let numbers: [f32; 12] = [0.0f32; 12]
+        for k in 0..12u64 { numbers[k] = f32_at(raw, at + 12 + k * 4) }
+        m.channels.push(Channel { kind: raw[at], joint_j: raw[at + 1], name_j2: raw[at + 2], name_j3: raw[at + 3],
+            axis: raw[at + 4], mode: raw[at + 5], mask: std.bytes.load_u32_le(raw, at + 8), array_a: numbers })
+        at += CHANNEL_BYTES
+    }
+    let moving = m.moving_joints()
+    let out: Vec<Packed> = []
+    for i in 0..parts {
+        let class = raw[at]
+        let joint = raw[at + 1]
+        let still = class == DC_FAR || (moving & (1u64 << joint.to_u64())) == 0
+        if class == DC_FAR && std.bytes.load_u16_le(raw, at + 2) == 0u16 { m.far_part = i.to_u16() }
+        m.draw_parts.push(DrawPart { mesh_hi: 0, mesh_lo: 0, joint: joint, class: class, cond: std.bytes.load_u16_le(raw, at + 2), joint_static: still })
+        for k in 0..2u64 {
+            let verts = std.bytes.load_u32_le(raw, at + 4 + k * 8).to_u64()
+            let indices = std.bytes.load_u32_le(raw, at + 8 + k * 8).to_u64()
+            out.push(Packed { at: body, verts: verts, indices: indices })
+            body += verts * VERTEX_BYTES + indices * 2
+        }
+        at += PART_BYTES
+    }
+    m.draw_parts.push(DrawPart { mesh_hi: 0, mesh_lo: 0, joint: 0, class: DC_SHADOW, cond: 0, joint_static: true })
+    for _i in 0..puffs {
+        m.name_fxs.push(FxDef { kind: raw[at], gate: raw[at + 1], pos: vec3_at(raw, at + 4), name_dir: vec3_at(raw, at + 16) })
+        at += PUFF_BYTES
+    }
+    if raw.len() < body {
+        m.draw_parts = []
+        return []
+    }
+    m.order_joints(moving)
+    out
+}
+
+/// Gives every part its uploaded near and middle mesh, in the order `read` named them.
+pub fn Model.set_meshes(mut m: Model, ids: [u32]) {
+    for i in 0..m.draw_parts.len() {
+        m.draw_parts[i].mesh_hi = ids[i * 2]
+        m.draw_parts[i].mesh_lo = ids[i * 2 + 1]
+    }
+}
+
+fn Model.set_bounds(mut m: Model) {
+    let half: [f32; 3] = [0.0f32; 3]
+    let reach: [f32; 3] = [0.0f32; 3]
+    for k in 0..3u64 {
+        half[k] = (m.max_p[k] - m.min_p[k]) * 0.5f32
+        m.center[k] = ((m.max_p[k] + m.min_p[k]) * 0.5f32 + m.offset[k]) * m.scale
+        reach[k] = std.f32.abs(m.center[k])
+    }
+    m.radius = std.f32.sqrt(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]) * m.scale
+    m.origin_radius = std.f32.sqrt(reach[0] * reach[0] + reach[1] * reach[1] + reach[2] * reach[2]) + m.radius
+}
+
+/// One bit per joint that a channel moves, itself or through a joint above it. Parents come first in a file.
+fn Model.moving_joints(m: Model) -> u64 {
+    let out: u64 = 0
+    for c in m.channels {
+        out |= 1u64 << c.joint_j.to_u64()
+        if c.kind == CH_IK2 { out |= (1u64 << c.name_j2.to_u64()) | (1u64 << c.name_j3.to_u64()) }
+    }
+    for i in 0..m.joints.len() {
+        let parent = m.joints[i].parent.to_u64()
+        if parent < i && (out & (1u64 << parent)) != 0 { out |= 1u64 << i }
+    }
+    out
+}
+
+/// The moving joints that some part needs, parents first.
+fn Model.order_joints(mut m: Model, moving: u64) {
+    m.draw_joint_mask = 0
+    for part in m.draw_parts {
+        if part.joint_static { continue }
+        let joint = part.joint.to_u64()
+        while joint < m.joints.len() && (moving & (1u64 << joint)) != 0 {
+            m.draw_joint_mask |= 1u64 << joint
+            joint = m.joints[joint].parent.to_u64()
+        }
+    }
+    // What a link points at has to be known too.
+    for c in m.channels {
+        if c.kind != CH_LINK || (m.draw_joint_mask & (1u64 << c.joint_j.to_u64())) == 0 { continue }
+        let joint = c.name_j2.to_u64()
+        while joint < m.joints.len() && (moving & (1u64 << joint)) != 0 {
+            m.draw_joint_mask |= 1u64 << joint
+            joint = m.joints[joint].parent.to_u64()
+        }
+    }
+    m.draw_joint_order = []
+    for i in 0..m.joints.len() { if (m.draw_joint_mask & (1u64 << i)) != 0 { m.draw_joint_order.push(i.to_u8()) } }
+}
+
+/// Unpacks one mesh to what Marrow takes.
+pub fn unpack(raw: [u8], p: Packed) -> Geometry {
+    let unit = f32_at(raw, 12)
+    let n = p.verts
+    let verts = Vec.filled<u8>(n * 32, 0u8)
+    // Each number is told as what it is more than that of the vertex before: x, y, z, then u, v, and the normal's two.
+    let wide: [u32; 5] = [0u32; 5]
+    let small: [u32; 2] = [0u32; 2]
+    for i in 0..n {
+        let to = i * 32
+        for k in 0..5u64 {
+            let at = p.at + n * (if k < 3 { k * 2 } else { k * 2 + 2 }) + i
+            wide[k] = (wide[k] + raw[at].to_u32() + (raw[at + n].to_u32() << 8u32)) & 65535u32
+        }
+        for k in 0..3u64 { std.bytes.store_u32_le_slice(mut verts, to + k * 4, (signed(wide[k], 32768).to_f32() * unit).to_bits()) }
+        for k in 0..2u64 {
+            small[k] = (small[k] + raw[p.at + n * (6 + k) + i].to_u32()) & 255u32
+            std.bytes.store_u16_le_slice(mut verts, to + 12 + k * 2, ((signed(small[k], 128) * 258) & 65535).to_u16())
+            std.bytes.store_u16_le_slice(mut verts, to + 20 + k * 2, wide[3 + k].to_u16())
+        }
+        verts[to + 18] = 255u8
+        verts[to + 19] = 127u8
+        verts[to + 28] = 255u8
+    }
+    // An index is told as how far it lies below the first vertex not used yet, 0 being that one.
+    let indices = Vec.with_capacity<u32>(p.indices)
+    let from = p.at + n * VERTEX_BYTES
+    let fresh: u32 = 0
+    for i in 0..p.indices {
+        let below = raw[from + i].to_u32() | (raw[from + p.indices + i].to_u32() << 8u32)
+        indices.push(if below <= fresh { fresh - below } else { 0 })
+        if below == 0 { fresh += 1 }
+    }
+    Geometry { verts: verts, indices: indices }
+}
+
+/// A number of which the upper half stands for what is below nothing.
+priv fn signed(v: u32, half: i32) -> i32 { if v.to_i32() >= half { v.to_i32() - half * 2 } else { v.to_i32() } }
+
+fn quad(corners: [[f32; 3]; 4], uvs: [[f32; 2]; 4], n: (i16, i16)) -> Geometry {
+    let verts = Vec.filled<u8>(128, 0u8)
+    for i in 0..4u64 {
+        let _ = mesh.write_vertex32_le(mut verts, i * 32, mesh.Vertex32 {
+            pos: corners[i], oct_norm_tan: [n.0, n.1, 0i16, 32767i16],
+            uv: [(uvs[i][0] * 65535.0f32).to_u16(), (uvs[i][1] * 65535.0f32).to_u16()],
+            joints: [0u8; 4], weights: [255u8, 0u8, 0u8, 0u8],
+        })
+    }
+    Geometry { verts: verts, indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] }
+}
+
+/// The ground patch of a model just above the floor, and its picture. Track and dashboards throw none. The picture's first row
+/// is always clear; how high the floor is stands there instead.
+pub fn shadow_of(raw: [u8]) -> Option<(Geometry, Vec<u8>)> {
+    let at = HEAD_BYTES + count_at(raw, 4) * JOINT_BYTES + count_at(raw, 6) * CHANNEL_BYTES + count_at(raw, 8) * PART_BYTES + count_at(raw, 10) * PUFF_BYTES
+    let x0 = f32_at(raw, at)
+    let z0 = f32_at(raw, at + 4)
+    let x1 = f32_at(raw, at + 8)
+    let z1 = f32_at(raw, at + 12)
+    if x0 == x1 { return .None }
+    let y = f32_at(raw, at + 16) + 0.012f32
+    let shape = quad([[x0, y, z0], [x0, y, z1], [x1, y, z1], [x1, y, z0]],
+        [[0.0f32, 0.0f32], [0.0f32, 1.0f32], [1.0f32, 1.0f32], [1.0f32, 0.0f32]], mesh.oct_encode_snorm16(0.0f32, 1.0f32, 0.0f32))
+    let picture = Vec.filled<u8>(SHADOW_SIZE * SHADOW_SIZE * 4, 0u8)
+    for i in SHADOW_SIZE..SHADOW_SIZE * SHADOW_SIZE { picture[i * 4 + 3] = raw[at + 16 + i] }
+    .Some((shape, picture))
+}
+
+/// One of the eight turned quads that puffs are drawn with.
+pub fn puff_quad(turn: u64) -> Geometry {
+    let a = turn.to_f32() * 0.7853982f32
+    let c = std.f32.cos(a) * 0.15f32
+    let s = std.f32.sin(a) * 0.15f32
+    quad([[s - c, -s - c, 0.0f32], [c + s, s - c, 0.0f32], [c - s, s + c, 0.0f32], [-c - s, c - s, 0.0f32]],
+        [[0.0f32, 1.0f32], [1.0f32, 1.0f32], [1.0f32, 0.0f32], [0.0f32, 0.0f32]], mesh.oct_encode_snorm16(0.0f32, 0.0f32, 1.0f32))
+}
+
+/// Width and height of the atlas. The file is one page of colours; below it follow the same colours at other brightnesses.
+pub fn atlas_size(raw: [u8]) -> Option<(u64, u64)> {
+    if raw.len() < 28 || std.bytes.load_u32_le(raw, 0) != 0x31414349u32 { return .None }
+    let (w, h, shades) = (count_at(raw, 4), count_at(raw, 6), count_at(raw, 8))
+    if raw.len() < 12 + shades * 4 + w * h * 4 { return .None }
+    .Some((w, h * shades))
+}
+
+/// `n` rows of it from `row` on, all of one brightness.
+pub fn atlas_rows(raw: [u8], row: u64, n: u64) -> Vec<u8> {
+    let (w, h, shades) = (count_at(raw, 4), count_at(raw, 6), count_at(raw, 8))
+    let bright = (f32_at(raw, 12 + row / h * 4) * 256.0f32).to_u32()
+    let from = 12 + shades * 4 + row % h * w * 4
+    let out = Vec.with_capacity<u8>(n * w * 4)
+    for i in from..from + n * w * 4 {
+        let v = raw[i].to_u32()
+        out.push(if (i - from) % 4 == 3 { v.to_u8() } else { std.num.min(255u32, (v * bright) >> 8u32).to_u8() })
+    }
+    out
+}
+
+pub const FX_TEX_W: u32 = 32u32
+pub const FX_TEX_H: u32 = 32u32
+
+pub fn puff_pixels() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(FX_TEX_W.to_u64() * FX_TEX_H.to_u64() * 4u64)
+    let py_i: u32 = 0u32
+    while py_i < FX_TEX_H {
+        let px_i: u32 = 0u32
+        while px_i < FX_TEX_W {
+            let dx = (px_i.to_f32() + 0.5f32) * 0.0625f32 - 1.0f32
+            let dy = (py_i.to_f32() + 0.5f32) * 0.0625f32 - 1.0f32
+            let rad2 = dx * dx + dy * dy
+            let edge = math.clamp01((1.0f32 - rad2) * 1.9f32)
+            let d1x = dx + 0.18f32
+            let d1y = dy + 0.10f32
+            let d2x = dx - 0.20f32
+            let d2y = dy + 0.16f32
+            let d3x = dx - 0.06f32
+            let d3y = dy - 0.22f32
+            let lobe1 = std.f32.exp(-(d1x * d1x + d1y * d1y) / 0.26f32)
+            let lobe2 = std.f32.exp(-(d2x * d2x + d2y * d2y) / 0.19f32)
+            let lobe3 = std.f32.exp(-(d3x * d3x + d3y * d3y) / 0.22f32)
+            let wisp = math.clamp01((lobe1 * 0.90f32 + lobe2 * 0.65f32 + lobe3 * 0.55f32 + 0.22f32) * 0.85f32)
+            let cloud = wisp * edge * edge
+            let shade = 0.82f32 + 0.18f32 * math.clamp01(wisp + 0.15f32)
+            let color8 = (shade * 255.0f32 + 0.5f32).to_u8()
+            out.push(color8)
+            out.push(color8)
+            out.push(color8)
+            out.push((math.clamp_f32(cloud * 0.94f32, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8())
+            px_i += 1u32
+        }
+        py_i += 1u32
+    }
+    out
+}

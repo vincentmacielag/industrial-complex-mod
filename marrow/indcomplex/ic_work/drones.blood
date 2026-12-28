@@ -1,0 +1,288 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Cargo drones that fly purchases to a player's drone pad, and the sites kept running while their owner is elsewhere.
+
+/// How far from the buyer a pad may be.
+const PAD_REACH: i64 = 500
+const PAD_DRONES: u32 = 3
+const FLIGHT_MOST: u32 = 1800
+
+/// One leg of a flight: how fast, and how close to its end the next begins.
+struct Leg { fast: f64, reach: f64 }
+const TO_HOVER: u8 = 0
+const TO_PAD: u8 = 1
+const ON_PAD: u8 = 2
+const TO_SKY: u8 = 3
+const TO_HOME: u8 = 4
+const LEGS: [Leg; 5] = [Leg { fast: 0.75, reach: 1.2 }, Leg { fast: 0.22, reach: 0.3 }, Leg { fast: 0.0, reach: 0.0 }, Leg { fast: 0.2, reach: 0.3 }, Leg { fast: 0.8, reach: 2.0 }]
+/// Ticks on the pad before it lets go of its crate, and before it leaves.
+const UNLOADS: u32 = 18
+const LEAVES: u32 = 45
+
+@derive(bind.Pack)
+pub struct Drone {
+    pub id: u32,
+    pub dim: i32,
+    pub pad: Pos,
+    /// Who gets the cargo; 0 when it comes empty and takes a crate away.
+    pub owner: u64,
+    pub home: Vec<f64>,
+    pub at: Vec<f64>,
+    pub speed: Vec<f64>,
+    pub yaw: f64 = 0.0,
+    pub leg: u8 = 0,
+    pub timer: u32 = 0,
+    pub age: u32 = 0,
+    pub haste: f64,
+    pub cargo: Vec<Stack>
+}
+
+pub fn Drone.loaded(d: Drone) -> bool { if d.owner == 0 { d.leg > ON_PAD || d.leg == ON_PAD && d.timer >= UNLOADS } else { d.cargo.len() > 0 } }
+
+fn Work.is_pad(w: Work, c: Cell) -> bool { c.role == .Store && w.t.machines[w.place_of(c).kind.to_u64()].kind == "PAD" }
+
+fn Work.inbound(w: Work, dim: i32, pad: Pos) -> u32 {
+    let n: u32 = 0
+    for d in w.drones { if d.dim == dim && d.pad == pad { n += 1 } }
+    n
+}
+
+fn Work.docked(w: Work, at: Place) -> u32 { w.pad_drones.lookup(cell_key(at.dim, at.pos)) ?? 0 }
+
+/// This player's nearest pad with a drone to spare.
+fn Work.free_pad(w: Work, who: u64, dim: i32, from: Pos) -> Option<Place> {
+    let best: Option<Place> = .None
+    let near = PAD_REACH * PAD_REACH
+    for key in w.pad_drones.keys_view() {
+        if key.dim != dim || w.placed.lookup(key) != .Some(who) || w.inbound(dim, key.pos()) >= (w.pad_drones.lookup(key) ?? 0) { continue }
+        let far = key.pos().dist_sqr(from)
+        if far <= near && w.cell_at(dim, key.pos()) is .Some(c) {
+            best = .Some(w.place_of(c))
+            near = far
+        }
+    }
+    best
+}
+
+/// What this player's drone pads near a place can do: 0 no pad there, 1 none has a drone, 2 all are flying, 3 one is ready.
+pub fn Work.pads_ready(w: Work, who: u64, dim: i32, from: Pos) -> u64 {
+    if w.free_pad(who, dim, from) is .Some(_) { return 3 }
+    let best: u64 = 0
+    for key in w.placed.keys_view() {
+        if key.dim != dim || w.placed.lookup(key) != .Some(who) || key.pos().dist_sqr(from) > PAD_REACH * PAD_REACH { continue }
+        let .Some(c) = w.cell_at(dim, key.pos()) else { continue }
+        if w.is_pad(c) { best = std.num.max(best, if w.docked(w.place_of(c)) > 0 { 2 } else { 1 }) }
+    }
+    best
+}
+
+/// More drones of one player within a minute after the first, which was told by itself.
+pub struct Bundle { pub who: u64, pub until: i64, pub drones: u32, pub stacks: u64, pub pad: Pos }
+
+fn Work.tell_drone(mut w: Work, who: u64, stacks: u64, pad: Pos) {
+    if w.bundles.find_index({ b => b.who == who }) is .Some(i) {
+        w.bundles[i].drones += 1
+        w.bundles[i].stacks += stacks
+        w.bundles[i].pad = pad
+        return
+    }
+    w.tell(who, "A cargo drone is bringing ${stacks} stack(s) to your pad at ${at_text(pad)}.")
+    w.bundles.push(Bundle { who: who, until: w.time + 1200, drones: 0, stacks: 0, pad: pad })
+}
+
+fn Work.tell_bundles(mut w: Work) {
+    let now = w.time
+    if !w.bundles.any({ b => b.until <= now }) { return }
+    let lines: Vec<(u64, str)> = []
+    for b in w.bundles { if b.until <= now && b.drones > 0 { lines.push((b.who, "[Delivery] ${b.drones} more cargo drone${if b.drones == 1 { "" } else { "s" }} brought ${b.stacks} stack(s) to your pad at ${at_text(b.pad)}.")) } }
+    for (who, text) in lines { w.tell(who, text.clone()) }
+    w.bundles.retain({ b => b.until > now })
+}
+
+/// Sends goods to the pad of `who`, or gives them back when no drone can bring them. `open` says whether the world is there.
+pub fn Work.fly(mut w: Work, who: u64, dim: i32, from: Pos, move cargo: Vec<Stack>, open: (i32, Pos) -> bool) -> Vec<Stack> {
+    let pad = w.free_pad(who, dim, from) ?? return cargo
+    let n = cargo.len()
+    if n == 0 || !w.take_off(pad, dim, who, open) { return cargo }
+    let last = w.drones.len() - 1
+    w.drones[last].cargo = cargo
+    w.tell_drone(who, n, pad.pos)
+    []
+}
+
+/// A drone comes to the pad of `who` without a load and takes a crate away. The goods in it are gone already.
+pub fn Work.fetch_crate(mut w: Work, who: u64, dim: i32, from: Pos, open: (i32, Pos) -> bool) -> bool {
+    let pad = w.free_pad(who, dim, from) ?? return false
+    w.take_off(pad, dim, 0, open)
+}
+
+fn Work.take_off(mut w: Work, pad: Place, dim: i32, owner: u64, open: (i32, Pos) -> bool) -> bool {
+    if !open(dim, pad.pos) { return false }
+    let way = ((w.time * 7919 + w.drone_next.to_i64() * 104729) % 3600).to_f64() / 1800.0 * PI
+    for far in [26.0f64, 16.0, 8.0] {
+        let start: Vec<f64> = [pad.pos.x.to_f64() + 0.5 + ic_core.cos(way) * far, pad.pos.y.to_f64() + 16.0, pad.pos.z.to_f64() + 0.5 + ic_core.sin(way) * far]
+        if !open(dim, Pos.new(std.f64.floor(start[0]).to_i64(), pad.pos.y, std.f64.floor(start[2]).to_i64())) { continue }
+        w.drone_next += 1
+        w.noise(dim, Pos.new(std.f64.floor(start[0]).to_i64(), std.f64.floor(start[1]).to_i64(), std.f64.floor(start[2]).to_i64()), .Rotors, 0.6, 0.6)
+        w.drones.push(Drone { id: w.drone_next, dim: dim, pad: pad.pos, owner: owner, home: start.clone(), at: start.clone(), speed: [0.0, 0.0, 0.0], haste: 1.0 + 0.4 * w.docked(pad).to_f64(), cargo: [] })
+        return true
+    }
+    false
+}
+
+/// One tick of every drone whose pad `near` says is awake.
+fn drones_tick(mut w: Work, near: (i32, Pos) -> bool) {
+    w.tell_bundles()
+    let i = w.drones.len()
+    while i > 0 {
+        i -= 1
+        if !near(w.drones[i].dim, w.drones[i].pad) { continue }
+        w.drones[i].age += 1
+        if w.drones[i].leg == ON_PAD {
+            w.drones[i].timer += 1
+            for k in 0..3 { w.drones[i].speed[k] = 0.0 }
+            if w.drones[i].timer == UNLOADS && w.drones[i].owner != 0 { w.unload(i) }
+            if w.drones[i].timer > LEAVES { w.drones[i].leg = TO_SKY }
+        } else if w.drones[i].fly_on() {
+            w.drones[i].age = FLIGHT_MOST + 1
+        }
+        if w.drones[i].age > FLIGHT_MOST {
+            // Whatever it still has falls down where it is.
+            let d = w.drones.swap_remove(i) ?? continue
+            let under = Pos.new(std.f64.floor(d.at[0]).to_i64(), std.f64.floor(d.at[1]).to_i64(), std.f64.floor(d.at[2]).to_i64())
+            for st in d.cargo { w.dropped.push(Dropped { dim: d.dim, pos: under, stack: st }) }
+        }
+    }
+}
+
+/// Moves on, and takes up the next leg at the end of one. True when it is home again.
+fn Drone.fly_on(mut d: Drone) -> bool {
+    let hover = d.leg == TO_HOVER || d.leg == TO_SKY
+    let to: Vec<f64> = if d.leg == TO_HOME { d.home.clone() } else { [d.pad.x.to_f64() + 0.5, d.pad.y.to_f64() + (if hover { 11.0 } else { 0.38 }), d.pad.z.to_f64() + 0.5] }
+    let gap = [to[0] - d.at[0], to[1] - d.at[1], to[2] - d.at[2]]
+    let dist = ic_core.hypot(gap[0], ic_core.hypot(gap[1], gap[2]))
+    let leg = LEGS[d.leg.to_u64()]
+    let step = std.num.min(leg.fast * d.haste, std.num.max(0.04, dist * 0.12))
+    for k in 0..3 {
+        d.speed[k] = d.speed[k] * 0.55 + (if dist < 0.08 { 0.0 } else { gap[k] / dist * step * 0.45 })
+        d.at[k] += d.speed[k]
+    }
+    if d.speed[0] * d.speed[0] + d.speed[2] * d.speed[2] > 0.0001 { d.yaw = ic_core.atan2(-d.speed[0], d.speed[2]) / (2.0 * PI) }
+    // Being home counts from where it is now, the end of any other leg from where it was.
+    if d.leg == TO_HOME { return ic_core.hypot(to[0] - d.at[0], ic_core.hypot(to[1] - d.at[1], to[2] - d.at[2])) < leg.reach }
+    if dist >= leg.reach { return false }
+    d.leg += 1
+    d.timer = 0
+    false
+}
+
+fn Work.unload(mut w: Work, i: u64) {
+    let d = w.drones[i].clone()
+    w.drones[i].cargo = []
+    let pad = w.cell_at(d.dim, d.pad)
+    for st in d.cargo {
+        let left = if pad is .Some(c) { w.give(c, st, 0.0) } else { st }
+        if !left.is_empty() { w.dropped.push(Dropped { dim: d.dim, pos: d.pad.offset(0, 1, 0), stack: left }) }
+    }
+    w.heard(Noise { dim: d.dim, pos: d.pad, sound: .Done, volume: 0.9, pitch: 1.2, puff: .Dust })
+    w.tell(d.owner, "Your delivery has landed on the drone pad.")
+}
+
+/// A click on a pad: its owner's side opens it, or docks the drone in their hand.
+fn Work.touch_pad(mut w: Work, c: Cell, h: Hand) -> Touched {
+    let at = w.place_of(c)
+    if !w.may_use(h.key, at.dim, at.pos) { return done(0, "This is not yours to use here.") }
+    if h.held.is_empty() || w.t.items.ids[h.held.id.to_u64()] != "cargo_drone" { return Touched { then: .Open } }
+    let n = w.docked(at)
+    if n >= PAD_DRONES { return done(0, "This pad already has 3 drones docked.") }
+    w.pad_drones.insert(cell_key(at.dim, at.pos), n + 1)
+    done(1, "Drone docked. Drones on this pad: ${n + 1}")
+}
+
+fn Work.pad_line(w: Work, c: Cell) -> str {
+    let at = w.place_of(c)
+    let n = w.docked(at)
+    if n == 0 { return "No drone is docked: click the pad with a Cargo Drone. Until then purchases go into your hands." }
+    "Drones docked: ${n} of ${PAD_DRONES}. On their way here: ${w.inbound(at.dim, at.pos)}. Purchases you make within ${PAD_REACH} blocks are flown in."
+}
+
+// ---- sites that go on without anybody near ----
+
+const SITE_CHUNKS: u64 = 25
+const SITES_ALL: u64 = 100
+const AWAY_ALL: u64 = 36
+/// A site where every order is stuck is looked at this long, this often: power or a full output can clear by itself.
+const SITE_LOOK_FOR: i64 = 1200
+const SITE_LOOK_EVERY: i64 = 12000
+
+@derive(Copy, Eq, Hash)
+pub struct Chunk { pub x: i32, pub z: i32 }
+
+pub fn chunk_of(p: Pos) -> Chunk { Chunk { x: (p.x >> 4).to_i32(), z: (p.z >> 4).to_i32() } }
+
+/// The chunks of the overworld to keep awake for open orders. `here` says whether somebody of that player's side is online;
+/// when nobody is, only what a manager on shift looks after goes on, and only on their own land.
+pub fn Work.awake(w: Work, here: (u64) -> bool) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    let owners: Vec<u64> = []
+    for o in w.orders { if o.waits() && !owners.contains(o.owner) { owners.push(o.owner) } }
+    // When not all fit, the first place goes round every ten minutes.
+    for k in 0..owners.len() {
+        let who = owners[(k + (w.time / 12000).to_u64()) % owners.len()]
+        let home = here(who)
+        if !home && !w.run_away(who) { continue }
+        let most = std.num.min(out.len() + SITE_CHUNKS, if home { SITES_ALL } else { AWAY_ALL })
+        for c in chunks_round(w.work_spots(who), SITE_CHUNKS) {
+            if out.len() < most && !out.contains(c) && (home || w.on_own_land(who, c)) { out.push(c) }
+        }
+    }
+    out
+}
+
+fn Work.run_away(w: Work, who: u64) -> bool {
+    if w.on_shift("p:${who}") { return true }
+    for s in w.sides { if s.who == who && w.on_shift(s.account) { return true } }
+    false
+}
+
+/// Everything this player's robots go to, or nothing when there is nothing to do.
+fn Work.work_spots(w: Work, who: u64) -> Vec<Pos> {
+    let look = w.time % SITE_LOOK_EVERY < SITE_LOOK_FOR
+    for o in w.orders { look = look || o.owner == who && o.waits() && (o.state != O_BLOCKED || w.why_unbought(o) == HE_ORDERS) }
+    let out: Vec<Pos> = []
+    let works = false
+    for b in w.bots {
+        if b.packed || b.dim != 0 || !w.same_side(who, b.owner) { continue }
+        for h in b.holds() { out.push(h.task.pos) }
+        works = works || look || out.len() > 0
+        for p in [b.auto_at, b.dock, b.a, b.b, .Some(b.block())] { if p is .Some(at) { out.push(at) } }
+    }
+    if !works { return [] }
+    if w.view_of(who) is .Some(v) && v.dim == 0 {
+        if v.crate_at is .Some(p) { out.push(p) }
+        for p in v.boxes { out.push(p) }
+    }
+    out
+}
+
+/// The chunks within 4 blocks of these places, and all between them when that is no more than `most`: robots walk there.
+fn chunks_round(spots: Vec<Pos>, most: u64) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    if spots.len() == 0 { return out }
+    let (low, high) = (chunk_of(spots[0].offset(-4, 0, -4)), chunk_of(spots[0].offset(4, 0, 4)))
+    for p in spots {
+        let (a, b) = (chunk_of(p.offset(-4, 0, -4)), chunk_of(p.offset(4, 0, 4)))
+        for x in a.x..b.x + 1 { for z in a.z..b.z + 1 { if !out.contains(Chunk { x: x, z: z }) { out.push(Chunk { x: x, z: z }) } } }
+        low = Chunk { x: std.num.min(low.x, a.x), z: std.num.min(low.z, a.z) }
+        high = Chunk { x: std.num.max(high.x, b.x), z: std.num.max(high.z, b.z) }
+    }
+    if (high.x - low.x + 1).to_u64() * (high.z - low.z + 1).to_u64() > most { return out }
+    for x in low.x..high.x + 1 { for z in low.z..high.z + 1 { if !out.contains(Chunk { x: x, z: z }) { out.push(Chunk { x: x, z: z }) } } }
+    out
+}
+
+fn Work.on_own_land(w: Work, who: u64, c: Chunk) -> bool {
+    let (x, z) = (c.x.to_i64() << 4, c.z.to_i64() << 4)
+    for l in w.claims { if l.x0 <= x + 15 && l.x1 >= x && l.z0 <= z + 15 && l.z1 >= z && w.member(who, l.owner) { return true } }
+    false
+}

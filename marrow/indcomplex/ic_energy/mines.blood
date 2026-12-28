@@ -1,0 +1,763 @@
+namespace ic_energy
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Mines and quarries: site access, plots that are bought or rented, and what their crews bring up into the site's
+// warehouse. Who owns a plot is a deed of ic_site, the crew and its wages are ic_people's.
+
+/// How often a plot is worked out, and how long a load takes.
+pub const MINE_STEP: i64 = 100
+const HOUR: i64 = 72000
+
+pub const MAX_ROBOTS: u32 = 8
+
+/// List value one person's plots bring up in a real hour at most.
+pub const HOUR_CAP: i64 = 100_000
+
+/// A plot whose tenant stays away this many days is lost.
+const AWAY_DAYS: i64 = 72
+
+/// One battery pack runs a robot for this many loads.
+const PACK_LOADS: i64 = 6
+
+pub const RACK_TOOLS: u64 = 9
+const RACK_PACKS: i64 = 45 * 64
+/// Stacks on one page of the warehouse.
+pub const SHELF: i64 = 54
+
+/// What a player may let the crew's shopping cost in a day.
+pub const LIMITS: [i64; 7] = [250, 500, 1000, 2500, 5000, 10000, 25000]
+
+pub const PACK: str = "battery_pack"
+pub const ROBOT: str = "mining_robot"
+pub const JACKHAMMER: str = "jackhammer"
+
+@derive(Eq, bind.Pack)
+pub struct Goods { pub item: str, pub count: i64 }
+
+pub struct Mine {
+    pub id: str
+    pub quarry: bool
+    pub nation: str
+    pub name: str
+    pub middle: ic_work.Pos
+    pub land: ic_site.Area
+    /// The middle of its warehouse, where the ore counter stands.
+    pub store: (i64, i64)
+    /// Quarter turns of its plan, clockwise from east.
+    pub turn: i64
+    /// Raw ore and how much of it there is.
+    pub ores: Vec<(str, u64)>
+    /// Found now and then, "" for nothing.
+    pub rare: str
+    pub rock: str
+}
+
+pub struct Pad { pub id: str, pub mine: u64, pub area: ic_site.Area, pub y: i64 }
+
+/// The claim desk stands in the middle, and nobody can break it.
+pub fn Pad.desk(p: Pad) -> ic_work.Pos {
+    let (x, z) = p.area.middle()
+    ic_work.Pos.new(x, p.y, z)
+}
+
+/// A tool for the crew, `uses` is 0 for one that never wears.
+pub struct ToolKind { pub item: str, pub factor: f64, pub uses: i64 }
+
+pub struct MineTables {
+    pub mines: Vec<Mine>
+    pub pads: Vec<Pad>
+    pub tools: Vec<ToolKind>
+    /// List prices of what comes up.
+    prices: Map<str, i64>
+}
+
+pub const MINE_FILES: [str; 5] = ["energy/mine_sites.tsv", "energy/mine_pads.tsv", "energy/mine_ores.tsv", "energy/mine_tools.tsv", "registry/prices.tsv"]
+
+const ROCKS: [(str, str); 4] = [("granite", "minecraft:granite"), ("sandstone", "minecraft:sandstone"), ("basalt", "minecraft:basalt"), ("gneiss", "minecraft:cobbled_deepslate")]
+
+/// Items as the market names them: ours without the name of the mod.
+fn plain(item: str) -> str { item.replace("indcomplex:", "") }
+
+fn area_of(t: ic_core.Table, r: u64) -> ic_site.Area { ic_site.Area { x0: t.int(r, t.col("x0")), z0: t.int(r, t.col("z0")), x1: t.int(r, t.col("x1")), z1: t.int(r, t.col("z1")) } }
+
+pub fn MineTables.load_text(text: (str) -> str) -> MineTables {
+    let t = MineTables { mines: [], pads: [], tools: [], prices: Map.new() }
+    let ores = ic_core.Table.parse(text("energy/mine_ores.tsv"))
+    let rows = ic_core.Table.parse(text("energy/mine_sites.tsv"))
+    for r in 0..rows.len() {
+        let quarry = rows.text(r, 1) == "quarry"
+        let profile = rows.text(r, rows.col("profile"))
+        let rare = rows.text(r, rows.col("rare"))
+        let m = Mine { id: rows.text(r, 0).to_owned(), quarry: quarry, nation: rows.text(r, rows.col("nation")).to_owned(), name: rows.text(r, rows.col("name")).to_owned(), middle: place(rows, r, ""),
+            land: area_of(rows, r), store: (rows.int(r, rows.col("store_x")), rows.int(r, rows.col("store_z"))), turn: rows.int(r, rows.col("rot")), ores: [], rare: "", rock: if quarry { "minecraft:calcite" } else { "minecraft:cobblestone" } }
+        for (rock, item) in ROCKS { if rows.text(r, rows.col("rock")) == rock { m.rock = item.clone() } }
+        let raw: Map<str, str> = Map.new()
+        for o in 0..ores.len() {
+            let (key, item) = (ores.text(o, 1), plain(ores.text(o, 3).to_owned()))
+            if ores.text(o, 0) == profile { m.ores.push((item, ores.int(o, 2).to_u64() * if quarry { 5 } else { 1 })) } else if ores.text(o, 0) == "*" { raw.insert(key.to_owned(), item) }
+        }
+        if quarry { for (key, weight) in [("gold", 10u64), ("titanium", 10), ("diamond", 1)] { m.ores.push((raw.lookup_str(key) ?? "", weight)) } }
+        if !quarry { m.rare = raw.lookup_str(rare) ?? "" }
+        t.mines.push(m)
+    }
+    let pads = ic_core.Table.parse(text("energy/mine_pads.tsv"))
+    for r in 0..pads.len() {
+        let mine = t.mines.find_index({ m => m.id == pads.text(r, 1) }) ?? continue
+        t.pads.push(Pad { id: pads.text(r, 0).to_owned(), mine: mine, area: area_of(pads, r), y: pads.int(r, pads.col("y")) })
+    }
+    let tools = ic_core.Table.parse(text("energy/mine_tools.tsv"))
+    for r in 0..tools.len() { t.tools.push(ToolKind { item: plain(tools.text(r, 0).to_owned()), factor: tools.num(r, 1), uses: tools.int(r, 2) }) }
+    let prices = ic_core.Table.parse(text("registry/prices.tsv"))
+    for r in 0..prices.len() { t.prices.insert(prices.text(r, 0).to_owned(), prices.int(r, prices.col("price"))) }
+    t
+}
+
+pub fn Mine.access_price(m: Mine) -> i64 { if m.quarry { 100_000 } else { 65_000 } }
+
+pub fn Mine.rent_price(m: Mine) -> i64 { if m.quarry { 2_700 } else { 1_500 } }
+
+/// Stacks an account's part of the warehouse holds.
+pub fn Mine.room(m: Mine) -> i64 { if m.quarry { 540 } else { 270 } }
+
+pub fn MineTables.pad_at(t: MineTables, x: i64, z: i64) -> Option<u64> { t.pads.find_index({ p => p.area.has(x, z) }) }
+
+/// The mine whose land this is: blasting and drilling is allowed there, and what is dug grows back.
+pub fn MineTables.mine_at(t: MineTables, x: i64, z: i64) -> Option<u64> { t.mines.find_index({ m => m.land.has(x, z) }) }
+
+/// "Ostburg Iron Mine - plot 2"
+pub fn MineTables.pad_name(t: MineTables, pad: u64) -> str {
+    let parts = t.pads[pad].id.split("_p")
+    "${t.mines[t.pads[pad].mine].name} - plot ${parts[parts.len() - 1]}"
+}
+
+pub fn MineTables.tool(t: MineTables, item: str) -> Option<u64> { t.tools.find_index({ k => k.item == item }) }
+
+// ---- state ----
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Halt { None, Full, Limit, Unpaid, Battery }
+
+/// Whether it keeps a miner, or a robot, from working.
+pub fn Halt.stops(h: Halt, robot: bool) -> bool { match h { .None => false, .Full | .Limit => true, .Unpaid => !robot, .Battery => robot } }
+
+pub fn Halt.text(h: Halt) -> str {
+    match h { .None => "", .Full => "warehouse full", .Limit => "hourly limit reached", .Unpaid => "wages unpaid", .Battery => "robots need battery packs" }
+}
+
+/// `data` is what else is written on it, as `ic_host.meta_text` tells it.
+@derive(Eq, bind.Pack)
+pub struct Tool { pub item: str, pub worn: i64, pub data: str = "" }
+
+/// How a plot is run, apart from its crew.
+@derive(Eq, bind.Pack)
+pub struct Plan {
+    /// Battery packs, and tools, are bought when they run out, up to `limit` a day.
+    pub supply: bool, pub buy_tools: bool, pub limit: i64
+    pub day: i64, pub spent: i64
+    pub problem: str
+}
+
+@derive(bind.Pack)
+pub struct Plot {
+    pub pad: u64
+    pub account: str
+    /// The player who signed for it: the hourly limit counts for them.
+    pub payer: u64
+    pub rented: bool
+    /// The first day that is not paid.
+    pub rent_until: i64
+    pub crew: ic_people.MineCrew
+    pub tools: Vec<Tool>
+    pub packs: i64
+    pub robot_loads: i64
+    pub halt: Halt
+    /// The last load, and when it came.
+    pub last: Vec<Goods>
+    pub last_at: i64
+    pub plan: Plan
+    pub route: Route
+    /// Told already why it stands still, and that the rent is short.
+    pub told: Halt
+    pub warned: i64
+    /// What the shops ask whoever buys for it now.
+    pub shop: ShopPrices = ShopPrices {}
+}
+
+/// What an account has in the warehouse of a mine. Single things that cannot be piled up lie under `tools`.
+@derive(Eq, bind.Pack)
+pub struct Section { pub account: str, pub mine: u64, pub goods: Vec<Goods>, pub tools: Vec<Tool> }
+
+/// List value a player's plots brought up in a real hour.
+@derive(Eq, bind.Pack)
+struct Dug { who: u64, hour: i64, value: i64 }
+
+/// What an account has, and whether somebody of it is in the game.
+@derive(Copy)
+pub struct Purse {
+    pub has: i64
+    /// Is anybody of the account in the game?
+    pub here: bool
+    /// Else: does its manager have the crews at work right now?
+    pub shift: bool = false
+}
+
+pub struct Bill { pub account: str, pub amount: i64, pub why: str }
+
+/// What shops ask for one now, for the crew's shopping.
+@derive(Copy, Eq)
+pub struct ShopPrices { pub pack: i64 = 75, pub robot: i64 = 8750, pub jackhammer: i64 = 536 }
+
+/// Asked again after a restart, so nothing of it is saved.
+impl bind.Pack for ShopPrices {
+    fn pack(_x: ShopPrices, mut _out: buf<u8>) {}
+    fn unpack(_bytes: [u8], mut _r: bind.Reader) -> ShopPrices fails { std.Malformed } { ShopPrices {} }
+}
+
+/// An account that bought access to a mine.
+@derive(Eq, bind.Pack)
+pub struct Pass { pub account: str, pub mine: u64 }
+
+/// A line for everybody who may spend an account's money.
+@derive(Eq, bind.Pack)
+pub struct Note { pub account: str, pub text: str }
+
+pub struct Mines {
+    pub t: MineTables
+    pub plots: Vec<Plot>
+    /// Accounts that bought access to a mine.
+    pub access: Vec<Pass>
+    pub sheds: Vec<Shed>
+    pub sections: Vec<Section>
+    dug: Vec<Dug>
+    /// Lines for everybody of an account who may spend its money, kept until somebody is there.
+    pub notes: Vec<Note>
+    /// The host fills this before anything that costs money, and books `bills` after.
+    pub purses: Map<str, Purse>
+    pub bills: Vec<Bill>
+    /// Loads to sell: the account, the mine and the goods, taken out already.
+    pub sales: Vec<(u64, Vec<Goods>)>
+    /// Plots whose rent ran out: their deeds end.
+    pub ended: Vec<u64>
+}
+
+pub fn Mines.new(move t: MineTables) -> Mines {
+    Mines { t: t, plots: [], access: [], sheds: [], sections: [], dug: [], notes: [], purses: Map.new(), bills: [], sales: [], ended: [] }
+}
+
+pub fn Mines.save(m: Mines, mut out: Vec<u8>) {
+    bind.Pack.pack(m.plots.len(), mut out.items)
+    for p in m.plots {
+        bind.Pack.pack(m.t.pads[p.pad].id, mut out.items)
+        bind.Pack.pack(p, mut out.items)
+    }
+    bind.Pack.pack(m.access, mut out.items)
+    bind.Pack.pack(m.sheds, mut out.items)
+    bind.Pack.pack(m.sections, mut out.items)
+    bind.Pack.pack(m.dug, mut out.items)
+    bind.Pack.pack(m.notes, mut out.items)
+}
+
+/// Plots are found again by the names of their pads.
+pub fn Mines.load(mut m: Mines, bytes: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    m.plots = []
+    let count: u64 = bind.Pack.unpack(bytes, mut r)?
+    for _i in 0..count {
+        let id: str = bind.Pack.unpack(bytes, mut r)?
+        let p: Plot = bind.Pack.unpack(bytes, mut r)?
+        let .Some(pad) = m.t.pads.find_index({ q => q.id == id }) else { continue }
+        p.pad = pad
+        m.plots.push(p)
+    }
+    m.access = bind.Pack.unpack(bytes, mut r)?
+    m.sheds = bind.Pack.unpack(bytes, mut r)?
+    m.sections = bind.Pack.unpack(bytes, mut r)?
+    m.dug = bind.Pack.unpack(bytes, mut r)?
+    m.notes = bind.Pack.unpack(bytes, mut r)?
+}
+// ---- money ----
+
+pub fn Mines.has(m: Mines, account: str) -> i64 { match m.purses.lookup_str(account) { .Some(p) => p.has, .None => 0 } }
+
+fn Mines.here(m: Mines, account: str) -> bool { match m.purses.lookup_str(account) { .Some(p) => p.here, .None => false } }
+
+fn Mines.on_shift(m: Mines, account: str) -> bool { match m.purses.lookup_str(account) { .Some(p) => !p.here && p.shift, .None => false } }
+
+fn Mines.pay(mut m: Mines, account: str, amount: i64, why: str) -> bool {
+    let has = m.has(account)
+    if has < amount { return false }
+    m.purses.insert(account.clone(), Purse { has: has - amount, here: m.here(account), shift: m.on_shift(account) })
+    m.bills.push(Bill { account: account.clone(), amount: amount, why: why.clone() })
+    true
+}
+
+// ---- access and plots ----
+
+pub fn Mines.may_enter(m: Mines, account: str, mine: u64) -> bool { m.access.any({ a => a.mine == mine && a.account == account }) }
+
+fn Mines.admit(mut m: Mines, account: str, mine: u64) { if !m.may_enter(account, mine) { m.access.push(Pass { account: account.clone(), mine: mine }) } }
+
+pub fn Mines.buy_access(mut m: Mines, account: str, mine: u64) -> str {
+    let name = m.t.mines[mine].name.clone()
+    if m.may_enter(account, mine) { return "Already has access to $name." }
+    let price = m.t.mines[mine].access_price()
+    if !m.pay(account, price, "Site access: $name") { return "Not enough money (${ic_core.money(price)})." }
+    m.admit(account, mine)
+    "Access to $name bought. Now buy or rent a plot."
+}
+
+pub fn Mines.plot_of(m: Mines, pad: u64) -> Option<u64> { m.plots.find_index({ p => p.pad == pad }) }
+
+/// The plot whose claim desk stands there.
+pub fn Mines.desk_at(m: Mines, at: ic_work.Pos) -> Option<u64> { m.plots.find_index({ p => m.t.pads[p.pad].desk() == at }) }
+
+/// How many of it the rack in a claim desk still takes: battery packs, and tools for the crew.
+pub fn Mines.rack_room(m: Mines, i: u64, item: str) -> i64 {
+    if item == PACK { std.num.max(0, RACK_PACKS - m.plots[i].packs) } else if m.t.tool(item) is .Some(_) { (RACK_TOOLS - std.num.min(RACK_TOOLS, m.plots[i].tools.len())).to_i64() } else { 0 }
+}
+
+/// Who owns land at a mine has its access too. Made on the spot for a plot that has none, and again when it changed hands.
+pub fn Mines.owned(mut m: Mines, pad: u64, account: str, payer: u64) {
+    m.admit(account, m.t.pads[pad].mine)
+    if m.plot_of(pad) is .Some(i) {
+        if m.plots[i].account != account {
+            m.plots[i].account = account.clone()
+            m.plots[i].payer = payer
+            m.plots[i].plan = fresh_plan()
+            m.plots[i].route = Route {}
+        }
+        return
+    }
+    m.plots.push(Plot { pad: pad, account: account.clone(), payer: payer, rented: false, rent_until: 0, crew: ic_people.MineCrew.new(), tools: [], packs: 0, robot_loads: 0, halt: .None, last: [], last_at: 0,
+        plan: fresh_plan(), route: Route {}, told: .None, warned: -1 })
+}
+
+fn fresh_plan() -> Plan { Plan { supply: false, buy_tools: false, limit: 1000, day: -1, spent: 0, problem: "" } }
+
+/// Robots, packs and tools of a plot leave it: whoever sells it or ends its rent gets them in hand.
+pub fn Mines.strip(mut m: Mines, i: u64) -> (Vec<Goods>, Vec<Tool>) {
+    let out: Vec<Goods> = []
+    add_goods(mut out, ROBOT, m.plots[i].crew.robots.to_i64())
+    add_goods(mut out, PACK, m.plots[i].packs)
+    m.plots[i].crew.robots = 0
+    m.plots[i].packs = 0
+    (out, std.mem.replace(mut m.plots[i].tools, []))
+}
+
+/// The plot is given up: what is still in it goes to the account's part of the warehouse.
+pub fn Mines.give_up(mut m: Mines, pad: u64) {
+    let .Some(i) = m.plot_of(pad) else { return }
+    let mine = m.t.pads[pad].mine
+    let account = m.plots[i].account.clone()
+    let s = m.section(account, mine)
+    let (goods, tools) = m.strip(i)
+    for g in goods { add_goods(mut m.sections[s].goods, g.item, g.count) }
+    for t in tools { m.sections[s].tools.push(t.clone()) }
+    let _ = m.plots.try_remove(i)
+}
+
+/// Rents a plot nobody has: the first day is paid now. The host signs the deed when this says "".
+pub fn Mines.rent(mut m: Mines, pad: u64, account: str, payer: u64, now: i64) -> str {
+    let mine = m.t.pads[pad].mine
+    let name = m.t.mines[mine].name.clone()
+    if !m.may_enter(account, mine) { return "Buy access to $name first." }
+    let rent = m.t.mines[mine].rent_price()
+    if !m.pay(account, rent, "Plot rent: $name") { return "Not enough money (${ic_core.money(rent)})." }
+    m.owned(pad, account, payer)
+    let i = m.plots.len() - 1
+    m.plots[i].rented = true
+    m.plots[i].rent_until = now / DAY + 1
+    ""
+}
+
+// ---- the warehouse ----
+
+pub fn Mines.section(mut m: Mines, account: str, mine: u64) -> u64 {
+    for i in 0..m.sections.len() { if m.sections[i].mine == mine && m.sections[i].account == account { return i } }
+    m.sections.push(Section { account: account.clone(), mine: mine, goods: [], tools: [] })
+    m.sections.len() - 1
+}
+
+/// Plots, access, goods and tools of a company that closes go to its heir.
+pub fn Mines.company_passes(mut m: Mines, from: str, to: str, heir: u64) {
+    for p in mut m.plots {
+        if p.account != from { continue }
+        p.account = to.clone()
+        p.payer = heir
+    }
+    for a in m.access.filter({ a => a.account == from }) { if !m.access.any({ b => b.account == to && b.mine == a.mine }) { m.access.push(Pass { account: to.clone(), mine: a.mine }) } }
+    m.access.retain { a => a.account != from }
+    let left = m.sections.filter { s => s.account == from }
+    m.sections.retain { s => s.account != from }
+    for s in left {
+        let at = m.section(to, s.mine)
+        for x in s.goods { add_goods(mut m.sections[at].goods, x.item, x.count) }
+        for x in s.tools { m.sections[at].tools.push(x.clone()) }
+    }
+    for n in mut m.notes { if n.account == from { n.account = to.clone() } }
+}
+
+pub fn add_goods(mut list: Vec<Goods>, item: str, count: i64) {
+    if count <= 0 { return }
+    for g in mut list {
+        if g.item == item {
+            g.count += count
+            return
+        }
+    }
+    list.push(Goods { item: item.clone(), count: count })
+}
+
+/// How many of it lie in one place.
+pub fn pile(item: str) -> i64 { if item == ROBOT { 8 } else { 64 } }
+
+fn stacks(list: Vec<Goods>) -> i64 {
+    let n: i64 = 0
+    for g in list { n += (g.count + pile(g.item) - 1) / pile(g.item) }
+    n
+}
+
+pub fn Section.used(s: Section) -> i64 { stacks(s.goods) + s.tools.len().to_i64() }
+
+/// Pages of a chest's size the warehouse shows, those over its room too while something lies there.
+pub fn Mines.shelves(m: Mines, s: u64) -> i64 { (std.num.max(m.t.mines[m.sections[s].mine].room(), m.sections[s].used()) + SHELF - 1) / SHELF }
+
+/// Which goods lie on stack `k` and how many of them, or which single thing; a count of 0 is an empty place.
+fn Section.place(s: Section, k: i64) -> (u64, i64, bool) {
+    let left = k
+    for i in 0..s.goods.len() {
+        let n = (s.goods[i].count + pile(s.goods[i].item) - 1) / pile(s.goods[i].item)
+        if left < n { return (i, std.num.min(pile(s.goods[i].item), s.goods[i].count - left * pile(s.goods[i].item)), false) }
+        left -= n
+    }
+    if left < s.tools.len().to_i64() { (left.to_u64(), 1, true) } else { (0, 0, false) }
+}
+
+pub fn Section.stack(s: Section, k: i64) -> (i64, Tool) {
+    let (i, n, single) = s.place(k)
+    if n == 0 { (0, Tool { item: "", worn: 0 }) } else if single { (1, s.tools[i].clone()) } else { (n, Tool { item: s.goods[i].item.clone(), worn: 0 }) }
+}
+
+/// Puts this in place of stack `k`. What is alike moves together, so it may show elsewhere.
+pub fn Section.lay(mut s: Section, k: i64, count: i64, one: Tool, single: bool) {
+    let (i, n, was) = s.place(k)
+    if n > 0 && was { let _ = s.tools.try_remove(i) } else if n > 0 {
+        s.goods[i].count -= n
+        if !single && count > 0 && s.goods[i].item == one.item {
+            s.goods[i].count += count
+            return
+        }
+        if s.goods[i].count == 0 { let _ = s.goods.try_remove(i) }
+    }
+    if count <= 0 { return }
+    if single { s.tools.push(one.clone()) } else { add_goods(mut s.goods, one.item, count) }
+}
+
+pub fn Mines.store(m: Mines, account: str, mine: u64) -> Option<Section> {
+    for s in m.sections { if s.mine == mine && s.account == account { return .Some(s.clone()) } }
+    .None
+}
+
+/// Takes goods out of the warehouse, as many as there are.
+pub fn Mines.take(mut m: Mines, account: str, mine: u64, item: str, count: i64) -> i64 {
+    let s = m.section(account, mine)
+    let took: i64 = 0
+    for g in mut m.sections[s].goods {
+        if g.item == item {
+            took = std.num.min(count, g.count)
+            g.count -= took
+        }
+    }
+    m.sections[s].goods.retain({ g => g.count > 0 })
+    took
+}
+
+/// Would the load go into the section as it is?
+fn Mines.fits(m: Mines, s: u64, mine: u64, load: Vec<Goods>) -> bool {
+    let all = m.sections[s].goods.clone()
+    for g in load { add_goods(mut all, g.item, g.count) }
+    stacks(all) + m.sections[s].tools.len().to_i64() <= m.t.mines[mine].room()
+}
+
+// ---- work ----
+
+/// What one worker brings up in a day.
+pub fn Mine.haul(m: Mine, units: i64, seed: i64) -> Vec<Goods> {
+    let out: Vec<Goods> = []
+    let total: u64 = 0
+    for o in m.ores { total += o.1 }
+    if total == 0 { return out }
+    let rng = ic_core.Rng.new(seed)
+    let stone = if m.quarry { 0.25 } else { 0.30 }
+    for _i in 0..units {
+        if rng.next_f64() < stone {
+            add_goods(mut out, m.rock, 1)
+            continue
+        }
+        let k = rng.next_int(total)
+        let at: u64 = 0
+        while k >= m.ores[at].1 {
+            k -= m.ores[at].1
+            at += 1
+        }
+        let rare = m.rare != "" && rng.next_int(40) == 0
+        add_goods(mut out, if rare { m.rare } else { m.ores[at].0 }, 1)
+    }
+    out
+}
+
+pub fn Mines.tool_factor(m: Mines, i: u64) -> f64 {
+    let best = 1.0
+    for t in m.plots[i].tools { if m.t.tool(t.item) is .Some(k) { best = std.num.max(best, m.t.tools[k].factor) } }
+    best
+}
+
+/// Each load wears the best tool that wears at all by one; a worn out one is gone.
+fn Mines.wear(mut m: Mines, i: u64) {
+    let best = 1.0
+    let which: Option<u64> = .None
+    let uses: i64 = 0
+    for n in 0..m.plots[i].tools.len() {
+        let .Some(k) = m.t.tool(m.plots[i].tools[n].item) else { continue }
+        if m.t.tools[k].uses > 0 && m.t.tools[k].factor > best {
+            best = m.t.tools[k].factor
+            uses = m.t.tools[k].uses
+            which = .Some(n)
+        }
+    }
+    let .Some(n) = which else { return }
+    m.plots[i].tools[n].worn += 1
+    if m.plots[i].tools[n].worn >= uses { let _ = m.plots[i].tools.try_remove(n) }
+}
+
+pub fn Mines.list_price(m: Mines, item: str) -> i64 { m.t.prices.lookup_str(item) ?? 0 }
+
+fn Mines.dug_now(m: Mines, who: u64, now: i64) -> i64 {
+    for d in m.dug { if d.who == who && d.hour == now / HOUR { return d.value } }
+    0
+}
+
+fn Mines.count_dug(mut m: Mines, who: u64, now: i64, value: i64) {
+    let hour = now / HOUR
+    m.dug.retain({ d => d.hour >= hour })
+    for d in mut m.dug {
+        if d.who == who {
+            d.value += value
+            return
+        }
+    }
+    m.dug.push(Dug { who: who, hour: hour, value: value })
+}
+
+/// One step of every plot, call it every `MINE_STEP` ticks. Nothing is made up for time nobody of the account was there.
+pub fn Mines.step(mut m: Mines, staff: ic_people.Tables, now: i64) {
+    let i = m.plots.len()
+    while i > 0 {
+        i -= 1
+        let away = m.on_shift(m.plots[i].account)
+        let here = away || m.here(m.plots[i].account)
+        if m.plots[i].rented && !m.rent_step(i, here, away, now) { continue }
+        if !here || away && m.plots[i].rented && now / DAY >= m.plots[i].rent_until { continue }
+        let tool = m.tool_factor(i)
+        if m.plots[i].crew.step(tool, away) { m.load_up(staff, i, now) }
+    }
+}
+
+/// Takes the rent of a new day. False when the plot is lost.
+fn Mines.rent_step(mut m: Mines, i: u64, here: bool, away: bool, now: i64) -> bool {
+    let day = now / DAY
+    let pad = m.plots[i].pad
+    let account = m.plots[i].account.clone()
+    let mine = m.t.pads[pad].mine
+    let name = m.t.mines[mine].name.clone()
+    let rent = m.t.mines[mine].rent_price()
+    if day < m.plots[i].rent_until {
+        if here && m.has(account) < rent && m.plots[i].warned != day {
+            m.plots[i].warned = day
+            m.notes.push(Note { account: account, text: "Plot rent at $name (${ic_core.money(rent)}) is due at the next game day and the account is short. Without it the rent ends." })
+        }
+        return true
+    }
+    if here {
+        if m.pay(account, rent, "Plot rent: $name") {
+            m.plots[i].rent_until = day + 1
+            return true
+        }
+        // The crew waits for money, the rent is not ended behind the tenant's back.
+        if away { return true }
+    } else if day - m.plots[i].rent_until < AWAY_DAYS { return true }
+    m.notes.push(Note { account: account.clone(), text: "Your plot rent at $name ended (${if here { "not paid" } else { "away too long" }}). The miners left. ${m.plots[i].crew.robots} mining robots and ${m.plots[i].tools.len().to_i64() + m.plots[i].packs} tools or battery packs are in your warehouse section there, with your ore." })
+    m.give_up(pad)
+    m.ended.push(pad)
+    false
+}
+
+/// Buys what the next load needs, up to the daily limit.
+fn Mines.shop_for(mut m: Mines, i: u64, now: i64) {
+    if !m.plots[i].plan.supply && !m.plots[i].plan.buy_tools { return }
+    let day = now / DAY
+    if m.plots[i].plan.day != day {
+        m.plots[i].plan.day = day
+        m.plots[i].plan.spent = 0
+    }
+    m.plots[i].plan.problem = ""
+    let account = m.plots[i].account.clone()
+    let name = m.t.mines[m.t.pads[m.plots[i].pad].mine].name.clone()
+    let limit = m.plots[i].plan.limit
+    if m.plots[i].plan.supply {
+        let robots = m.plots[i].crew.robots.to_i64()
+        let need = if robots == 0 { 0 } else { (m.plots[i].robot_loads + robots - 1) / PACK_LOADS }
+        while m.plots[i].packs < need {
+            if m.plots[i].plan.spent + m.plots[i].shop.pack > limit {
+                m.plots[i].plan.problem = "Keep it supplied reached its daily limit of ${ic_core.money(limit)}."
+                return
+            }
+            if !m.pay(account, m.plots[i].shop.pack, "Battery pack: $name") {
+                m.plots[i].plan.problem = "Keep it supplied could not pay for a battery pack."
+                return
+            }
+            m.plots[i].packs += 1
+            m.plots[i].plan.spent += m.plots[i].shop.pack
+        }
+    }
+    if !m.plots[i].plan.buy_tools || m.tool_factor(i) > 1.0 || m.plots[i].tools.len() >= RACK_TOOLS { return }
+    if m.plots[i].plan.spent + m.plots[i].shop.jackhammer > limit {
+        m.plots[i].plan.problem = "A jackhammer (${ic_core.money(m.plots[i].shop.jackhammer)}) does not fit the daily limit of ${ic_core.money(limit)}."
+    } else if m.pay(account, m.plots[i].shop.jackhammer, "Jackhammer: $name") {
+        m.plots[i].tools.push(Tool { item: JACKHAMMER, worn: 0 })
+        m.plots[i].plan.spent += m.plots[i].shop.jackhammer
+    } else { m.plots[i].plan.problem = "Keep it supplied could not pay for a jackhammer." }
+}
+
+/// A day of work is full: every worker's load comes up, is paid for and goes to the warehouse.
+fn Mines.load_up(mut m: Mines, staff: ic_people.Tables, i: u64, now: i64) {
+    m.shop_for(i, now)
+    let pad = m.plots[i].pad
+    let mine = m.t.pads[pad].mine
+    let account = m.plots[i].account.clone()
+    let payer = m.plots[i].payer
+    let s = m.section(account, mine)
+    let seed = ic_core.java_hash(m.t.pads[pad].id) * 31 + now * 7
+    let all: Vec<Goods> = []
+    let halt: Halt = .None
+    let n: i64 = 0
+    for part in m.plots[i].crew.day(staff, m.t.mines[mine].quarry) {
+        let load = m.t.mines[mine].haul(part.units, seed + n)
+        n += 1
+        let value: i64 = 0
+        for g in load { value += m.list_price(g.item) * g.count }
+        if value > HOUR_CAP - m.dug_now(payer, now) {
+            halt = .Limit
+            break
+        }
+        if !m.fits(s, mine, load) {
+            halt = .Full
+            break
+        }
+        if part.robot {
+            if m.plots[i].robot_loads >= PACK_LOADS {
+                if m.plots[i].packs == 0 {
+                    halt = .Battery
+                    continue
+                }
+                m.plots[i].packs -= 1
+                m.plots[i].robot_loads -= PACK_LOADS
+            }
+            m.plots[i].robot_loads += 1
+        } else if !m.pay(account, part.wage, "Miner wages: ${m.t.mines[mine].name}") {
+            halt = .Unpaid
+            continue
+        }
+        for g in load {
+            add_goods(mut m.sections[s].goods, g.item, g.count)
+            add_goods(mut all, g.item, g.count)
+        }
+        m.count_dug(payer, now, value)
+        m.wear(i)
+    }
+    if !all.is_empty() {
+        m.plots[i].last = all.clone()
+        m.plots[i].last_at = now
+    }
+    m.plots[i].halt = halt
+    if halt != .None && halt != m.plots[i].told { m.notes.push(Note { account: account.clone(), text: "[Mine] ${m.t.mines[mine].name} stopped: ${halt.text()}. ${halt.cure()} (claim desk or My Businesses)." }) }
+    m.plots[i].told = halt
+    m.plots[i].route.note = ""
+    let out: Vec<Goods> = []
+    for g in all {
+        match m.plots[i].route.mode_of(g.item) {
+            .Keep => {},
+            .Sell => out.push(Goods { item: g.item.clone(), count: m.take(account, mine, g.item, g.count) }),
+            .Deliver => add_goods(mut m.plots[i].route.owed, g.item, g.count),
+            // Stone, coal and gems are not for the mill: they stay.
+            .Mill => if is_melt(g.item) { add_goods(mut m.plots[i].route.to_mill, g.item, g.count) },
+        }
+    }
+    m.plots[i].route.forget_others()
+    // What waited for room is tried again with each load.
+    m.plots[i].route.due = !m.plots[i].route.owed.is_empty() || !m.plots[i].route.to_mill.is_empty()
+    if !m.plots[i].route.due { m.plots[i].route.told = false }
+    if !out.is_empty() { m.sales.push((i, out)) }
+}
+
+fn Halt.cure(h: Halt) -> str {
+    match h {
+        .Full => "Sell or deliver the stock", .Battery => "Buy battery packs or switch on Keep it supplied", .Unpaid => "Put money in the account",
+        .Limit => "It starts again in the next real hour; nothing to do", .None => "",
+    }
+}
+
+// ---- orders of the owner ----
+
+/// A stop that has been mended is not shown any longer.
+pub fn Mines.mended(mut m: Mines, staff: ic_people.Tables, i: u64) {
+    let p = m.plots[i]
+    let mine = m.t.pads[p.pad].mine
+    let gone = match p.halt {
+        .Battery => p.packs > 0 || p.crew.robots == 0,
+        .Full => match m.store(p.account, mine) { .Some(s) => s.used() < m.t.mines[mine].room(), .None => true },
+        .Unpaid => m.has(p.account) >= ic_people.worker_wage(staff, "miner") * p.crew.miners.to_i64(),
+        _ => false,
+    }
+    if gone { m.plots[i].halt = .None }
+}
+
+/// Sets robots to work: `own` the player hands over, the others are bought. Gives how many of their own were taken, and what to say.
+pub fn Mines.add_robots(mut m: Mines, i: u64, wanted: i64, own: i64, agreed: i64) -> (i64, str) {
+    let n = std.num.min(wanted, (MAX_ROBOTS - m.plots[i].crew.robots).to_i64())
+    if n <= 0 { return (0, "This claim already runs $MAX_ROBOTS robots.") }
+    let mine = std.num.min(n, own)
+    let buy = n - mine
+    let price = m.plots[i].shop.robot * buy
+    let bought: i64 = 0
+    if buy > 0 {
+        if agreed != price && mine == 0 { return (0, "The price is now ${ic_core.money(price)}. Press again to agree.") }
+        let account = m.plots[i].account.clone()
+        if agreed == price {
+            if m.pay(account, price, "$buy mining robots: ${m.t.mines[m.t.pads[m.plots[i].pad].mine].name}") { bought = buy }
+            else if mine == 0 { return (0, "Not enough money (${ic_core.money(price)}).") }
+        }
+    }
+    m.plots[i].crew.robots += (mine + bought).to_u32()
+    let paid = if bought > 0 { ", $bought bought for ${ic_core.money(price)}" } else { "" }
+    (mine, "${mine + bought} robots set to work (${m.plots[i].crew.robots}/$MAX_ROBOTS)$paid. Robots need battery packs.")
+}
+
+pub fn Mines.buy_pack(mut m: Mines, i: u64) -> str {
+    if m.rack_room(i, PACK) == 0 { return "The claim desk has no room for another battery pack." }
+    let account = m.plots[i].account.clone()
+    if !m.pay(account, m.plots[i].shop.pack, "Battery pack: ${m.t.mines[m.t.pads[m.plots[i].pad].mine].name}") { return "Not enough money (${ic_core.money(m.plots[i].shop.pack)})." }
+    m.plots[i].packs += 1
+    "One battery pack is in the claim desk."
+}
+
+/// Items a day of the whole crew brings up.
+pub fn Mines.per_day(m: Mines, i: u64) -> i64 {
+    let quarry = m.t.mines[m.t.pads[m.plots[i].pad].mine].quarry
+    let (miner, robot) = if quarry { (48u32, 72u32) } else { (36u32, 54u32) }
+    round((m.plots[i].crew.miners * miner + m.plots[i].crew.robots * robot).to_f64() * m.tool_factor(i))
+}
+
+/// Days the battery packs still last, -1 without robots.
+pub fn Mines.packs_last(m: Mines, i: u64) -> i64 {
+    let robots = m.plots[i].crew.robots.to_i64()
+    if robots == 0 { -1 } else { (std.num.max(0, PACK_LOADS - m.plots[i].robot_loads) + PACK_LOADS * m.plots[i].packs) / robots }
+}

@@ -1,0 +1,385 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Forts are planned in cells of 8 by 8 blocks. The wall runs through the outermost cells of the land (or one cell further
+// in), and every cell it passes is a stretch that can hold a wall, a gate, a tower or a gun. This file knows the land and
+// says what can stand where, and why not. Texts and limits are the original's (FortGrid).
+
+pub const CELL: i64 = 8
+const MID: i64 = 4
+/// Footing under a wall, depth of water it stands in, ground above its floor, and the step to the next stretch.
+const MOST_FOOTING: i64 = 5
+const MOST_WATER: i64 = 5
+const MOST_BURIED: i64 = 3
+const MOST_STEP: i64 = 6
+/// How far outside and inside a gate the way must be open.
+pub const GATE_WAY: i64 = 8
+
+// Sides count clockwise from north.
+const DX: [i64; 4] = [0, 1, 0, -1]
+const DZ: [i64; 4] = [-1, 0, 1, 0]
+
+fn right(side: i64) -> i64 { (side + 1) & 3 }
+fn left(side: i64) -> i64 { (side + 3) & 3 }
+fn back(side: i64) -> i64 { (side + 2) & 3 }
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Cell { pub x: i64, pub z: i64 }
+
+pub fn Cell.step(c: Cell, side: i64) -> Cell { Cell { x: c.x + DX[side.to_u64()], z: c.z + DZ[side.to_u64()] } }
+
+/// Land as whole cells: a rectangle with a mark on each cell that belongs to it.
+pub struct Yard { pub x0: i64, pub z0: i64, pub w: i64, pub d: i64, owned: Vec<bool> }
+
+/// The cells that lie wholly inside the block rectangles (x0, z0, x1, z1), all corners included.
+pub fn Yard.new(areas: Vec<(i64, i64, i64, i64)>) -> Yard {
+    if areas.len() == 0 { return Yard { x0: 0, z0: 0, w: 0, d: 0, owned: [] } }
+    let (x0, z0, x1, z1) = (areas[0].0 >> 3, areas[0].1 >> 3, areas[0].2 >> 3, areas[0].3 >> 3)
+    for a in areas {
+        x0 = std.num.min(x0, a.0 >> 3)
+        z0 = std.num.min(z0, a.1 >> 3)
+        x1 = std.num.max(x1, a.2 >> 3)
+        z1 = std.num.max(z1, a.3 >> 3)
+    }
+    let y = Yard { x0: x0, z0: z0, w: x1 - x0 + 1, d: z1 - z0 + 1, owned: [] }
+    for z in z0..z1 + 1 {
+        for x in x0..x1 + 1 {
+            y.owned.push(areas.any({ a => x * CELL >= a.0 && x * CELL + 7 <= a.2 && z * CELL >= a.1 && z * CELL + 7 <= a.3 }))
+        }
+    }
+    y
+}
+
+fn Yard.slot(y: Yard, c: Cell) -> Option<u64> {
+    if c.x < y.x0 || c.z < y.z0 || c.x >= y.x0 + y.w || c.z >= y.z0 + y.d { return .None }
+    .Some(((c.z - y.z0) * y.w + c.x - y.x0).to_u64())
+}
+
+pub fn Yard.has(y: Yard, c: Cell) -> bool { match y.slot(c) { .Some(i) => y.owned[i], .None => false } }
+
+fn Yard.cell(y: Yard, i: u64) -> Cell { Cell { x: y.x0 + i.to_i64() % y.w, z: y.z0 + i.to_i64() / y.w } }
+
+/// Every cell of the land, from the north-west, row by row.
+pub fn Yard.cells(y: Yard) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    for i in 0..y.owned.len() { if y.owned[i] { out.push(y.cell(i)) } }
+    out
+}
+
+/// The land `depth` cells in from every edge. Parts thinner than two cells are dropped, as a ring needs two.
+fn Yard.inset(y: Yard, depth: i64) -> Yard {
+    let deep = Yard { x0: y.x0, z0: y.z0, w: y.w, d: y.d, owned: Vec.filled<bool>(y.owned.len(), false) }
+    let out = Yard { x0: y.x0, z0: y.z0, w: y.w, d: y.d, owned: Vec.filled<bool>(y.owned.len(), false) }
+    for i in 0..y.owned.len() {
+        let c = y.cell(i)
+        let all = y.owned[i]
+        for dz in -depth..depth + 1 { for dx in -depth..depth + 1 { all = all && y.has(Cell { x: c.x + dx, z: c.z + dz }) } }
+        deep.owned[i] = all
+    }
+    for i in 0..deep.owned.len() {
+        let c = deep.cell(i)
+        let four = [c, c.step(1), c.step(2), c.step(1).step(2)]
+        if four.any({ q => !deep.has(q) }) { continue }
+        for q in four { if deep.slot(q) is .Some(at) { out.owned[at] = true } }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Bend { Straight, CornerOut, CornerIn }
+
+/// One cell of a wall. Numbers count from 1 over all rings; `from` and `to` are the sides of the stretches before and after.
+@derive(Copy, Eq)
+pub struct Stretch { pub number: i64, pub ring: u64, pub cell: Cell, pub from: i64, pub to: i64 }
+
+pub fn Stretch.bend(s: Stretch) -> Bend {
+    let travel = back(s.from)
+    if s.to == travel { .Straight } else if s.to == right(travel) { .CornerOut } else { .CornerIn }
+}
+
+/// The side that faces out; on a corner that of the arm going on.
+pub fn Stretch.outward(s: Stretch) -> i64 { left(s.to) }
+
+/// The cell behind the wall: the next one inward, on a corner the one across.
+pub fn Stretch.behind(s: Stretch) -> Cell {
+    if s.bend() == .Straight { s.cell.step(right(s.to)) } else { s.cell.step(right(back(s.from))).step(right(s.to)) }
+}
+
+/// The columns of the wall in walking order, from edge to middle to edge. Stretches side by side meet block to block.
+pub fn Stretch.line(s: Stretch) -> Vec<(i64, i64)> {
+    let out = arm(s.cell, s.from)
+    out.reverse()
+    let on = arm(s.cell, s.to)
+    for i in 1..on.len() { out.push(on[i]) }
+    out
+}
+
+/// From the middle of the cell to its edge on one side.
+fn arm(c: Cell, side: i64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    let x = c.x * CELL + MID
+    let z = c.z * CELL + MID
+    while x >> 3 == c.x && z >> 3 == c.z {
+        out.push((x, z))
+        x += DX[side.to_u64()]
+        z += DZ[side.to_u64()]
+    }
+    out
+}
+
+/// The rings of the land, each clockwise round the outside from its north-west cell: one for every separate piece of
+/// land and one for every hole. `depth` 0 is the outermost ring, 1 one cell further in.
+pub fn Yard.rings(y: Yard, depth: i64) -> Vec<Vec<Stretch>> {
+    let land = if depth <= 0 { y.inset(0) } else { y.inset(depth) }
+    if depth <= 0 { land.owned = y.owned.clone() }
+    // A bit for each side whose edge was walked.
+    let walked = Vec.filled<i64>(land.owned.len(), 0)
+    let loops: Vec<Vec<Cell>> = []
+    for i in 0..land.owned.len() {
+        if !land.owned[i] { continue }
+        for start in 0..4i64 {
+            // Whoever walks along an edge has the outside on their left.
+            if land.has(land.cell(i).step(left(start))) || walked[i] & (1i64 << start) != 0 { continue }
+            let round = land.walk(land.cell(i), start, mut walked)
+            if round.len() >= 4 { loops.push(from_first(round)) }
+        }
+    }
+    loops.sort_by { a, b => if a[0].z != b[0].z { a[0].z.cmp(b[0].z) } else { a[0].x.cmp(b[0].x) } }
+    let out: Vec<Vec<Stretch>> = []
+    let number = 1i64
+    for r in 0..loops.len() {
+        let l = loops[r].clone()
+        let ring: Vec<Stretch> = []
+        for i in 0..l.len() {
+            ring.push(Stretch { number: number, ring: r, cell: l[i], from: side_to(l[i], l[(i + l.len() - 1) % l.len()]), to: side_to(l[i], l[(i + 1) % l.len()]) })
+            number += 1
+        }
+        out.push(ring)
+    }
+    out
+}
+
+/// Once round the edge that starts at `first` in direction `start`.
+fn Yard.walk(land: Yard, first: Cell, start: i64, mut walked: Vec<i64>) -> Vec<Cell> {
+    let round: Vec<Cell> = []
+    let c = first
+    let side = start
+    loop {
+        if land.slot(c) is .Some(at) { walked[at] = walked[at] | (1i64 << side) }
+        if round.len() == 0 || round[round.len() - 1] != c { round.push(c) }
+        let ahead = c.step(side)
+        if !land.has(ahead) { side = right(side) }
+        else if !land.has(ahead.step(left(side))) { c = ahead }
+        else {
+            // An inner corner goes through the cell between.
+            round.push(ahead)
+            c = ahead.step(left(side))
+            side = left(side)
+        }
+        if c == first && side == start { break }
+    }
+    if round.len() > 1 && round[0] == round[round.len() - 1] { round.truncate(round.len() - 1) }
+    round
+}
+
+/// The same round, begun at its north-west cell.
+fn from_first(round: Vec<Cell>) -> Vec<Cell> {
+    let best: u64 = 0
+    for i in 1..round.len() {
+        let (a, b) = (round[i], round[best])
+        if a.z < b.z || (a.z == b.z && a.x < b.x) { best = i }
+    }
+    let out: Vec<Cell> = []
+    for i in 0..round.len() { out.push(round[(best + i) % round.len()]) }
+    out
+}
+
+fn side_to(from: Cell, to: Cell) -> i64 {
+    for side in 0..4i64 { if from.step(side) == to { return side } }
+    0
+}
+
+// ---- what a cell can hold ----
+
+/// Saves keep the place in this list: new ones go at the end.
+@derive(Copy, Eq, bind.Pack)
+pub enum FortPiece { Nothing, Wall, VehicleGate, Checkpoint, CornerTower, Watchtower, Gun, Floodlight, Camera, Bunker, CommandPost, AmmoDump, Barracks }
+
+/// What goes on the wall, and what goes inside it, in the order of the screen.
+pub const ON_WALL: [FortPiece; 9] = [.Wall, .VehicleGate, .Checkpoint, .CornerTower, .Watchtower, .Gun, .Floodlight, .Camera, .Nothing]
+pub const IN_YARD: [FortPiece; 7] = [.Watchtower, .Gun, .Bunker, .CommandPost, .AmmoDump, .Barracks, .Nothing]
+
+pub fn FortPiece.label(p: FortPiece) -> str {
+    match p {
+        .Nothing => "Nothing", .Wall => "Wall", .VehicleGate => "Vehicle gate", .Checkpoint => "Checkpoint", .CornerTower => "Corner tower",
+        .Watchtower => "Watchtower", .Gun => "Gun position", .Floodlight => "Floodlight", .Camera => "Camera", .Bunker => "Bunker",
+        .CommandPost => "Command post", .AmmoDump => "Ammo dump", .Barracks => "Barracks",
+    }
+}
+
+/// Cells east and south that a piece inside the wall takes.
+pub fn FortPiece.size(p: FortPiece) -> (i64, i64) {
+    match p { .Bunker => (2, 1), .CommandPost | .AmmoDump | .Barracks => (2, 2), _ => (1, 1) }
+}
+
+/// Whether a piece on the wall also takes the cell behind it.
+pub fn FortPiece.needs_behind(p: FortPiece) -> bool { p == .Checkpoint || p == .CornerTower || p == .Watchtower || p == .Gun }
+
+/// What keeps a crew from one column of blocks.
+@derive(Copy, Eq)
+pub enum Bar { Free, Busy, Armed, Building(u64), Placed(i64) }
+
+/// The topmost natural ground (the bed, under water), the depth of water on it, and what is in the way.
+@derive(Copy, Eq)
+pub struct Column { pub bed: i64, pub water: i64, pub bar: Bar }
+
+/// The columns of a rectangle of blocks; `names` are those of the buildings.
+pub struct Survey { pub x0: i64, pub z0: i64, pub w: i64, pub d: i64, pub columns: Vec<Column>, pub names: Vec<str> }
+
+/// A column outside counts as a cliff: nothing is built on what nobody looked at.
+pub fn Survey.at(s: Survey, x: i64, z: i64) -> Column {
+    if x < s.x0 || z < s.z0 || x >= s.x0 + s.w || z >= s.z0 + s.d { return Column { bed: -1000, water: 0, bar: .Free } }
+    s.columns[((z - s.z0) * s.w + x - s.x0).to_u64()]
+}
+
+/// The number of a building's name.
+pub fn Survey.name_of(mut s: Survey, name: str) -> u64 {
+    for i in 0..s.names.len() { if s.names[i] == name { return i } }
+    s.names.push(name.clone())
+    s.names.len() - 1
+}
+
+fn Column.top(c: Column) -> i64 { c.bed + c.water }
+
+const STEEP: str = "Too steep here, builders do not level ground."
+
+/// The one floor of a stretch: the middle height of the ground, or of the water, under it.
+pub fn Survey.floor(s: Survey, at: Stretch) -> i64 {
+    let tops: Vec<i64> = []
+    for q in at.line() { tops.push(s.at(q.0, q.1).top()) }
+    tops.sort()
+    tops[tops.len() / 2]
+}
+
+/// The floor of a piece inside the wall.
+pub fn Survey.yard_floor(s: Survey, at: Cell, p: FortPiece) -> i64 {
+    let (w, d) = p.size()
+    s.at(at.x * CELL + w * MID, at.z * CELL + d * MID).bed
+}
+
+/// What is in the way of a crew at one column, "" when nothing is.
+fn Survey.in_the_way(s: Survey, x: i64, z: i64) -> str {
+    match s.at(x, z).bar {
+        .Free => "",
+        .Busy => "A crew is already working here.",
+        .Armed => "Take your gun down before changing this spot.",
+        .Building(n) => "Your ${s.names[n]} is standing here.",
+        .Placed(y) => "Blocks placed by hand are here (at $x, $y, $z); clear them first.",
+    }
+}
+
+fn Survey.wall_refused(s: Survey, at: Stretch, yard: Yard, floor: i64) -> str {
+    if !yard.has(at.cell) { return "This is not your land." }
+    for q in at.line() {
+        let why = s.in_the_way(q.0, q.1)
+        if why != "" { return why }
+        let c = s.at(q.0, q.1)
+        if c.water > MOST_WATER { return "Water here is too deep to stand a wall in." }
+        if floor - c.top() > MOST_FOOTING || c.top() - floor > MOST_BURIED { return STEEP.clone() }
+    }
+    ""
+}
+
+fn Survey.gate_refused(s: Survey, at: Stretch, floor: i64) -> str {
+    if at.bend() != .Straight { return "This spot is on a corner, gates go on straight stretches." }
+    let line = at.line()
+    for q in line { if s.at(q.0, q.1).water > 0 { return "Water stands in the gate, a vehicle cannot pass." } }
+    let out = at.outward()
+    for q in line {
+        // The opening is 6 wide.
+        let along = if out & 1 == 0 { q.0 - at.cell.x * CELL } else { q.1 - at.cell.z * CELL }
+        if along < 1 || along > 6 { continue }
+        for k in 0..GATE_WAY + 1 {
+            for side in [out, back(out)] {
+                let c = s.at(q.0 + DX[side.to_u64()] * k, q.1 + DZ[side.to_u64()] * k)
+                if c.water > 0 { return if side == out { "No way out: the other side is water." } else { "No way in: the ground behind the gate is water." } }
+                let rise = c.top() - floor
+                if rise > 1 || rise < -1 {
+                    return "The ground ${if side == out { "outside" } else { "inside" }} ${if rise > 0 { "rises" } else { "drops" }} ${rise.abs()} blocks, a vehicle cannot pass."
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Why a piece cannot stand on this stretch, "" when it can. `before` and `after` are the floors of the stretches on
+/// both sides; `wall` marks every cell of the rings.
+pub fn Survey.refused(s: Survey, at: Stretch, p: FortPiece, yard: Yard, wall: Vec<Cell>, before: i64, after: i64) -> str {
+    match p {
+        .Nothing => return "",
+        .Bunker | .CommandPost | .AmmoDump | .Barracks => return "This piece goes inside the wall, not on it.",
+        _ => {},
+    }
+    let floor = s.floor(at)
+    let why = s.wall_refused(at, yard, floor)
+    if why != "" { return why }
+    if (floor - before).abs() > MOST_STEP || (floor - after).abs() > MOST_STEP { return STEEP.clone() }
+    if p == .VehicleGate || p == .Checkpoint {
+        why = s.gate_refused(at, floor)
+        if why != "" { return why }
+    }
+    if p == .CornerTower && at.bend() == .Straight { return "Corner towers go on corners." }
+    if p.needs_behind() {
+        why = s.yard_refused(at.behind(), 1, 1, yard, wall)
+        if why != "" { return "The cell behind is not free: ${small(why)}" }
+    }
+    ""
+}
+
+/// One of our sentences, to go on after a colon.
+fn small(text: str) -> str {
+    let first = text[0..1].clone()
+    for (big, low) in [("T", "t"), ("A", "a"), ("Y", "y"), ("B", "b")] { if first == big { first = low.clone() } }
+    "$first${text[1..text.len()]}"
+}
+
+/// Why nothing of w by d cells can stand inside the wall with its north-west cell here, "" when it can.
+pub fn Survey.yard_refused(s: Survey, at: Cell, w: i64, d: i64, yard: Yard, wall: Vec<Cell>) -> str {
+    let low = i64.MAX
+    let high = i64.MIN
+    for j in 0..d {
+        for i in 0..w {
+            let c = Cell { x: at.x + i, z: at.z + j }
+            if !yard.has(c) { return "This is not your land." }
+            if wall.contains(c) { return "The wall stands here." }
+            for z in c.z * CELL..c.z * CELL + CELL {
+                for x in c.x * CELL..c.x * CELL + CELL {
+                    let why = s.in_the_way(x, z)
+                    if why != "" { return why }
+                    let q = s.at(x, z)
+                    if q.water > 0 { return "This spot is under water." }
+                    low = std.num.min(low, q.bed)
+                    high = std.num.max(high, q.bed)
+                }
+            }
+        }
+    }
+    if high - low > 1 { STEEP.clone() } else { "" }
+}
+
+/// Says where a ring has gaps; the numbers come in order.
+pub fn open_text(open: Vec<i64>) -> str {
+    if open.len() == 0 { return "" }
+    let out = if open.len() == 1 { "Ring open at spot " } else { "Ring open at spots " }
+    let i: u64 = 0
+    while i < open.len() {
+        let j = i
+        while j + 1 < open.len() && open[j + 1] == open[j] + 1 { j += 1 }
+        if i > 0 { out.push(", ") }
+        out.push("${open[i]}")
+        if j > i { out.push("-${open[j]}") }
+        i = j + 1
+    }
+    out.push(".")
+    out
+}

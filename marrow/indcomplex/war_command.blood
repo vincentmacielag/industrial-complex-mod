@@ -1,0 +1,386 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The edge of the war to its Command Console: the two halves of the desk, the lockdown switch, the Network Key, the
+// doors, sirens and lights of a site, and what the console's pages tell about it.
+
+const COMMAND_CONSOLE: str = "command_console"
+const LOCKDOWN_SWITCH: str = "lockdown_switch"
+/// The number of the console a Network Key is set to.
+const KEY_CONSOLE: str = "indcomplex:console"
+const SIREN_TICKS: i64 = 40
+const LOW_FUEL: i64 = 2400
+const ORDER_STATES: [str; 5] = ["planning", "blocked", "making", "loading", "shipping"]
+
+fn is_ours(block: u64, name: str) -> bool { block == content.id_hash("indcomplex", name) }
+
+fn war_state(at: ic_war.Spot, key: str) -> Option<str> needs { marrow.WorldRead } {
+    ic_host.get_state(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), key)
+}
+
+fn war_loaded(at: ic_war.Spot) -> bool needs { marrow.WorldRead } { ic_host.is_loaded(0, at.x.to_i32(), at.z.to_i32()) }
+
+/// The other half of a desk: on the right of whoever sits at the main one.
+fn desk_side(main: ic_war.Spot, facing: str) -> ic_war.Spot {
+    let (x, z) = match facing { "north" => (-1i64, 0i64), "east" => (0i64, -1i64), "south" => (1i64, 0i64), _ => (0i64, 1i64) }
+    ic_war.Spot { x: main.x + x, y: main.y, z: main.z + z }
+}
+
+/// The main half of the desk that one of whose halves stands here.
+fn desk_main(g: Game, at: ic_war.Spot) -> Option<ic_war.Spot> {
+    for c in g.camp.war.book.consoles { if c.at == at || c.side == at { return .Some(c.at) } }
+    .None
+}
+
+const DESK_ROOM: str = "The console is two blocks wide: keep the block on its right free."
+
+/// Room for the other half, on land where this player may build.
+fn desk_fits(mut g: Game, player: u32, side: ic_war.Spot) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    wall_is_free(side) && g.realty.land.refuses(who_is(g, player, key), side.x, side.z) == ""
+}
+
+fn war_console_place(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = war_spot(ev)
+    let facing = war_state(at, "facing") ?? "north"
+    let side = desk_side(at, facing)
+    let (x, y, z) = (side.x.to_i32(), side.y.to_i32(), side.z.to_i32())
+    let free = desk_fits(mut g, ev.player_id, side)
+    let half = ic_host.state_id("indcomplex:command_console[facing=$facing,half_main=side]")
+    if !free || half is .None {
+        ic_host.set_block(0, ev.x, ev.y, ev.z, 0)
+        if ev.flags & ic_host.FLAG_CREATIVE == 0 { hand_back(ev.player_id, ic_host.StackInfo { bits: item_hash(COMMAND_CONSOLE), count: 1, meta: 0 }) }
+        ic_host.say_bar(ev.player_id, DESK_ROOM)
+        return
+    }
+    ic_host.set_block(0, x, y, z, half ?? 0)
+    let who = g.trade.account(ev.player_id)
+    g.camp.war.add_console(at, side, who)
+}
+
+/// Both halves go together. The game drops the desk only for its main half.
+fn war_console_break(mut g: Game, ev: ic_host.Event, mut turn: ic_war.Turn) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = war_spot(ev)
+    let .Some(main) = desk_main(g, at) else { return }
+    let .Some(c) = g.camp.war.console_at(main) else { return }
+    let other = if at == main { g.camp.war.book.consoles[c].side } else { main }
+    let (x, y, z) = (other.x.to_i32(), other.y.to_i32(), other.z.to_i32())
+    if ic_host.block_name(0, x, y, z).contains(COMMAND_CONSOLE) { ic_host.set_block(0, x, y, z, 0) }
+    if at != main && ev.flags & ic_host.FLAG_CREATIVE == 0 {
+        drop_held(0, x, y, z, ic_host.StackInfo { bits: item_hash(COMMAND_CONSOLE), count: 1, meta: 0 })
+    }
+    g.camp.war.console_gone(main, mut turn)
+}
+
+fn war_grounds(g: Game, player: u32, key: u64, c: u64) -> ic_war.Grounds needs { marrow.WorldRead } {
+    ic_war.grounds(g.realty.land, g.camp.war.book.consoles[c].at, .Some(who_is(g, player, key)))
+}
+
+fn war_console_use(mut g: Game, ev: ic_host.Event) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(ev.player_id)
+    let .Some(main) = desk_main(g, war_spot(ev)) else { return .None }
+    let .Some(c) = g.camp.war.console_at(main) else { return .None }
+    let _ = war_boss(mut g, ev.player_id, key)
+    if !g.camp.war.book.consoles[c].open_to(war_grounds(g, ev.player_id, key, c), key) {
+        ic_host.say_bar(ev.player_id, "This console belongs to someone else.")
+        return .None
+    }
+    .Some(View { area: .War, kind: ic_war.PAGE_CONSOLE, dim: 0, x: main.x.to_i32(), y: main.y.to_i32(), z: main.z.to_i32() })
+}
+
+/// Somebody pressed a lockdown switch.
+fn war_press(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(ev.player_id)
+    let b = g.camp.war.button(war_spot(ev))
+    let id = g.camp.war.book.buttons[b].console
+    let said = "Set this switch with a Network Key first."
+    if id != 0 {
+        said = "The console is gone or too far away."
+        if g.camp.war.console(id) is .Some(c) && war_loaded(g.camp.war.book.consoles[c].at) {
+            let grounds = war_grounds(g, ev.player_id, key, c)
+            let status = war_status(g, key, c, grounds)
+            let turn = ic_war.Turn.new(realm_clock(g))
+            said = g.camp.war.press(c, grounds, status, g.trade.market.player_name(key), mut turn)
+            war_settle(mut g, turn)
+        }
+    }
+    ic_host.say_bar(ev.player_id, said)
+}
+
+// ---- the Network Key ----
+
+/// The lower half of a door, whichever was clicked.
+fn door_foot(at: ic_war.Spot) -> ic_war.Spot needs { marrow.WorldRead } {
+    if war_state(at, "half") == .Some("upper") { ic_war.Spot { y: at.y - 1, ..at } } else { at }
+}
+
+/// The garage door one of whose panels stands here.
+fn garage_at(g: Game, at: ic_war.Spot) -> Option<ic_build.Door> needs { marrow.WorldRead } {
+    if !war_loaded(at) { return .None }
+    g.build.looks.find(ic_build.Spot { dim: 0, x: at.x.to_i32(), y: at.y.to_i32(), z: at.z.to_i32() })
+}
+
+/// The one place a door goes by: the first panel of a garage door, else its lower half.
+fn door_place(g: Game, at: ic_war.Spot) -> ic_war.Spot needs { marrow.WorldRead } {
+    match garage_at(g, at) { .Some(d) => ic_war.Spot { x: d.origin.x.to_i64(), y: d.origin.y.to_i64(), z: d.origin.z.to_i64() }, .None => door_foot(at) }
+}
+
+/// A lockdown keeps this garage door shut for everybody but its owner, who clicks it.
+fn garage_held(g: Game, d: ic_build.Door) -> bool {
+    d.origin.dim == 0 && g.camp.war.holds(g.realty.land, ic_war.Spot { x: d.origin.x.to_i64(), y: d.origin.y.to_i64(), z: d.origin.z.to_i64() }) is .Some(_)
+}
+
+/// The Network Key on a console, a switch, a screen, a door, a gate or a siren. False when it is not in the hand, or for anything else.
+fn war_key(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.dim != 0 || !is_item(ev.item_hash, item_hash("network_key")) { return false }
+    let at = war_spot(ev)
+    let desk = desk_main(g, at)
+    let siren = is_ours(ev.block_hash, "alarm_siren")
+    let button = is_ours(ev.block_hash, LOCKDOWN_SWITCH)
+    if desk is .None && !siren && !button && !is_ours(ev.block_hash, WALL_PANEL) && war_state(at, "open") is .None && garage_at(g, at) is .None { return false }
+    ic_host.say_bar(ev.player_id, war_key_on(mut g, ev, desk, siren, button))
+    true
+}
+
+fn war_key_on(mut g: Game, ev: ic_host.Event, desk: Option<ic_war.Spot>, siren: bool, button: bool) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let account = g.trade.account(ev.player_id)
+    let slot = ic_host.selected_slot(ev.player_id)
+    let held = ic_host.player_stack_get(ev.player_id, slot)
+    if desk is .Some(main) {
+        let .Some(c) = g.camp.war.console_at(main) else { return "" }
+        let grounds = war_grounds(g, ev.player_id, account, c)
+        let mine = grounds.owner || (grounds.holding == "" && g.camp.war.book.consoles[c].owner == account)
+        if !mine { return "Only the owner of this console can set a key to it." }
+        if !ic_host.set_item_word(ev.player_id, slot, held, KEY_CONSOLE, g.camp.war.book.consoles[c].id.to_i32()) { return "Hold the key in your main hand." }
+        return "Key set. Now right-click doors, gates and sirens on this site."
+    }
+    let .Some(id) = ic_host.item_word(held.meta, KEY_CONSOLE) else { return "Right-click your Command Console with the key first." }
+    let .Some(c) = g.camp.war.console(id.to_u64()) else { return "That console is gone or too far away." }
+    if !war_loaded(g.camp.war.book.consoles[c].at) { return "That console is gone or too far away." }
+    let grounds = war_grounds(g, ev.player_id, account, c)
+    if button { return g.camp.war.key_button(c, grounds, war_spot(ev)) }
+    if is_ours(ev.block_hash, WALL_PANEL) { return g.camp.war.key_panel(c, grounds, war_spot(ev), quarters_of(war_spot(ev)).to_u8()) }
+    let called = ic_host.item_called(ev.player_id, slot)
+    if siren { return g.camp.war.key_link(c, grounds, war_spot(ev), .Siren, called) }
+    g.camp.war.key_link(c, grounds, door_place(g, war_spot(ev)), .Door, called)
+}
+
+// ---- doors, sirens and lights ----
+
+fn war_door(g: Game, at: ic_war.Spot) -> ic_war.DoorIs needs { marrow.WorldRead } {
+    if !war_loaded(at) { return .Away }
+    if garage_at(g, at) is .Some(d) { return if g.build.is_open(d) { .Open } else { .Shut } }
+    let .Some(open) = war_state(at, "open") else { return .Gone }
+    if open == "true" { .Open } else { .Shut }
+}
+
+fn war_set_door(mut g: Game, at: ic_war.Spot, open: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if garage_at(g, at) is .Some(d) {
+        let _ = g.build.move_door(g.work.bots, d, open)
+        return
+    }
+    let word = if open { "true" } else { "false" }
+    let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+    if war_state(at, "open") is .None || !ic_host.set_state(0, x, y, z, "open", word) { return }
+    if war_state(at, "half") == .Some("lower") { let _ = ic_host.set_state(0, x, y + 1, z, "open", word) }
+    ic_host.noise(if open { "minecraft:block.iron_door.open" } else { "minecraft:block.iron_door.close" }, 0, at.x.to_f64() + 0.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5, 1.0, 1.0)
+}
+
+/// Does what a lockdown or a console wants of the site.
+fn war_works(mut g: Game, turn: ic_war.Turn) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for d in turn.doors { war_set_door(mut g, d.0, d.1) }
+    for at in turn.sirens {
+        for s in mut g.combat.fixtures.security.sirens {
+            if s.at.dim != 0 || s.at.x.to_i64() != at.x || s.at.y.to_i64() != at.y || s.at.z.to_i64() != at.z { continue }
+            s.until = std.num.max(s.until, g.clock.to_i64() + SIREN_TICKS)
+            s.active = true
+        }
+    }
+    for l in turn.lights {
+        let pos = ic_work.Pos.new(l.0.x, l.0.y, l.0.z)
+        for i in 0..g.work.lights.len() {
+            if g.work.lights[i].at.dim != 0 || g.work.lights[i].at.pos != pos { continue }
+            g.work.lights[i].off = !l.1
+            g.work.power_dirty = true
+            g.work.stale.push((0, pos))
+        }
+    }
+}
+
+/// Somebody with the owner's rights opens a door that a lockdown keeps shut, also one of iron. It shuts again by itself.
+fn war_opens(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.dim != 0 || ev.flags & ic_host.FLAG_SNEAK != 0 || !g.camp.war.book.consoles.any({ c => c.lock != .Free }) { return false }
+    let at = door_place(g, war_spot(ev))
+    let .Some(c) = g.camp.war.holds(g.realty.land, at) else { return false }
+    if war_door(g, at) != .Shut || !war_grounds(g, ev.player_id, g.trade.account(ev.player_id), c).owner { return false }
+    war_set_door(mut g, at, true)
+    ic_host.say_bar(ev.player_id, "Your door. It shuts again in a few seconds.")
+    true
+}
+
+fn war_keep(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.camp.war.book.consoles.len() == 0 { return }
+    let turn = ic_war.Turn.new(realm_clock(g))
+    let open: Map<ic_war.Spot, bool> = Map.new()
+    for c in g.camp.war.book.consoles {
+        if c.lock == .Free { continue }
+        for l in c.links { if l.wire == .Door && war_door(g, l.at) == .Open { open.insert(l.at, true) } }
+    }
+    // one that is away or gone counts as shut here
+    g.camp.war.keep(g.realty.land, { at => if open.contains(at) { .Open } else { .Shut } }, mut turn)
+    war_settle(mut g, turn)
+}
+
+// ---- what the pages tell ----
+
+fn spot_from(p: ic_work.Pos) -> ic_war.Spot { ic_war.Spot { x: p.x, y: p.y, z: p.z } }
+
+fn war_status(g: Game, key: u64, c: u64, grounds: ic_war.Grounds) -> ic_war.Status needs { marrow.WorldRead } {
+    let s = ic_war.Status {}
+    let at = g.camp.war.book.consoles[c].at
+    let pos = ic_work.Pos.new(at.x, at.y, at.z)
+    let feed = ic_work.generator_for(g.work, 0, pos)
+    if feed >= 0 { s.feed = spot_from(g.work.gens[feed.to_u64()].pos).text() }
+    s.town = ic_work.town_powered(g.work, 0, pos)
+    s.on = feed >= 0 || s.town
+    for l in g.camp.war.book.consoles[c].links {
+        if l.wire == .Door {
+            s.doors.push(war_door(g, l.at))
+            if garage_at(g, l.at) is .Some(d) && g.build.is_open(d) && in_the_way(g.work.bots, d) { s.stuck.push((s.doors.len() - 1, "Something is in the way.")) }
+        } else { s.doors.push(if !war_loaded(l.at) { .Away } else if war_state(l.at, "active") is .None { .Gone } else { .Shut }) }
+    }
+    if !s.on || grounds.holding == "" { return s }
+    war_tell_power(g, grounds, mut s)
+    war_tell_machines(g, grounds, mut s)
+    war_tell_orders(g, key, mut s)
+    for l in g.work.lights { if l.off && l.at.dim == 0 { s.dark.push(spot_from(l.at.pos)) } }
+    for owner in grounds.crew { for gun in war_gun_list(g, owner) { if grounds.has(gun.at) { s.guns.push(gun.clone()) } } }
+    s
+}
+
+fn war_tell_power(g: Game, grounds: ic_war.Grounds, mut s: ic_war.Status) {
+    for q in g.work.gens {
+        let at = spot_from(q.pos)
+        if q.dim != 0 || !grounds.has(at) { continue }
+        let def = g.work.t.gens[q.def.to_u64()]
+        let solar = def.machine_id.contains("solar")
+        let tank = if solar { ", battery ${q.charge / 1200} min" }
+            else if def.cap <= 0 { "" }
+            else { ", fuel ${q.fuel / 1200} min${if def.water { ", water ${q.water / 1200} min" } else { "" }}" }
+        let low = def.cap > 0 && !solar && q.fuel < LOW_FUEL
+        if q.running { s.running += 1 }
+        s.generators.push(ic_war.Fact { text: "${def.title} at ${at.text()}: ${if q.running { "running" } else { "off" }}$tank", tone: if !q.running { .Muted } else if low { .Warn } else { .Good } })
+        s.dots.push((at, .Generator))
+    }
+}
+
+/// How many jobs wait for this machine, and whether it was stopped from afar.
+fn machine_waits(g: Game, m: ic_work.Machine) -> (u64, bool) {
+    let key = "${m.dim}|${m.pos.x}|${m.pos.y}|${m.pos.z}"
+    for p in g.folk.people.commerce.owners { for q in p.machines { if q.key == key { return (q.queue.len(), q.paused) } } }
+    (0, false)
+}
+
+fn war_tell_machines(g: Game, grounds: ic_war.Grounds, mut s: ic_war.Status) needs { marrow.WorldRead } {
+    for m in g.work.machines {
+        let at = spot_from(m.pos)
+        if m.dim != 0 || !grounds.has(at) { continue }
+        let name = g.work.t.machines[m.kind.to_u64()].display.clone()
+        // a machine keeps the number of its job plus one
+        let job = if m.job > 0 { g.work.t.items.name(g.work.t.jobs[m.job.to_u64() - 1].output) } else { "" }
+        let works = m.running || m.in_process
+        let stuck = !works && m.status > 1 && m.status != ic_work.ST_NO_JOB
+        let (queue, paused) = machine_waits(g, m)
+        let left = (std.num.max(m.total.to_i64() - m.progress.to_i64(), 0) + 10) / 20
+        let state = if paused { "paused" } else if works { "making $job${if m.in_process { " ($left s left)" } else { "" }}" } else if stuck { ic_work.status_text(m.status) } else if job == "" { "idle" } else { "idle, set to $job" }
+        if works { s.busy += 1 }
+        if stuck { s.alerts.push("$name: ${ic_work.status_text(m.status)}") }
+        let here = war_loaded(at)
+        s.machines.push(ic_war.Fact { text: "$name: $state${if queue > 0 { ", $queue queued" } else { "" }}${if here { "" } else { " (not loaded, last seen)" }}", tone: if !here { .Muted } else if works { .Good } else if stuck { .Warn } else { .Plain } })
+        s.dots.push((at, .Machine))
+    }
+    for i in 0..g.work.bots.len() {
+        let b = g.work.bots[i]
+        let at = spot_from(b.block())
+        if b.packed || b.dim != 0 || !grounds.has(at) || !grounds.crew.contains(b.owner) { continue }
+        let def = g.work.bot_def(i)
+        let charge = b.battery * 100 / def.battery_max
+        if charge < 15 { s.alerts.push("${def.display}: battery $charge%") }
+        s.robots.push(ic_war.Fact { text: "${def.display} (battery $charge%): ${g.work.bot_text(i)}", tone: if charge < 15 { .Warn } else { .Plain } })
+        s.dots.push((at, .Robot))
+    }
+}
+
+/// Orders are a person's own, not the land's: those of whoever looks.
+fn war_tell_orders(g: Game, key: u64, mut s: ic_war.Status) {
+    for o in g.work.orders {
+        if o.owner != key || o.over() { continue }
+        let stuck = o.state == ic_work.O_BLOCKED
+        if stuck { s.alerts.push("Order ${o.id} is stuck: ${o.note}") }
+        let state = if o.paused { "paused" } else { ORDER_STATES[o.state.to_u64()].clone() }
+        s.orders.push(ic_war.Fact { text: "#${o.id}  ${o.qty} x ${g.work.t.items.name(o.item)}: $state${if o.note != "" { " (${o.note})" } else { "" }}", tone: if stuck { .Warn } else { .Plain } })
+    }
+}
+
+/// How long a count stays on the page before the chests are looked through again.
+const STOCK_TICKS: i64 = 100
+/// A piece of land wider than this is left out, as in the original.
+const STOCK_WIDE: i64 = 512
+
+/// One count, for whoever looked at one desk: a partner sees less land than its owner.
+struct Stored { who: u64, desk: u64, at: i64, boxes: i64, have: Vec<(str, i64)> }
+
+fn war_tell_stock(mut g: Game, who: u64, c: u64, grounds: ic_war.Grounds, mut s: ic_war.Status) needs { marrow.WorldRead } {
+    if grounds.holding == "" { return }
+    let desk = g.camp.war.book.consoles[c].id
+    let now = g.lands.realm.now
+    g.camp.stored = g.camp.stored.filter { k => now >= k.at && now - k.at < STOCK_TICKS }
+    if !g.camp.stored.any({ k => k.who == who && k.desk == desk }) {
+        let (boxes, have) = war_stock(g, grounds)
+        g.camp.stored.push(Stored { who: who, desk: desk, at: now, boxes: boxes, have: have })
+    }
+    for k in g.camp.stored {
+        if k.who != who || k.desk != desk { continue }
+        s.boxes = k.boxes
+        s.stock = k.have.clone()
+    }
+}
+
+/// How many containers stand on this land, and what lies in them, most first. As in the original without shulker boxes, and
+/// a loot chest nobody has opened is not looked into: that would fill it.
+fn war_stock(g: Game, grounds: ic_war.Grounds) -> (i64, Vec<(str, i64)>) needs { marrow.WorldRead } {
+    let have: Map<str, i64> = Map.new()
+    let boxes: i64 = 0
+    for b in g.work.containers {
+        if b.at.dim != 0 || !grounds.has(spot_from(b.at.pos)) { continue }
+        boxes += 1
+        for st in b.items { if st.count > 0 { count_in(mut have, g.work.t.items.name(st.id), st.count.to_i64()) } }
+    }
+    let seen: Vec<(i32, i32, i32)> = []
+    for a in grounds.areas {
+        if a.width() > STOCK_WIDE || a.depth() > STOCK_WIDE { continue }
+        for b in ic_host.containers_in(0, a.x0.to_i32(), WORLD_FLOOR, a.z0.to_i32(), a.x1.to_i32(), WAR_TOP, a.z1.to_i32()) {
+            if ic_host.is_unopened(0, b.x, b.y, b.z) || ic_host.block_name(0, b.x, b.y, b.z).contains("shulker_box") { continue }
+            boxes += 1
+            let .Some(w) = ic_host.storage_whole(0, b.x, b.y, b.z) else { continue }
+            if seen.contains((w.0, w.1, w.2)) { continue }
+            seen.push((w.0, w.1, w.2))
+            for n in 0..w.3 {
+                let h = ic_host.storage_get(0, w.0, w.1, w.2, n)
+                if h.count > 0 { count_in(mut have, stored_name(g, h.bits), h.count.to_i64()) }
+            }
+        }
+    }
+    let out: Vec<(str, i64)> = []
+    for name in have.keys_view().to_vec() { out.push((name.clone(), have.lookup(name) ?? 0)) }
+    out.sort_by { a, b => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    (boxes, out)
+}
+
+fn count_in(mut have: Map<str, i64>, name: str, count: i64) { have.insert(name.clone(), (have.lookup(name) ?? 0) + count) }
+
+/// The same name for a thing whether it lies in a chest or in storage of ours.
+fn stored_name(g: Game, bits: u64) -> str {
+    if g.item_of.lookup(bits) is .Some(id) { return g.work.t.items.name(id) }
+    let id = g.trade.name_of(bits)
+    if id == "" { "Something else" } else { g.trade.market.item_name(id) }
+}

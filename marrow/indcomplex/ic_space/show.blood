@@ -1,0 +1,197 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What there is to see on the Earth right now: every rocket and rocket part that stands or flies, and the tower arms.
+
+/// One body to draw, with a number that stays its own from the first tick to the last.
+pub struct Body {
+    pub key: u64
+    pub model: str
+    pub pose: Pose
+    /// Flown before: soot.
+    pub flown: i64 = 0
+    pub stage: u32 = 0
+    pub place: World = .Earth
+}
+
+/// `Body.stage` of something that only stands; a flight's phase is one of the numbers after it, in the order of `Phase`.
+pub const STANDS: u32 = 0
+
+fn stage_of(phase: Phase) -> u32 {
+    match phase {
+        .Countdown => 1,
+        .HoldDown => 2,
+        .Ascent => 3,
+        .Staged => 4,
+        .Descent => 5,
+        .Secured => 6,
+        .Broken => 7,
+        .Done | .Aborted | .Failed => 8,
+    }
+}
+
+// Rockets, flights and pieces of a site count their numbers apart.
+const BODY_FLIGHT: u64 = 0
+const BODY_ROCKET: u64 = 8
+const BODY_TOWER: u64 = 9
+const BODY_COMPANY: u64 = 10
+// 10 to 15 are a company's; what stands off the Earth has numbers no rocket reaches.
+const AWAY: u64 = 1 << 48
+
+fn body_key(number: u64, part: u64) -> u64 { number * 16 + part }
+
+/// Something to look at stands there: it is being built, is whole, or flew before.
+pub fn Rocket.stands(rocket: Rocket) -> bool {
+    !(rocket.state is .Flying) && (!(rocket.state is .Building) || rocket.ready_at > 0 || rocket.flights > 0)
+}
+
+pub fn Space.bodies(space: Space, catalog: Catalog, now: i64) -> Vec<Body> {
+    let out: Vec<Body> = []
+    for i in 0..space.rockets.len() {
+        if space.rockets[i].stands() { space.stand(catalog, i, mut out) }
+    }
+    for flight in space.flights { if flight.active() { flight.fly_bodies(catalog, (now - flight.start).to_f64(), flight.id, 0, mut out) } }
+    for i in 0..space.site.pieces.len() {
+        let piece = space.site.pieces[i]
+        if piece.kind != .Mount { continue }
+        if space.site.tower(piece.pos, piece.owner) is .Some(tower) && tower.sections == SECTIONS && tower.arms == ARMS {
+            out.push(space.arms_of(piece, tower, now))
+        }
+    }
+    out
+}
+
+fn Space.stand(space: Space, catalog: Catalog, index: u64, mut out: Vec<Body>) {
+    let rocket = space.rockets[index]
+    let rest = rocket.rest.is_some()
+    let pose = standing(rocket.rest ?? rocket.mount, if rest { rocket.rest_top } else { MOUNT_TOP })
+    let model = catalog.rocket(rocket.kind).alone_model.clone()
+    match rocket.kind {
+        .Cricket => pose.legs = 1.0,
+        .Heron => {
+            if rest {
+                pose.legs = 1.0
+                pose.fins = 1.0
+            }
+            if rocket.built && rocket.upper_complete(catalog) {
+                model = if space.capsule_on(catalog, rocket.mount, rocket.owner) { "heron_stack_capsule" } else { "heron_stack" }
+            }
+        },
+        _ => {
+            pose.flaps = 1.0
+            if space.site.tower(rocket.mount, rocket.owner) is .Some(tower) {
+                pose.yaw = heading((rocket.mount.x - tower.base.x).to_f64(), (rocket.mount.z - tower.base.z).to_f64())
+            }
+            if rocket.kind == .Argosy && space.rocket_at(rocket.mount, rocket.owner) is .Some(anvil) {
+                if space.rockets[anvil].kind == .Anvil && space.rockets[anvil].stands() { pose.y += BOOSTER_LENGTH }
+            }
+        },
+    }
+    out.push(Body { key: body_key(rocket.id, BODY_ROCKET), model, pose: move pose, flown: rocket.flights })
+}
+
+fn Flight.fly_bodies(flight: Flight, catalog: Catalog, tick: f64, number: u64, part: u64, mut out: Vec<Body>) {
+    for body in 0..flight.bodies() {
+        let pose = flight.pose(catalog, body, tick)
+        if !pose.visible { continue }
+        let model = flight.model(catalog, body)
+        if flight.capsule {
+            if model.starts_with("fairing") { continue }
+            if model == "heron_stack" || model == "heron_upper" { model.push("_capsule") }
+        }
+        out.push(Body { key: body_key(number, part + body), model, pose: move pose, stage: stage_of(flight.phase) })
+    }
+}
+
+/// How far east of its hatch a ship's middle is.
+pub const HATCH: i64 = 3
+
+/// Ships on the Moon, and the station outside the cabin's window when one of its owners is up there.
+pub fn Space.bodies_away(space: Space, now: i64) -> Vec<Body> {
+    let out: Vec<Body> = []
+    if space.lander_down {
+        out.push(Body { key: AWAY, model: "moon_lander", pose: standing(Pos { x: LANDER.x + HATCH, ..LANDER }, 0.0), place: .Moon })
+    }
+    for hatch in space.parked() {
+        let pose = standing(Pos { x: hatch.x + HATCH, ..hatch }, 0.0)
+        pose.legs = 1.0
+        pose.flaps = 1.0
+        out.push(Body { key: AWAY + 16 + position_number(hatch), model: "argosy", pose: move pose, place: .Moon })
+    }
+    for base in space.bases {
+        for ship in base.ships {
+            let up = ship.up(now)
+            let pose = standing(ship.at, up.0)
+            pose.lit = if up.1 { 1 } else { 0 }
+            let stage: u32 = if !up.1 { STANDS } else if now < ship.land { stage_of(.Descent) } else { stage_of(.Ascent) }
+            out.push(Body { key: AWAY + 17 + position_number(ship.at), model: "cargo_ship", pose: move pose, stage, place: .Moon })
+        }
+    }
+    let modules: i64 = 0
+    for away in space.away {
+        if away.phase is .Moon { continue }
+        for gantry in space.gantries { if gantry.pos == away.gantry { modules = std.num.max(modules, space.stations_of(gantry.owner)) } }
+    }
+    if modules > 0 {
+        out.push(Body { key: AWAY + 1, model: "space_station_$modules", pose: standing(Pos { x: CABIN.x + 22, y: CABIN.y + 1, z: CABIN.z }, 0.0), place: .Orbit })
+    }
+    out
+}
+
+/// The hatches of every Argosy that stands on the Moon.
+pub fn Space.parked(space: Space) -> Vec<Pos> {
+    let out: Vec<Pos> = []
+    for away in space.away { if away.ship_at is .Some(hatch) && !out.contains(hatch) { out.push(hatch) } }
+    out
+}
+
+/// The two arms of a whole tower: `pitch` is how far they are open, in degrees, `lit` their reach.
+fn Space.arms_of(space: Space, mount: Piece, tower: Tower, now: i64) -> Body {
+    let pose = standing(tower.base, 0.0)
+    pose.y = mount.pos.y.to_f64() + MOUNT_TOP + BOOSTER_LENGTH + SHIP_PIN + 2.0
+    pose.yaw = heading((mount.pos.x - tower.base.x).to_f64(), (mount.pos.z - tower.base.z).to_f64())
+    // How far the rocket's middle is from the tower's, in pixels: the arms are as long as that needs.
+    pose.lit = rounded(ic_core.hypot((mount.pos.x - tower.base.x).to_f64(), (mount.pos.z - tower.base.z).to_f64()) * 16.0).to_u64()
+    let stage = STANDS
+    for flight in space.flights {
+        if !flight.active() || !flight.big() || flight.mount != mount.pos { continue }
+        if flight.arms((now - flight.start).to_f64()) is .Some(arms) {
+            pose.pitch = arms.0
+            pose.y = arms.1
+            stage = stage_of(flight.phase)
+        }
+    }
+    Body { key: body_key(position_number(tower.base), BODY_TOWER), model: if tower.bent { "tower_arms_bent" } else { "tower_arms" }, pose: move pose, stage }
+}
+
+fn position_number(pos: Pos) -> u64 {
+    (((pos.x & 0xFF_FFFF) << 24) | (pos.z & 0xFF_FFFF)).to_u64()
+}
+
+/// The number of a company's first body in flight; of the one that stands, five more.
+pub fn company_key(id: u64) -> u64 { body_key(id, BODY_COMPANY) }
+
+/// What flies from a company's site.
+pub fn CompanySite.bodies(site: CompanySite, catalog: Catalog, id: u64, now: i64, mut out: Vec<Body>) {
+    for flight in site.flight { flight.fly_bodies(catalog, (now - flight.start).to_f64(), id, BODY_COMPANY, mut out) }
+}
+
+/// What stands there.
+pub fn CompanySite.standing_body(site: CompanySite, id: u64) -> Option<Body> {
+    let at = site.standing_pose()?
+    let model = if site.phase is .Standing { "heron_stack" } else { "heron_booster" }
+    .Some(Body { key: company_key(id) + 5, model, pose: move at, flown: site.flown })
+}
+
+/// Where a company's rocket stands while it does not fly: whole on its mount, or the booster on the pad.
+fn CompanySite.standing_pose(site: CompanySite) -> Option<Pose> {
+    match site.phase {
+        .Standing => .Some(standing(site.mount, MOUNT_TOP)),
+        .Resting(_) => {
+            let pose = standing(site.pad, 0.125)
+            pose.legs = 1.0
+            pose.fins = 1.0
+            .Some(move pose)
+        },
+        _ => .None,
+    }
+}

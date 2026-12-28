@@ -1,0 +1,567 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The land between the areas: ground nobody may break, the nations' soldiers and their shore batteries. The rules are
+// ic_realm's; the soldiers walk with the crowd and fight with the guards' own call.
+
+const REGIONS_SAVE: u16 = 1
+/// From how far soldiers are about, and when they are not any more.
+const POST_NEAR: f64 = 96.0
+const POST_FAR: f64 = 112.0
+const SOLDIER_SPEED: f64 = 0.25
+const SOLDIER_ARMOR: f64 = 6.0
+const SOLDIER_SEES: f64 = 34.0
+/// They forget somebody this far away.
+const SOLDIER_LOSES: f64 = 48.0
+/// Members of a squad count from here, soldiers at a post by their row.
+const SQUAD_KEYS: u64 = 1u64 << 40
+/// The town's own ground as World.inTown has it, around the spawn: the town, and the district north of it.
+const TOWN_LAND: [[i64; 4]; 2] = [[-58, -58, 58, 58], [-150, -210, 56, -54]]
+const SOLDIER_WORDS: [str; 4] = ["Move along, citizen.", "State your business.", "Keep your weapon holstered.", "Quartermaster is in the HQ."]
+const BATTERY: str = "shore_battery"
+
+pub struct Soldier {
+    pub key: u64, pub nation: str, pub role: str, name: str
+    post: ic_people.Block
+    place: ic_people.Block, pace: f64 = 0.55
+    /// Where a patrol goes, and which of these places is next.
+    way: Vec<(i64, i64)>, leg: i64 = 0
+    /// Where an alarm sends them, before anything else.
+    called: Option<(i64, i64)> = .None
+    /// When a squad leaves; 0 for a soldier at a post.
+    ends: i64 = 0
+    /// The desert place they fight for or against.
+    site: i64 = 0
+    /// The players they are after now, and the sides.
+    prey: Vec<u32>, foes: Vec<str> = []
+    fighter: Option<Fighter> = .None
+}
+
+struct Battery { at: ic_fight.Spot, due: i64 }
+
+pub struct Regions {
+    posts: Vec<ic_realm.Post>
+    camps: Vec<ic_realm.ArmyCamp>
+    pub soldiers: Vec<Soldier>
+    /// Posts whose soldier was killed: nobody takes their place, but in a camp.
+    pub lost: Vec<u32>
+    pub batteries: Vec<Battery>
+    /// The animals and pickups that were put into desert places; from then on the game or `move` saves them.
+    pub penned: Vec<u32>
+    /// The vehicle that came with the raid on a desert place, with the number of the place.
+    pub raid_cars: Vec<(i64, u32)>
+    /// The vehicles of the camps, by the row of their spot in army_spots.tsv.
+    pub parked: Vec<(u32, u32)>
+    pub alerts: Vec<Alert>
+    sellers: Vec<Stallkeeper>
+    /// How many people of ours the crowd has.
+    shown: u64
+    zoned: bool
+    next: u64
+    squads_from: i64
+    /// When a border patrol last noticed a player.
+    noticed: Vec<(u64, i64)> = []
+    /// Whom the air defences of a nation fire at, and until when.
+    marked: Vec<(u64, str, i64)> = []
+    rng: ic_core.Rng
+}
+
+pub fn Regions.new(t: ic_realm.Tables) -> Regions {
+    Regions { posts: ic_realm.read_posts(t), camps: ic_realm.read_camps(t), soldiers: [], lost: [], batteries: [], penned: [], raid_cars: [], parked: [], alerts: [], sellers: [], shown: 0, zoned: false, next: SQUAD_KEYS, squads_from: 0, rng: ic_core.Rng.new(1900) }
+}
+
+/// Whether this is the safe ground round the spawn town.
+fn in_town(g: Game, x: i64, z: i64) -> bool {
+    let town = if g.realty.open { (g.realty.map.spawn.0, g.realty.map.spawn.1) } else { (g.lands.realm.planning.x, g.lands.realm.planning.z) }
+    ic_realm.in_safe_zone(g.lands.t, x, z, town.0, town.1, g.realty.open || g.lands.realm.planning.known)
+}
+
+/// Whose land this is, "" for nobody's and for the ground round the spawn town.
+pub fn land_of(mut g: Game, x: i64, z: i64) -> str {
+    if in_town(g, x, z) { "" } else { nation_at(mut g, 0, x, z) }
+}
+
+fn regions_tick(mut g: Game, who: Crowd, players: [u32]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let now = g.lands.realm.now
+    if !g.regions.zoned && g.town_middle() is .Some((x, _y, z)) {
+        g.regions.zoned = true
+        for a in TOWN_LAND { g.combat.fixtures.zones.push(Zone { dim: 0, min_x: (x + a[0]).to_i32(), min_z: (z + a[1]).to_i32(), max_x: (x + a[2]).to_i32(), max_z: (z + a[3]).to_i32() }) }
+        if g.realty.open { desert_chart(mut g) }
+    }
+    if now % SECOND == 7 { desert_second(mut g, who, players) }
+    if now % SECOND == 3 { soldiers_second(mut g, who) }
+    if now % LAW_TICKS == 13 { for player in players { squads_come(mut g, player) } }
+    if g.regions.soldiers.len() > 0 { soldiers_fight(mut g, who, players) }
+    if g.regions.alerts.len() > 0 && now % 10 == 0 { alerts_tick(mut g, now) }
+    if g.regions.batteries.len() > 0 { batteries_tick(mut g, players) }
+}
+
+// ---- who is about ----
+
+/// How far the nearest player in the overworld is, over the ground.
+fn player_far(who: Crowd, x: f64, z: f64) -> f64 {
+    let least: f64 = 1.0e18
+    for i in 0..who.count {
+        if who.dims[i] != 0 { continue }
+        let (dx, dz) = (who.xs[i].to_f64() + 0.5 - x, who.zs[i].to_f64() + 0.5 - z)
+        least = std.num.min(least, dx * dx + dz * dz)
+    }
+    std.f64.sqrt(least)
+}
+
+fn soldier_body(g: Game, key: u64) -> Option<ic_people.Body> {
+    match g.folk.cast.body_of(g.folk.crowd, Area.Regions.number(), key) { .Some(b) => .Some(g.folk.crowd.bodies[b]), .None => .None }
+}
+
+fn soldiers_second(mut g: Game, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    let mine = Area.Regions.number()
+    for f in g.folk.cast.fallen {
+        if f.area != mine { continue }
+        if g.regions.soldiers.any({ s => s.key == f.key && s.nation == ic_realm.DUST }) { raider_drops(mut g, f.at) }
+        g.regions.soldiers.retain({ s => s.key != f.key })
+        if f.key < SQUAD_KEYS { g.regions.lost.push(f.key.to_u32()) }
+        if camp_of(g, f.key) is .Some(_) {
+            let p = g.regions.posts[f.key]
+            g.lands.realm.rule_note_alive("mil", p.x.to_i64(), p.y.to_i64(), p.z.to_i64())
+        }
+    }
+    if g.realty.open { camps_open(mut g, who) }
+    if now % CAMP_TICKS < SECOND { camps_fill(mut g, now) }
+    g.folk.cast.fallen.retain({ f => f.area != mine })
+    let k = g.regions.soldiers.len()
+    while k > 0 {
+        k -= 1
+        let s = g.regions.soldiers[k]
+        let (x, z) = match soldier_body(g, s.key) { .Some(b) => (b.x, b.z), .None => (s.post.x.to_f64(), s.post.z.to_f64()) }
+        let leaves = if s.ends > 0 { now >= s.ends } else { player_far(who, x, z) > POST_FAR }
+        if leaves { let _ = g.regions.soldiers.swap_remove(k) ?? return }
+    }
+    if g.has_towns() && who.count > 0 {
+        for row in 0..g.regions.posts.len() {
+            let p = g.regions.posts[row]
+            if player_far(who, p.x.to_f64(), p.z.to_f64()) > POST_NEAR || g.regions.lost.contains(row.to_u32()) || g.regions.soldiers.any({ s => s.key == row }) { continue }
+            // always the same name at the same post
+            let named = ic_core.Rng.new(row.to_i64() * 7919 + 1)
+            let at = ic_people.block(0, p.x, p.y, p.z)
+            g.regions.soldiers.push(Soldier { key: row, nation: p.nation.clone(), role: p.role.clone(), name: ic_realm.soldier_name(g.lands.t, p.nation, p.role, mut named), post: at, place: at,
+                way: if p.role == "patrol" { g.lands.realm.patrol_route(p) } else { [] }, prey: [] })
+        }
+        if g.realty.open { fighters_come(mut g, who) }
+    }
+    for i in 0..g.regions.soldiers.len() { soldier_walks(mut g, i) }
+    let parts: Vec<ic_people.Part> = []
+    for s in g.regions.soldiers {
+        let dust = s.nation == ic_realm.DUST
+        parts.push(ic_people.Part { key: s.key, name: s.name.clone(), color: if dust { ic_realm.RAIDER_COLOR } else { g.folk.ink(s.nation) },
+            look: if dust { "insurgent" } else { clothed(g.folk, s.key, s.nation, ic_people.job_of_role(g.folk.people.t, s.role)) }, from: s.post, safe: false, attacker: dust, law: !dust, held: "carbine",
+            health: ic_realm.soldier_max_health(g.lands.t, s.role).to_f64(), armor: if dust { RAIDER_ARMOR } else { SOLDIER_ARMOR },
+            order: ic_people.Order { role: ic_people.STEADY, place: s.place, goal: .Guard, speed: ic_people.walk_speed(if dust { RAIDER_SPEED } else { SOLDIER_SPEED }, s.pace) } })
+    }
+    sellers_stand(g, who, mut parts)
+    if parts.len() == 0 && g.regions.shown == 0 { return }
+    g.regions.shown = parts.len()
+    g.folk.show(.Regions, parts)
+    sellers_face(mut g)
+}
+
+/// The free place in a column that is nearest to a height.
+fn near_column(x: i32, y: i32, z: i32, reach: i32) -> Option<i32> needs { marrow.WorldRead } {
+    for d in 0..reach + 1 {
+        if stands_free(0, x, y + d, z) { return .Some(y + d) }
+        if stands_free(0, x, y - d, z) { return .Some(y - d) }
+    }
+    .None
+}
+
+/// The next stretch of the way to a place far off.
+fn soldier_heads(mut g: Game, i: u64, b: ic_people.Body, to: (i64, i64), pace: f64) needs { marrow.WorldRead } {
+    g.regions.soldiers[i].pace = pace
+    let (x, z) = ic_realm.soldier_route_step(g.lands.t, b.x, b.z, to.0, to.1)
+    if near_column(x.to_i32(), ic_people.body_block(b).y, z.to_i32(), 12) is .Some(y) { g.regions.soldiers[i].place = ic_people.block(0, x.to_i32(), y, z.to_i32()) }
+}
+
+/// Patrols go on to their next place; the others wander a little now and then, guards never far from their post.
+fn soldier_walks(mut g: Game, i: u64) needs { marrow.WorldRead } {
+    let s = g.regions.soldiers[i]
+    let .Some(b) = soldier_body(g, s.key) else { return }
+    if s.fighter.is_some() || !b.near { return }
+    let idle = b.act == .Doing || b.act == .Stuck
+    if s.called is .Some(to) {
+        soldier_heads(mut g, i, b, to, 1.25)
+        if b.act == .Stuck || ic_realm.soldier_route_arrived(b.x, b.z, to.0, to.1) {
+            g.regions.soldiers[i].called = .None
+            g.regions.soldiers[i].pace = 0.55
+        }
+        return
+    }
+    if s.way.len() > 0 {
+        if !idle && (g.lands.realm.now / SECOND + i.to_i64()) % 3 != 0 { return }
+        let next = s.way[(s.leg % s.way.len().to_i64()).to_u64()]
+        let leg = if b.act == .Stuck { s.leg + 1 } else { ic_realm.soldier_route_index(s.leg % s.way.len().to_i64(), s.way.len().to_i64(), b.x, b.z, next.0, next.1) }
+        let to = s.way[(leg % s.way.len().to_i64()).to_u64()]
+        g.regions.soldiers[i].leg = leg
+        soldier_heads(mut g, i, b, to, 0.85)
+        return
+    }
+    if !idle || g.regions.rng.next_int(6) != 0 { return }
+    let reach: i32 = if s.role == "guard" { 6 } else { 10 }
+    let from = if s.role == "guard" { s.post } else { ic_people.body_block(b) }
+    let tx = from.x + g.regions.rng.next_int((reach * 2 + 1).to_u64()).to_i32() - reach
+    let tz = from.z + g.regions.rng.next_int((reach * 2 + 1).to_u64()).to_i32() - reach
+    if near_column(tx, from.y, tz, 3) is .Some(y) { g.regions.soldiers[i].place = ic_people.block(0, tx, y, tz) }
+}
+
+// ---- squads ----
+
+fn squad(mut g: Game, nation: str, x: i64, y: i32, z: i64, count: i64, life: i64) needs { marrow.WorldRead } {
+    let coastal = g.lands.t.nations.text(g.lands.t.nations.row(nation) ?? 0, 8) == "true"
+    for m in ic_realm.squad_plan(g.lands.t, x, z, count, coastal, mut g.regions.rng) {
+        let from = if g.realty.open { g.realty.map.ground(m.x, m.z).to_i32() } else { y }
+        let .Some(h) = near_column(m.x.to_i32(), from, m.z.to_i32(), 24) else { continue }
+        let at = ic_people.block(0, m.x.to_i32(), h, m.z.to_i32())
+        g.regions.soldiers.push(Soldier { key: g.regions.next, nation: nation.clone(), role: m.role.clone(), name: ic_realm.soldier_name(g.lands.t, nation, m.role, mut g.regions.rng), post: at, place: at,
+            way: [], prey: [], ends: g.lands.realm.now + life })
+        g.regions.next += 1
+    }
+}
+
+/// Every five seconds for a player: a border fight where their land is at war, and a patrol after the crate they carry.
+fn squads_come(mut g: Game, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(key) = g.trade.accounts.lookup(player) else { return }
+    let .Some((dim, px, py, pz, _yaw)) = ic_host.server_player_pose(player) else { return }
+    if dim != 0 { return }
+    let (x, y, z) = (std.f64.floor(px).to_i64(), std.f64.floor(py).to_i32(), std.f64.floor(pz).to_i64())
+    let land = land_of(mut g, x, z)
+    if land == "" { return }
+    let near: i64 = 0
+    for s in g.regions.soldiers {
+        if s.ends == 0 { continue }
+        if soldier_body(g, s.key) is .Some(b) { if (b.x - px).abs() <= 70.0 && (b.y - py).abs() <= 70.0 && (b.z - pz).abs() <= 70.0 { near += 1 } }
+    }
+    let now = g.lands.realm.now
+    let (a, b) = (g.lands.realm.war_a.clone(), g.lands.realm.war_b.clone())
+    let war = g.lands.realm.at_war()
+    let short = war && (nation_supply(g, a) < 0.2 || nation_supply(g, b) < 0.2)
+    let fight = ic_realm.skirmish_plan(g.lands.t, x, z, land, a, b, near, ic_realm.SkirmishInput { at_war: war, supply_low: short }, now, g.regions.squads_from, mut g.regions.rng)
+    if fight.spawn {
+        g.regions.squads_from = fight.next_cooldown
+        squad(mut g, land, fight.center_x, y, fight.center_z, 3, fight.life)
+        squad(mut g, fight.foe, fight.second_x, y, fight.second_z, 3, fight.life)
+    }
+    // warlike nations send a patrol to visitors they do not like
+    if near < 3 && ic_host.plays_along(player) && ic_realm.policy_aggression(g.lands.t, land) >= 60 && g.lands.realm.standing(g.lands.t, key, land) < 20 && !g.regions.noticed.any({ n => n.0 == key && now - n.1 <= 4800 }) {
+        g.regions.noticed.retain({ n => n.0 != key })
+        g.regions.noticed.push((key, now))
+        let (sin, cos) = ic_core.sin_cos(g.regions.rng.next_f64() * 6.283185307179586)
+        squad(mut g, land, x + (cos * 38.0).to_i64(), y, z + (sin * 38.0).to_i64(), 2, 3600)
+        let _ = ic_host.hint(player, "A ${ic_realm.nation_adjective(g.lands.t, land)} border patrol has noticed you.")
+    }
+    let .Some((_slot, crate)) = g.lands.realm.crate_held(hands_of(g, player)) else { return }
+    let hunt = ic_realm.contraband_plan(g.lands.t, g.lands.realm, x, z, land, true, g.lands.realm.crates[crate].dest, near, mut g.regions.rng)
+    if !hunt.spawn { return }
+    squad(mut g, hunt.foe, hunt.center_x, y, hunt.center_z, 2, hunt.life)
+    provoke(mut g, key, hunt.foe, hunt.provoke_ticks)
+    let _ = ic_host.hint(player, "A ${ic_realm.nation_adjective(g.lands.t, hunt.foe)} patrol is closing in on your contraband!")
+}
+
+// ---- fights ----
+
+fn provoke(mut g: Game, key: u64, nation: str, ticks: i64) {
+    let citizen = g.lands.realm.is_citizen(key, nation)
+    let now = g.lands.realm.now
+    g.lands.realm.provoke_by(key, nation, now, ticks, citizen)
+}
+
+/// The desert fighters and any nation's troops shoot at each other; nations only do in a war.
+fn sides_fight(r: ic_realm.Realm, a: str, b: str) -> bool { a != b && (a == ic_realm.DUST || b == ic_realm.DUST || r.war_between(a, b)) }
+
+/// Whether they stand on land that is theirs, shared with them or their company's: troops they have not provoked spare them there.
+fn on_shared_land(g: Game, key: u64, x: i64, z: i64) -> bool {
+    if g.realty.land.at(x, z) is .Owned { deed } { g.realty.land.deeds[deed].shared_with(who_of(g, key)) } else { false }
+}
+
+/// Whom a soldier may shoot at now. They keep their rifle up as long as somebody like that is about.
+fn soldier_looks(mut g: Game, i: u64, near: [Threat]) {
+    let nation = g.regions.soldiers[i].nation.clone()
+    let .Some(b) = soldier_body(g, g.regions.soldiers[i].key) else { return }
+    let dust = nation == ic_realm.DUST
+    let at = body_at(b)
+    let here = land_of(mut g, std.f64.floor(b.x).to_i64(), std.f64.floor(b.z).to_i64())
+    let now = g.lands.realm.now
+    let prey: Vec<u32> = []
+    let foes: Vec<str> = []
+    for t in near {
+        if t.dim != 0 || !t.f.fair || ic_fight.vec_dist_sqr(t.f.at, at) > SOLDIER_LOSES * SOLDIER_LOSES { continue }
+        match t.someone {
+            .Player { player } => {
+                if dust {
+                    if g.lands.realm.desert_hostile(t.f.id, now) { prey.push(player) }
+                    continue
+                }
+                let (x, z) = (std.f64.floor(t.f.at.x).to_i64(), std.f64.floor(t.f.at.z).to_i64())
+                let safe = in_town(g, x, z)
+                let hunted = g.lands.realm.provoked(t.f.id, nation, now)
+                if ic_realm.hostile_to(g.lands.t, ic_realm.HostileInput { nation: nation.clone(), soldier_armed: ic_realm.soldier_armed(g.regions.soldiers[i].role), player_eligible: true, spared: false, safe_zone: safe,
+                    provoked: hunted, standing: g.lands.realm.standing(g.lands.t, t.f.id, nation), territory: here.clone(), factions_hostile: true }) && (hunted || !on_shared_land(g, t.f.id, x, z)) { prey.push(player) }
+            },
+            .Person { area, key, .. } => {
+                if area != Area.Regions.number() { continue }
+                for s in g.regions.soldiers { if s.key == key && !foes.contains(s.nation) && sides_fight(g.lands.realm, nation, s.nation) { foes.push(s.nation.clone()) } }
+            },
+            .Beast { .. } => {},
+        }
+    }
+    if g.regions.soldiers[i].fighter is .None && (foes.len() > 0 || prey.len() > 0) { g.regions.soldiers[i].fighter = Fighter.new(g, Area.Regions.number(), g.regions.soldiers[i].key) }
+    g.regions.soldiers[i].prey = prey
+    g.regions.soldiers[i].foes = foes
+}
+
+fn soldiers_fight(mut g: Game, who: Crowd, players: [u32]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let look = g.lands.realm.now % 10 == 0
+    if !look && !g.regions.soldiers.any({ s => s.fighter.is_some() }) { return }
+    let near = threats(g, players, true)
+    if look { for i in 0..g.regions.soldiers.len() { soldier_looks(mut g, i, near) } }
+    let mine = Area.Regions.number()
+    let army = std.mem.replace(mut g.regions.soldiers, [])
+    let sides: Vec<(u64, str)> = []
+    for s in army { sides.push((s.key, s.nation.clone())) }
+    for i in 0..army.len() {
+        let .Some(f) = std.mem.take(mut army[i].fighter) else { continue }
+        let prey = army[i].prey.clone()
+        let foes: Vec<u64> = []
+        for o in sides { if army[i].foes.contains(o.1) { foes.push(o.0) } }
+        let skill = soldier_skill(g, army[i], f, near)
+        let after = person_fights(mut g, mut f, near, skill, who, players, { s => match s {
+            .Player { player } => prey.contains(player),
+            .Person { area, key, .. } => area == mine && foes.contains(key),
+            .Beast { .. } => false,
+        } })
+        if after == .Busy || after == .Calm && (prey.len() > 0 || foes.len() > 0) { army[i].fighter = .Some(f) }
+    }
+    g.regions.soldiers = army
+}
+
+/// Three points a hit, and the original's aim: 0.018 wide and 0.0011 more for every block, at any difficulty. Raiders of
+/// a desert place shoot worse, and its fighters always 1.9 degrees wide.
+fn soldier_skill(g: Game, s: Soldier, f: Fighter, near: [Threat]) -> ic_fight.Skill {
+    if s.nation == ic_realm.DUST { return ic_fight.Skill { hit: 4.5, sees: 44.0, fires: 42.0, spread: 0.0331612557878923 / ic_fight.guard_spread(g.combat.fixtures.security.difficulty) } }
+    let far: f64 = 0.0
+    if g.folk.crowd.find(f.id) is .Some(b) { for t in near { if t.f.id == f.g.target { far = ic_fight.vec_len(ic_fight.vec_sub(t.f.at, body_at(g.folk.crowd.bodies[b]))) } } }
+    ic_fight.Skill { hit: ic_realm.soldier_bullet_damage(g.lands.t), sees: SOLDIER_SEES, fires: ic_realm.rule_int(g.lands.t, "soldier_shoot_range", 36).to_f64(),
+        spread: ic_realm.soldier_shot_sigma(far, s.site != 0) / ic_fight.guard_spread(g.combat.fixtures.security.difficulty) }
+}
+
+/// A player hit or killed a soldier: the whole nation takes it up.
+fn soldier_struck(mut g: Game, key: u64, player: u32, died: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let who = g.trade.accounts.lookup(player) ?? 0
+    if who == 0 { return }
+    for i in 0..g.regions.soldiers.len() {
+        if g.regions.soldiers[i].key != key { continue }
+        let nation = g.regions.soldiers[i].nation.clone()
+        if g.regions.soldiers[i].site != 0 && desert_struck(mut g, i, player, who, died) { return }
+        nation_struck(mut g, who, nation, "soldier", died)
+        return
+    }
+}
+
+/// A player hit or killed a nation's trader or quartermaster. Never true: the hit still counts.
+fn trader_struck(mut g: Game, h: ic_host.Hurt, died: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(who) = g.trade.accounts.lookup(h.player) else { return false }
+    if nation_person(g, h) is .Some(man) { nation_struck(mut g, who, man.0, man.1, died) }
+    false
+}
+
+fn nation_struck(mut g: Game, who: u64, nation: str, role: str, died: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !died {
+        provoke(mut g, who, nation, ic_realm.provoke_ticks(g.lands.t, nation))
+        nation_standing(mut g, who, nation, -2, "Attacked a soldier")
+        return
+    }
+    provoke(mut g, who, nation, 6000)
+    let trader = role == "merchant"
+    nation_standing(mut g, who, nation, if trader || role == "officer" { -15 } else { -6 }, "Killed a ${ic_realm.nation_adjective(g.lands.t, nation)} ${if trader { "trader" } else { "soldier" }}")
+    for rival in ic_realm.nation_rivals(g.lands.t, nation) {
+        if g.lands.realm.war_between(rival, nation) { nation_standing(mut g, who, rival, 2, "Killed an enemy of ${ic_realm.nation_name(g.lands.t, nation)}") }
+    }
+}
+
+/// A player got vehicle `i` of an army going. The nation hunts them for ten minutes.
+fn army_vehicle_stolen(mut g: Game, i: u64, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let nation = g.garage.m.v[i].extra.faction.clone()
+    let what = g.garage.m.t.ids[g.garage.m.v[i].profile.to_u64()].clone()
+    let .Some(key) = g.trade.accounts.lookup(player) else { return }
+    if !ic_realm.nation_exists(g.lands.t, nation) { return }
+    camp_robbed(mut g, i)
+    let now = g.lands.realm.now
+    let day = market_day(g)
+    let _ = g.lands.realm.vehicle_stolen(g.lands.t, key, nation, what, day, now)
+    let _ = ic_host.tell(player, "${ic_realm.nation_name(g.lands.t, nation)} wants you dead for stealing their ${what.replace("_", " ")}")
+}
+
+/// One of ours was clicked.
+fn regions_click(mut g: Game, player: u32, m: u64) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let key = g.folk.cast.members[m].key
+    if seller_row(key) is .Some(row) { return seller_click(mut g, player, row) }
+    if g.regions.soldiers.any({ s => s.key == key && s.nation == ic_realm.DUST }) { let _ = ic_host.hint(player, "\"Keep walking, stranger.\"") }
+    else { let _ = ic_host.tell(player, "<${g.folk.cast.members[m].name}> ${SOLDIER_WORDS[g.regions.rng.next_int(4)]}") }
+    .None
+}
+
+/// Whoever breaks a chest or barrel on a nation's land within 24 blocks of one of its soldiers is hunted for a minute.
+fn stores_looted(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.hook == 0 || ev.dim != 0 || ev.player_id == 0 { return }
+    let name = ic_host.block_kind(dug_state(g, ev)).name
+    if name != "minecraft:chest" && name != "minecraft:barrel" { return }
+    let land = land_of(mut g, ev.x.to_i64(), ev.z.to_i64())
+    if land == "" { return }
+    let seen = false
+    for m in g.folk.cast.members {
+        let .Some(b) = g.folk.crowd.find(m.id) else { continue }
+        let p = body_at(g.folk.crowd.bodies[b])
+        if (p.x - ev.x.to_f64() - 0.5).abs() > 24.8 || (p.y - ev.y.to_f64()).abs() > 25.0 || (p.z - ev.z.to_f64() - 0.5).abs() > 24.8 { continue }
+        seen = seen || army_of(g, m.id) == .Nation { id: land.clone() }
+    }
+    if !seen { return }
+    let key = g.trade.account(ev.player_id)
+    nation_standing(mut g, key, land, -6, "Looting their stores")
+    provoke(mut g, key, land, 1200)
+}
+
+// ---- shore batteries ----
+
+fn regions_blocks() -> Vec<u64> { [content.id_hash("indcomplex", BATTERY)] }
+
+fn regions_place(mut g: Game, ev: ic_host.Event) { g.regions.batteries.push(Battery { at: spot_of(ev), due: g.lands.realm.now + 40 }) }
+
+fn regions_break(mut g: Game, ev: ic_host.Event) {
+    let at = spot_of(ev)
+    g.regions.batteries.retain({ b => b.at != at })
+}
+
+fn batteries_tick(mut g: Game, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    for i in 0..g.regions.batteries.len() {
+        if now < g.regions.batteries[i].due { continue }
+        let at = g.regions.batteries[i].at
+        let hit = spot_loaded(at) && battery_fires(mut g, at, players)
+        g.regions.batteries[i].due = now + ic_realm.battery_next_period(g.lands.t, hit)
+    }
+}
+
+/// The nation with the nearest site mans the gun, and shells the nearest of the players it is after and its enemy's warships.
+fn battery_fires(mut g: Game, at: ic_fight.Spot, players: [u32]) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let owner = ""
+    let least: i64 = 1000000000000
+    for s in g.lands.realm.sites {
+        let far = (s.x - at.x.to_i64()) * (s.x - at.x.to_i64()) + (s.z - at.z.to_i64()) * (s.z - at.z.to_i64())
+        if far < least {
+            least = far
+            owner = s.nation.clone()
+        }
+    }
+    if owner == "" { return false }
+    let now = g.lands.realm.now
+    let from = v3(middle(at))
+    let best: Option<Threat> = .None
+    let nearest: f64 = 1.0e18
+    for t in threats(g, players, false) {
+        let far = ic_fight.vec_dist_sqr(t.f.at, from)
+        if t.dim != at.dim || !t.f.fair || far >= nearest || !ic_realm.battery_target_in_range(far, g.lands.t) { continue }
+        if !ic_realm.battery_player_hostile(g.lands.t, ic_realm.BatteryTarget { spared: false, provoked: g.lands.realm.provoked(t.f.id, owner, now), standing: g.lands.realm.standing(g.lands.t, t.f.id, owner) }) { continue }
+        nearest = far
+        best = .Some(t)
+    }
+    let ship: Option<ic_sea.Warship> = .None
+    if at.dim == SEA_DIM {
+        for s in g.waters.navy.fleet.ships {
+            let far = ic_fight.vec_dist_sqr(ic_fight.vec3(s.x, s.y, s.z), from)
+            if s.sinking > 0 || far >= nearest || !ic_realm.battery_target_in_range(far, g.lands.t) || !g.lands.realm.war_between(owner, g.waters.navy.fleet.nations[s.side.to_u64()]) { continue }
+            nearest = far
+            ship = .Some(s)
+        }
+    }
+    let (aim, half) = match ship {
+        .Some(s) => (ic_fight.vec3(s.x, s.y, s.z), g.waters.navy.fleet.classes[s.class].deck * 0.5),
+        .None => match best { .Some(t) => (t.f.at, t.f.height * 0.5), .None => return false },
+    }
+    let way = ic_fight.vec_sub(aim, from)
+    let side = ic_realm.battery_facing(way.x, way.z)
+    let _ = ic_host.set_named_block(at.dim, at.x, at.y, at.z, "indcomplex:shore_battery[facing=$side]")
+    let muzzle = ic_fight.vec_add3(ic_fight.vec_add(from, ic_fight.vec_scale(ic_fight.vec_norm(way), 1.4)), 0.0, 0.3, 0.0)
+    let bang = ic_host.hash_of("minecraft:entity.generic.explode")
+    ic_host.puff("minecraft:explosion", at.dim, (muzzle.x, muzzle.y, muzzle.z), (0.0, 0.0, 0.0), 0.0, 1)
+    ic_host.puff("minecraft:large_smoke", at.dim, (muzzle.x, muzzle.y, muzzle.z), (0.3, 0.3, 0.3), 0.02, 8)
+    ic_host.sound(bang, at.dim, at3(from), 4.0, 0.7, .Hostile)
+    let off = ic_realm.battery_hit_offset(mut g.regions.rng)
+    let hit = ic_fight.vec_add3(aim, off.x, half + off.y, off.z)
+    ic_host.puff("minecraft:explosion_emitter", at.dim, (hit.x, hit.y, hit.z), (0.0, 0.0, 0.0), 0.0, 1)
+    ic_host.sound(bang, at.dim, at3(hit), 3.0, 1.0, .Hostile)
+    if ship is .Some(s) {
+        g.combat.hull_hits.push((s.id, ic_realm.battery_damage(g.lands.t, false), 0))
+        return true
+    }
+    let .Some(t) = best else { return false }
+    // nobody's: the protection after a death stops it, and dying of it costs no standing
+    if t.someone is .Player { player } { g.desk.blows.push(Blow { player: player, kind: "minecraft:explosion", amount: ic_realm.battery_damage(g.lands.t, true), from: .Nobody }) }
+    provoke(mut g, t.f.id, owner, 1200)
+    true
+}
+
+// ---- save ----
+
+fn regions_save(g: Game) -> Vec<u8> {
+    let w = ic_core.SaveWriter.new(REGIONS_SAVE)
+    w.u32(g.regions.lost.len().to_u32())
+    for row in g.regions.lost { w.u32(row) }
+    w.u32(g.regions.batteries.len().to_u32())
+    for b in g.regions.batteries { save_spot(b.at, mut w) }
+    w.u32(g.regions.penned.len().to_u32())
+    for key in g.regions.penned { w.u32(key) }
+    w.u32(g.regions.raid_cars.len().to_u32())
+    for (site, uid) in g.regions.raid_cars {
+        w.i64(site)
+        w.u32(uid)
+    }
+    w.u32(g.regions.parked.len().to_u32())
+    for (row, uid) in g.regions.parked {
+        w.u32(row)
+        w.u32(uid)
+    }
+    w.u32(g.regions.alerts.len().to_u32())
+    for a in g.regions.alerts {
+        w.u32(a.camp.to_u32())
+        w.i64(a.until)
+        w.u32(a.car)
+        w.i64(a.at.0)
+        w.i64(a.at.1)
+        w.u32(a.hunters.len().to_u32())
+        for uid in a.hunters { w.u32(uid) }
+    }
+    w.finish()
+}
+
+fn regions_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let r = ic_core.SaveReader.new(move data, REGIONS_SAVE)?
+    let lost: Vec<u32> = []
+    for _i in 0..r.u32()? { lost.push(r.u32()?) }
+    let batteries: Vec<Battery> = []
+    for _i in 0..r.u32()? { batteries.push(Battery { at: load_spot(mut r)?, due: 0 }) }
+    let penned: Vec<u32> = []
+    for _i in 0..r.u32()? { penned.push(r.u32()?) }
+    let raid_cars: Vec<(i64, u32)> = []
+    for _i in 0..r.u32()? { raid_cars.push((r.i64()?, r.u32()?)) }
+    let parked: Vec<(u32, u32)> = []
+    for _i in 0..r.u32()? { parked.push((r.u32()?, r.u32()?)) }
+    let alerts: Vec<Alert> = []
+    for _i in 0..r.u32()? {
+        let a = Alert { camp: r.u32()?.to_u64(), until: r.i64()?, car: r.u32()?, at: (r.i64()?, r.i64()?), hunters: [] }
+        for _k in 0..r.u32()? { a.hunters.push(r.u32()?) }
+        alerts.push(a)
+    }
+    g.regions.lost = lost
+    g.regions.batteries = batteries
+    g.regions.penned = penned
+    g.regions.raid_cars = raid_cars
+    g.regions.parked = parked
+    g.regions.alerts = alerts
+}

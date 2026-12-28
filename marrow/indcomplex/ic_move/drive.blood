@@ -1,0 +1,73 @@
+namespace ic_move
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// One tick of any vehicle, in two halves: `want` turns the controls into a speed, `go` moves the box through what is
+// around it. The server and the driver's own client run the same two, so they agree on where it goes.
+
+/// What the vehicle can feel where it stands, before it moves.
+@derive(Copy)
+pub struct Place {
+    pub wet: bool = false
+    /// Height of the highest solid block under it; aircraft put their wheels out by it.
+    pub floor: i64 = 0
+    /// Where a ship's keel wants to be, or the height of the water a jet ski or submarine is in; not a number on dry land.
+    pub float_y: f64 = 0.0
+    pub soft: bool = false
+}
+
+pub fn Move.body(moves: Move, index: u64) -> Solid {
+    let p = moves.v[index].profile.to_u64()
+    body_at(moves.v[index].x, moves.v[index].y, moves.v[index].z, moves.t.width[p], moves.t.height[p])
+}
+
+pub fn Move.step_of(moves: Move, index: u64) -> f64 { moves.t.step_height[moves.v[index].profile.to_u64()] }
+
+pub fn Move.want(mut moves: Move, index: u64, at: Place) -> Wanted {
+    moves.v[index].in_water = if at.wet { 1 } else { 0 }
+    let grounded = moves.v[index].on_ground != 0
+    let hot = moves.t.hot[moves.v[index].profile.to_u64()]
+    // The sprint key: a jet's afterburner, a submarine's lamp. Bikes see to theirs themselves.
+    if hot.kind == 8 || (hot.kind == 3 && is_jet(moves, index)) {
+        let on = if moves.v[index].in_driver != 0 { moves.v[index].in_flags & IN_BOOST != 0 && !engine_out(moves, index) } else { hot.kind == 3 && moves.v[index].in_ai_fwd > 1.5 }
+        moves.v[index].flags = (moves.v[index].flags & 0xEFu8) | (if on { 16 } else { 0 })
+    }
+    // In the original the driver's own game works out climb and turn; here the server does it as well, so both take that way.
+    if hot.kind == 2 { return step_heli(mut moves, index, true) }
+    if hot.kind == 3 {
+        return if is_jet(moves, index) { step_fighter(mut moves, index, at.floor, true) } else { step_plane(mut moves, index, at.floor) }
+    }
+    if hot.kind == 4 { return step_ship(mut moves, index, at.float_y, moves.v[index].bumped != 0) }
+    if hot.kind == 7 { return step_jet_ski(mut moves, index, at.float_y) }
+    if hot.kind == 8 { return step_sub(mut moves, index, at.float_y) }
+    step_land(mut moves, index, { _x, _y, _z => Ground { grounded: grounded, in_water: at.wet, soft: at.soft } })
+}
+
+pub fn is_jet(moves: Move, index: u64) -> bool {
+    moves.t.model_names[moves.t.model[moves.v[index].profile.to_u64()].to_u64()] == "fighter"
+}
+
+/// `old_yaw` is from before `want`; `roll` is any random number.
+pub fn Move.go(mut moves: Move, index: u64, near: [Solid], wanted: Wanted, old_yaw: f64, roll: u32) {
+    let want = [wanted.vx, wanted.vy, wanted.vz]
+    let kind = moves.t.hot[moves.v[index].profile.to_u64()].kind
+    let (x, y, z) = (moves.v[index].x, moves.v[index].y, moves.v[index].z)
+    let moved = sweep(near, moves.body(index), want, moves.step_of(index), moves.v[index].on_ground != 0)
+    let touch = AirTouch { client_side: false, hcol: moved.hit[0] || moved.hit[2], vcol: moved.hit[1] }
+    if kind == 2 { finish_heli(mut moves, index, touch, roll) }
+    if kind == 3 {
+        if is_jet(moves, index) { finish_fighter(mut moves, index, wanted, touch, roll) } else { finish_plane(mut moves, index, wanted, touch, roll) }
+    }
+    moves.settle_keep(index, want, moved, if kind < 2 { 0.5 } else if kind == 7 { 0.4 } else { 1.0 })
+    moves.v[index].bumped = if touch.hcol { 1 } else { 0 }
+    let (dx, dy, dz) = (moves.v[index].x - x, moves.v[index].y - y, moves.v[index].z - z)
+    if kind < 2 { visual_land(mut moves, index, old_yaw, dx, dy, dz, moves.v[index].in_driver != 0) }
+    else if kind == 2 { visual_heli(mut moves, index, old_yaw, dx, dy, dz) }
+    else if kind == 3 && is_jet(moves, index) { visual_fighter(mut moves, index, old_yaw, dx, dy, dz) }
+    else if kind == 4 { visual_ship(mut moves, index, old_yaw, dx, dz, moves.v[index].in_driver != 0) }
+}
+
+/// Parked, whole and left alone: nothing about it changes, so the game looks at it only now and then.
+pub fn Move.calm(moves: Move, index: u64) -> bool {
+    let v = moves.v[index]
+    v.extra.passengers.len() == 0 && v.on_ground != 0 && v.vx * v.vx + v.vy * v.vy + v.vz * v.vz < 1.0e-6
+        && v.flags & 64 == 0 && v.wrecked == 0 && v.health > 0.0 && v.extra.breaker == 0 && v.extra.hotwirer == 0 && v.in_ai_fwd == 0.0 && v.extra.ride.pit == 0
+}

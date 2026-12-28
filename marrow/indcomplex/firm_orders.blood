@@ -1,0 +1,127 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A company's own orders and its robots: what lies in its shipping crates, the robot order made for a company order, and the
+// manager who starts them and hands them in. What an order asks, pays and who may fill it is the market's.
+
+/// All goods in the crates that the robots of the company's owners may fill, and the slot each stack lies in.
+fn crate_goods(w: ic_work.Work, m: ic_market.Market, at: u64) -> (Vec<ic_market.Held>, Vec<(ic_work.Cell, u64)>) {
+    let owners: Vec<u64> = []
+    for who in m.biz.list[at].members { if who.role == ic_market.OWNER { owners.push(who.u) } }
+    let held: Vec<ic_market.Held> = []
+    let spots: Vec<(ic_work.Cell, u64)> = []
+    for (dim, pos) in w.crates(owners) {
+        let .Some(c) = w.cell_at(dim, pos) else { continue }
+        for s in 0..w.slot_count(c) {
+            let st = w.slot(c, s)
+            if st.is_empty() { continue }
+            held.push(ic_market.Held { slot: CRATE_SLOTS + spots.len(), item: w.t.items.ids[st.id.to_u64()].clone(), count: st.count.to_i64(),
+                piece: goods_piece(st), plain: st.wear & 0x7FFF == 0 })
+            spots.push((c, s))
+        }
+    }
+    (held, spots)
+}
+
+/// Fills a company order out of the crates first and then the player's hands. The manager has no hands: `hands` is empty.
+fn firm_fill(mut t: Trade, mut w: ic_work.Work, key: u64, at: u64, day: i64, n: u64, player: u32, hands: Vec<ic_market.Held>, mut gifts: Vec<ic_market.Gift>) -> str
+    needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (held, spots) = crate_goods(w, t.market, at)
+    for h in hands { held.push(h.clone()) }
+    let today = t.market.now / 24000
+    t.market.fill_offer(key, at, day, n, held, today, mut gifts) { slot, count =>
+        if slot < CRATE_SLOTS { take_stack(player, slot, count) } else {
+            let (c, s) = spots[slot - CRATE_SLOTS]
+            w.slot(c, s).count.to_i64() >= count && w.draw(c, s, count.to_u32()).count.to_i64() == count
+        }
+    }
+}
+
+/// The robot order that is still at work for a company order.
+fn firm_running(g: Game, biz: str, day: i64, n: u64) -> Option<u64> {
+    let order = g.trade.market.offer_robot(biz, day, n)
+    let i: Option<u64> = if order == 0 { .None } else { g.work.order_at(order) }
+    if i is .Some(at) && !g.work.orders[at].over() { i } else { .None }
+}
+
+/// Puts the robots on a company order; the company pays for the parts. False when they cannot make it.
+fn firm_make(mut g: Game, key: u64, o: ic_market.Offer) -> bool {
+    let order = g.work.order_firm(key, "b:${o.biz}", g.work.t.item(o.item), o.qty, o.pay)
+    if order != 0 { g.trade.market.offer_made(o.biz, o.day, o.n, order) }
+    order != 0
+}
+
+/// Tells the market what its page of company orders shows of the crates and the robots.
+fn firm_desk(mut g: Game, key: u64) {
+    g.trade.market.offer_desk = ic_market.OfferDesk {}
+    let .Some(at) = g.trade.market.selected(key) else { return }
+    let biz = g.trade.market.biz.list[at].id.clone()
+    let (boxed, _spots) = crate_goods(g.work, g.trade.market, at)
+    let desk = ic_market.OfferDesk { boxed: boxed }
+    for m in g.trade.market.firm.made {
+        if m.biz != biz { continue }
+        if firm_running(g, biz, m.day, m.n) is .Some(i) {
+            let o = g.work.orders[i]
+            desk.going.push((m.order, if o.note == "" { ic_work.ORDER_TEXT[o.state.to_u64()].clone() } else { "${ic_work.ORDER_TEXT[o.state.to_u64()]}. ${o.note}" }))
+        }
+    }
+    g.trade.market.offer_desk = desk
+}
+
+/// "Make with robots" and "Cancel robot order" on the company's page.
+fn firm_press(mut g: Game, key: u64, act: ic_ui.Action) -> str {
+    let .Some(at) = g.trade.market.selected(key) else { return "" }
+    if act.a < 0 || g.trade.market.biz.list[at].role(key) < 0 { return "" }
+    let biz = g.trade.market.biz.list[at].id.clone()
+    let (day, n) = (act.a / 10, (act.a % 10).to_u64())
+    let running = firm_running(g, biz, day, n)
+    if act.verb == ic_market.DO_OFFER_STOP {
+        let .Some(i) = running else { return "That order is already finished." }
+        g.work.order_end(i, ic_work.O_CANCELLED, "Cancelled")
+        return "Robot order cancelled."
+    }
+    if running is .Some(_) { return "Your robots are already making it." }
+    for o in g.trade.market.offers_open(at, market_day(g)) {
+        if o.day != day || o.n != n { continue }
+        return if firm_make(mut g, key, o) { "Your robots are making it. Hand it in when it is in the shipping crate." } else { "No robot can make it: you need a tending robot and machines that make it." }
+    }
+    "That order is no longer open."
+}
+
+/// The manager's part: hands in what the robots made, else has them start on the next order, one thing a round. True when he did.
+fn firm_manager(mut g: Game, crew: u64, account: str, boss: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(at) = g.trade.company(account) else { return false }
+    let day = market_day(g)
+    if g.trade.market.biz.list[at].role(boss) != ic_market.OWNER || g.trade.market.offers_full(boss, day) { return false }
+    let biz = g.trade.market.biz.list[at].id.clone()
+    let open = g.trade.market.offers_open(at, day)
+    g.trade.market.offers_tidy(biz, open)
+    let busy = false
+    for o in open {
+        if g.trade.market.offer_robot(biz, o.day, o.n) == 0 { continue }
+        if firm_running(g, biz, o.day, o.n) is .Some(_) {
+            busy = true
+            continue
+        }
+        let (boxed, _spots) = crate_goods(g.work, g.trade.market, at)
+        // Goods that lie there still are never made a second time; gone, or the robot order cancelled, it may be made again.
+        if ic_market.offer_fit(boxed, o.item) < o.qty {
+            g.trade.market.offer_made(biz, o.day, o.n, 0)
+            continue
+        }
+        let gifts: Vec<ic_market.Gift> = []
+        let _ = firm_fill(mut g.trade, mut g.work, boss, at, o.day, o.n, 0, [], mut gifts)
+        if g.trade.market.offers_open(at, day).any({ x => x.day == o.day && x.n == o.n }) { continue }
+        g.trade.market.offer_made(biz, o.day, o.n, 0)
+        g.work.balances.insert(account.clone(), g.trade.purse(account, 0))
+        g.work.office.crews[crew].note("Manager handed in ${o.qty}x ${g.trade.market.item_name(o.item)} for ${ic_core.money(o.pay)}")
+        return true
+    }
+    let owners: Vec<u64> = [boss]
+    if busy || g.work.crates(owners).is_empty() { return false }
+    for o in open {
+        if g.trade.market.offer_robot(biz, o.day, o.n) != 0 || !g.work.has_maker(boss, g.work.t.item(o.item)) || !firm_make(mut g, boss, o) { continue }
+        g.work.office.crews[crew].note("Manager started ${o.qty}x ${g.trade.market.item_name(o.item)} for a company order")
+        return true
+    }
+    false
+}

@@ -1,0 +1,139 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Goods that do something: guitar, cordless drill, keyboard, espresso machine and body scanner.
+
+/// Half steps above the note block's lowest, one chord for each beat.
+const MAJOR: [[i32; 3]; 4] = [[1, 5, 8], [8, 12, 15], [10, 13, 17], [6, 10, 13]]
+const MINOR: [[i32; 3]; 4] = [[3, 6, 10], [11, 15, 18], [6, 10, 13], [13, 17, 20]]
+
+const DRILL_FULL: i32 = 1500
+const DRILL_BLOCK: i32 = 5
+
+const BEANS: i64 = 3
+const SCAN_WAIT: i64 = 12000
+const ILLS: [str; 16] = ["slowness", "mining_fatigue", "nausea", "blindness", "hunger", "weakness", "poison", "wither", "levitation", "unluck", "darkness",
+    "wind_charged", "weaving", "oozing", "infested", "instant_damage"]
+
+/// When a player was last scanned.
+@derive(bind.Pack)
+pub struct Scan { pub who: u64, pub at: i64 }
+
+fn strum(g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(ev.player_id) else { return }
+    if !ic_host.ready_again(ev.player_id, item_hash("electric_guitar"), 10) { return }
+    let beat = g.clock / 20 % 4
+    for n in if ev.flags & ic_host.FLAG_SNEAK != 0 { MINOR[beat] } else { MAJOR[beat] } {
+        ic_host.noise("minecraft:block.note_block.guitar", dim, x, y, z, 1.2, ic_core.pow(2.0, (n - 12).to_f64() / 12.0), .Records)
+    }
+    ic_host.puff("minecraft:note", dim, (x, y + 2.1, z), (0.4, 0.1, 0.4), 1.0, 3)
+}
+
+// ---- the drill ----
+
+fn set_drill(player: u32, slot: u16, st: ic_host.StackInfo, charge: i32) needs { marrow.WorldWrite } {
+    let _ = ic_host.set_tool(player, slot, st, if charge >= DRILL_BLOCK { 11.0f32 } else { 1.0f32 },
+        "§7Charge $charge / $DRILL_FULL. Fills from a Power Cell you carry.", KEY_ENERGY, charge)
+}
+
+/// Every block with any strength costs a little charge.
+fn drill_bites(ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.player_id == 0 || ev.flags & ic_host.FLAG_CREATIVE != 0 { return }
+    let slot = ic_host.selected_slot(ev.player_id)
+    let st = ic_host.player_stack_get(ev.player_id, slot)
+    if st.count == 0 || !is_item(st.bits, item_hash("cordless_drill")) { return }
+    let charge = ic_host.item_word(st.meta, KEY_ENERGY) ?? 0
+    if charge < DRILL_BLOCK || ic_host.block_kind(ev.block_state_id).hardness == 0.0 { return }
+    set_drill(ev.player_id, slot, st, charge - DRILL_BLOCK)
+    ic_host.noise("minecraft:block.grindstone.use", ev.dim, ev.x.to_f64() + 0.5, ev.y.to_f64() + 0.5, ev.z.to_f64() + 0.5, 0.35, 1.8, .Players)
+}
+
+/// A drill less than half full drinks from the first Power Cell its owner carries: each player's pockets have their turn.
+fn drills_tick(c: Crowd, clock: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (drill, cell) = (item_hash("cordless_drill"), item_hash("power_cell"))
+    for i in 0..c.count {
+        if (clock + i) % 10 != 3 { continue }
+        let player = c.ids[i]
+        for s in 0u16..36u16 {
+            let st = ic_host.player_stack_get(player, s)
+            if st.count == 0 || !is_item(st.bits, drill) { continue }
+            let word = ic_host.item_word(st.meta, KEY_ENERGY)
+            let had = word ?? 0
+            if word is .Some(_) && had >= DRILL_FULL / 2 { continue }
+            let charge = had
+            for k in 0u16..36u16 {
+                let from = ic_host.player_stack_get(player, k)
+                if from.count != 1 || !is_item(from.bits, cell) { continue }
+                let holds = ic_host.item_word(from.meta, KEY_ENERGY) ?? FULL_CHARGE
+                let sip = std.num.min(holds, DRILL_FULL - charge)
+                if sip <= 0 || !ic_host.set_item_word(player, k, from, KEY_ENERGY, holds - sip) { continue }
+                charge += sip
+                break
+            }
+            if word is .None || charge != had { set_drill(player, s, st, charge) }
+        }
+    }
+}
+
+// ---- blocks ----
+
+/// True when the block was one of these.
+fn goods_use(mut g: Game, ev: ic_host.Event, name: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (x, y, z) = (ev.x.to_f64() + 0.5, ev.y.to_f64(), ev.z.to_f64() + 0.5)
+    if name.starts_with("indcomplex:mech_keyboard") {
+        ic_host.noise("minecraft:block.wooden_button.click_on", ev.dim, x, y, z, 0.7, 1.3 + g.trade.rng.next_f64() * 0.6)
+        return true
+    }
+    if name.starts_with("indcomplex:espresso_machine") {
+        let slot = ic_host.selected_slot(ev.player_id)
+        let beans = is_item(ic_host.player_stack_get(ev.player_id, slot).bits, content.id_hash("minecraft", "cocoa_beans"))
+        if !beans || !take_stack(ev.player_id, slot.to_u64(), BEANS) {
+            let _ = ic_host.hint(ev.player_id, "Hold $BEANS cocoa beans and right-click to pull a coffee.")
+            return true
+        }
+        g.trade.give(ev.player_id, ic_market.Gift { item: "coffee", count: 1, piece: ic_market.Piece {} })
+        ic_host.noise("minecraft:block.brewing_stand.brew", ev.dim, x, y, z, 0.8, 1.2)
+        ic_host.puff("minecraft:poof", ev.dim, (x, y + 0.9, z), (0.1, 0.1, 0.1), 0.01, 6)
+        return true
+    }
+    if !name.starts_with("indcomplex:mri_scanner") { return false }
+    let _ = ic_host.hint(ev.player_id, scan_player(mut g, ev, x, y, z))
+    true
+}
+
+/// Full health and no ills, once each half day of the game.
+fn scan_player(mut g: Game, ev: ic_host.Event, x: f64, y: f64, z: f64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (key, now) = (g.trade.account(ev.player_id), g.trade.market.now)
+    for s in g.offices.scans {
+        if s.who == key && now - s.at < SCAN_WAIT { return "Your last scan is still fresh. Come back in ${(SCAN_WAIT - (now - s.at)) / 1200 + 1} min." }
+    }
+    g.offices.scans.retain({ s => s.who != key && now - s.at < SCAN_WAIT })
+    g.offices.scans.push(Scan { who: key, at: now })
+    let found: i64 = 0
+    for ill in ILLS {
+        if ic_host.effect_left(ev.player_id, "minecraft:$ill") == 0 { continue }
+        ic_host.effect(ev.player_id, "minecraft:$ill", 0)
+        found += 1
+    }
+    ic_host.make_whole(ev.player_id)
+    ic_host.noise("minecraft:block.beacon.ambient", ev.dim, x, y, z, 1.2, 1.8)
+    if found == 0 { return "Scan clear. Health restored." }
+    "Scan done: $found problem${if found == 1 { "" } else { "s" }} treated. Health restored."
+}
+
+/// The scanner sticks out of its block to both sides, up, and with its bed towards who sets it down. True when it does not fit.
+fn scanner_stuck(ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((_dim, _x, _y, _z, yaw)) = ic_host.server_player_pose(ev.player_id) else { return false }
+    let on = ic_host.is_free(ev.dim, ev.x, ev.y, ev.z)
+    let step = if on { (0i32, 0i32, 0i32) } else { [(0i32, -1i32, 0i32), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)][std.num.min(ev.face.to_u64(), 5)] }
+    let (x, y, z) = (ev.x + step.0, ev.y + step.1, ev.z + step.2)
+    // Towards the player.
+    let (fx, fz) = [(0i32, -1i32), (1, 0), (0, 1), (-1, 0)][way_of_yaw(yaw.to_f64()).to_u64()]
+    let cells: Vec<(i32, i32, i32)> = [(fx, 0i32, fz)]
+    for side in -1i32..2i32 { for up in 0i32..2i32 { if side != 0 || up != 0 { cells.push((fz * side, up, fx * side)) } } }
+    for c in cells {
+        if ic_host.is_free(ev.dim, x + c.0, y + c.1, z + c.2) { continue }
+        let _ = ic_host.hint(ev.player_id, "No room: the scanner is 2 wide, 2 high, with its bed out toward you.")
+        return true
+    }
+    false
+}

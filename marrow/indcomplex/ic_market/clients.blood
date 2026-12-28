@@ -1,0 +1,496 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Customers: companies that keep buying. Every delivery to one builds trust; a seller they trust is offered orders
+// directly, without bidding, and later standing deals of several deliveries.
+
+/// What each customer buys.
+priv const CLIENTS: [(str, str); 15] = [
+    ("nimbusfield_cloud", "compute_server|storage_server|ai_server|accelerator_card|ai_chip|loaded_server_rack|storage_drive"),
+    ("quillon_computers", "motherboard|boxed_cpu|processor_chip|ram_kit|graphics_card|desktop_computer|gaming_desktop|workstation|power_supply|memory_module"),
+    ("pebblewave_mobile", "logic_chip|memory_chip|processor_chip|power_chip|laptop|storage_drive"),
+    ("cardrift_automotive", "power_chip|logic_chip|circuit_board|sensor_suite|flight_controller|processor_chip"),
+    ("tinwhistle_robotics", "servo_pack|robot_chassis|robot_arm|cargo_drone|shop_robot|brushless_motor_set|logic_chip|power_chip"),
+    ("larkspur_telecom", "network_switch|datalink_radio|compute_server|power_chip|logic_chip|router"),
+    ("glimmerbox_games", "graphics_card|processor_chip|memory_chip|gaming_desktop|ram_kit"),
+    ("willowmere_medical", "desktop_computer|memory_chip|logic_chip|laptop|circuit_board|silicon_wafer"),
+    ("larkwing_avionics", "signal_chip|hightemp_power_chip|inertial_sensor_chip|flight_computer|engine_control_unit|inertial_nav_unit|encrypted_radio"),
+    ("tessaly_orbital", "rad_processor_chip|rad_memory_chip|signal_chip|crypto_chip|flight_computer|inertial_nav_unit|star_tracker|satcom_unit"),
+    ("wrenfield_defense", "rad_processor_chip|rad_memory_chip|signal_chip|inertial_sensor_chip|crypto_chip|satcom_unit|encrypted_radio"),
+    ("thornbury_tool", "end_mill_set|collet_set|lathe_chuck|precision_vise|drill_chuck|planetary_gearset|cordless_drill"),
+    ("maplecourt_home", "chef_knife|espresso_machine|mech_keyboard|cordless_drill"),
+    ("riverbend_music", "electric_guitar|guitar_pickup_set|guitar_neck|mech_keyboard"),
+    ("harrowgate_medical", "mri_scanner|prosthetic_hand|hip_implant|knee_implant"),
+]
+priv const CHIP_SIZE: str = "silicon_wafer|logic_chip|power_chip|memory_chip|processor_chip|ai_chip|rad_processor_chip|rad_memory_chip|signal_chip|hightemp_power_chip|inertial_sensor_chip|crypto_chip"
+priv const BOX_SIZE: str = "laptop|desktop_computer|gaming_desktop|workstation|network_switch|robot_chassis|cargo_drone|datalink_radio|flight_computer|engine_control_unit|inertial_nav_unit|star_tracker|satcom_unit|encrypted_radio|lathe_chuck|precision_vise|cordless_drill|espresso_machine|electric_guitar|prosthetic_hand"
+priv const BIG_SIZE: str = "compute_server|storage_server|ai_server|loaded_server_rack|robot_arm|shop_robot|mri_scanner"
+
+pub const TRUST_NAMES: [str; 5] = ["New", "Known", "Regular", "Preferred", "Partner"]
+const TRUST_NEED: [i64; 5] = [0, 20, 40, 70, 120]
+/// Percent on top of the price of their orders.
+const TRUST_BONUS: [i64; 5] = [0, 2, 4, 6, 8]
+/// Direct orders a seller may run at once, by the best level they have with anyone.
+const TRUST_RUNS: [i64; 5] = [0, 2, 3, 4, 5]
+const TRUST_DONE: i64 = 10
+const TRUST_MISSED: i64 = 25
+const TRUST_DROPPED: i64 = 10
+const CLIENT_OPEN: i64 = 22
+const CLIENT_SMALL: i64 = 6
+const OFFER_REST: i64 = 18000
+const OFFER_STANDS: i64 = 48000
+/// Units of a direct order by size of the goods (chips, parts, boxes, big things), then lowest and highest per level.
+const CLIENT_UNITS: [[i64; 8]; 4] = [[48, 96, 96, 192, 160, 320, 300, 600], [24, 36, 36, 72, 60, 120, 100, 240],
+    [12, 24, 24, 36, 36, 48, 48, 80], [4, 8, 8, 12, 12, 18, 18, 30]]
+/// Hours of one production line, and dollars, an order of each level is worth at most.
+const CLIENT_HOURS: [f64; 4] = [1.0, 2.0, 3.0, 5.0]
+const CLIENT_WORTH: [f64; 4] = [150000.0, 400000.0, 900000.0, 2000000.0]
+
+/// What a customer and a seller are to each other. A seller is a player ("p7") or a company ("b3"). `qty` over 0 means
+/// the customer holds an offer for them.
+@derive(bind.Pack)
+pub struct Tie {
+    pub seller: str
+    pub client: str
+    pub trust: i64 = 0
+    pub delivered: i64 = 0
+    pub made: i64 = 0
+    pub rest_until: i64 = 0
+    pub item: str = ""
+    pub qty: i64 = 0
+    pub rounds: i64 = 1
+    pub price: i64 = 0
+    pub until: i64 = 0
+}
+
+/// A won customer order that is watched until it ends. `price` is one delivery as agreed.
+@derive(bind.Pack)
+pub struct ClientRun {
+    pub contract: u64, pub seller: str, pub client: str, pub who: u64, pub direct: bool = false,
+    pub round: i64 = 1, pub rounds: i64 = 1, pub price: i64 = 0
+}
+
+@derive(bind.Pack)
+pub struct ClientState { pub ties: Vec<Tie> = [], pub runs: Vec<ClientRun> = [] }
+
+priv fn client_size(item: str) -> u64 {
+    if parts(BIG_SIZE).contains(item) { 3 } else if parts(BOX_SIZE).contains(item) { 2 } else if parts(CHIP_SIZE).contains(item) { 0 } else { 1 }
+}
+
+priv fn client_goods(market: Market, client: str) -> Vec<str> {
+    for c in CLIENTS { if c.0 == client { return parts(c.1).filter { item => market.priced(item) } } }
+    []
+}
+
+priv fn trust_level(trust: i64) -> u64 {
+    let level: u64 = 0
+    while level + 1 < 5 && trust >= TRUST_NEED[level + 1] { level += 1 }
+    level
+}
+
+/// Who a player trades as: the company they pay as, else themselves.
+priv fn seller_of(market: Market, player: u64) -> str {
+    if market.payer(player) is .Some(at) { market.biz.list[at].id.clone() } else { "p$player" }
+}
+
+priv fn tie_at(market: Market, seller: str, client: str) -> Option<u64> {
+    for i in 0..market.clients.ties.len() { if market.clients.ties[i].seller == seller && market.clients.ties[i].client == client { return .Some(i) } }
+    .None
+}
+
+priv fn tie(mut market: Market, seller: str, client: str) -> u64 {
+    if tie_at(market, seller, client) is .Some(at) { return at }
+    market.clients.ties.push(Tie { seller: seller.clone(), client: client.clone() })
+    market.clients.ties.len() - 1
+}
+
+pub fn Market.trust(market: Market, seller: str, client: str) -> i64 {
+    if tie_at(market, seller, client) is .Some(at) { market.clients.ties[at].trust } else { 0 }
+}
+
+priv fn trust_change(mut market: Market, seller: str, client: str, by: i64) {
+    let at = tie(mut market, seller, client)
+    market.clients.ties[at].trust = std.num.clamp(market.clients.ties[at].trust + by, 0, 1000)
+}
+
+priv fn run_at(market: Market, contract: u64) -> Option<u64> {
+    for i in 0..market.clients.runs.len() { if market.clients.runs[i].contract == contract { return .Some(i) } }
+    .None
+}
+
+priv fn direct_runs(market: Market, seller: str) -> i64 {
+    let n: i64 = 0
+    for r in market.clients.runs { if r.direct && r.seller == seller { n += 1 } }
+    n
+}
+
+priv fn direct_limit(market: Market, seller: str) -> i64 {
+    let best: i64 = 0
+    for t in market.clients.ties { if t.seller == seller { best = std.num.max(best, TRUST_RUNS[trust_level(t.trust)]) } }
+    best
+}
+
+// ---- size, price and time of an order ----
+
+/// Seconds one unit keeps the slowest machine of its line busy.
+priv fn line_seconds(market: Market, item: str) -> f64 {
+    let .Some(at) = market.good(item) else { return 1.0 }
+    if market.p.goods[at].seconds > 0.0 { market.p.goods[at].seconds } else { 1.0 }
+}
+
+/// What one unit pays: twice the list price, but never enough to live off goods or parts from a shop.
+pub fn Market.client_unit(mut market: Market, item: str, day: i64) -> f64 {
+    let .Some(at) = market.good(item) else { return 0.0 }
+    let list = market.p.goods[at].base.to_f64()
+    if market.p.goods[at].fab { return 2.0 * list }
+    let shop = market.cheapest(item, day)
+    if shop > 0 { return std.num.min(2.0 * list, 0.85 * shop.to_f64()) }
+    let seconds = market.p.goods[at].seconds
+    let cost = if seconds > 0.0 { market.shop_cost(item, day) } else { -1.0 }
+    if cost < 0.0 { return 2.0 * list }
+    std.num.min(2.0 * list, std.num.max(1.2 * list, cost + 250000.0 * seconds / 3600.0))
+}
+
+priv fn client_cap(market: Market, item: str, want: i64, unit: f64, hours: f64, worth: f64) -> i64 {
+    let full_crate = 27 * market.item_stack(item)
+    let most = std.num.min(hours * 3600.0 / std.num.max(0.1, line_seconds(market, item)), worth / std.num.max(1.0, unit))
+    std.num.max(1, std.num.min(std.num.min(want, full_crate), floor_i(most)))
+}
+
+priv fn line_ticks(market: Market, item: str, qty: i64) -> i64 { (qty.to_f64() * line_seconds(market, item) * 40.0).to_i64() }
+
+/// The time one more order gets: its own, plus the machine time the seller still owes on running customer orders.
+priv fn client_time(market: Market, seller: str, item: str, qty: i64) -> i64 {
+    let ticks = std.num.max(72000, line_ticks(market, item, qty) + 36000)
+    for r in market.clients.runs {
+        if r.seller != seller { continue }
+        let at = market.contract_at(r.contract)
+        if at < 0 { continue }
+        let c = market.board.contracts[at.to_u64()]
+        if c.state == 1 { ticks += line_ticks(market, c.item, c.qty) }
+    }
+    ticks
+}
+
+priv fn client_contract(mut market: Market, client: str, item: str, qty: i64, price: i64, now: i64) -> Contract {
+    let fab = if market.good(item) is .Some(at) { market.p.goods[at].fab } else { false }
+    let id = market.board.next_id
+    market.board.next_id += 1
+    Contract {
+        id: id, item: item.clone(), issuer: client.clone(), qty: qty, min_grade: if fab { 1 } else { -1 }, budget: price, client: true,
+        tier: if price < 15000 { 0 } else if price < 80000 { 1 } else if price < 300000 { 2 } else { 3 },
+        close_at: now + 24000, deliver_by: now + 24000 + std.num.max(72000, line_ticks(market, item, qty) + 36000),
+    }
+}
+
+/// Puts one customer order on the board while there are fewer than 22, a third of them small ones for a new shop.
+/// Gives how many it added.
+pub fn Market.client_fill(mut market: Market, now: i64) -> i64 {
+    if market.tally.clients >= CLIENT_OPEN || market.tally.client_dry == market.tally.changes { return 0 }
+    let open: Vec<str> = []
+    let from: Vec<str> = []
+    let small: i64 = 0
+    for c in market.board.contracts {
+        if c.state != 0 || !c.client { continue }
+        if c.tier == 0 { small += 1 }
+        open.push(c.item.clone())
+        from.push(c.issuer.clone())
+    }
+    let little = small < CLIENT_SMALL
+    let rng = ic_core.Rng.new(market.seed * 57 + now + market.board.next_id.to_i64())
+    // The customer with the fewest orders goes first; chance decides between equals.
+    let best: Option<u64> = .None
+    let best_key: u64 = 0
+    let best_goods: Vec<str> = []
+    for i in 0..CLIENTS.len() {
+        let key = from.filter({ f => f == CLIENTS[i].0 }).len() * 1000 + rng.next_int(1000)
+        if best.is_some() && key >= best_key { continue }
+        let goods: Vec<str> = []
+        for item in client_goods(market, CLIENTS[i].0) {
+            if !open.contains(item) && !(little && (client_size(item) > 1 || market.base(item) > 1200)) { goods.push(item.clone()) }
+        }
+        if goods.len() == 0 { continue }
+        best = .Some(i)
+        best_key = key
+        best_goods = goods
+    }
+    let .Some(client) = best else {
+        market.tally.client_dry = market.tally.changes
+        return 0
+    }
+    let item = best_goods[rng.next_int(best_goods.len())].clone()
+    let unit = market.client_unit(item, now / 24000)
+    let units = CLIENT_UNITS[client_size(item)]
+    let third = units[0] / 3
+    let qty = if little { client_cap(market, item, third + rng.next_int((third + 2).to_u64()).to_i64(), unit, 0.5, 14000.0) }
+        else { client_cap(market, item, units[4] + rng.next_int((units[7] - units[4] + 1).to_u64()).to_i64(), unit, 3.0, 900000.0) }
+    let price = std.num.max(100, jround(unit * qty.to_f64() * (1.0 + 0.05 * rng.next_f64()) / 10.0) * 10)
+    let contract = client_contract(mut market, CLIENTS[client].0, item, qty, price, now)
+    market.open_order(move contract)
+    1
+}
+
+// ---- direct orders ----
+
+/// The offer a customer holds for the seller, made now if one is due. Goods the player can make go first.
+pub fn Market.client_offer(mut market: Market, look: Look, seller: str, client: str, now: i64) -> Option<u64> {
+    let .Some(at) = tie_at(market, seller, client) else { return .None }
+    let level = trust_level(market.clients.ties[at].trust)
+    if market.clients.ties[at].qty > 0 {
+        if level > 0 && now < market.clients.ties[at].until && market.priced(market.clients.ties[at].item) { return .Some(at) }
+        market.clients.ties[at].qty = 0
+    }
+    if level == 0 || now < market.clients.ties[at].rest_until { return .None }
+    for r in market.clients.runs { if r.direct && r.seller == seller && r.client == client { return .None } }
+    let goods = client_goods(market, client)
+    let can: Vec<str> = []
+    for item in goods { if market.client_need(look, item) == "" { can.push(item.clone()) } }
+    let pick = if can.len() > 0 { can } else { goods }
+    if pick.len() == 0 { return .None }
+    market.clients.ties[at].made += 1
+    let nth = market.clients.ties[at].made
+    let rng = ic_core.Rng.new(market.seed + ic_core.java_hash("$seller|$client") * 31 + nth)
+    let item = pick[rng.next_int(pick.len())].clone()
+    let unit = market.client_unit(item, now / 24000)
+    let units = CLIENT_UNITS[client_size(item)]
+    let lo = units[level * 2 - 2]
+    let qty = client_cap(market, item, lo + rng.next_int((units[level * 2 - 1] - lo + 1).to_u64()).to_i64(), unit, CLIENT_HOURS[level - 1], CLIENT_WORTH[level - 1])
+    let rounds: i64 = 1
+    if level >= 3 && nth % 2 == 0 {
+        // A standing deal: the same goods again and again, half the size each time.
+        rounds = if level == 4 { 8 } else { 4 }
+        qty = std.num.max(1, qty / 2)
+    }
+    market.clients.ties[at].item = item
+    market.clients.ties[at].qty = qty
+    market.clients.ties[at].rounds = rounds
+    market.clients.ties[at].price = std.num.max(10, jround(unit * qty.to_f64() / 10.0) * 10)
+    market.clients.ties[at].until = now + OFFER_STANDS
+    .Some(at)
+}
+
+/// What a manager may accept for a seller: one-off orders for goods they can make, while they run fewer than they may.
+pub fn Market.client_singles(mut market: Market, look: Look, now: i64) -> Vec<Tie> {
+    let seller = seller_of(market, look.player)
+    let out: Vec<Tie> = []
+    if direct_runs(market, seller) >= direct_limit(market, seller) { return out }
+    for c in CLIENTS {
+        let .Some(i) = market.client_offer(look, seller, c.0, now) else { continue }
+        if market.clients.ties[i].rounds == 1 && market.client_need(look, market.clients.ties[i].item) == "" { out.push(market.clients.ties[i].clone()) }
+    }
+    out
+}
+
+/// Accepts the offer the player was shown; `price` is what their screen said.
+pub fn Market.client_accept(mut market: Market, look: Look, client: str, price: i64, now: i64) -> str {
+    let seller = seller_of(market, look.player)
+    let .Some(at) = market.client_offer(look, seller, client, now) else { return "They have no order for you right now." }
+    if market.clients.ties[at].price != price { return "The offer changed. Look again." }
+    let limit = direct_limit(market, seller)
+    if direct_runs(market, seller) >= limit { return "You already run $limit direct orders. Finish one first." }
+    let need = market.client_need(look, market.clients.ties[at].item)
+    if need != "" { return "$need." }
+    let t = market.clients.ties[at].clone()
+    market.clients.ties[at].qty = 0
+    market.clients.ties[at].rest_until = now + OFFER_REST
+    let run = ClientRun { contract: 0, seller: seller, client: t.client.clone(), who: look.player, direct: true, rounds: t.rounds, price: t.price }
+    let id = client_award(mut market, t.item, t.qty, move run, now)
+    "Order accepted: contract #$id."
+}
+
+priv fn client_award(mut market: Market, item: str, qty: i64, move run: ClientRun, now: i64) -> u64 {
+    let c = client_contract(mut market, run.client, item, qty, run.price, now)
+    c.state = 1
+    c.winner = run.who
+    c.winner_name = market.player_name(run.who)
+    c.win_bid = run.price
+    c.close_at = now
+    c.deliver_by = now + client_time(market, run.seller, item, qty)
+    let id = c.id
+    run.contract = id
+    market.clients.runs.push(run)
+    market.open_order(move c)
+    id
+}
+
+/// Drops a direct order. Free for a standing deal before its first delivery, else it costs a little trust.
+pub fn Market.client_drop(mut market: Market, player: u64, contract: u64, now: i64) -> str {
+    let no = "That is not a direct order of yours."
+    let .Some(i) = run_at(market, contract) else { return no }
+    let run = market.clients.runs[i].clone()
+    let at = market.contract_at(contract)
+    if at < 0 || !run.direct || run.who != player || market.board.contracts[at.to_u64()].state != 1 { return no }
+    if market.on_the_way(contract) { return "Its goods are already on the way." }
+    market.set_state(at.to_u64(), 5)
+    market.board.contracts[at.to_u64()].ended_at = now
+    if !(run.rounds > 1 && run.round == 1) { trust_change(mut market, run.seller, run.client, -TRUST_DROPPED) }
+    market.clients.runs = market.clients.runs.filter { r => r.contract != contract }
+    "Order dropped."
+}
+
+// ---- what becomes of them ----
+
+/// How much more goods made with the seller's own chips bring: up to 2.4 times the list price for a bid of the whole budget.
+priv fn chips_extra(market: Market, item: str, qty: i64, budget: i64, bid: i64, own: i64) -> i64 {
+    let n = std.num.min(own, qty)
+    if n <= 0 || budget <= 0 { return 0 }
+    let more = std.num.max(0.0, 2.4 * (market.base(item) * qty).to_f64() / budget.to_f64() - 1.0)
+    jround(bid.to_f64() * more * n.to_f64() / qty.to_f64())
+}
+
+priv fn is_electronics(market: Market, item: str) -> bool {
+    if market.good(item) is .Some(at) { market.p.goods[at].section == "electronics" } else { false }
+}
+
+/// Money on top of the winning price: own chips, trust, and a finished standing deal.
+priv fn client_extra(mut market: Market, c: Contract, now: i64) -> i64 {
+    if c.kind == 1 || !is_electronics(market, c.item) { return 0 }
+    let more = chips_extra(market, c.item, c.qty, c.budget, c.win_bid, c.own)
+    if !c.client || c.winner == 0 { return more }
+    let fab = if market.good(c.item) is .Some(at) { market.p.goods[at].fab } else { false }
+    // Bought in a shop and sold on: no bonus on top, or it could pay.
+    if c.own < c.qty && !fab && market.cheapest(c.item, now / 24000) > 0 { return more }
+    let run = run_at(market, c.id)
+    let seller = if run is .Some(i) { market.clients.runs[i].seller.clone() } else { seller_of(market, c.winner) }
+    more += jround((c.win_bid * TRUST_BONUS[trust_level(market.trust(seller, c.issuer))]).to_f64() / 100.0)
+    if run is .Some(i) {
+        let r = market.clients.runs[i]
+        if r.rounds > 1 && r.round >= r.rounds { more += jround((r.price * r.rounds).to_f64() * (if r.rounds >= 8 { 0.10 } else { 0.06 })) }
+    }
+    more
+}
+
+/// The company a direct order was taken for: it is paid, whoever hands the goods in.
+priv fn client_firm(market: Market, contract: u64) -> Option<u64> {
+    let .Some(i) = run_at(market, contract) else { return .None }
+    if market.clients.runs[i].direct { market.biz_find(market.clients.runs[i].seller) } else { .None }
+}
+
+/// Follows the customer orders after one changed: trust, and the next delivery of a standing deal.
+priv fn client_settle(mut market: Market, now: i64) {
+    for i in 0..market.board.contracts.len() {
+        let c = market.board.contracts[i].clone()
+        if !c.client || c.state != 1 || c.winner == 0 || run_at(market, c.id).is_some() { continue }
+        let seller = seller_of(market, c.winner)
+        market.clients.runs.push(ClientRun { contract: c.id, seller: seller, client: c.issuer.clone(), who: c.winner })
+    }
+    let ended: Vec<ClientRun> = []
+    for r in market.clients.runs {
+        let at = market.contract_at(r.contract)
+        if at < 0 || market.board.contracts[at.to_u64()].state != 1 { ended.push(r.clone()) }
+    }
+    for r in ended {
+        market.clients.runs = market.clients.runs.filter { o => o.contract != r.contract }
+        let at = market.contract_at(r.contract)
+        if at < 0 { continue }
+        let c = market.board.contracts[at.to_u64()].clone()
+        if c.state == 4 { trust_change(mut market, r.seller, r.client, -TRUST_MISSED) }
+        if c.state != 3 { continue }
+        let trust = market.trust(r.seller, r.client)
+        let was = trust_level(trust)
+        // Small open orders only get a seller to Known: trust beyond that takes real orders.
+        trust_change(mut market, r.seller, r.client, if !r.direct && c.tier == 0 { std.num.clamp(TRUST_NEED[1] - trust, 0, TRUST_DONE) } else { TRUST_DONE })
+        let t = tie(mut market, r.seller, r.client)
+        market.clients.ties[t].delivered += 1
+        let is = trust_level(market.clients.ties[t].trust)
+        let name = client_name(market, r.client)
+        if is > was { cheer(mut market, r.who, "[Market] $name: you are now ${TRUST_NAMES[is]} (+${TRUST_BONUS[is]}% on their orders, direct orders under Orders, Customers).") }
+        if !r.direct || r.round >= r.rounds { continue }
+        let next = r.clone()
+        next.round += 1
+        let id = client_award(mut market, c.item, c.qty, move next, now)
+        market.tell(r.who, "[Market] Standing deal with $name: delivery ${r.round + 1} of ${r.rounds} is contract #$id (${c.qty}x ${market.item_name(c.item)}, ${ic_core.money(r.price)}).")
+    }
+}
+
+pub fn client_name(market: Market, client: str) -> str {
+    let at = market.co_index(client)
+    if at < 0 { client.clone() } else { market.p.co_name[at.to_u64()].clone() }
+}
+
+/// A closed company leaves no trust behind.
+priv fn clients_closed(mut market: Market, id: str) {
+    market.clients.ties = market.clients.ties.filter { t => t.seller != id }
+    market.regular.offers = market.regular.offers.filter { o => o.seller != id }
+    market.regular.clocks = market.regular.clocks.filter { c => c.seller != id }
+    // An order under way stays the player's who took it on; no next delivery follows it.
+    market.regular.deals = market.regular.deals.filter { d => d.offer.seller != id }
+}
+
+// ---- on screen ----
+
+pub const DO_CUSTOMER: u32 = 71
+pub const DO_ACCEPT: u32 = 72
+pub const DO_DROP: u32 = 73
+
+/// Real time in words: "1h 05m", "12m", "40s".
+priv fn long_time(ticks: i64) -> str {
+    let minutes = std.num.max(0, ticks) / 1200
+    if minutes >= 60 { "${minutes / 60}h ${if minutes % 60 < 10 { "0" } else { "" }}${minutes % 60}m" }
+    else if minutes > 0 { "${minutes}m" } else { "${std.num.max(0, ticks) / 20}s" }
+}
+
+/// What the next level with a customer brings.
+priv fn next_level(level: u64) -> str {
+    if level + 1 >= 5 { return "Partner: their biggest orders and longest standing deals." }
+    let more = [", offered to you with no bidding.", ", bigger orders.", ", standing deals of 4 deliveries.", ", standing deals of 8, the biggest orders."]
+    "At ${TRUST_NAMES[level + 1]}: +${TRUST_BONUS[level + 1]}% pay, up to ${TRUST_RUNS[level + 1]} direct orders at once${more[level]}"
+}
+
+priv fn page_clients(mut market: Market, mut look: Look, held: Vec<Held>, now: i64, mut p: ic_ui.Page) {
+    let seller = seller_of(market, look.player)
+    let limit = direct_limit(market, seller)
+    p.row("Direct orders running", "${direct_runs(market, seller)} of $limit", .Plain)
+    let lines: Vec<ic_ui.Line> = []
+    if look.client >= CLIENTS.len() { look.client = 0 }
+    for i in 0..CLIENTS.len() {
+        let offer = market.client_offer(look, seller, CLIENTS[i].0, now)
+        let level = trust_level(market.trust(seller, CLIENTS[i].0))
+        lines.push(ic_ui.Line { a: i.to_i64(), cells: [client_name(market, CLIENTS[i].0), TRUST_NAMES[level].clone(), if offer.is_some() { "OFFER" } else { "" }],
+            tone: if offer.is_some() { .Accent } else if level > 0 { .Good } else { .Plain }, chosen: i == look.client })
+    }
+    p.widgets.push(.List { verb: DO_CUSTOMER, heads: ["Customer", "Trust", ""], widths: [6, 3, 2], lines: lines, show: 10 })
+    p.widgets.push(.Next)
+    let client = CLIENTS[look.client].0.clone()
+    let trust = market.trust(seller, client)
+    let level = trust_level(trust)
+    p.heading(client_name(market, client))
+    let goods = ""
+    for item in client_goods(market, client) { goods.push("${if goods == "" { "" } else { ", " }}${market.item_name(item)}") }
+    p.text("Buys $goods.", .Muted)
+    if level + 1 < 5 { p.bar("Trust: ${TRUST_NAMES[level]}", trust - TRUST_NEED[level], TRUST_NEED[level + 1] - TRUST_NEED[level], .Accent) }
+    else { p.row("Trust", TRUST_NAMES[level], .Good) }
+    p.text(next_level(level), .Muted)
+    let busy = false
+    for r in market.clients.runs {
+        if r.client != client || (r.seller != seller && r.who != look.player) { continue }
+        let at = market.contract_at(r.contract)
+        if at < 0 { continue }
+        let c = market.board.contracts[at.to_u64()]
+        busy = busy || r.direct
+        p.widgets.push(.Item { stack: ic_ui.Stack { item: icon(c.item), count: 1 }, text: "${c.qty}x ${market.item_name(c.item)}",
+            note: "#${c.id}, ${long_time(c.deliver_by - now)} left${if r.rounds > 1 { ", delivery ${r.round} of ${r.rounds}" } else { "" }}" })
+        if c.state != 1 || r.who != look.player { continue }
+        let have = held_for(held, c.item, c.min_grade)
+        p.button_if(DO_DELIVER, c.id.to_i64(), 0, "Deliver for ${ic_core.money(c.win_bid)}", if have >= c.qty { "" } else { "You carry $have of ${c.qty}" })
+        if r.direct { p.button_ask(DO_DROP, c.id.to_i64(), 0, if r.rounds > 1 && r.round == 1 { "Drop it, at no cost" } else { "Drop it, costs trust" }, "") }
+    }
+    if market.client_offer(look, seller, client, now) is .Some(at) {
+        let t = market.clients.ties[at].clone()
+        p.heading(if t.rounds > 1 { "Standing deal of ${t.rounds} deliveries" } else { "They offer you an order" })
+        p.widgets.push(.Item { stack: ic_ui.Stack { item: icon(t.item), count: 1 }, text: "${t.qty}x ${market.item_name(t.item)}", note: if t.rounds > 1 { "each time" } else { "" } })
+        p.row("Pay", ic_core.money(t.price), .Good)
+        if is_electronics(market, t.item) {
+            let best = t.price + chips_extra(market, t.item, t.qty, t.price, t.price, t.qty) + jround((t.price * TRUST_BONUS[level]).to_f64() / 100.0)
+            p.row("Made with your own chips", "up to ${ic_core.money(best)}", .Good)
+        }
+        p.row("Time to deliver", long_time(client_time(market, seller, t.item, t.qty)), .Plain)
+        p.row("Offer ends in", long_time(t.until - now), .Muted)
+        let need = market.client_need(look, t.item)
+        p.button_if(DO_ACCEPT, look.client.to_i64(), t.price, "Accept", if need != "" { need } else if direct_runs(market, seller) >= limit { "You already run $limit direct orders" } else { "" })
+    } else {
+        let rest = if tie_at(market, seller, client) is .Some(at) { market.clients.ties[at].rest_until - now } else { 0 }
+        p.text(if level == 0 { "No direct orders yet. They start at Known: two deliveries to this company." }
+            else if busy { "One direct order at a time with them. The next comes after it." }
+            else if rest > 0 { "Next direct order in ${long_time(rest)}." } else { "No order for you right now." }, .Muted)
+    }
+}

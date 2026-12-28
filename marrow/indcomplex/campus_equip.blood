@@ -1,0 +1,478 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Equipment bought with a building. An installer brings each machine and sets it down on its spot as the buyer's own.
+
+const SITE_EQUIP: u32 = 3
+/// These register themselves to the player who puts them down.
+const NEEDS_BUYER: [str; 2] = ["loading_bay", "dispatch_desk"]
+const NOT_YOUR_BUILDING: str = "That building is not yours."
+const PRICE_CHANGED: str = "The price has changed. Nothing was paid. Look at it and press again."
+
+pub struct Fitters {
+    pub lines: Vec<ic_build.Fitting>
+    next: u64
+    spots: ic_build.Berths
+    /// For each line what its installer needs to know; worked out again after a load.
+    visits: Vec<ic_people.InstallJob>
+    cursor: u64
+}
+
+fn Fitters.new() -> Fitters { Fitters { lines: [], next: 1, spots: ic_build.Berths.new(spots_tsv()), visits: [], cursor: 0 } }
+
+fn Fitters.add(mut f: Fitters, move line: ic_build.Fitting) {
+    let nowhere = ic_people.block(0, 0, 0, 0)
+    f.visits.push(ic_people.InstallJob { id: line.id, payer: line.owner, item: "", front: nowhere, from: nowhere, built: false, loaded: false, blocked: "" })
+    f.lines.push(line)
+}
+
+fn Fitters.drop(mut f: Fitters, i: u64) {
+    let _ = f.lines.try_remove(i)
+    let _ = f.visits.try_remove(i)
+}
+
+fn equip_name(m: ic_market.Market, item: str) -> str { if m.good(item) is .Some(at) { m.p.goods[at].name.clone() } else { ic_site.nation_name(item) } }
+
+fn equip_news(mut g: Game, owner: u64, text: str) { g.trade.market.tell(owner, "Equipment: $text") }
+
+// ---- whose it is ----
+
+/// Owner of the land under the building or one of its company or partners; off owned land, who ordered it.
+fn may_equip(g: Game, j: ic_build.Job, key: u64) -> bool {
+    for d in g.realty.land.deeds { if d.area.has(j.x, j.z) { return d.shared_with(who_of(g, key)) } }
+    j.owner == key
+}
+
+fn job_target(b: ic_build.Book, j: ic_build.Job) -> Option<ic_build.Target> {
+    // a campus still builds the ones without an owner
+    if j.is_wall() || j.owner == 0 { return .None }
+    let p = b.piece(j.what)?
+    .Some(ic_build.Target { job: j.id, order: 0, slot: 0, piece: j.what.clone(), tier: j.tier, look: j.look, built: j.done, label: b.pieces[p].label.clone(), x: j.x, z: j.z })
+}
+
+fn slot_target(b: ic_build.Book, o: ic_build.Order, i: u64) -> Option<ic_build.Target> {
+    let s = o.slots[i]
+    if s.step != .Building || s.is_over() || !o.is_open() { return .None }
+    let p = b.piece(s.piece)?
+    .Some(ic_build.Target { job: 0, order: o.id, slot: i, piece: s.piece.clone(), tier: 0, look: s.look, built: false, label: "${b.pieces[p].label} (order ${o.id})", x: s.x, z: s.z })
+}
+
+/// The buildings of a player that take equipment.
+fn equip_targets(mut g: Game, key: u64) -> Vec<ic_build.Target> {
+    let all: Vec<ic_build.Target> = []
+    for j in g.build.firms.jobs { if job_target(g.build.firms.book, j) is .Some(t) && may_equip(g, j, key) { all.push(t) } }
+    for o in g.campus.orders {
+        if !o.is_open() || !may_manage(g, o, key) { continue }
+        for i in 0..o.slots.len() { if slot_target(g.build.firms.book, o, i) is .Some(t) { all.push(t) } }
+    }
+    let out: Vec<ic_build.Target> = []
+    for t in all { if !g.campus.equip.spots.of(g.build.firms.book, t.piece, t.tier, t.look).is_empty() { out.push(t.clone()) } }
+    out
+}
+
+/// The spots of a building with their prices and what is on them; what nobody sells is not among them.
+fn equip_offers(mut g: Game, t: ic_build.Target) -> Vec<ic_build.Offer> needs { marrow.WorldRead } {
+    let job = ic_build.index_by(g.build.firms.jobs, { j => t.job != 0 && j.id == t.job })
+    let out: Vec<ic_build.Offer> = []
+    for s in g.campus.equip.spots.of(g.build.firms.book, t.piece, t.tier, t.look) {
+        let price = list_price(g.trade.market, "indcomplex:${s.item}") ?? 0
+        if price <= 0 { continue }
+        let line = ic_build.index_by(g.campus.equip.lines, { l => l.spot == s.id && l.is_for(t) })
+        let at: Option<ic_build.Placed> = if job is .Some(k) && t.built { g.build.firms.book.placed(g.build.firms.jobs[k], s) } else { .None }
+        let fit: ic_build.Fit = if line is .Some(i) {
+            .Ordered { id: g.campus.equip.lines[i].id, note: ic_people.install_text(g.campus.equip.visits, i) }
+        } else if at is .Some(p) && is_filled(g, p, s) { .Filled } else if !s.has_place() { .NoPlace } else if at is .Some(p) && in_its_place(g, p, s.item) is .Some(by) {
+            .Blocked { by: by.clone() }
+        } else { .Empty }
+        out.push(ic_build.Offer { spot: s.clone(), name: equip_name(g.trade.market, s.item), price: price, fit: fit })
+    }
+    out
+}
+
+fn box_area(at: ic_build.Placed) -> ic_site.Area { ic_site.Area { x0: at.low.x, z0: at.low.z, x1: at.high.x, z1: at.high.z } }
+
+/// Something that counts stands in the spot.
+fn is_filled(g: Game, at: ic_build.Placed, s: ic_build.Berth) -> bool needs { marrow.WorldRead } {
+    if !area_loaded(box_area(at)) { return false }
+    let (wide, deep) = (at.high.x - at.low.x + 1, at.high.z - at.low.z + 1)
+    let states = states_of(at.low, wide, at.high.y - at.low.y + 1, deep)
+    for n in 0..states.len() {
+        if states[n] == 0 { continue }
+        let i = n.to_i64()
+        let pos = ic_work.Pos.new(at.low.x + i % wide, at.low.y + i / (wide * deep), at.low.z + i / wide % deep)
+        let item = if g.work.cell_at(0, pos) is .Some(c) { g.work.t.machines[g.work.place_of(c).kind.to_u64()].id.clone() } else {
+            bare_block(ic_host.state_name(states[n])).replace("indcomplex:", "").clone()
+        }
+        if s.takes(item) { return true }
+    }
+    false
+}
+
+// ---- money ----
+
+fn pays_the_same(g: Game, o: ic_build.Order, key: u64) -> bool { company_id(g, key) == o.company && (o.company != "" || key == o.owner) }
+
+/// Buys spots, named by building and spot, for these buildings. "" when they are paid.
+fn equip_buy(mut g: Game, key: u64, targets: Vec<ic_build.Target>, ids: Vec<str>) -> str needs { marrow.WorldRead } {
+    equip_sweep(mut g)
+    let lines: Vec<ic_build.Fitting> = []
+    let total: i64 = 0
+    let company = company_id(g, key)
+    for t in targets {
+        if t.job == 0 {
+            let .Some(i) = g.campus.order(t.order.to_i64()) else { return "That order is not yours." }
+            let o = g.campus.orders[i]
+            if !may_manage(g, o, key) { return "That order is not yours." }
+            // until it is confirmed nobody has paid for the building
+            if o.phase == .Active && !pays_the_same(g, o, key) {
+                let who = if g.trade.market.biz_find(o.company) is .Some(at) { g.trade.market.biz.list[at].name.clone() } else { "your own money" }
+                return "Equipment is paid from the same account as the building: $who. Switch to paying that way, then press again."
+            }
+        } else if !g.build.firms.jobs.any({ j => j.id == t.job && may_equip(g, j, key) }) { return NOT_YOUR_BUILDING }
+        for o in equip_offers(mut g, t) {
+            if !o.is_open() || !ids.contains("${t.piece}/${o.spot.id}") { continue }
+            total += o.total()
+            lines.push(ic_build.Fitting { id: 0, job: t.job, order: t.order, slot: t.slot, piece: t.piece.clone(), spot: o.spot.id.clone(), item: o.spot.item.clone(), why: "",
+                paid: o.total(), owner: key, company: company.clone() })
+        }
+    }
+    if lines.is_empty() { return "Nothing to buy there: those spots are filled, already ordered or not free." }
+    if !g.trade.market.charge(key, total, "Equipment with installation: ${lines.len()} items", g.trade.market.now / DAY) { return "You need ${ic_core.money(total)} for the equipment." }
+    for line in lines {
+        let l = line.clone()
+        l.id = g.campus.equip.next
+        g.campus.equip.next += 1
+        g.campus.equip.add(l)
+    }
+    ""
+}
+
+/// A whole package of a building.
+fn equip_pack(mut g: Game, key: u64, t: ic_build.Target, set: str, generators: bool) -> str needs { marrow.WorldRead } {
+    let offers = equip_offers(mut g, t)
+    let ids = ic_build.pack(offers, set, generators).map { i => "${t.piece}/${offers[i].spot.id}" }
+    equip_buy(mut g, key, [t.clone()], ids)
+}
+
+fn equip_return(mut g: Game, i: u64, why: str) {
+    let l = g.campus.equip.lines[i].clone()
+    g.campus.equip.drop(i)
+    let name = equip_name(g.trade.market, l.item)
+    pay_back(mut g, l.owner, l.company, l.paid, "Equipment money back: $name")
+    equip_news(mut g, l.owner, "${ic_core.money(l.paid)} back for the $name: $why.")
+}
+
+fn equip_refund(mut g: Game, key: u64, id: i64) -> str {
+    let .Some(i) = ic_build.index_by(g.campus.equip.lines, { l => l.id.to_i64() == id }) else { return "That item is installed or paid back already." }
+    let l = g.campus.equip.lines[i]
+    let payer = l.owner == key || l.company != "" && is_member(g, l.company, key)
+    if !payer && !g.build.firms.jobs.any({ j => j.id == l.job && may_equip(g, j, key) }) { return "That is not your order." }
+    equip_return(mut g, i, "cancelled")
+    "Paid back to the account that paid."
+}
+
+/// Follows orders to their finished buildings, and pays back what lost its building or its land.
+fn equip_sweep(mut g: Game) {
+    let i = g.campus.equip.lines.len()
+    while i > 0 {
+        i -= 1
+        let l = g.campus.equip.lines[i].clone()
+        if l.job == 0 {
+            let order = g.campus.order(l.order.to_i64())
+            let state = if order is .Some(o) { g.campus.orders[o].slots[l.slot].state } else { ic_build.SlotState.Skipped }
+            if order is .Some(o) && state == .Done { g.campus.equip.lines[i].job = g.campus.orders[o].slots[l.slot].job } else if order is .Some(o) && state != .Skipped && g.campus.orders[o].phase != .Cancelled {
+                continue
+            } else {
+                equip_return(mut g, i, "its building was not built")
+                continue
+            }
+        }
+        let .Some(k) = ic_build.index_by(g.build.firms.jobs, { j => j.id == g.campus.equip.lines[i].job }) else {
+            equip_return(mut g, i, "its building is gone")
+            continue
+        }
+        let (x, z) = (g.build.firms.jobs[k].x, g.build.firms.jobs[k].z)
+        let .Some(d) = ic_build.index_by(g.realty.land.deeds, { q => q.area.has(x, z) }) else { continue }
+        if g.realty.land.deeds[d].shared_with(who_of(g, l.owner)) || l.company != "" && g.realty.land.deeds[d].company == l.company { continue }
+        equip_return(mut g, i, "the land is not yours any more")
+    }
+}
+
+// ---- setting it down ----
+
+/// The side of the work area's machines that looks to `front`.
+fn machine_face(front: i64) -> u8 { ((front + 2) & 3).to_u8() }
+
+/// Where the controller stands when `low` is the machine's lowest corner.
+fn controller_at(def: ic_work.MachineDef, low: ic_build.Place, face: u8) -> ic_work.Pos {
+    let (x, z) = (0i64, 0i64)
+    for c in ic_work.cells(def, ic_work.Pos.new(0, 0, 0), face) {
+        x = std.num.min(x, c.x)
+        z = std.num.min(z, c.z)
+    }
+    ic_work.Pos.new(low.x - x, low.y, low.z - z)
+}
+
+fn is_tower(x: i64, y: i64, z: i64) -> bool needs { marrow.WorldRead } { bare_block(ic_host.state_name(state_at(ic_build.Place { x: x, y: y, z: z }))) == "indcomplex:tower_section" }
+
+/// Tower sections stand on the one below and catch arms hang on a section.
+fn hangs_on_tower(item: str, x: i64, y: i64, z: i64) -> bool needs { marrow.WorldRead } {
+    if item == "tower_section" { return is_tower(x, y - 1, z) }
+    item == "catch_arm" && (is_tower(x - 1, y, z) || is_tower(x + 1, y, z) || is_tower(x, y, z - 1) || is_tower(x, y, z + 1))
+}
+
+/// The blocks a thing fills on its spot.
+fn cells_at(g: Game, at: ic_build.Placed, item: str) -> Vec<ic_work.Pos> {
+    let cells: Vec<ic_work.Pos> = if kind_of(g, item_hash(item)) is .Some(kind) {
+        let def = g.work.t.machines[kind.to_u64()]
+        ic_work.cells(def, controller_at(def, at.low, machine_face(at.front)), machine_face(at.front))
+    } else { [ic_work.Pos.new(at.low.x, at.low.y, at.low.z)] }
+    cells
+}
+
+/// What stands in this block and where, "" when it is free.
+fn standing_in(c: ic_work.Pos) -> str needs { marrow.WorldRead } {
+    let (x, y, z) = (c.x.to_i32(), c.y.to_i32(), c.z.to_i32())
+    if ic_host.is_free(0, x, y, z) { return "" }
+    "${ic_site.nation_name(ic_site.state_block(ic_host.block_name(0, x, y, z)))} at $x, $y, $z"
+}
+
+/// What stands where a machine is to go. Land that is not loaded counts as free.
+fn in_its_place(g: Game, at: ic_build.Placed, item: str) -> Option<str> needs { marrow.WorldRead } {
+    if !area_loaded(box_area(at)) { return .None }
+    for c in cells_at(g, at, item) {
+        let by = standing_in(c)
+        if by != "" { return .Some(by) }
+    }
+    .None
+}
+
+/// Why a machine cannot go on its spot now, "" when it can.
+fn equip_blocked(g: Game, at: ic_build.Placed, item: str, player: u32) -> str needs { marrow.WorldRead } {
+    if player == 0 && NEEDS_BUYER.to_vec().contains(item) { return "Waits until the buyer is online." }
+    for c in cells_at(g, at, item) {
+        let by = standing_in(c)
+        if by != "" { return "Blocked by $by." }
+        let (x, y, z) = (c.x.to_i32(), c.y.to_i32(), c.z.to_i32())
+        if c.y == at.low.y && !ic_host.is_firm(0, x, y - 1, z) && !hangs_on_tower(item, c.x, c.y, c.z) { return "No solid floor at $x, ${y - 1}, $z." }
+    }
+    if stander(g.folk, (at.low.x, at.low.y, at.low.z), (at.high.x + 1, at.high.y + 1, at.high.z + 1), true) is .Some(_) { return "Somebody is standing in the spot." }
+    ""
+}
+
+/// Puts one of our things down with its lowest corner at `low`, as if `owner` had done it by hand. A machine bought for `paid` keeps
+/// that price; 0 when it has none of its own.
+fn set_down(mut g: Game, low: ic_build.Place, item: str, front: i64, owner: u64, company: str, player: u32, paid: i64) -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if kind_of(g, item_hash(item)) is .Some(kind) {
+        let face = machine_face(front)
+        let pos = controller_at(g.work.t.machines[kind.to_u64()], low, face)
+        if !place_machine(mut g, kind, pos, face, 0) { return false }
+        g.work.belongs(0, pos, owner)
+        g.trade.owned.push(Owned { owner: owner, dim: 0, x: pos.x, y: pos.y, z: pos.z })
+        // the price of one that stood here before went with it
+        g.trade.stamps.retain({ s => s.dim != 0 || s.x != pos.x || s.y != pos.y || s.z != pos.z })
+        if paid > 0 { g.trade.stamps.push(Stamp { dim: 0, x: pos.x, y: pos.y, z: pos.z, paid: paid.to_u32() }) }
+        return true
+    }
+    let (x, y, z) = whole_place(low)
+    let name = "indcomplex:$item"
+    if !ic_host.set_named_block(0, x, y, z, "$name[facing=${ic_build.FRONTS[(front & 3).to_u64()]}]") && !ic_host.set_named_block(0, x, y, z, name) { return false }
+    if ic_space.piece_named(item) is .Some(kind) {
+        g.cosmos.space.site.place(spot(x, y, z), kind, if company == "" { "p:$owner" } else { "b:$company" })
+    } else if player != 0 {
+        let ev = ic_host.broken_event(0, [low.x, low.y, low.z], name, player)
+        if g.block_area.lookup(ev.block_hash) is .Some(a) { area_place(mut g, a, ev) }
+    }
+    true
+}
+
+fn player_of_account(g: Game, crowd: Crowd, key: u64) -> u32 {
+    for id in crowd.ids[0..crowd.count] { if g.trade.accounts.lookup(id) == .Some(key) { return id } }
+    0
+}
+
+/// Before the machine, on what floor there is.
+fn fitting_front(at: ic_build.Placed, floor: i64) -> ic_people.Block needs { marrow.WorldRead } {
+    let step = ic_work.dir_vec(machine_face(at.front))
+    let x = if step.x > 0 { at.high.x + 1 } else if step.x < 0 { at.low.x - 1 } else { (at.low.x + at.high.x) / 2 }
+    let z = if step.z > 0 { at.high.z + 1 } else if step.z < 0 { at.low.z - 1 } else { (at.low.z + at.high.z) / 2 }
+    let y = at.low.y
+    while y > floor + 1 && !ic_host.is_firm(0, x.to_i32(), (y - 1).to_i32(), z.to_i32()) { y -= 1 }
+    ic_people.block(0, x.to_i32(), y.to_i32(), z.to_i32())
+}
+
+/// Outside the front of a building.
+fn before_door(j: ic_build.Job) -> ic_people.Block needs { marrow.WorldRead } {
+    let step = ic_work.dir_vec(machine_face(j.rot))
+    let (mx, mz) = j.area.middle()
+    let (x, z) = (mx + step.x * (j.area.width() / 2 + 2), mz + step.z * (j.area.depth() / 2 + 2))
+    ic_people.block(0, x.to_i32(), (crew_ground(x, z) + 1).to_i32(), z.to_i32())
+}
+
+/// Finds out about line `i` what its installer has to know. False when nothing can be said yet.
+fn equip_look(mut g: Game, i: u64, crowd: Crowd) -> bool needs { marrow.WorldRead } {
+    let l = g.campus.equip.lines[i].clone()
+    let .Some(k) = ic_build.index_by(g.build.firms.jobs, { j => l.job != 0 && j.id == l.job }) else { return false }
+    if !g.build.firms.jobs[k].done { return false }
+    let (what, tier, look) = (g.build.firms.jobs[k].what.clone(), g.build.firms.jobs[k].tier, g.build.firms.jobs[k].look)
+    let spots = g.campus.equip.spots.of(g.build.firms.book, what, tier, look)
+    let place: Option<(ic_build.Berth, ic_build.Placed)> = .None
+    for s in spots { if s.id == l.spot && s.item == l.item && g.build.firms.book.placed(g.build.firms.jobs[k], s) is .Some(at) { place = .Some((s.clone(), at)) } }
+    let .Some((s, at)) = place else {
+        equip_return(mut g, i, "that spot is not in this building any more")
+        return true
+    }
+    g.campus.equip.visits[i].built = true
+    g.campus.equip.visits[i].loaded = area_loaded(box_area(at))
+    if !g.campus.equip.visits[i].loaded { return false }
+    if is_filled(g, at, s) {
+        equip_return(mut g, i, "you filled the spot yourself")
+        return true
+    }
+    let why = equip_blocked(g, at, l.item, player_of_account(g, crowd, l.owner))
+    let name = equip_name(g.trade.market, l.item)
+    if why != "" && l.why == "" { equip_news(mut g, l.owner, "The $name is paid but waits. $why Clear it, or press Refund on the equipment screen.") }
+    g.campus.equip.visits[i].front = fitting_front(at, g.build.firms.jobs[k].floor)
+    g.campus.equip.visits[i].from = before_door(g.build.firms.jobs[k])
+    g.campus.equip.visits[i].item = name
+    g.campus.equip.visits[i].blocked = why.clone()
+    g.campus.equip.lines[i].why = why
+    true
+}
+
+/// The installer is there: the machine goes down.
+fn equip_deliver(mut g: Game, i: u64, crowd: Crowd) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let l = g.campus.equip.lines[i].clone()
+    if !equip_look(mut g, i, crowd) || i >= g.campus.equip.lines.len() || g.campus.equip.lines[i].id != l.id || g.campus.equip.lines[i].why != "" { return }
+    let .Some(k) = ic_build.index_by(g.build.firms.jobs, { j => j.id == l.job }) else { return }
+    let (what, tier, look) = (g.build.firms.jobs[k].what.clone(), g.build.firms.jobs[k].tier, g.build.firms.jobs[k].look)
+    for s in g.campus.equip.spots.of(g.build.firms.book, what, tier, look) {
+        if s.id != l.spot { continue }
+        let .Some(at) = g.build.firms.book.placed(g.build.firms.jobs[k], s) else { return }
+        let paid = g.trade.market.paid_stamp(l.item, ic_build.without_fee(l.paid))
+        if !set_down(mut g, at.low, l.item, at.front, l.owner, l.company, player_of_account(g, crowd, l.owner), paid) {
+            equip_return(mut g, i, "it does not fit there")
+            return
+        }
+        g.campus.equip.drop(i)
+        equip_news(mut g, l.owner, "The ${equip_name(g.trade.market, l.item)} is installed at ${spot_text(at.low)}.")
+        return
+    }
+}
+
+fn equip_step(mut g: Game, crowd: Crowd) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.campus.equip.lines.is_empty() { return }
+    if g.clock % 20 == 7 { equip_sweep(mut g) }
+    if g.clock % 4 != 1 { return }
+    let payers: Vec<u64> = []
+    for i in 0..g.campus.equip.lines.len() {
+        let payer = g.campus.equip.lines[i].owner
+        if payers.contains(payer) { continue }
+        payers.push(payer)
+        let .Some(k) = ic_people.install_next(g.campus.equip.visits, payer) else { continue }
+        let front = g.campus.equip.visits[k].front
+        if !ic_host.is_loaded(0, front.x, front.z) { g.campus.equip.visits[k].loaded = false } else if g.folk.cast.is_there(g.folk.crowd, Area.Campus.number(), payer) {
+            equip_deliver(mut g, k, crowd)
+            return
+        }
+    }
+    // somebody with no installer on the way gets their next spot looked at
+    let n = g.campus.equip.lines.len()
+    for step in 0..n {
+        let i = (g.campus.equip.cursor + step) % n
+        if ic_people.install_next(g.campus.equip.visits, g.campus.equip.lines[i].owner) is .Some(_) || !equip_look(mut g, i, crowd) { continue }
+        let waits = i < g.campus.equip.visits.len() && g.campus.equip.visits[i].blocked != ""
+        g.campus.equip.cursor = if waits { i + 1 } else { i }
+        return
+    }
+}
+
+// ---- the screen ----
+
+fn equip_open(mut g: Game, player: u32, target: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    g.go(player, sites_view(SITE_EQUIP, target))
+    ""
+}
+
+/// Buildings of one place whose equipment is on sale in "My Businesses".
+const PLACE_BUILDINGS: u64 = 8
+
+/// The rows of a place in "My Businesses" about its buildings: what can be bought for them, or what is on its way. Each leads
+/// to its spot on the equipment page.
+fn equip_chores(mut g: Game, key: u64, land: ic_site.Area, tab: u32, mut out: Vec<Chore>) needs { marrow.WorldRead } {
+    if tab != PLACE_MACHINES && tab != ic_ui.OF_MOVES { return }
+    let payer = g.trade.market.payer_name(key)
+    let shown: u64 = 0
+    for t in equip_targets(mut g, key) {
+        if !land.has(t.x, t.z) || tab == PLACE_MACHINES && shown == PLACE_BUILDINGS { continue }
+        shown += 1
+        let offers = equip_offers(mut g, t)
+        let rows = if tab == PLACE_MACHINES { ic_build.sale_rows(offers, payer) } else { ic_build.waiting_rows(offers, g.campus.equip.lines) }
+        for (spot, title, detail) in rows {
+            let c = plain(tab, if tab == PLACE_MACHINES { t.label.clone() } else { "Machines on the way" }, title, detail)
+            if spot is .Some(n) { c.view = .Some(View { tab: n.to_u32(), ..sites_view(SITE_EQUIP, t.key()) }) }
+            out.push(c)
+        }
+    }
+}
+
+fn equip_page(mut g: Game, key: u64, n: u64) -> ic_ui.Page needs { marrow.WorldRead } {
+    let targets = equip_targets(mut g, key)
+    let wish = g.campus.drafts[n].1.target
+    let at = ic_build.index_by(targets, { t => t.key() == wish }) ?? 0
+    let offers: Vec<ic_build.Offer> = if targets.is_empty() { [] } else { equip_offers(mut g, targets[at]) }
+    let power = if targets.is_empty() || targets[at].job == 0 { "" } else { g.work.site_line(targets[at].x, targets[at].z) }
+    g.campus.drafts[n].1.equip_page(targets, at, offers, power)
+}
+
+fn equip_act(mut g: Game, key: u64, n: u64, act: ic_ui.Action) -> str needs { marrow.WorldRead } {
+    if act.verb == ic_build.REFUND { return equip_refund(mut g, key, act.a) }
+    // what is on its way to a building that has just finished moves there before prices are compared
+    equip_sweep(mut g)
+    let targets = equip_targets(mut g, key)
+    let .Some(at) = ic_build.index_by(targets, { t => t.key() == act.a }) else { return NOT_YOUR_BUILDING }
+    let t = targets[at].clone()
+    let offers = equip_offers(mut g, t)
+    let (pick, shown) = ((std.num.max(act.b, 0) % ic_build.SHOWN).to_u64(), act.b / ic_build.SHOWN)
+    if act.verb == ic_build.BUY_SPOT {
+        if pick >= offers.len() { return "" }
+        if shown != offers[pick].total() { return PRICE_CHANGED }
+        let id = "${t.piece}/${offers[pick].spot.id}"
+        let why = equip_buy(mut g, key, [move t], [id])
+        return if why == "" { "Bought. It is installed as soon as the building stands." } else { why }
+    }
+    let sets = ic_build.sets(offers)
+    if pick >= sets.len() { return "" }
+    let generators = !g.campus.drafts[n].1.no_generators
+    let (list, fee) = ic_build.cost(offers, ic_build.pack(offers, sets[pick], generators))
+    if shown != list + fee { return PRICE_CHANGED }
+    let why = equip_pack(mut g, key, t, sets[pick], generators)
+    if why == "" { "Bought. The crew installs it item by item." } else { why }
+}
+
+// ---- with a building of the Builders app ----
+
+/// What the price list offers with the building chosen at this desk, before there is one.
+fn package_offers(mut g: Game, desk: u64) -> Vec<ic_build.Offer> needs { marrow.WorldRead } {
+    let plan = g.build.firms.desks[desk].plan
+    if plan.walls || g.build.firms.book.pieces.is_empty() { return [] }
+    equip_offers(mut g, catalogue_target(g.build.firms.book.pieces[plan.piece].id, plan.tier.to_i64(), plan.look_number(g.build.firms.book)))
+}
+
+/// A building nobody has ordered yet.
+fn catalogue_target(piece: str, tier: i64, look: i64) -> ic_build.Target {
+    ic_build.Target { job: 0, order: 0, slot: 0, piece: piece.clone(), tier: tier, look: look, built: false, label: "", x: 0, z: 0 }
+}
+
+/// Buys the package that was chosen with the building just ordered.
+fn equip_with(mut g: Game, key: u64, choice: u64) -> str needs { marrow.WorldRead } {
+    let last = g.build.firms.jobs.len() - 1
+    let .Some(t) = job_target(g.build.firms.book, g.build.firms.jobs[last]) else { return "" }
+    let offers = equip_offers(mut g, t)
+    let .Some((set, generators)) = ic_build.package_choice(offers, choice) else { return "" }
+    let from = g.campus.equip.lines.len()
+    let why = equip_pack(mut g, key, t, set, generators)
+    if why != "" { return " The building is ordered, but not the equipment: $why" }
+    let paid: i64 = 0
+    for l in g.campus.equip.lines[from..g.campus.equip.lines.len()] { paid += l.paid }
+    " Equipment bought too for ${ic_core.money(paid)}: it is installed when the building stands."
+}

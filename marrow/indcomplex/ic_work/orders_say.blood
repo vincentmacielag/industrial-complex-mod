@@ -1,0 +1,261 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What the shop's orders say beside their one line: where finished parts lie, and which robot has which order.
+
+/// "" or how many finished parts for this order lie where. Without a robot in the world everything of its owner is looked through.
+pub fn Work.where_parts(w: Work, o: ShopOrder) -> str {
+    let v = w.views.lookup(o.owner) ?? ShopView.new()
+    let blind = v.boxes.is_empty() && v.outputs.is_empty() && v.crate_at is .None
+    let at: Vec<str> = []
+    let more: i64 = 0
+    for i in 0..w.containers.len() + w.machines.len() {
+        let store = i < w.containers.len()
+        let c = Cell { role: if store { .Store } else { .Machine }, idx: if store { i } else { i - w.containers.len() } }
+        let p = w.place_of(c)
+        let known = p.dim == v.dim && (if store { v.boxes.contains(p.pos) || v.crate_at == .Some(p.pos) } else { v.outputs.contains(p.pos) })
+        if !known && !(blind && w.may_use(o.owner, p.dim, p.pos)) { continue }
+        let n: i64 = 0
+        if store { for st in w.containers[c.idx].items { if o.takes(st) { n += st.count.to_i64() } } }
+        else { for s in 10..16 { if o.takes(w.machines[c.idx].slots[s]) { n += w.machines[c.idx].slots[s].count.to_i64() } } }
+        if n == 0 { continue }
+        if at.len() < 3 { at.push("${n} in the ${w.title(c)} at ${at_text(p.pos)}") } else { more += n }
+    }
+    if at.is_empty() { return "" }
+    "Finished ${w.t.items.name(o.item)}: ${std.text.join(at, ", ")}${if more > 0 { ", ${more} more elsewhere" } else { "" }}."
+}
+
+/// Its player does not want it any more. A contract it was for stays theirs to fill by hand.
+fn Work.order_cancel(mut w: Work, i: u64) -> str {
+    let o = w.orders[i].clone()
+    if o.over() { return "That order is over." }
+    let parts = w.where_parts(o)
+    w.order_end(i, O_CANCELLED, "Cancelled")
+    if parts != "" { w.tell(o.owner, "[Robots] Order #${o.id} cancelled. ${parts}") }
+    "Order #${o.id} cancelled."
+}
+
+/// Its contract went to somebody else or ran out.
+pub fn Work.order_lost(mut w: Work, i: u64) {
+    let o = w.orders[i].clone()
+    if o.over() { return }
+    let parts = w.where_parts(o)
+    w.order_end(i, O_CANCELLED, "The contract is gone")
+    w.tell(o.owner, "[Robots] Order #${o.id} stopped: contract #${o.contract} is lost or expired. The material stays yours.${if parts == "" { "" } else { " ${parts}" }}")
+}
+
+/// Which robot has it, for the list of /robots check.
+fn Work.who_has(w: Work, o: ShopOrder) -> str {
+    if o.over() || o.state == O_SHIPPING { return "" }
+    let (any, auto) = (false, false)
+    for i in 0..w.bots.len() {
+        let b = w.bots[i]
+        if b.packed || !w.same_side(b.owner, o.owner) { continue }
+        if b.id == o.bot { return " (${w.bot_def(i).display} #${b.id} at ${at_text(b.block())})" }
+        any = true
+        auto = auto || b.auto_at is .Some(_)
+    }
+    if auto { " (waiting for a free robot)" } else if any { " (no robot is on Auto)" } else { "" }
+}
+
+/// One line for each robot and each open order: what it does, or the one thing it needs.
+pub fn Work.check_text(w: Work, who: u64) -> str {
+    let out: Vec<str> = []
+    for i in 0..w.bots.len() {
+        let b = w.bots[i]
+        if !b.packed && w.same_side(who, b.owner) { out.push("${w.bot_def(i).display} #${b.id} at ${at_text(b.block())}: ${w.bot_text(i)}") }
+    }
+    if out.is_empty() { out.push("No robot of yours is out.") }
+    let robots = out.len()
+    for o in w.orders {
+        if o.owner != who || o.over() { continue }
+        let parts = w.where_parts(o)
+        out.push("Order #${o.id} ${w.what(o)}: ${if o.note == "" { ORDER_TEXT[o.state.to_u64()].clone() } else { o.note.clone() }}${if parts == "" { "" } else { " | ${parts}" }}${w.who_has(o)}")
+    }
+    if out.len() == robots { out.push("No open orders.") }
+    std.text.join(out, "\n")
+}
+
+/// The part /robots order names, 0 for none.
+pub fn Work.part_named(w: Work, name: str) -> u32 {
+    let id = w.t.item(name.replace("indcomplex:", ""))
+    if orderable(w.t, id) { id } else { 0 }
+}
+
+pub fn Work.status_text(w: Work, who: u64) -> str {
+    let out: Vec<str> = []
+    for o in w.orders { if o.owner == who { out.push("#${o.id} ${w.what(o)}: ${if o.paused { "Paused" } else { ORDER_TEXT[o.state.to_u64()].clone() }}${if o.note == "" || o.paused { "" } else { " - ${o.note}" }}") } }
+    if out.is_empty() { "No robot orders. /robots quick, or /robots order PART NUMBER." } else { std.text.join(out, "\n") }
+}
+
+/// The customer has the goods, or the dock is full.
+pub fn Work.order_done(mut w: Work, i: u64) {
+    let o = w.orders[i].clone()
+    if o.over() { return }
+    w.tell(o.owner, "[Robots] Order #${o.id} is done: ${w.what(o)}.")
+    w.order_end(i, O_DONE, "Done")
+}
+
+// ---- shipping ----
+
+const SHIP_WAYS: [(str, str); 6] = [("", "the cheapest in time"), ("truck", "truck"), ("train", "train"), ("heli", "helicopter"), ("drone", "cargo drone"), ("ship", "cargo ship")]
+
+fn way_label(way: str) -> str {
+    for x in SHIP_WAYS { if x.0 == way { return x.1.clone() } }
+    way.clone()
+}
+
+fn Work.order_by(mut w: Work, i: u64, way: str) {
+    w.orders[i].ship_by = way.clone()
+    w.orders[i].ship_wait = 0
+    w.orders[i].refused = ""
+}
+
+/// Whether its goods are on the way, and `why` nothing can bring them to the customer: then nothing is made for it.
+pub fn Work.order_way(mut w: Work, i: u64, going: bool, why: str) {
+    let o = w.orders[i].clone()
+    if going { return w.order_shipped(i, "") }
+    // The shipment is gone, the contract is not.
+    if o.state == O_SHIPPING { w.set_order(i, O_PLANNING, "Planning") }
+    if o.no_way == why { return }
+    w.orders[i].no_way = why.clone()
+    if why != "" { return w.stuck(i, "way", why) }
+    w.order_by(i, o.ship_by)
+    w.set_order(i, O_PLANNING, "Planning")
+}
+
+/// What /robots cancel, pause and ship do with one order.
+pub fn Work.order_word(mut w: Work, who: u64, id: i64, what: str, way: str) -> str {
+    let none = "You have no order #${id}."
+    if id < 1 || id > u32.MAX.to_i64() { return none }
+    let .Some(i) = w.order_at(id.to_u32()) else { return none }
+    if !w.same_side(who, w.orders[i].owner) { return none }
+    if what == "cancel" { return w.order_cancel(i) }
+    if what == "pause" {
+        w.orders[i].paused = !w.orders[i].paused
+        return "Order #${id}${if w.orders[i].paused { " paused." } else { " goes on." }}"
+    }
+    if way != "auto" && (way == "" || !SHIP_WAYS.any({ x => x.0 == way })) { return "Ship by: auto, truck, train, heli, drone, ship." }
+    w.order_by(i, if way == "auto" { "" } else { way })
+    "Order #${id} ships by ${way}."
+}
+
+// ---- one short line for trouble ----
+
+pub const CHAT_FEW: u8 = 0
+pub const CHAT_ALL: u8 = 1
+pub const CHAT_OFF: u8 = 2
+/// Several at once make one line; a reminder after ten minutes.
+const SETTLE: i64 = 100
+const AGAIN: i64 = 12000
+const PARTS_LINES: u64 = 3
+
+/// What one player who is here has been told about their orders. Never saved: a new login hears it once.
+pub struct Nag {
+    pub who: u64
+    seen: Vec<(str, i64)> = []
+    fresh: Vec<str> = []
+    added: i64 = 0
+    text: str = ""
+    since: i64 = 0
+    said: i64 = 0
+    /// Part and order: where these lie was told.
+    parts: Vec<(u32, u32)> = []
+}
+
+/// The line to say now about the troubles `now`, or "".
+fn Nag.step(mut n: Nag, now: Vec<str>, t: i64) -> str {
+    n.seen.retain({ s => t - s.1 < AGAIN })
+    for k in now {
+        if n.seen.find_index({ s => s.0 == k }) is .Some(i) { n.seen[i] = (k.clone(), t) } else {
+            n.seen.push((k.clone(), t))
+            n.fresh.push(k.clone())
+            n.since = t
+        }
+    }
+    n.fresh.retain({ k => now.contains(k) })
+    let news = n.added > 0 || !n.fresh.is_empty()
+    if if news { t - n.since < SETTLE } else { now.is_empty() || t - n.said < AGAIN } { return "" }
+    let orders: Vec<str> = []
+    let paths: i64 = 0
+    for k in now {
+        if k.starts_with("w:") { paths += 1 } else if !orders.contains(k.split(":")[1]) { orders.push(k.split(":")[1].clone()) }
+    }
+    let (few, added) = (orders.len().to_i64(), n.added)
+    n.added = 0
+    n.fresh = []
+    n.said = t
+    if few + paths == 0 { return if added == 1 { "[Robots] ${n.text}" } else { "[Robots] ${added} orders added. See them with /robots check" } }
+    let what = if few == 0 { "" } else { "${few} ${if few == 1 { "order" } else { "orders" }}" }
+    if paths > 0 { what = "${what}${if few > 0 { " and " } else { "" }}${paths} ${if paths == 1 { "robot path" } else { "robot paths" }}" }
+    "[Robots] ${if added == 0 { "" } else if added == 1 { "1 order added. " } else { "${added} orders added. " }}${what}${if few + paths == 1 { " needs" } else { " need" }} something. Type /robots check"
+}
+
+/// Tells everybody in `here` in one line what is stuck, when it is new and every ten minutes.
+pub fn Work.nag(mut w: Work, here: Vec<u64>) {
+    for (who, text) in w.letters { if here.contains(who) { w.tell(who, text.clone()) } }
+    w.letters.retain({ x => !here.contains(x.0) })
+    w.nags.retain({ n => here.contains(n.who) })
+    for who in here {
+        let now: Vec<str> = []
+        for o in w.orders { if o.owner == who && o.state == O_BLOCKED && !o.rests() { for k in o.trouble.split(" ") { if k.len() > 0 { now.push("o:${o.id}:${k}") } } } }
+        for b in w.bots { if !b.packed && b.owner == who && b.state == S_STUCK { now.push("w:${b.id}") } }
+        if now.is_empty() && !w.nags.any({ n => n.who == who }) { continue }
+        let i = w.nag_of(who)
+        let line = w.nags[i].step(now, w.time)
+        if line == "" || w.floor(who).chat != CHAT_FEW { continue }
+        w.tell(who, line)
+        for s in w.parts_news(i) { w.tell(who, s.clone()) }
+    }
+}
+
+fn Work.nag_of(mut w: Work, who: u64) -> u64 {
+    if w.nags.find_index({ n => n.who == who }) is .Some(i) { return i }
+    w.nags.push(Nag { who: who })
+    w.nags.len() - 1
+}
+
+/// Where the finished parts of stuck orders lie, once for each part.
+fn Work.parts_news(mut w: Work, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let who = w.nags[i].who
+    let stuck: Vec<ShopOrder> = []
+    for o in w.orders { if o.owner == who && o.state == O_BLOCKED && !o.rests() { stuck.push(o.clone()) } }
+    for o in stuck {
+        let told = false
+        for (item, id) in w.nags[i].parts {
+            if item == o.item && (stuck.any({ x => x.id == id }) || w.nags[i].seen.any({ s => s.0.starts_with("o:${id}:") })) { told = true }
+        }
+        if !told {
+            w.nags[i].parts.retain({ x => x.0 != o.item })
+            let parts = if out.len() < PARTS_LINES { w.where_parts(o) } else { "" }
+            if parts == "" { continue }
+            out.push("Order #${o.id} is stuck. ${parts}")
+        }
+        if !w.nags[i].parts.contains((o.item, o.id)) { w.nags[i].parts.push((o.item, o.id)) }
+    }
+    out
+}
+
+fn Work.order_added(mut w: Work, who: u64, text: str) {
+    let chat = w.floor(who).chat
+    if chat == CHAT_ALL { w.tell(who, "[Robots] ${text}") }
+    if chat != CHAT_FEW { return }
+    let i = w.nag_of(who)
+    w.nags[i].added += 1
+    w.nags[i].text = text.clone()
+    w.nags[i].since = w.time
+}
+
+pub fn Work.set_chat(mut w: Work, who: u64, word: str) -> str {
+    let f = w.floor(who)
+    f.chat = if word == "all" { CHAT_ALL } else if word == "off" { CHAT_OFF } else if word == "few" { CHAT_FEW } else { return "Type /robots chat all, few or off." }
+    w.set_floor(f)
+    if word == "all" { "Robot chat: every message." } else if word == "off" { "Robot chat: off. /robots check still shows everything." } else { "Robot chat: one short line when something new gets stuck." }
+}
+
+/// The same trouble with other numbers is not a new one.
+fn bare_words(note: str) -> str {
+    let out = note.clone()
+    for d in 0..10 { out = out.replace("${d}", "") }
+    out
+}

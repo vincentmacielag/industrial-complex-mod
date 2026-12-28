@@ -1,0 +1,182 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Signed papers and certificates that go to the partners, certificates on walls, the sign over an export dock, and
+// what the market calls out to everybody.
+
+/// Boards from here on are certificates, one number for each way they look, and signs that turn to whoever looks.
+const FRAME_BOARD: u8 = 8
+const DOCK_BOARD: u8 = 12
+const FRAME_BLOCKS: i64 = 32
+const DOCK_BLOCKS: i64 = 64
+const CERTIFICATE: str = "Certificate: "
+
+/// A certificate on a wall, with the logo and the kind its company had when it was hung; `plate` is 0 without a company.
+@derive(bind.Pack)
+pub struct Hung { pub dim: i32, pub x: i32, pub y: i32, pub z: i32, pub name: str, pub kind: str, pub plate: u64, pub icon: str }
+
+// ---- papers ----
+
+fn certificate(name: str) -> ic_host.StackInfo needs { marrow.WorldWrite } {
+    ic_host.StackInfo { bits: item_bits("business_certificate")[0], count: 1, meta: if name == "" { 0 } else { ic_host.titled("$CERTIFICATE$name", []) } }
+}
+
+fn signed_copy(p: ic_market.Paper) -> ic_host.StackInfo needs { marrow.WorldWrite } {
+    let lines: Vec<str> = ["§7Signed copy, day ${p.day}"]
+    for l in p.lines { lines.push("§f$l") }
+    lines.push("")
+    for s in p.sig { lines.push("§9§o~ $s") }
+    ic_host.StackInfo { bits: item_bits("partnership_agreement")[0], count: 1,
+        meta: ic_host.titled("§6${if p.amend { "Amendment" } else { "Partnership Agreement" }}: ${p.name}", lines) }
+}
+
+/// Partners get their copies at once, or when they come back.
+fn papers_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for player in c.ids[0..c.count] {
+        let key = g.trade.account(player)
+        if key == 0 { continue }
+        let away = !g.offices.met.contains(key)
+        if away { g.offices.met.push(key) }
+        let mine = g.trade.market.biz.papers.filter { p => p.u == key }
+        if mine.len() == 0 { continue }
+        g.trade.market.biz.papers.retain({ p => p.u != key })
+        for p in mine {
+            hand_back(player, if p.kind == "cert" { certificate(p.name) } else { signed_copy(p) })
+            if away || p.kind == "cert" { continue }
+            if ic_host.server_player_pose(player) is .Some((dim, x, y, z, _yaw)) { ic_host.noise("minecraft:block.bone_block.place", dim, x, y, z, 1.0, 0.7) }
+            let _ = ic_host.tell(player, "§b[Business] ${if p.amend { "The amendment to ${p.name} is in force. Your signed copy is" } else { "${p.name} is open! Your signed copy and the wall certificate are" }} in your inventory.")
+        }
+        if away { let _ = ic_host.tell(player, "§b[Business] Your signed papers from while you were away are in your inventory.") }
+    }
+    let i = g.offices.met.len()
+    while i > 0 {
+        i -= 1
+        if !g.trade.market.here.contains(g.offices.met[i]) { let _ = g.offices.met.try_remove(i) }
+    }
+}
+
+/// Opens the Companies app at one of its views.
+fn open_companies(mut g: Game, player: u32, view: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let i = g.trade.stall(player)
+    g.trade.stalls[i].look.view = view
+    let _ = g.open(player, View { area: .Market, kind: ic_market.APP_MARKET, tab: ic_market.TAB_COMPANY, anchored: false })
+}
+
+// ---- on the wall ----
+
+fn Offices.frame_at(o: Offices, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    for i in 0..o.frames.len() { if o.frames[i].x == x && o.frames[i].z == z && o.frames[i].y == y && o.frames[i].dim == dim { return .Some(i) } }
+    .None
+}
+
+/// Hangs a certificate on the side of the block that was clicked.
+fn hang(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.face < 2 || ev.face > 5 { return }
+    let (facing, dx, dz) = [("north", 0i32, -1i32), ("south", 0, 1), ("west", -1, 0), ("east", 1, 0)][ev.face.to_u64() - 2]
+    let (x, y, z) = (ev.x + dx, ev.y, ev.z + dz)
+    let key = g.trade.account(ev.player_id)
+    if key == 0 || ic_host.is_open(ev.dim, ev.x, ev.y, ev.z) || !ic_host.is_free(ev.dim, x, y, z) { return }
+    if g.realty.asked && ev.dim == 0 && g.realty.land.refuses(who_is(g, ev.player_id, key), x.to_i64(), z.to_i64()) != "" {
+        let _ = ic_host.hint(ev.player_id, "You cannot place things here.")
+        return
+    }
+    let slot: u16 = if ev.flags & ic_host.FLAG_OFFHAND != 0 { OFF_HAND } else { ic_host.selected_slot(ev.player_id) }
+    let title = ic_host.stack_title(ev.player_id, slot)
+    if !ic_host.set_named_block(ev.dim, x, y, z, "indcomplex:certificate_frame[facing=$facing]") { return }
+    let f = Hung { dim: ev.dim, x: x, y: y, z: z, name: if title.starts_with(CERTIFICATE) { title[CERTIFICATE.len()..title.len()].clone() } else { "" }, kind: "", plate: 0, icon: "" }
+    for b in g.trade.market.biz.list {
+        if f.name == "" || b.name != f.name { continue }
+        f.kind = b.kind_name()
+        f.plate = b.plate()
+        f.icon = b.icon.clone()
+    }
+    g.offices.frames.push(f)
+    if ev.flags & ic_host.FLAG_CREATIVE == 0 { let _ = take_stack(ev.player_id, slot.to_u64(), 1) }
+    ic_host.noise("minecraft:block.wood.place", ev.dim, x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5, 1.0, 0.8)
+}
+
+fn frame_falls(f: Hung) needs { marrow.WorldWrite } { drop_held(f.dim, f.x, f.y, f.z, certificate(f.name)) }
+
+/// Taking it down gives the certificate back with its name. True when it was one.
+fn frame_break(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.WorldWrite } {
+    let .Some(i) = g.offices.frame_at(ev.dim, ev.x, ev.y, ev.z) else { return false }
+    let f = g.offices.frames.swap_remove(i) ?? return false
+    // What can no longer be stopped drops the bare item by itself.
+    if ev.flags & ic_host.FLAG_COMMITTED != 0 { return false }
+    ic_host.cancel()
+    ic_host.set_block(ev.dim, ev.x, ev.y, ev.z, 0)
+    if ev.flags & ic_host.FLAG_CREATIVE == 0 { frame_falls(f) }
+    true
+}
+
+/// One whose wall is gone, or that a blast tore off, falls.
+fn frames_tick(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = g.offices.frames.len()
+    while i > 0 {
+        i -= 1
+        let f = g.offices.frames[i].clone()
+        if !ic_host.is_loaded(f.dim, f.x, f.z) { continue }
+        let name = ic_host.block_name(f.dim, f.x, f.y, f.z)
+        let hangs = name.starts_with("indcomplex:certificate_frame")
+        let (ox, oz) = way_out(facing_turn(name))
+        if hangs && !ic_host.is_open(f.dim, f.x - ox.to_i32(), f.y, f.z - oz.to_i32()) { continue }
+        if hangs { ic_host.set_block(f.dim, f.x, f.y, f.z, 0) }
+        let _ = g.offices.frames.swap_remove(i) ?? return
+        frame_falls(f)
+    }
+}
+
+/// The step out of a board that looks this way, see `facing_turn`.
+fn way_out(turn: u8) -> (f64, f64) { match turn { 0 => (0.0, 1.0), 1 => (-1.0, 0.0), 2 => (0.0, -1.0), _ => (1.0, 0.0) } }
+
+// ---- what a client draws ----
+
+fn board_near(dx: i64, dz: i64, far: i64) -> bool { dx * dx + dz * dz <= far * far }
+
+/// The certificates and dock signs near a place.
+fn office_boards(g: Game, dim: i32, x: i64, z: i64, mut out: Vec<BoardView>) needs { marrow.WorldRead } {
+    for f in g.offices.frames {
+        if f.dim != dim || !board_near(f.x.to_i64() - x, f.z.to_i64() - z, FRAME_BLOCKS) { continue }
+        let name = ic_host.block_name(dim, f.x, f.y, f.z)
+        if !name.starts_with("indcomplex:certificate_frame") { continue }
+        let v = BoardView { x: f.x, y: f.y, z: f.z, turn: FRAME_BOARD + facing_turn(name), name: if f.name == "" { "-" } else { f.name.clone() }, rows: [] }
+        if f.plate != 0 { v.rows.push(BoardRow { time: f.icon.clone(), to: f.kind.clone(), status: "${f.plate}", tone: 0 }) }
+        out.push(move v)
+    }
+    for (d, p) in g.work.dock_places() {
+        if d != dim || !board_near(p.x - x, p.z - z, DOCK_BLOCKS) { continue }
+        let text = g.trade.market.dock_text(dock_spot(d, p.x.to_i32(), p.y.to_i32(), p.z.to_i32()))
+        if text == "" { continue }
+        let v = BoardView { x: p.x.to_i32(), y: p.y.to_i32(), z: p.z.to_i32(), turn: DOCK_BOARD, name: "", rows: [] }
+        for l in text.split("\n") { v.rows.push(BoardRow { time: "", to: l.clone(), status: "", tone: 0 }) }
+        out.push(move v)
+    }
+}
+
+fn office_board_draw(b: BoardView, mut words: ic_host.FloatWords) needs { marrow.Gpu } {
+    let (x, y, z) = (b.x.to_f64() + 0.5, b.y.to_f64(), b.z.to_f64() + 0.5)
+    if b.turn == DOCK_BOARD {
+        for i in 0..b.rows.len() { words.add(b.rows[i].to, x, y + 1.5 + (b.rows.len() - i).to_f64() * 0.25, z, 0.025, 0xFFFFFFFF) }
+        return
+    }
+    let turn = b.turn - FRAME_BOARD
+    let (ox, oz) = way_out(turn)
+    // Just before the plate, which lies on the wall and is one sixteenth thick.
+    let f = Plaque { x: x - ox * 0.4335, y: y, z: z - oz * 0.4335, ox: ox, oz: oz, yaw: turn.to_f64() * 90.0 }
+    let logo = b.rows.len() > 0
+    f.line(mut words, "CERTIFICATE OF BUSINESS", if logo { 0.81 } else { 0.78 }, 0.006, 0x7A5A1EFF)
+    f.line(mut words, b.name, if logo { 0.47 } else { 0.52 }, 0.014, 0x1B1812FF)
+    f.line(mut words, "signed by all partners", if logo { 0.23 } else { 0.30 }, 0.006, 0x4A4436FF)
+    if !logo { return }
+    f.line(mut words, b.rows[0].to, 0.35, 0.006, 0x4A4436FF)
+    (ic_host.Logo { colors: std.num.parse_u64(b.rows[0].status) ?? 0, item: ic_ui.item_id("indcomplex:${b.rows[0].time}") }).hang(mut words, f.x, y + 0.645, f.z, f.yaw, 0.2)
+}
+
+@derive(Copy)
+struct Plaque { x: f64, y: f64, z: f64, ox: f64, oz: f64, yaw: f64 }
+
+/// A line in the middle at this height, smaller when it would be too wide.
+fn Plaque.line(f: Plaque, mut words: ic_host.FloatWords, text: str, y: f64, most: f64, color: u32) {
+    let wide = font_width(text)
+    let size = std.f64.min(most, 0.74 / wide)
+    words.lay_flat(text, f.x - f.oz * wide / 2.0 * size, f.y + y + 4.0 * size, f.z + f.ox * wide / 2.0 * size, f.yaw, size, color)
+}

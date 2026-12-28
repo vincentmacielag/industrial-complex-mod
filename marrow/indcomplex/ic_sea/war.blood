@@ -1,0 +1,639 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Warships of the nations: what they are, how they patrol, close in and fire, and how they go down; and the shells and
+// rockets in the air. The world says where land and people are. One table, one ship, one state machine.
+
+@derive(Copy, Eq)
+pub enum Arm { Gun, Rocket, MachineGun }
+
+const ARMS: [Arm; 3] = [.Gun, .Rocket, .MachineGun]
+
+/// A weapon on a deck: where it stands, x to the left, y up from the keel and z to the bow, and how long its barrel is.
+@derive(Copy)
+pub struct Mount { pub arm: Arm, pub x: f64, pub y: f64, pub z: f64, pub rest_yaw: f32, pub barrel: f64 }
+
+/// A class of warship; its name is in `Fleet.names`. `scale` is its size against the figures it was drawn with; `pref` is the range it likes to fight at.
+@derive(Copy)
+pub struct WarClass {
+    pub scale: f64, pub long: f64, pub half: f64, pub draft: f64, pub deck: f64, pub hp: f64
+    pub helm: Helm, pub pref: f64, pub funnel: (f64, f64, f64), pub horn: f64, mounts: [Mount; 6], pub armed: u64
+    /// Its hit boxes in `Fleet.boxes`: the first, and how many.
+    pub box_at: u64 = 0, pub box_count: u64 = 0
+}
+
+pub const SHELL_SPEED: f64 = 2.5
+const ROCKET_SPEED: f64 = 1.5
+const SHELL_FALLS: f64 = 0.03
+/// Players' shells hit harder than a crew's.
+const PLAYER_GUN: f64 = 1.5
+const ROCKET_FALLS: f64 = 0.008
+pub const SINK_TICKS: i64 = 420
+/// A nation's ships fire at whoever hurt one of them for this long, and at those it thinks this badly of.
+pub const GRUDGE: i64 = 12000
+pub const HATED: i64 = -40
+const SIGHT: f64 = 200.0
+pub const MOUNTS_MOST: u64 = 6
+/// Ticks a muzzle flashes.
+const FLASH: u8 = 2
+/// The original multiplies as float, and the last digits of that add up over a voyage.
+fn radians(degrees: f32) -> f64 { (degrees * 0.017453292f32).to_f64() }
+
+fn single(x: f64) -> f64 { x.to_f32().to_f64() }
+
+pub fn load_war_classes() -> Vec<WarClass> {
+    let (t, m) = (ic_core.Table.parse(warship_classes_tsv()), ic_core.Table.parse(warship_mounts_tsv()))
+    let out: Vec<WarClass> = []
+    for r in 0..t.len() {
+        let c = WarClass { scale: single(t.num(r, 1)), long: single(t.num(r, 6)), half: single(t.num(r, 7)), draft: single(t.num(r, 8)), deck: single(t.num(r, 9)),
+            hp: t.num(r, 10), helm: Helm { max: t.num(r, 11), accel: t.num(r, 12), turn_rate: t.num(r, 13) }, pref: t.num(r, 14),
+            funnel: (single(t.num(r, 16)), single(t.num(r, 17)), single(t.num(r, 18))), horn: t.num(r, 19), armed: 0, mounts: [Mount { arm: .Gun, x: 0.0, y: 0.0, z: 0.0, rest_yaw: 0.0f32, barrel: 0.0 }; 6] }
+        for k in 0..m.len() {
+            if m.text(k, 0) != t.text(r, 0) { continue }
+            c.mounts[c.armed] = Mount { arm: ARMS[m.int(k, 2).to_u64()], x: single(m.num(k, 4)), y: single(m.num(k, 5)), z: single(m.num(k, 6)), rest_yaw: m.num(k, 7).to_f32(), barrel: single(m.num(k, 8)) }
+            c.armed += 1
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// The deckhouses, as (class, half width, bottom, top, aft end, fore end) in 1/16 of the scale. The bottom counts from the
+/// deck, and so does the top unless it is given from the keel, as a negative number.
+const HOUSES: [(str, [f64; 5]); 14] = [
+    ("patrol", [11.0, 0.0, 13.0, -34.0, -6.0]),
+    ("corvette", [24.0, 0.0, 22.0, -34.0, 26.0]), ("corvette", [19.0, 22.0, 37.0, -22.0, 22.0]), ("corvette", [18.0, 0.0, 22.0, -76.0, -40.0]),
+    ("frigate", [30.0, 0.0, 28.0, 34.0, 100.0]), ("frigate", [24.0, 28.0, 46.0, 50.0, 96.0]), ("frigate", [30.0, 0.0, 40.0, -70.0, 28.0]),
+    ("destroyer", [36.0, 0.0, 30.0, 24.0, 120.0]), ("destroyer", [30.0, 30.0, 54.0, 40.0, 116.0]), ("destroyer", [24.0, 0.0, -72.0, 160.0, 206.0]),
+    ("destroyer", [32.0, 0.0, 14.0, -62.0, 0.0]), ("destroyer", [30.0, 0.0, -53.0, -112.0, -66.0]),
+    ("gunboat", [16.0, 0.0, 18.0, -52.0, -4.0]), ("gunboat", [6.0, 0.0, 8.0, 66.0, 76.0])]
+
+/// How wide the hull is `z` before its middle, half of it, and how high its deck lies there.
+fn WarClass.section(c: WarClass, z: f64) -> (f64, f64) {
+    let px = c.scale / 16.0
+    let half = if z > 0.2 * c.long {
+        std.f64.max(1.2 * px, c.half * ic_core.pow(1.0 - ic_core.pow(std.f64.min(1.0, (z - 0.2 * c.long) / (0.3 * c.long)), 2.2), 0.6))
+    } else if z < -0.36 * c.long { c.half * (1.0 - 0.1 * std.f64.min(1.0, (-0.36 * c.long - z) / (0.14 * c.long))) } else { c.half }
+    let rise = std.f64.max(0.0, (z - 0.22 * c.long) / (0.28 * c.long))
+    (half, c.deck + 14.0 * px * rise * rise)
+}
+
+/// The boxes shots meet, as (x, y, z) to (x, y, z) from the keel amidships: slices of the hull, the houses, and what stands on deck.
+fn WarClass.boxes(c: WarClass, id: str, mut out: Vec<[f64; 6]>) {
+    let long = c.long * 0.5
+    let step = std.f64.max(4.0, c.long / 10.0)
+    let z = -long
+    while z < long - 0.001 {
+        let end = std.f64.min(z + step, long)
+        let (wide, high) = (0.0f64, 0.0f64)
+        let q = z
+        while q <= end + 0.001 {
+            let (half, deck) = c.section(std.f64.min(q, end))
+            wide = std.f64.max(wide, half * 0.985)
+            high = std.f64.max(high, deck)
+            q += 1.0
+        }
+        out.push([-wide, 0.0, z, wide, high, end])
+        z += step
+    }
+    c.on_deck(id, mut out)
+}
+
+/// The houses and what else stands on its deck.
+fn WarClass.on_deck(c: WarClass, id: str, mut out: Vec<[f64; 6]>) {
+    let px = c.scale / 16.0
+    for h in HOUSES {
+        if h.0 != id { continue }
+        let b = h.1
+        out.push([-b[0] * px, c.deck + b[1] * px, b[3] * px, b[0] * px, if b[2] < 0.0 { -b[2] * px } else { c.deck + b[2] * px }, b[4] * px])
+    }
+    for i in 0..c.armed {
+        let m = c.mounts[i]
+        if m.arm == .MachineGun { continue }
+        let half: f64 = if m.arm == .Gun { 1.5 } else { 1.8 }
+        out.push([m.x - half, c.deck, m.z - half, m.x + half, std.f64.max(c.deck + 0.9, m.y), m.z + half])
+    }
+}
+
+pub fn war_class_names() -> Vec<str> {
+    let t = ic_core.Table.parse(warship_classes_tsv())
+    let out: Vec<str> = []
+    for r in 0..t.len() { out.push(t.text(r, 0).to_owned()) }
+    out
+}
+
+/// Half the width of the hull `z` before its middle.
+pub fn WarClass.beam_at(c: WarClass, z: f64) -> f64 {
+    let t = z.abs() / (c.long * 0.5)
+    if t < 0.55 { c.half } else { c.half * std.f64.max(0.1, 1.0 - (t - 0.55) / 0.45 * 0.92) }
+}
+
+// ---- ships and shells ----
+
+/// Whom a ship fires at: another ship of the fleet, or somebody outside it by their place in the list of `Mark`s.
+@derive(Copy, Eq)
+pub enum Aim { Nobody, Ship { id: u64 }, Mark { who: u64 } }
+
+@derive(Copy)
+pub struct Warship {
+    pub id: u64
+    pub class: u64
+    /// Its nation, by the place in `Fleet.nations`.
+    pub side: u32
+    pub x: f64, pub y: f64, pub z: f64, pub yaw: f32
+    pub vx: f64 = 0.0, pub vy: f64 = 0.0, pub vz: f64 = 0.0
+    pub hp: f64
+    /// How high its keel wants to be.
+    pub keel: f64
+    home: (f64, f64), lane: f32, forth: bool = true
+    pub aim: Aim = .Nobody
+    pub aim_yaw: f32 = 0.0f32
+    pub aim_pitch: f32 = 0.0f32
+    scan: i64 = 0
+    age: i64 = 0
+    /// Ticks until each weapon is loaded.
+    load: [i64; 6]
+    /// Where each weapon points from the bow and how far down, in degrees, and for how many ticks more it flashes.
+    turned: [f32; 6]
+    down: [f32; 6]
+    flash: [u8; 6]
+    burst: i64 = 0
+    /// How long it has been going down, 0 while it floats.
+    pub sinking: i64 = 0
+    /// Set by the world while land lies ahead: the way out, in degrees from the bow.
+    pub shore: Option<f32> = .None
+    /// The player who hit it last, and when.
+    pub foe: u64 = 0
+    pub foe_at: i64 = 0
+}
+
+/// Somebody who is not in the fleet but near it: a player, on foot or on a boat of theirs. `size` is half the boat's length
+/// and beam. `hated_by` has a bit for every nation of `Fleet.nations` whose ships may fire at them.
+@derive(Copy)
+pub struct Mark { pub who: u64, pub x: f64, pub y: f64, pub z: f64, pub tall: f64, pub vx: f64, pub vz: f64, pub yaw: f32 = 0.0f32, pub size: (f64, f64) = PERSON, pub afloat: bool = false, pub hated_by: u32 = 0 }
+
+@derive(Copy)
+pub struct Shell { pub id: u64, pub rocket: bool, pub x: f64, pub y: f64, pub z: f64, pub vx: f64, pub vy: f64, pub vz: f64, pub life: i64, side: u32, pub from: u64, pub shooter: u64, pub damage: f64 }
+
+/// What the world has to show, or to do to somebody.
+@derive(Copy)
+pub enum Bang {
+    Fired { arm: Arm, x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64 }
+    Bullets { x: f64, y: f64, z: f64, to_x: f64, to_y: f64, to_z: f64, heard: bool }
+    /// A shell burst here; living things within `reach` are hurt, but not the shooter's side.
+    Burst { x: f64, y: f64, z: f64, reach: f64, damage: f64, side: u32, shooter: u64 }
+    Struck { who: u64, damage: f64, bullet: bool }
+    Sinks { ship: u64 }
+    Gone { ship: u64 }
+}
+
+pub struct Fleet {
+    pub classes: Vec<WarClass>
+    /// What the classes are called.
+    pub names: Vec<str>
+    boxes: Vec<[f64; 6]>
+    pub nations: Vec<str>
+    pub ships: Vec<Warship>
+    pub shells: Vec<Shell>
+    pub bangs: Vec<Bang>
+    /// Player, nation and until when its ships are after them.
+    grudges: Vec<(u64, u32, i64)>
+    pub next: u64
+    pub rng: ic_core.Rng
+}
+
+/// Players' boats are on no nation's side.
+pub const NO_SIDE: u32 = 31
+const PERSON: (f64, f64) = (0.4, 0.4)
+
+pub fn Fleet.new(move nations: Vec<str>) -> Fleet {
+    let (classes, names) = (load_war_classes(), war_class_names())
+    let boxes: Vec<[f64; 6]> = []
+    for i in 0..classes.len() {
+        classes[i].box_at = boxes.len()
+        classes[i].boxes(names[i], mut boxes)
+        classes[i].box_count = boxes.len() - classes[i].box_at
+    }
+    Fleet { classes: classes, names: names, boxes: boxes, nations: move nations, ships: [], shells: [], bangs: [], grudges: [], next: 1, rng: ic_core.Rng.new(1805) }
+}
+
+fn Fleet.side(f: Fleet, nation: str) -> u32 {
+    for i in 0..f.nations.len() { if f.nations[i] == nation { return i.to_u32() } }
+    NO_SIDE
+}
+
+/// Puts a ship on the water at height `water`.
+pub fn Fleet.launch(mut f: Fleet, class: u64, nation: str, x: f64, water: f64, z: f64, yaw: f32) -> u64 {
+    let c = f.classes[class]
+    let load: [i64; 6] = [0; 6]
+    let turned: [f32; 6] = [0.0f32; 6]
+    for i in 0..c.armed {
+        load[i] = 40 + i.to_i64() * 17 + f.rng.next_int(40).to_i64()
+        turned[i] = c.mounts[i].rest_yaw
+    }
+    f.ships.push(Warship { id: f.next, class: class, side: f.side(nation), x: x, y: water - c.draft, z: z, yaw: yaw, hp: c.hp, keel: water - c.draft, home: (x, z), lane: yaw, load: load, turned: turned, down: [0.0f32; 6], flash: [0u8; 6] })
+    f.next += 1
+    f.next - 1
+}
+
+/// From now on the ships of this nation fire at the player.
+fn Fleet.provoke(mut f: Fleet, player: u64, side: u32, now: i64) {
+    f.grudges.retain { g => g.2 > now && !(g.0 == player && g.1 == side) }
+    f.grudges.push((player, side, now + GRUDGE))
+}
+
+pub fn Fleet.resents(f: Fleet, player: u64, side: u64, now: i64) -> bool {
+    for g in f.grudges { if g.0 == player && g.1.to_u64() == side && g.2 > now { return true } }
+    false
+}
+
+// ---- damage ----
+
+pub fn Fleet.box_count(f: Fleet, at: u64) -> u64 { f.classes[f.ships[at].class].box_count }
+
+/// The upright box round one of a ship's hit boxes, as it lies in the world now.
+pub fn Fleet.box(f: Fleet, at: u64, n: u64) -> ([f64; 3], [f64; 3]) {
+    let s = f.ships[at]
+    let b = f.boxes[f.classes[s.class].box_at + n]
+    let (sin, cos) = ic_core.sin_cos(radians(s.yaw))
+    let (mx, mz) = ((b[0] + b[3]) / 2.0, (b[2] + b[5]) / 2.0)
+    let (hx, hz) = ((b[3] - b[0]) / 2.0, (b[5] - b[2]) / 2.0)
+    let (x, z) = (s.x + mx * cos - mz * sin, s.z + mx * sin + mz * cos)
+    let (wx, wz) = (hx * cos.abs() + hz * sin.abs(), hx * sin.abs() + hz * cos.abs())
+    ([x - wx, s.y + b[1], z - wz], [x + wx, s.y + b[4], z + wz])
+}
+
+/// Whether a point is inside the hull or its works.
+pub fn Fleet.hits(f: Fleet, at: u64, x: f64, y: f64, z: f64) -> bool {
+    let s = f.ships[at]
+    let c = f.classes[s.class]
+    let (sin, cos) = ic_core.sin_cos(radians(s.yaw))
+    let (dx, dy, dz) = (x - s.x, y - s.y, z - s.z)
+    let along = dz * cos - dx * sin
+    let across = dx * cos + dz * sin
+    along.abs() <= c.long * 0.5 && across.abs() <= c.beam_at(along) + 0.4 && dy > -0.4 && dy < c.deck + 4.5 * c.scale
+}
+
+pub fn Fleet.damage(mut f: Fleet, at: u64, damage: f64, player: u64, now: i64) {
+    if f.ships[at].sinking > 0 { return }
+    if player != 0 {
+        f.ships[at].foe = player
+        f.ships[at].foe_at = now
+        f.provoke(player, f.ships[at].side, now)
+    }
+    f.ships[at].hp -= damage
+    if f.ships[at].hp <= 0.0 {
+        f.ships[at].hp = 0.0
+        f.ships[at].sinking = 1
+        f.ships[at].aim = .Nobody
+        f.bangs.push(.Sinks { ship: at })
+    }
+}
+
+/// Who sank it: the player who hit it in the last minute, or 0.
+pub fn Warship.sunk_by(s: Warship, now: i64) -> u64 { if now - s.foe_at < 1200 { s.foe } else { 0 } }
+
+// ---- gunnery ----
+
+/// A number that lies round 0 as misses do, seldom further off than 2.
+fn spread(mut rng: ic_core.Rng) -> f64 {
+    let sum = -6.0
+    for _i in 0..12 { sum += rng.next_f64() }
+    sum
+}
+
+/// How far up to aim, in radians, to reach something `far` away and `up` higher; not a number when it is out of reach.
+pub fn elevation(far: f64, up: f64, speed: f64, falls: f64) -> f64 {
+    let v2 = speed * speed
+    let disc = v2 * v2 - falls * (falls * far * far + 2.0 * up * v2)
+    if disc < 0.0 || far < 1.0 { return f64.NAN }
+    ic_core.atan2(v2 - ic_core.sqrt(disc), falls * far)
+}
+
+/// A place on the ship in the world, `up` above it.
+pub fn Warship.spot(s: Warship, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let (sin, cos) = ic_core.sin_cos(radians(s.yaw))
+    (s.x + x * cos - z * sin, s.y + y, s.z + z * cos + x * sin)
+}
+
+fn Fleet.shoot(mut f: Fleet, at: u64, mount: u64, aim: (f64, f64, f64), far: f64) {
+    let c = f.classes[f.ships[at].class]
+    let m = c.mounts[mount]
+    let rocket = m.arm == .Rocket
+    let (speed, falls) = if rocket { (ROCKET_SPEED, ROCKET_FALLS) } else { (SHELL_SPEED, SHELL_FALLS) }
+    // Shells often miss from afar, and hit about every other time up close.
+    let (dx, dz) = (aim.0 - f.ships[at].x, aim.2 - f.ships[at].z)
+    let long = std.f64.max(1.0, ic_core.hypot(dx, dz))
+    let (ux, uz) = (dx / long, dz / long)
+    let over = spread(mut f.rng) * (3.0 + far * 0.035)
+    let left = spread(mut f.rng) * (4.5 + far * 0.03)
+    let (tx, tz) = (aim.0 + ux * over - uz * left, aim.2 + uz * over + ux * left)
+    let from = f.ships[at].spot(m.x, m.y + 0.9 * c.scale, m.z)
+    let flat = ic_core.hypot(tx - from.0, tz - from.2)
+    let up = elevation(flat, aim.1 - from.1, speed, falls)
+    if up != up { return }
+    let (sin, cos) = ic_core.sin_cos(up)
+    let way = ((tx - from.0) / flat * cos, sin, (tz - from.2) / flat * cos)
+    let (x, y, z) = (from.0 + way.0 * m.barrel, from.1 + way.1 * m.barrel, from.2 + way.2 * m.barrel)
+    f.fire(rocket, (x, y, z), (way.0 * speed, way.1 * speed, way.2 * speed), f.ships[at].side, f.ships[at].id, 0)
+    f.ships[at].flash[mount] = FLASH
+    f.bangs.push(.Fired { arm: m.arm, x: x, y: y, z: z, dx: way.0, dy: way.1, dz: way.2 })
+}
+
+/// The first gun of a class: where it turns, from the keel amidships.
+pub fn Fleet.bow_gun(f: Fleet, class: str) -> (f64, f64, f64) {
+    let c = f.classes[f.names.find_index({ n => n == class }) ?? 0]
+    (c.mounts[0].x, c.mounts[0].y + 0.9 * c.scale, c.mounts[0].z)
+}
+
+/// A shell or rocket leaves a barrel. `shooter` is the player behind the gun, 0 for a crew.
+pub fn Fleet.fire(mut f: Fleet, rocket: bool, at: (f64, f64, f64), v: (f64, f64, f64), side: u32, from: u64, shooter: u64) {
+    f.shells.push(Shell { id: f.next, rocket: rocket, x: at.0, y: at.1, z: at.2, vx: v.0, vy: v.1, vz: v.2, life: 0, side: side, from: from, shooter: shooter, damage: (if rocket { 45.0 } else { 32.0 }) * (if shooter == 0 { 1.0 } else { PLAYER_GUN }) })
+    f.next += 1
+}
+
+fn Fleet.bullets(mut f: Fleet, at: u64, mount: u64, target: (f64, f64, f64)) {
+    let c = f.classes[f.ships[at].class]
+    let m = c.mounts[mount]
+    let from = f.ships[at].spot(m.x, m.y + 0.55 * c.scale, m.z)
+    f.ships[at].flash[mount] = FLASH
+    let to = (target.0 + (f.rng.next_f64() - 0.5) * 3.0, target.1 + (f.rng.next_f64() - 0.3) * 1.5, target.2 + (f.rng.next_f64() - 0.5) * 3.0)
+    f.bangs.push(.Bullets { x: from.0, y: from.1, z: from.2, to_x: to.0, to_y: to.1, to_z: to.2, heard: f.ships[at].burst % 2 == 0 })
+    if f.rng.next_f64() >= 0.35 { return }
+    match f.ships[at].aim {
+        .Ship { id } => if f.find(id) is .Some(other) { f.damage(other, 1.6, 0, 0) },
+        .Mark { who } => f.bangs.push(.Struck { who: who, damage: 2.5, bullet: true }),
+        .Nobody => {},
+    }
+}
+
+fn Fleet.find(f: Fleet, id: u64) -> Option<u64> {
+    for i in 0..f.ships.len() { if f.ships[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Chooses the nearest lawful target within sight.
+fn Fleet.look_out(mut f: Fleet, at: u64, marks: Vec<Mark>, at_war: (str, str) -> bool) {
+    let best = SIGHT * SIGHT
+    let aim: Aim = .Nobody
+    let me = f.ships[at]
+    for o in f.ships {
+        if o.id == me.id || o.sinking > 0 || o.side == me.side || !at_war(f.nations[me.side.to_u64()], f.nations[o.side.to_u64()]) { continue }
+        let d = away((me.x, me.y, me.z), (o.x, o.y, o.z))
+        if d < best {
+            best = d
+            aim = .Ship { id: o.id }
+        }
+    }
+    for m in marks {
+        if (m.hated_by >> me.side) & 1 == 0 { continue }
+        let d = away((me.x, me.y, me.z), (m.x, m.y, m.z))
+        if d < best {
+            best = d
+            aim = .Mark { who: m.who }
+        }
+    }
+    f.ships[at].aim = aim
+}
+
+fn away(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 { (a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1) + (a.2 - b.2) * (a.2 - b.2) }
+
+/// Where its target is, the middle of it, and how it moves; none when it is gone or out of reach.
+fn Fleet.target(f: Fleet, at: u64, marks: Vec<Mark>) -> Option<((f64, f64, f64), (f64, f64))> {
+    let me = f.ships[at]
+    match f.ships[at].aim {
+        .Nobody => .None,
+        .Ship { id } => {
+            let o = f.ships[f.find(id)?]
+            if o.sinking > 0 || away((me.x, me.y, me.z), (o.x, o.y, o.z)) > 240.0 * 240.0 { return .None }
+            .Some(((o.x, o.y + (f.classes[o.class].deck + 2.0) * 0.4, o.z), (o.vx, o.vz)))
+        },
+        .Mark { who } => {
+            for m in marks { if m.who == who && away((me.x, me.y, me.z), (m.x, m.y, m.z)) <= 240.0 * 240.0 { return .Some(((m.x, m.y + m.tall * 0.4, m.z), (m.vx, m.vz))) } }
+            .None
+        },
+    }
+}
+
+// ---- sailing ----
+
+/// How far off its bow it looks out for land.
+pub fn Fleet.lookout(f: Fleet, at: u64) -> f64 { f.classes[f.ships[at].class].long * 0.6 + 12.0 }
+
+/// A place so many blocks from the ship, `off` degrees from its bow.
+pub fn Warship.toward(s: Warship, off: f32, far: f64) -> (f64, f64) {
+    let (sin, cos) = ic_core.sin_cos(radians(s.yaw + off))
+    (s.x - sin * far, s.z + cos * far)
+}
+
+/// The ways out it tries when land lies ahead, in degrees from its bow.
+pub const WAYS_OUT: [f32; 7] = [45.0f32, -45.0f32, 90.0f32, -90.0f32, 135.0f32, -135.0f32, 180.0f32]
+
+/// Steers and fires for one tick, then sails. `seen` is whether a player is near enough to watch.
+pub fn Fleet.step(mut f: Fleet, at: u64, marks: Vec<Mark>, at_war: (str, str) -> bool, seen: bool) {
+    let c = f.classes[f.ships[at].class]
+    if f.ships[at].sinking > 0 {
+        f.go_down(at)
+        return
+    }
+    f.ships[at].age += 1
+    for i in 0..c.armed {
+        if f.ships[at].load[i] > 0 { f.ships[at].load[i] -= 1 }
+        if f.ships[at].flash[i] > 0 { f.ships[at].flash[i] -= 1 }
+    }
+    f.ships[at].scan -= 1
+    if f.ships[at].scan <= 0 {
+        f.ships[at].scan = if seen { 10 } else { 40 }
+        f.look_out(at, marks, at_war)
+    }
+    let me = f.ships[at]
+    let (want, throttle): (f32, f32) = (0.0f32, 0.0f32)
+    if f.target(at, marks) is .Some((spot, drift)) {
+        let (dx, dz) = (spot.0 - me.x, spot.2 - me.z)
+        let far = ic_core.hypot(dx, dz)
+        let bearing = heading(dx, dz)
+        // It keeps its broadside to the target at the range it likes.
+        let side: f32 = if half_turn(bearing - me.yaw) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let (off, power): (f32, f32) = if far > c.pref + 8.0 { (40.0f32, 1.0f32) } else if far < c.pref - 10.0 { (130.0f32, 0.7f32) } else { (90.0f32, 0.35f32) }
+        want = bearing - side * off
+        throttle = power
+        f.fight(at, spot, drift, far, seen)
+    } else {
+        f.ships[at].aim = .Nobody
+        let (sin, cos) = ic_core.sin_cos(radians(me.lane))
+        let s = if me.forth { 160.0 } else { -160.0 }
+        let (dx, dz) = (me.home.0 - sin * s - me.x, me.home.1 + cos * s - me.z)
+        if ic_core.hypot(dx, dz) < 14.0 + c.long * 0.4 { f.ships[at].forth = !me.forth }
+        want = heading(dx, dz)
+        throttle = 0.45f32
+    }
+    if me.shore is .Some(out) {
+        want = me.yaw + out
+        throttle = std.f32.min(throttle, 0.5f32)
+    }
+    let off = half_turn(want - me.yaw)
+    let steer = -within((off / 12.0f32).to_f64(), -1.0, 1.0).to_f32()
+    let fwd = if off.abs() > 100.0f32 { 0.4f32 * throttle } else { throttle }
+    let helm = Helm { max: c.helm.max * (if me.hp / c.hp < 0.25 { 0.6 } else { 1.0 }), ..c.helm }
+    if throttle < 0.5f32 && ic_core.hypot(me.vx, me.vz) > helm.max * throttle.to_f64() { fwd = 0.0f32 }
+    let way = sail(helm, me.yaw, (me.vx, me.vy, me.vz), me.y, fwd, steer, me.keel, false)
+    f.ships[at].yaw = way.yaw
+    f.ships[at].vx = way.vx
+    f.ships[at].vy = way.vy
+    f.ships[at].vz = way.vz
+    f.ships[at].x += way.vx
+    f.ships[at].y += way.vy
+    f.ships[at].z += way.vz
+    f.train(at)
+}
+
+/// Every weapon follows the target, or goes back to its rest, as fast as its mount turns.
+fn Fleet.train(mut f: Fleet, at: u64) {
+    let c = f.classes[f.ships[at].class]
+    let s = f.ships[at]
+    let fights = s.aim != .Nobody
+    for i in 0..c.armed {
+        let yaw = if fights { half_turn(s.aim_yaw - s.yaw) } else { c.mounts[i].rest_yaw }
+        let down: f32 = match c.mounts[i].arm {
+            .MachineGun => 0.0f32,
+            .Rocket => if fights { std.f32.min(s.aim_pitch - 10.0f32, -18.0f32) } else { -40.0f32 },
+            .Gun => if fights { s.aim_pitch } else { 0.0f32 },
+        }
+        f.ships[at].turned[i] = half_turn(s.turned[i] + within(half_turn(yaw - s.turned[i]).to_f64(), -5.0, 5.0).to_f32())
+        f.ships[at].down[i] = s.down[i] + within((down - s.down[i]).to_f64(), -3.0, 3.0).to_f32()
+    }
+}
+
+/// A weapon as it is seen: what it is, whether it has two barrels, where it stands, and in degrees where it points from the
+/// bow and how far up.
+@derive(Copy)
+pub struct Weapon { pub arm: Arm, pub twin: bool, pub x: f64, pub y: f64, pub z: f64, pub yaw: f32, pub up: f32, pub fires: bool }
+
+pub fn Fleet.weapon(f: Fleet, at: u64, i: u64) -> Option<Weapon> {
+    let s = f.ships[at]
+    let c = f.classes[s.class]
+    if i >= c.armed { return .None }
+    let m = c.mounts[i]
+    let (x, y, z) = s.spot(m.x, m.y, m.z)
+    .Some(Weapon { arm: m.arm, twin: m.arm == .Gun && f.names[s.class] == "destroyer", x: x, y: y, z: z, yaw: s.turned[i], up: -s.down[i], fires: s.flash[i] > 0 })
+}
+
+fn Fleet.fight(mut f: Fleet, at: u64, spot: (f64, f64, f64), drift: (f64, f64), far: f64, seen: bool) {
+    let c = f.classes[f.ships[at].class]
+    let me = f.ships[at]
+    let flight = far / (SHELL_SPEED * 0.96)
+    let lead = (spot.0 + drift.0 * flight, spot.1, spot.2 + drift.1 * flight)
+    let want = heading(lead.0 - me.x, lead.2 - me.z)
+    let turn = within(half_turn(want - me.aim_yaw).to_f64(), -4.0, 4.0).to_f32()
+    f.ships[at].aim_yaw = me.aim_yaw + turn
+    let off = half_turn(want - f.ships[at].aim_yaw).abs()
+    let up = elevation(ic_core.hypot(lead.0 - me.x, lead.2 - me.z), lead.1 - (me.y + c.deck), SHELL_SPEED, SHELL_FALLS)
+    if up == up { f.ships[at].aim_pitch = (-up * DEGREES).to_f32() }
+    for i in 0..c.armed {
+        if f.ships[at].load[i] > 0 { continue }
+        match c.mounts[i].arm {
+            .MachineGun => {
+                if far > 60.0 || (!seen && f.rng.next_int(4) != 0) { continue }
+                f.bullets(at, i, spot)
+                f.ships[at].load[i] = if f.ships[at].burst % 14 == 13 { 50 } else { 3 }
+                f.ships[at].burst += 1
+            },
+            .Gun => {
+                if off > 5.0f32 || far > 180.0 || far < 25.0 || up != up { continue }
+                f.shoot(at, i, lead, far)
+                f.ships[at].load[i] = 62 + f.rng.next_int(24).to_i64()
+            },
+            .Rocket => {
+                if off > 7.0f32 || far > 190.0 || far < 40.0 { continue }
+                let flies = far / (ROCKET_SPEED * 0.97)
+                f.shoot(at, i, (spot.0 + drift.0 * flies, spot.1, spot.2 + drift.1 * flies), far)
+                f.ships[at].load[i] = 130 + f.rng.next_int(30).to_i64()
+            },
+        }
+    }
+}
+
+fn Fleet.go_down(mut f: Fleet, at: u64) {
+    f.ships[at].sinking += 1
+    let t = f.ships[at].sinking.to_f64()
+    let drift = std.f64.max(0.0, 1.0 - t / 160.0) * 0.05
+    let (x, z) = f.ships[at].toward(0.0f32, drift)
+    f.ships[at].x = x
+    f.ships[at].z = z
+    f.ships[at].y -= (0.004 + t * 0.00012) * (if t > 40.0 { 1.0 } else { 0.2 })
+    f.ships[at].vx = 0.0
+    f.ships[at].vz = 0.0
+    if f.ships[at].sinking >= SINK_TICKS { f.bangs.push(.Gone { ship: at }) }
+}
+
+/// How far it leans over and dips its bow while it goes down, in degrees.
+pub fn Warship.list(s: Warship) -> (f64, f64) {
+    let t = s.sinking.to_f64()
+    let over = std.f64.min(38.0, t * 0.22)
+    (if s.id % 2 == 0 { over } else { -over }, std.f64.min(12.0, t * 0.05) * (if s.class % 2 == 0 { 1.0 } else { -1.0 }))
+}
+
+// ---- shells in the air ----
+
+/// Whether a shell meets a ship or a player's boat on its way this tick; it bursts there. `now` dates the grudge.
+pub fn Fleet.meets(mut f: Fleet, shell: u64, marks: Vec<Mark>, now: i64) -> bool {
+    let s = f.shells[shell]
+    for k in 1..5 {
+        let part = k.to_f64() / 4.0
+        let (x, y, z) = (s.x + s.vx * part, s.y + s.vy * part, s.z + s.vz * part)
+        for i in 0..f.ships.len() {
+            if f.ships[i].id == s.from || f.ships[i].sinking > 0 || (s.side != NO_SIDE && f.ships[i].side == s.side) || !f.hits(i, x, y, z) { continue }
+            f.damage(i, s.damage, s.shooter, now)
+            f.burst(shell, x, y, z)
+            return true
+        }
+        if s.side == NO_SIDE { continue }
+        for m in marks {
+            if !m.afloat { continue }
+            let (sin, cos) = ic_core.sin_cos(radians(m.yaw))
+            let (dx, dz) = (x - m.x, z - m.z)
+            if (dz * cos - dx * sin).abs() > m.size.0 + 0.3 || (dx * cos + dz * sin).abs() > m.size.1 + 0.3 || y < m.y - 0.3 || y > m.y + m.tall + 0.3 { continue }
+            f.bangs.push(.Struck { who: m.who, damage: s.damage, bullet: false })
+            f.burst(shell, x, y, z)
+            return true
+        }
+    }
+    false
+}
+
+pub fn Fleet.burst(mut f: Fleet, shell: u64, x: f64, y: f64, z: f64) {
+    let s = f.shells[shell]
+    f.bangs.push(.Burst { x: x, y: y, z: z, reach: if s.rocket { 5.0 } else { 4.0 }, damage: s.damage, side: s.side, shooter: s.shooter })
+}
+
+/// Flies on for a tick; false when it has flown long enough.
+pub fn Shell.fly(mut s: Shell) -> bool {
+    s.life += 1
+    s.x += s.vx
+    s.y += s.vy
+    s.z += s.vz
+    s.vy -= if s.rocket { ROCKET_FALLS } else { SHELL_FALLS }
+    s.life <= 500 && s.y >= -70.0
+}
+
+// ---- a battle ----
+
+const BATTLE_CLASSES: [str; 4] = ["patrol", "corvette", "frigate", "destroyer"]
+
+/// The two fleets of a battle, a list of (class, nation, x, z) round its middle: 2 to 4 ships a side, `gap` apart, `most` in all.
+pub fn Fleet.muster(mut f: Fleet, a: str, b: str, x: i64, z: i64, gap: i64, most: u64) -> Vec<(u64, str, i64, i64)> {
+    let out: Vec<(u64, str, i64, i64)> = []
+    for side in 0..2 {
+        let nation = if side == 0 { a.clone() } else { b.clone() }
+        let n = 2 + f.rng.next_int(3).to_i64()
+        for i in 0..n {
+            if out.len() >= most { break }
+            let px = x + (if side == 0 { -gap / 2 } else { gap / 2 }) + f.rng.next_int(9).to_i64() - 4
+            let pz = z + (i - n / 2) * 14 + f.rng.next_int(5).to_i64()
+            // Ironhaven sends its big ships.
+            let class = if nation == "ironhaven" { 1 + f.rng.next_int(3) } else { f.rng.next_int(3) }
+            let id = BATTLE_CLASSES[class]
+            out.push((f.names.find_index({ n => n == id }) ?? 0, nation.clone(), px, pz))
+        }
+    }
+    out
+}

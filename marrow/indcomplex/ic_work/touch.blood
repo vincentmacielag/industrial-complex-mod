@@ -1,0 +1,118 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What using a block does before any screen: fuel, water, barrels and kits from the hand, switches and belts.
+
+pub struct Hand {
+    pub who: str,
+    /// The player's number, 0 while the host does not know it.
+    pub key: u64 = 0,
+    pub held: Stack,
+    pub sneak: bool
+}
+
+@derive(Copy, Eq)
+pub enum Then { Pass, Open, Done }
+
+/// `take` of the held stack are used up and `back` comes in return.
+pub struct Touched {
+    pub then: Then,
+    pub take: u32 = 0,
+    pub back: Stack = Stack.empty(),
+    pub said: str = ""
+    /// What is heard there, "" for nothing.
+    pub noise: str = ""
+    pub volume: f64 = 1.0
+    pub pitch: f64 = 1.0
+}
+
+fn done(take: u32, move said: str) -> Touched {
+    Touched { then: .Done, take: take, said: said }
+}
+
+fn loud(take: u32, move said: str, noise: str, volume: f64, pitch: f64) -> Touched {
+    Touched { then: .Done, take: take, said: said, noise: noise.clone(), volume: volume, pitch: pitch }
+}
+
+/// Fuel or water went into a generator.
+fn poured(take: u32, move said: str) -> Touched { loud(take, move said, "minecraft:item.bucket.empty", 0.7, 0.8) }
+
+pub fn time_text(ticks: i64) -> str {
+    let s = ticks / 20
+    if s >= 3600 {
+        "${s / 3600} h ${s / 60 % 60} min"
+    } else {
+        "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60} min"
+    }
+}
+
+pub fn Work.touch(mut w: Work, c: Cell, h: Hand) -> Touched {
+    match c.role {
+        .Belt => {
+            let slope = (w.belts[c.idx].slope + 1) % 3
+            w.belts[c.idx].slope = slope
+            w.repaint(c)
+            done(0, if slope == SLOPE_FLAT { "Belt: flat" } else if slope == SLOPE_UP { "Belt: slope up" } else { "Belt: slope down" })
+        },
+        .Light => Touched { then: .Pass },
+        .Store => if w.is_pad(c) { w.touch_pad(c, h) } else { Touched { then: .Open } },
+        .Switch => {
+            let said = toggle_switch(mut w, c.idx)
+            loud(0, move said, "minecraft:block.lever.click", 0.6, if w.switches[c.idx].on { 1.2 } else { 0.9 })
+        },
+        .Panel => {
+            let at = w.subs[c.idx].at
+            done(0, w.touch_panel(at.dim, at.pos, h.who, h.sneak))
+        },
+        .Generator => touch_generator(w.t, mut w.gens[c.idx], h.held),
+        .Tank | .Refinery => touch_barrels(mut w, c, h.held),
+        .Node => if is_robot(w.nodes[c.idx].is) { w.touch_robot(c.idx, h.sneak) } else { w.touch_node(c.idx, h.held) },
+        .Arm => {
+            if h.held.is_empty() { return Touched { then: .Open } }
+            w.arms[c.idx].filter = h.held.with_count(1)
+            done(0, "Arm filter: ${w.t.items.name(h.held.id)}")
+        },
+        _ => Touched { then: .Open },
+    }
+}
+
+fn touch_barrels(mut w: Work, c: Cell, held: Stack) -> Touched {
+    let kind = barrel_kind(w.t, held.id)
+    if kind < 0 { return Touched { then: .Open } }
+    let room = w.slot_room(c, 0, held)
+    let n = std.num.min(held.count, if room > 0 { room - w.slot(c, 0).count } else { 0 })
+    if c.role == .Refinery {
+        if kind != 0 { return Touched { then: .Open } }
+        w.refineries[c.idx].crude += n
+        return done(n, if n > 0 { "Loaded ${n} crude: ${w.refineries[c.idx].crude}/${CRUDE_CAP}" } else { "Crude tank full" })
+    }
+    let _ = tank_insert(mut w.tanks[c.idx], kind, n)
+    done(n, if n > 0 { "Stored ${n} barrel(s): ${w.tanks[c.idx].amount}/${TANK_CAP} ${w.t.items.name(held.id)}" } else { "The tank is full or holds a different product" })
+}
+
+fn touch_generator(t: Tables, mut g: Generator, held: Stack) -> Touched {
+    if held.is_empty() { return Touched { then: .Open } }
+    let def = t.gens[g.def.to_u64()]
+    let id = t.items.ids[held.id.to_u64()]
+    if t.wear_on && def.wears && id.starts_with("service_kit_") {
+        let why = gen_service(t, mut g, held.id) ?? ""
+        return if why.len() > 0 { done(0, why) } else { loud(1, "Serviced the ${def.title}: next service in ${time_text(t.service_ticks)} of running.", "minecraft:block.anvil.use", 0.5, 1.4) }
+    }
+    if def.free { return Touched { then: .Open } }
+    if id == "jerrycan" {
+        if def.litre_ticks <= 0 { return done(0, "This generator does not burn fuel from a jerrycan.") }
+        if held.wear == 0 { return done(0, "The jerrycan is empty.") }
+        let used = gen_add_litres(mut g, t, held.wear.to_i64())
+        if used <= 0 { return done(0, "The tank is full.") }
+        let left = Stack { wear: held.wear - used.to_u16(), ..held }
+        return Touched { back: left.with_count(1), ..poured(1, "Poured ${used} L in the ${def.title}: ${time_text(g.fuel)} of fuel.") }
+    }
+    if id == "minecraft:water_bucket" {
+        if !def.water { return done(0, "Only the steam turbine takes water.") }
+        if !gen_add_water(mut g, t) { return done(0, "The boiler is full of water.") }
+        return Touched { back: Stack.of(t.item("minecraft:bucket"), 1), ..poured(1, "Filled the boiler the ${def.title}: ${time_text(g.fuel)} of fuel.") }
+    }
+    if gen_burn_ticks(t, g, held.id) <= 0 { return Touched { then: .Open } }
+    let n = gen_add_fuel(mut g, t, held)
+    if n == 0 { return done(0, if g.fuel >= gen_cap(t, g) { "The tank is full." } else { "${def.title} takes: ${def.fuel_text}." }) }
+    poured(n, "Added ${n} to the ${def.title}: ${time_text(g.fuel)} of fuel.")
+}

@@ -1,0 +1,259 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The webcast of a launch: which camera is on when, and where it stands. Everything follows from the flight's record and
+// the tick, so a live picture and a replay are the same thing.
+
+@derive(Copy, Eq)
+pub enum Camera { Chase, Booster, Pad, Track, Tower, Slot, Row, Wide }
+
+@derive(Copy, Eq)
+pub struct Shot { pub camera: Camera, pub booster: bool = false, pub split: bool = false }
+
+/// One row of `shots.tsv`; the first that fits is taken. It holds until so many ticks after its event, 0 for as long as the
+/// event is the last one; with `every`, two cameras take turns.
+pub struct ShotRow {
+    film: str
+    event: str
+    until: i64
+    when: str
+    shot: Shot
+    other: Option<Camera>
+    every: i64
+}
+
+priv fn camera_named(name: str) -> Option<Camera> {
+    match name {
+        "chase" => .Some(.Chase),
+        "booster" => .Some(.Booster),
+        "pad" => .Some(.Pad),
+        "track" => .Some(.Track),
+        "tower" => .Some(.Tower),
+        "slot" => .Some(.Slot),
+        "row" => .Some(.Row),
+        "wide" => .Some(.Wide),
+        _ => .None,
+    }
+}
+
+priv fn read_shot(t: ic_core.Table, i: u64) -> ShotRow {
+    ShotRow {
+        film: t.text(i, 0).to_owned(), event: t.text(i, 1).to_owned(), until: t.int(i, 2), when: t.text(i, 3).to_owned(),
+        shot: Shot { camera: camera_named(t.text(i, 4)) ?? .Chase, booster: t.int(i, 7) == 1, split: t.int(i, 8) == 1 },
+        other: camera_named(t.text(i, 5)), every: t.int(i, 6),
+    }
+}
+
+/// The last tick a webcast has something to show for.
+pub fn Flight.length(flight: Flight) -> i64 { if flight.timeline.is_empty() { 0 } else { flight.timeline[flight.timeline.len() - 1].tick } }
+
+/// The automatic choice of the camera.
+pub fn Flight.shot(flight: Flight, catalog: Catalog, tick: f64) -> Shot {
+    let now = std.f64.floor(tick).to_i64()
+    let film = match flight.plan { .Ascent => "big", .Return => "return", _ => "heron" }
+    let name = if now < 0 { "countdown" } else { "ignition" }
+    let since = now
+    let (apart, down, held, load) = (false, false, flight.plan != .Return, false)
+    for moment in flight.timeline {
+        let event = catalog.events[moment.event].name
+        if event == "liftoff" { held = false }
+        if event == "deploy" && !flight.capsule { load = true }
+        if moment.tick > now || (film != "heron" && event == "engine_out") { continue }
+        name = event.clone()
+        since = now - moment.tick
+        if event == "separation" { apart = true }
+        if event == "booster_down" || event == "booster_lost" { down = true }
+    }
+    if held && now >= 0 {
+        name = "held"
+        since = now
+    }
+    for row in catalog.shots {
+        if row.film != film || (row.event != name && row.event != "*") || (row.until != 0 && since >= row.until) { continue }
+        if (row.when == "two" && (!apart || down)) || (row.when == "load" && !load) { continue }
+        let shot = row.shot
+        if row.other is .Some(other) && since / row.every % 2 == 1 { shot.camera = other }
+        return shot
+    }
+    Shot { camera: .Chase }
+}
+
+/// A camera: where it is, where it looks as an entity would, how wide it sees from top to bottom in degrees, and the body it films.
+@derive(Copy)
+pub struct Cam { pub eye: [f64; 3], pub yaw: f32, pub pitch: f32, pub fov: f64, pub body: u64 }
+
+priv fn tall(model: str) -> f64 {
+    match model {
+        "anvil_stack" => 70.0,
+        "anvil_booster" | "heron_stack" => 40.0,
+        "argosy_ship" => 30.0,
+        "heron_booster" => 27.0,
+        "heron_upper" => 13.0,
+        "cricket" => 10.0,
+        "fairing_left" | "fairing_right" => 7.0,
+        _ => 20.0,
+    }
+}
+
+/// The booster, or else what flies on with the load.
+pub fn Flight.filmed(flight: Flight, catalog: Catalog, tick: f64, booster: bool) -> u64 {
+    let first: Option<u64> = .None
+    let upper: Option<u64> = .None
+    for i in 0..flight.bodies() {
+        if !flight.pose(catalog, i, tick).visible { continue }
+        let model = flight.model(catalog, i)
+        if booster && model.contains("booster") { return i }
+        if model.contains("upper") || model.contains("stack") || model.contains("ship") { upper = .Some(i) }
+        if first is .None { first = .Some(i) }
+    }
+    if !booster && upper is .Some(i) { return i }
+    first ?? 0
+}
+
+/// A way in the body's own frame, y along its length, turned into the world.
+fn Pose.turned(q: Pose, v: [f64; 3]) -> [f64; 3] {
+    let (sp, cp) = ic_core.sin_cos(q.pitch.to_f64() / DEGREES)
+    let (sy, cy) = ic_core.sin_cos(-q.yaw.to_f64() / DEGREES)
+    let y = v[1] * cp - v[2] * sp
+    let z = v[1] * sp + v[2] * cp
+    [v[0] * cy + z * sy, y, z * cy - v[0] * sy]
+}
+
+priv fn looking(eye: [f64; 3], way: [f64; 3], fov: f64, body: u64) -> Cam {
+    let flat = ic_core.hypot(way[0], way[2])
+    Cam { eye, yaw: if flat < 0.000001 { 0.0 } else { heading(way[0], way[2]) }, pitch: (-ic_core.atan2(way[1], flat) * DEGREES).to_f32(), fov, body }
+}
+
+/// High up the planet has to be in the picture.
+priv fn away_from_ground(height: f64) -> f64 {
+    let k = std.f64.clamp((height - 10_000.0) / 30_000.0, 0.0, 1.0)
+    k * k * (3.0 - 2.0 * k)
+}
+
+pub fn Flight.cam(flight: Flight, catalog: Catalog, tick: f64, shot: Shot) -> Cam {
+    let body = flight.filmed(catalog, tick, shot.booster || shot.camera == .Booster)
+    let model = flight.model(catalog, body)
+    let q = flight.pose(catalog, body, tick)
+    let (mount, pad) = (flight.mount, flight.pad)
+    if !q.visible { q = standing(mount, 5.0) }
+    let h = tall(model)
+    let half = q.turned([0.0, h / 2.0, 0.0])
+    let mid = [q.x + half[0], q.y + half[1], q.z + half[2]]
+    let base = std.num.min(mount.y, pad.y).to_f64() + 1.0
+    // Along the line from the mount to the pad, and the side the cameras on the ground stand on.
+    let (ax, az) = away(pad, mount)
+    let (sx, sz) = (-az, ax)
+    let (mx, mz) = (mount.x.to_f64() + 0.5, mount.z.to_f64() + 0.5)
+    let huge = flight.big()
+    match shot.camera {
+        .Tower => {
+            let arm = mount.y.to_f64() + 40.0
+            if flight.arms(tick) is .Some(arms) { arm = arms.1 }
+            let eye = [mx + sx * 24.0 - ax * 9.0, arm + 7.0, mz + sz * 24.0 - az * 9.0]
+            looking(eye, [mx - eye[0], std.f64.clamp(mid[1], arm - 16.0, arm + 6.0) - eye[1], mz - eye[2]], 62.0, body)
+        },
+        .Slot | .Row | .Wide => {
+            // In the ship's own frame: the slot is on its -z side.
+            let (from, to, fov): ([f64; 3], [f64; 3], f64) = match shot.camera {
+                .Slot => ([8.5, 13.0, -9.0], [0.0, 18.3, -3.6], 44.0),
+                .Row => ([22.0, 7.0, -21.0], [0.0, 17.0, -8.0], 54.0),
+                _ => ([48.0, 30.0, -38.0], [0.0, 11.0, -12.0], 50.0),
+            }
+            let eye = q.turned(from)
+            looking([q.x + eye[0], q.y + eye[1], q.z + eye[2]], q.turned([to[0] - from[0], to[1] - from[1], to[2] - from[2]]), fov, body)
+        },
+        .Booster => {
+            // On its side near the top, looking down along it.
+            let radius = if huge { 2.6 } else if model == "cricket" { 0.75 } else { 1.1 }
+            let eye = q.turned([radius + 1.6, h * 0.93, 0.0])
+            looking([q.x + eye[0], std.f64.max(base + 1.0, q.y + eye[1]), q.z + eye[2]], q.turned([0.3, -1.0, 0.0]), 78.0, body)
+        },
+        .Chase => {
+            let far = h * 1.5 + 8.0
+            let (sin, cos) = ic_core.sin_cos(ic_core.atan2(sz, sx) + 0.5 + tick * 0.0015)
+            let y = std.f64.max(base + 2.0, mid[1] - h * 0.12)
+            y += (mid[1] + far * 0.22 - y) * away_from_ground(q.height)
+            let eye = [mid[0] + cos * far, y, mid[2] + sin * far]
+            looking(eye, [mid[0] - eye[0], mid[1] - eye[1], mid[2] - eye[2]], 52.0, body)
+        },
+        .Pad | .Track => {
+            let to_pad = ic_core.hypot(mid[0] - pad.x.to_f64(), mid[2] - pad.z.to_f64())
+            let at_pad = !huge && to_pad < ic_core.hypot(mid[0] - mount.x.to_f64(), mid[2] - mount.z.to_f64())
+            let site = if at_pad { pad } else { mount }
+            let near = if huge { 24.0 + h * 1.55 } else { 22.0 + h * 0.8 }
+            let (eye, frame, least, most): ([f64; 3], f64, f64, f64) = if shot.camera == .Pad {
+                ([site.x.to_f64() + 0.5 + sx * near, base + 3.0, site.z.to_f64() + 0.5 + sz * near], 0.95, 9.0, 66.0)
+            } else {
+                ([mx - sx * 190.0 + ax * 70.0, base + 14.0, mz - sz * 190.0 + az * 70.0], 1.5, 1.0, 36.0)
+            }
+            let way = [mid[0] - eye[0], mid[1] - eye[1], mid[2] - eye[2]]
+            let far = std.f64.max(1.0, ic_core.hypot(ic_core.hypot(way[0], way[2]), way[1]))
+            looking(eye, way, std.f64.clamp(2.0 * ic_core.atan(h * frame / far) * DEGREES, least, most), body)
+        },
+    }
+}
+
+/// The one picture of a shot that wants both halves of the rocket: they take turns, eight seconds each.
+pub fn Shot.single(shot: Shot, tick: f64) -> Shot {
+    if !shot.split { return shot }
+    let booster = (tick / 160.0).to_i64() % 2 == 1
+    Shot { camera: if booster { .Booster } else { .Chase }, booster }
+}
+
+/// What somebody may watch of the flights that are `theirs`: the launch under way, else the latest one.
+pub fn Space.to_watch(space: Space, theirs: (Flight) -> bool, replay: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..space.flights.len() {
+        let on = space.flights[i].active()
+        if (on && replay) || !theirs(space.flights[i]) { continue }
+        if best is .Some(b) {
+            let best_on = space.flights[b].active()
+            if best_on && !on { continue }
+            if best_on == on && space.flights[b].start >= space.flights[i].start { continue }
+        }
+        best = .Some(i)
+    }
+    best
+}
+
+/// The record a viewer gets: nothing in it tells what has yet to go wrong.
+pub fn Flight.film(flight: Flight) -> str {
+    let copy = flight.clone()
+    copy.fault = copy.seen
+    copy.bare()
+    std.json.encode(copy)
+}
+
+pub fn film_open(catalog: Catalog, film: str) -> Option<Flight> {
+    match try std.json.decode<Flight>(film) {
+        .Ok { value } => {
+            value.prepare(catalog)
+            .Some(value)
+        },
+        .Err { .. } => .None,
+    }
+}
+
+/// Stopped before the engines lit; an abort on the pad has something to show.
+pub fn Flight.never_lit(flight: Flight) -> bool { flight.phase is .Aborted && !(flight.seen.kind is .Abort) }
+
+/// Everything to draw of a flight at a tick.
+pub fn Flight.pictured(flight: Flight, catalog: Catalog, tick: f64) -> Vec<Body> {
+    let out: Vec<Body> = []
+    flight.fly_bodies(catalog, tick, 0, BODY_FLIGHT, mut out)
+    out
+}
+
+/// The last event before a tick and the next one after it, as rows of the catalog's events with their ticks.
+pub fn Flight.events_around(flight: Flight, tick: f64) -> (Option<Moment>, Option<Moment>) {
+    let last: Option<Moment> = .None
+    for moment in flight.timeline {
+        if moment.tick.to_f64() > tick { return (last, .Some(moment)) }
+        last = .Some(moment)
+    }
+    (last, .None)
+}
+
+pub fn Pose.readout(q: Pose) -> (str, str) { (speed(q.speed), distance(q.height)) }
+
+/// `T-00:07`
+pub fn cast_clock(tick: f64) -> str { wall_clock(std.f64.floor(tick).to_i64()) }

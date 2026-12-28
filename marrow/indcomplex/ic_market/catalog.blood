@@ -1,0 +1,219 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The machine catalogue: every machine at its list price in any brand, whatever the shops have today.
+
+pub const DO_CATALOG: u32 = 95
+const DO_CATALOG_FILTER: u32 = 96
+const DO_CATALOG_PICK: u32 = 97
+const DO_CATALOG_PIN: u32 = 98
+pub const DO_CATALOG_BUY: u32 = 99
+
+priv const FAMILIES: [(str, str); 10] = [("", "All"), ("LATHE", "Lathes"), ("MILL", "Mills"), ("FIVE", "5-axis"), ("CUT", "Laser, plasma, jet"),
+    ("EDM_GRIND", "EDM and grinding"), ("FORM", "Forming and heat"), ("SAW_GEAR", "Saw, gear, tube, weld"),
+    ("PLASTIC", "Plastic, wood, printers"), ("LINE", "Cells and assembly")]
+priv const LIMITS: [str; 5] = ["", "S", "M", "L", "XL"]
+priv const SORTS: [str; 4] = ["Price: low to high", "Price: high to low", "Name", "Size limit"]
+
+/// What a player has picked in the catalogue. The filters are places in the lists above, `brand` a row of the brands.
+struct Catalog { open: bool = false, family: u64 = 0, size: u64 = 0, brand: u64 = 0, sort: u64 = 0, pick: str = "", pin: str = "" }
+
+priv fn spec(market: Market, row: u64, name: str) -> str { market.t.machines.text(row, market.t.machines.col(name)).to_owned() }
+
+priv fn size_rank(size: str) -> u64 {
+    for i in 0..LIMITS.len() { if LIMITS[i] == size { return i } }
+    LIMITS.len() - 1
+}
+
+/// "Grindlow Manual Lathe"; the ordinary machine goes by its own name.
+pub fn Market.branded_name(market: Market, item: str, brand: str) -> str {
+    let b = market.t.brands
+    if brand == "" { return market.item_name(item) }
+    match b.row(brand) { .Some(row) => "${b.text(row, b.col("display"))} ${market.item_name(item)}", .None => market.item_name(item) }
+}
+
+pub fn Market.catalog_price(market: Market, item: str, brand: str) -> i64 {
+    jround(market.base(item).to_f64() * market.brand_factor(brand))
+}
+
+/// The row of a machine the catalogue sells.
+priv fn catalog_row(market: Market, item: str) -> Option<u64> {
+    let row = market.t.machines.row(item)?
+    if spec(market, row, "catalog") == "yes" && market.priced(item) { .Some(row) } else { .None }
+}
+
+/// The machines the filters let through, in the chosen order.
+priv fn catalog_rows(market: Market, look: Catalog, brand: str) -> Vec<u64> {
+    let m = market.t.machines
+    let (family, size) = (m.col("family"), m.col("max_size"))
+    let keyed: Vec<(i64, str, u64)> = []
+    for row in 0..m.len() {
+        let item = m.text(row, 0).to_owned()
+        if catalog_row(market, item) is .None { continue }
+        if look.family != 0 && m.text(row, family) != FAMILIES[look.family].0 { continue }
+        if look.size != 0 && m.text(row, size) != LIMITS[look.size] { continue }
+        let price = market.catalog_price(item, brand)
+        let key = if look.sort == 1 { -price } else if look.sort == 2 { 0 } else if look.sort == 3 { size_rank(spec(market, row, "max_size")).to_i64() * 1_000_000_000 + price } else { price }
+        keyed.push((key, market.item_name(item), row))
+    }
+    keyed.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    let out: Vec<u64> = []
+    for one in keyed { out.push(one.2) }
+    out
+}
+
+/// Cheap, easy and with enough jobs to be of use to a new player.
+priv fn good_first(market: Market, row: u64) -> bool {
+    let m = market.t.machines
+    m.int(row, m.col("price")) <= 9000 && m.int(row, m.col("tier")) <= 2 && m.text(row, m.col("kind")) != "ASSEMBLY" && parts(spec(market, row, "jobs")).len() >= 3
+}
+
+priv fn tenth(value: f64) -> str { let n = jround(value * 10.0); "${n / 10}.${n % 10}" }
+priv fn hundredth(value: f64) -> str { let n = jround(value * 100.0); "x${n / 100}.${n / 10 % 10}${n % 10}" }
+
+/// What the catalogue says of a machine in a brand: speed, power in kW, floor area.
+priv fn figures(market: Market, row: u64, brand: u64) -> (f64, f64, i64) {
+    let m = market.t.machines
+    let b = market.t.brands
+    (m.num(row, m.col("speed")) * b.num(brand, b.col("speed")), m.num(row, m.col("power_kw")) * b.num(brand, b.col("power_mult")),
+        m.int(row, m.col("width")) * m.int(row, m.col("depth")))
+}
+
+priv fn floor_text(market: Market, row: u64) -> str { "${spec(market, row, "width")} x ${spec(market, row, "depth")} x ${spec(market, row, "height")}" }
+
+priv fn page_catalog(market: Market, mut look: Look, mut p: ic_ui.Page) {
+    let b = market.t.brands
+    let c = look.catalog.clone()
+    let brand = b.text(c.brand, 0).to_owned()
+    p.button(DO_CATALOG, 0, 0, "Back to the shops")
+    p.widgets.push(.Split { shares: [5, 6] })
+    p.button(DO_CATALOG_FILTER, 0, ((c.family + 1) % FAMILIES.len()).to_i64(), "Type: ${FAMILIES[c.family].1}")
+    p.button(DO_CATALOG_FILTER, 1, ((c.size + 1) % LIMITS.len()).to_i64(), "Size: ${if c.size == 0 { "Any" } else { "up to ${LIMITS[c.size]}" }}")
+    p.button(DO_CATALOG_FILTER, 2, ((c.brand + 1) % b.len()).to_i64(), "Brand: ${if brand == "" { "Plain" } else { b.text(c.brand, b.col("display")).to_owned() }}")
+    p.button(DO_CATALOG_FILTER, 3, ((c.sort + 1) % SORTS.len()).to_i64(), SORTS[c.sort])
+    let rows = catalog_rows(market, c, brand)
+    if rows.len() == 0 {
+        p.text("No machine matches. Change a filter.", .Warn)
+        p.widgets.push(.Next)
+        p.widgets.push(.End)
+        return
+    }
+    let row = rows[0]
+    for r in rows { if market.t.machines.text(r, 0) == c.pick { row = r } }
+    let lines: Vec<ic_ui.Line> = []
+    for r in rows {
+        let item = spec(market, r, "id")
+        lines.push(ic_ui.Line { a: r.to_i64(), cells: ["${if good_first(market, r) { "* " } else { "" }}${market.item_name(item)}", spec(market, r, "max_size"),
+            ic_core.money(market.catalog_price(item, brand))], item: icon(item), chosen: r == row })
+    }
+    p.widgets.push(.List { verb: DO_CATALOG_PICK, heads: ["Machine", "Size", "Price"], widths: [6, 2, 3], lines: lines, show: 8 })
+    p.text("* = good first buy", .Muted)
+    p.widgets.push(.Next)
+    let item = spec(market, row, "id")
+    let pinned: Option<u64> = if c.pin != "" && c.pin != item { catalog_row(market, c.pin) } else { .None }
+    match pinned {
+        .Some(other) => catalog_compare(market, other, row, c.brand, brand, mut p),
+        .None => catalog_detail(market, row, c.brand, brand, mut p),
+    }
+    let price = market.catalog_price(item, brand)
+    let asked = look.asked == price
+    let cost = ic_core.money(price)
+    p.widgets.push(.Button { verb: DO_CATALOG_BUY, a: row.to_i64(), b: price, label: if asked { "Pay $cost?" } else { "Buy for $cost" }, why: "", ask: false, tone: if asked { .Warn } else { .Good } })
+    p.button(DO_CATALOG_PIN, if c.pin == "" { row.to_i64() } else { -1 }, 0, if c.pin == "" { "Compare..." } else { "Stop comparing" })
+    if c.pin == item { p.text("Pick another machine to compare it with this one.", .Muted) }
+    p.widgets.push(.End)
+}
+
+priv fn catalog_detail(market: Market, row: u64, brand_row: u64, brand: str, mut p: ic_ui.Page) {
+    let b = market.t.brands
+    let item = spec(market, row, "id")
+    let (speed, power, _floor) = figures(market, row, brand_row)
+    p.widgets.push(.Item { stack: ic_ui.Stack { item: icon(item), count: 1 }, text: market.branded_name(item, brand),
+        note: if good_first(market, row) { "Good first buy" } else { "" } })
+    if brand != "" { p.text(b.text(brand_row, b.col("line")).to_owned(), .Muted) }
+    p.row("Speed", hundredth(speed), .Plain)
+    p.row("Power", "${tenth(power)} kW", .Plain)
+    p.row("Floor space", "${floor_text(market, row)} blocks", .Plain)
+    p.text(if brand == "" { "Best at: ${spec(market, row, "best_at")}" } else { b.text(brand_row, b.col("best_at")).to_owned() }, .Accent)
+    if brand != "" { p.text(b.text(brand_row, b.col("weak_at")).to_owned(), .Warn) }
+    let j = market.t.jobs
+    let most = size_rank(spec(market, row, "max_size"))
+    let lines: Vec<ic_ui.Line> = []
+    for job in parts(spec(market, row, "jobs")) {
+        let .Some(at) = j.row(job) else { continue }
+        let makes = j.text(at, j.col("output")).to_owned()
+        let size = j.text(at, j.col("size")).to_owned()
+        let big = size_rank(size) > most
+        lines.push(ic_ui.Line { a: 0, cells: [market.item_name(makes), if big { "$size: too big" } else { size }], item: icon(makes), tone: if big { .Bad } else { .Plain } })
+    }
+    if lines.len() == 0 { return }
+    p.widgets.push(.List { verb: 0, heads: ["Makes ${lines.len()} parts", "Size"], widths: [4, 2], lines: lines, show: 4 })
+}
+
+/// Two machines side by side; a line is red where the one on the right is worse and green where it is better.
+priv fn catalog_compare(market: Market, left: u64, right: u64, brand_row: u64, brand: str, mut p: ic_ui.Page) {
+    let (a, c) = (spec(market, left, "id"), spec(market, right, "id"))
+    let (sa, ka, fa) = figures(market, left, brand_row)
+    let (sc, kc, fc) = figures(market, right, brand_row)
+    let (pa, pc) = (market.catalog_price(a, brand), market.catalog_price(c, brand))
+    let (la, lc) = (spec(market, left, "max_size"), spec(market, right, "max_size"))
+    let (ja, jc) = (parts(spec(market, left, "jobs")).len().to_i64(), parts(spec(market, right, "jobs")).len().to_i64())
+    let lines: Vec<ic_ui.Line> = []
+    lines.push(versus("Price", ic_core.money(pa), ic_core.money(pc), (pa - pc).to_f64()))
+    lines.push(versus("Size limit", la, lc, size_rank(lc).to_f64() - size_rank(la).to_f64()))
+    lines.push(versus("Speed", hundredth(sa), hundredth(sc), sc - sa))
+    lines.push(versus("Power", "${tenth(ka)} kW", "${tenth(kc)} kW", ka - kc))
+    lines.push(versus("Floor", floor_text(market, left), floor_text(market, right), (fa - fc).to_f64()))
+    lines.push(versus("Parts", "$ja", "$jc", (jc - ja).to_f64()))
+    p.widgets.push(.List { verb: 0, heads: ["Red = worse", market.item_name(a), market.item_name(c)], widths: [3, 4, 4], lines: lines, show: 6 })
+    if brand == "" {
+        p.text("${market.item_name(a)} is best at: ${spec(market, left, "best_at")}", .Muted)
+        p.text("${market.item_name(c)} is best at: ${spec(market, right, "best_at")}", .Accent)
+    }
+}
+
+priv fn versus(what: str, left: str, right: str, better: f64) -> ic_ui.Line {
+    ic_ui.Line { a: 0, cells: [what.clone(), left.clone(), right.clone()], tone: if better > 0.0 { .Good } else if better < 0.0 { .Bad } else { .Plain } }
+}
+
+priv fn act_catalog(mut market: Market, mut look: Look, act: ic_ui.Action, day: i64, mut gifts: Vec<Gift>) -> str {
+    let asked = look.asked
+    look.asked = 0
+    if act.verb == DO_CATALOG { look.catalog.open = act.a == 1 && !look.desk.person }
+    if act.verb == DO_CATALOG_FILTER && act.b >= 0 {
+        let to = act.b.to_u64()
+        if act.a == 0 && to < FAMILIES.len() { look.catalog.family = to }
+        if act.a == 1 && to < LIMITS.len() { look.catalog.size = to }
+        if act.a == 2 && to < market.t.brands.len() { look.catalog.brand = to }
+        if act.a == 3 && to < SORTS.len() { look.catalog.sort = to }
+    }
+    if act.verb == DO_CATALOG_PIN && act.a < 0 { look.catalog.pin = "" }
+    if act.a < 0 || act.a.to_u64() >= market.t.machines.len() { return "" }
+    let item = spec(market, act.a.to_u64(), "id")
+    if act.verb == DO_CATALOG_PICK { look.catalog.pick = item.clone() }
+    if act.verb == DO_CATALOG_PIN {
+        look.catalog.pin = item.clone()
+        look.catalog.pick = item.clone()
+    }
+    if act.verb != DO_CATALOG_BUY { return "" }
+    look.catalog.pick = item.clone()
+    if asked != act.b {
+        look.asked = act.b
+        return ""
+    }
+    if look.spot.wanted { return "Wanted: the dealer refuses to deal with you." }
+    let brand = market.t.brands.text(look.catalog.brand, 0).to_owned()
+    market.buy_machine(look.player, item, brand, act.b, day, mut gifts)
+}
+
+/// Buys one machine at its list price in that brand. `seen` is the price the player agreed to.
+pub fn Market.buy_machine(mut market: Market, player: u64, item: str, brand: str, seen: i64, day: i64, mut gifts: Vec<Gift>) -> str {
+    if catalog_row(market, item) is .None || market.t.brands.row(brand) is .None { return "Unknown machine." }
+    let price = market.catalog_price(item, brand)
+    if price > seen { return "The price is ${ic_core.money(price)} now. Press again to pay that." }
+    let name = market.branded_name(item, brand)
+    if !market.charge(player, price, "Bought $name", day) { return "Not enough money: need ${ic_core.money(price)}." }
+    // The list price goes on it, not what the brand made of that: the brand counts by itself when it is sold.
+    gifts.push(Gift { item: item.clone(), count: 1, piece: Piece { brand: brand.clone(), paid: market.paid_stamp(item, market.base(item)) } })
+    market.chime(player, false)
+    "Bought $name for ${ic_core.money(price)} from Hartmann Machine Tools."
+}

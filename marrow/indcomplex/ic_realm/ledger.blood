@@ -1,0 +1,198 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What the Black Ledger's own people offer a member: work on the wrong side of the law, a clean slate, a locker that is
+// the same everywhere, and tips. Its places, deliveries and fares are ic_people's, its opinion of a player `ledger_rep`.
+
+pub const DO_INTRO: u32 = 90
+pub const DO_PACKAGE: u32 = 91
+pub const DO_RUN: u32 = 92
+pub const DO_WORK: u32 = 93
+pub const DO_HAND_IN: u32 = 94
+pub const DO_DROP_WORK: u32 = 95
+pub const DO_SLATE: u32 = 96
+pub const DO_TIP_OFF: u32 = 97
+pub const DO_TIP_PLACE: u32 = 98
+pub const DO_SHELF: u32 = 99
+pub const DO_RIDE: u32 = 100
+pub const DO_SELL_LOOT: u32 = 101
+
+pub const INTRO_FEE: i64 = 500
+pub const TIP_FEE: i64 = 300
+pub const LOCKER_FEE: i64 = 25
+pub const LOCKER_SLOTS: u64 = 27
+pub const MEMBER_REP: i64 = 10
+pub const MADE_REP: i64 = 70
+/// How near a friend has to stand to count as crew, and how many count.
+pub const CREW_NEAR: f64 = 40.0
+const MOST_CREW: i64 = 2
+const WORK_TICKS: i64 = 30000
+/// What a job put into the world is cleared away this long after it began.
+const PIECE_TICKS: i64 = 34800
+/// How near the gate a smuggler has to come.
+const GATE_NEAR: i64 = 30
+
+/// The jobs, in the order of their buttons.
+@derive(Copy, Eq)
+pub enum LedgerWork { Heist, Hijack, Runner, Smuggle }
+
+pub const LEDGER_WORK: [(LedgerWork, str); 4] = [(LedgerWork.Heist, "Jewelry heist (crew of 2+ pays more)"), (LedgerWork.Hijack, "Truck hijack"),
+    (LedgerWork.Runner, "Hunt down a runaway thief"), (LedgerWork.Smuggle, "Smuggling run to a war zone")]
+
+pub fn LedgerWork.id(w: LedgerWork) -> str { match w { .Heist => "heist", .Hijack => "hijack", .Runner => "runner", .Smuggle => "smuggle" } }
+
+/// How much of stolen goods this one asks for.
+pub fn LedgerWork.need(w: LedgerWork) -> i64 { match w { .Heist => 3000, .Hijack => 1500, .Runner => 2000, .Smuggle => 0 } }
+
+@derive(bind.Pack)
+pub struct CrimeWork { pub player: u64, pub kind: str, pub until: i64, pub need: i64, pub pay: i64, pub nation: str, pub x: i64, pub z: i64 }
+
+/// The truck and its guards, or the thief, of a job; `dead` are those of them who fell.
+@derive(bind.Pack)
+pub struct SetPiece { pub id: i64, pub kind: str, pub at: Spot3, pub due: i64, pub dead: Vec<i64>, pub car: i64 }
+
+@derive(bind.Pack)
+pub struct LockerStack { pub slot: i64, pub item: str, pub count: i64, pub data: str }
+
+@derive(bind.Pack)
+pub struct Locker { pub player: u64, pub stacks: Vec<LockerStack> }
+
+@derive(bind.Pack)
+pub struct LedgerBook {
+    pub lockers: Vec<Locker>, pub works: Vec<CrimeWork>, pub pieces: Vec<SetPiece>, pub next_piece: i64
+    /// The blocks of bookshelves that stand open.
+    pub ajar: Vec<Ajar>
+}
+
+pub fn LedgerBook.new() -> LedgerBook { LedgerBook { lockers: [], works: [], pieces: [], next_piece: 1, ajar: [] } }
+
+// ---- jobs ----
+
+/// The job of this player, unless its time is up.
+pub fn Realm.work_of(realm: Realm, player: u64) -> Option<CrimeWork> {
+    for w in realm.hideouts.ledger.works { if w.player == player && w.until > realm.now { return .Some(w.clone()) } }
+    .None
+}
+
+pub fn Realm.drop_work(mut realm: Realm, player: u64) { realm.hideouts.ledger.works = realm.hideouts.ledger.works.filter { w => w.player != player } }
+
+/// Gives the player a job that ends with goods handed in. x, z is where they are, or 0.
+pub fn Realm.take_work(mut realm: Realm, player: u64, w: LedgerWork, x: i64, z: i64) {
+    realm.drop_work(player)
+    realm.hideouts.ledger.works.push(CrimeWork { player: player, kind: w.id(), until: realm.now + WORK_TICKS, need: w.need(), pay: 0, nation: "", x: x, z: z })
+}
+
+/// A run to a capital `far` blocks away: it pays and may take longer the farther it is.
+pub fn Realm.take_smuggling(mut realm: Realm, player: u64, nation: str, x: i64, z: i64, far: f64) -> i64 {
+    realm.drop_work(player)
+    let pay = 1500 + (far * 1.2).to_i64()
+    realm.hideouts.ledger.works.push(CrimeWork { player: player, kind: "smuggle", until: realm.now + ((far / 3.0 + 240.0) * 20.0).to_i64(), need: 0, pay: pay, nation: nation.clone(), x: x, z: z })
+    pay
+}
+
+/// The nations that buy guns: those at war, and all of them while there is peace.
+pub fn Realm.gun_buyers(realm: Realm, tables: Tables) -> Vec<str> {
+    let all: Vec<str> = []
+    for r in 0..tables.nations.len() { all.push(tables.nations.text(r, 0).to_owned()) }
+    let out: Vec<str> = []
+    for a in all { if all.any({ b => a != b && realm.war_between(a, b) }) { out.push(a.clone()) } }
+    if out.is_empty() { all } else { out }
+}
+
+/// What a haul of this worth pays with `friends` standing by, and what each of these gets.
+pub fn haul_pay(worth: i64, friends: i64) -> (i64, i64) {
+    let crew = std.num.min(friends, MOST_CREW)
+    let pay = rounded(worth.to_f64() * (0.9 + 0.3 * crew.to_f64()))
+    (pay, if crew > 0 { rounded(pay.to_f64() * 0.3) } else { 0 })
+}
+
+pub fn carried_loot(tables: Tables, held: Vec<ic_market.Held>) -> i64 {
+    let sum: i64 = 0
+    for s in held { sum += loot_value(tables, s) }
+    sum
+}
+
+/// The player shows what they stole. Pays them when it is enough; the number is what each friend near gets.
+pub fn Realm.hand_in(mut realm: Realm, tables: Tables, mut market: ic_market.Market, player: u64, h: Hands, friends: i64, day: i64) -> (Deal, i64) {
+    let d = Deal.new()
+    let .Some(w) = realm.work_of(player) else { return (d, 0) }
+    if w.kind == "smuggle" { return (d, 0) }
+    let have = carried_loot(tables, h.held)
+    if have < w.need {
+        d.said.push("That's ${ic_core.money(have)}. I said ${ic_core.money(w.need)}. Go back.")
+        return (d, 0)
+    }
+    for s in h.held { if loot_value(tables, s) > 0 { d.takes.push((s.slot, s.count)) } }
+    let (pay, share) = haul_pay(have, friends)
+    market.deposit(player, pay, "Ledger job", day, "")
+    realm.drop_work(player)
+    let crew = std.num.min(friends, MOST_CREW)
+    d.said.push("Clean work. ${ic_core.money(pay)}${if crew > 0 { " (crew bonus +${30 * crew}%, your crew gets a cut)" } else { "" }}.")
+    (d, share)
+}
+
+/// How a smuggling run goes on for a player who is here.
+@derive(Copy, Eq)
+pub enum RunNews { Nothing, Late, Arrived }
+
+pub fn Realm.smuggle_step(mut realm: Realm, player: u64, x: i64, z: i64) -> RunNews {
+    for w in realm.hideouts.ledger.works {
+        if w.player != player || w.kind != "smuggle" { continue }
+        if realm.now >= w.until {
+            realm.drop_work(player)
+            return .Late
+        }
+        return if (w.x - x) * (w.x - x) + (w.z - z) * (w.z - z) <= GATE_NEAR * GATE_NEAR { .Arrived } else { .Nothing }
+    }
+    .Nothing
+}
+
+/// The crate is at the gate: paid, or found by the border guards. The line for the player.
+pub fn Realm.smuggled(mut realm: Realm, tables: Tables, mut market: ic_market.Market, player: u64, day: i64, mut rng: ic_core.Rng) -> str {
+    let .Some(w) = realm.work_of(player) else { return "" }
+    realm.drop_work(player)
+    if rng.next_int(100).to_i64() < policy_of(tables, w.nation).smuggling_risk {
+        let _ = realm.raise_stars(player, 2, 1)
+        let _ = realm.add_standing(tables, player, w.nation, -8, "caught smuggling", day)
+        return "Border guards found the crate! You lost the pay and you're wanted."
+    }
+    market.deposit(player, w.pay, "Smuggling run", day, "")
+    "Crate delivered, nobody noticed. ${ic_core.money(w.pay)}."
+}
+
+pub fn slate_price(rep: i64) -> i64 { if rep >= MADE_REP { 2500 } else { 5000 } }
+
+// ---- what a job puts into the world ----
+
+pub fn Realm.add_piece(mut realm: Realm, kind: str, at: Spot3, car: i64) -> i64 {
+    let id = realm.hideouts.ledger.next_piece
+    realm.hideouts.ledger.next_piece += 1
+    realm.hideouts.ledger.pieces.push(SetPiece { id: id, kind: kind.clone(), at: at, due: realm.now + PIECE_TICKS, dead: [], car: car })
+    id
+}
+
+/// Has a front or a hideout of the Ledger built whose lowest corner is x, z; no group owns it, and nobody raids it.
+pub fn Realm.raise_ledger(mut realm: Realm, h: HideoutHouse, x: i64, y: i64, z: i64) {
+    let id = realm.crime.next_site_id
+    realm.crime.next_site_id += 1
+    realm.hideouts.raising.push(Raising { site: id, gang: h.gang.clone(), tier: h.tier, x: x, y: y, z: z, cleared: 0, done: 0 })
+}
+
+// ---- the locker ----
+
+pub fn Realm.locker_get(realm: Realm, player: u64, slot: u64) -> Option<LockerStack> {
+    for l in realm.hideouts.ledger.lockers {
+        if l.player != player { continue }
+        for s in l.stacks { if s.slot == slot.to_i64() { return .Some(s.clone()) } }
+    }
+    .None
+}
+
+/// Puts a stack there; one of no things empties the slot.
+pub fn Realm.locker_set(mut realm: Realm, player: u64, move s: LockerStack) {
+    let i = realm.hideouts.ledger.lockers.len()
+    for k in 0..i { if realm.hideouts.ledger.lockers[k].player == player { i = k; break } }
+    if i == realm.hideouts.ledger.lockers.len() { realm.hideouts.ledger.lockers.push(Locker { player: player, stacks: [] }) }
+    let slot = s.slot
+    realm.hideouts.ledger.lockers[i].stacks = realm.hideouts.ledger.lockers[i].stacks.filter { old => old.slot != slot }
+    if s.count > 0 { realm.hideouts.ledger.lockers[i].stacks.push(s) }
+}

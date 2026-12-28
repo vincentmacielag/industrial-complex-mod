@@ -1,0 +1,100 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Who stands guard at hideouts. They are there while a player is near; `fight` steers them once somebody provokes them.
+// ic_realm says when that is, by the orders it leaves in `Lands`.
+
+/// Blocks around a site in which its guards are shown, and out of which players have to go before the dead are replaced.
+const GUARDS_SEEN: i64 = 140
+const GUARDS_LEFT: i64 = 22
+/// Ticks from one refill of a site to the next.
+const GUARDS_COOL: i64 = 6000
+const POSTS_A_SITE: i64 = 16
+/// The number of these people in the cast, apart from those of the areas.
+pub const HIDEOUT_CAST: u8 = 101
+
+/// Guards of a site who died, by post, and when others may come. Not saved: after a restart they are all there again.
+pub struct SiteWatch { site: i64, dead: Vec<u64>, next: i64 }
+
+fn hideout_guard_key(site: i64, post: u64) -> u64 { (site * POSTS_A_SITE).to_u64() + post }
+
+/// Turns the guards of sites on those whom the rules named since the last tick.
+fn hideout_orders(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let orders = g.lands.orders.clone()
+    for o in orders {
+        let ids: [u32; 1024] = [0; 1024]
+        let n = ic_host.player_list(mut ids).to_u64()
+        let .Some(player) = player_among(g, ids[0..n], o.player) else { continue }
+        for m in 0..g.folk.cast.members.len() {
+            if g.folk.cast.members[m].area == HIDEOUT_CAST && g.folk.cast.members[m].key.to_i64() / POSTS_A_SITE == o.site { guard_provoke(mut g, m, player) }
+        }
+    }
+}
+
+/// Notes the dead, and lets others take their posts where nobody has been near for long enough.
+fn hideout_watch(mut g: Game, here: [(i64, i64)]) needs { marrow.WorldWrite } {
+    for f in g.folk.cast.fallen {
+        if f.area != HIDEOUT_CAST { continue }
+        if f.key >= STAFF_KEYS {
+            ledger_died(mut g, f)
+            continue
+        }
+        let site = f.key.to_i64() / POSTS_A_SITE
+        if g.lands.realm.camp_of(site) is .Some(_) {
+            g.lands.realm.raider_died(site, f.key % POSTS_A_SITE.to_u64())
+            continue
+        }
+        if g.lands.realm.crime.sites.any({ s => s.id == site && s.kind == ic_realm.LAB }) {
+            let up = lab_up(g, site).filter { p => p != f.key % POSTS_A_SITE.to_u64() }
+            man_lab(mut g, site, move up)
+            continue
+        }
+        let i = g.builders.watch.len()
+        for k in 0..g.builders.watch.len() { if g.builders.watch[k].site == site { i = k } }
+        if i == g.builders.watch.len() { g.builders.watch.push(SiteWatch { site: site, dead: [], next: 0 }) }
+        g.builders.watch[i].dead.push(f.key % POSTS_A_SITE.to_u64())
+    }
+    g.folk.cast.fallen.retain({ f => f.area != HIDEOUT_CAST })
+    let now = g.lands.realm.now
+    for i in 0..g.builders.watch.len() {
+        if g.builders.watch[i].dead.is_empty() || now < g.builders.watch[i].next { continue }
+        let site = g.builders.watch[i].site
+        for s in g.lands.realm.crime.sites {
+            if s.id != site || here.any({ p => (p.0 - s.x) * (p.0 - s.x) + (p.1 - s.z) * (p.1 - s.z) <= GUARDS_LEFT * GUARDS_LEFT }) { continue }
+            g.builders.watch[i].dead.clear()
+            g.builders.watch[i].next = now + GUARDS_COOL
+        }
+    }
+}
+
+/// Everybody who is to be seen at the sites around these players.
+fn hideout_parts(mut g: Game, here: [(i64, i64)]) -> Vec<ic_people.Part> {
+    let out: Vec<ic_people.Part> = []
+    for n in 0..g.lands.realm.crime.sites.len() {
+        let (x, z) = (g.lands.realm.crime.sites[n].x, g.lands.realm.crime.sites[n].z)
+        if !here.any({ p => (p.0 - x) * (p.0 - x) + (p.1 - z) * (p.1 - z) <= GUARDS_SEEN * GUARDS_SEEN }) { continue }
+        let s = g.lands.realm.crime.sites[n].clone()
+        let nation = nation_at(mut g, 0, x, z)
+        let camp = g.lands.realm.camp_of(s.id)
+        let lab = s.kind == ic_realm.LAB
+        if (s.guards == 0 && camp is .None && !lab) || !g.lands.realm.hideout_stands(s.id) { continue }
+        let posts = g.lands.realm.posts_of(s.id)
+        let manned = if lab { lab_up(g, s.id) } else { [] }
+        for i in 0..std.num.min(posts.len(), if camp is .None && !lab { s.guards.to_u64() } else { posts.len() }) {
+            if lab && !manned.contains(i) { continue }
+            if g.builders.watch.any({ w => w.site == s.id && w.dead.contains(i) }) { continue }
+            if camp is .Some(c) && g.lands.realm.hideouts.camps[c].due[i] > g.lands.realm.now { continue }
+            let key = hideout_guard_key(s.id, i)
+            let at = ic_people.block(0, posts[i].x.to_i32(), posts[i].y.to_i32(), posts[i].z.to_i32())
+            let order = ic_people.Order { role: ic_people.STEADY, place: at, goal: .Guard, speed: ic_people.walk_speed(ic_fight.GUARD_SPEED, 0.9) }
+            for a in g.combat.guards.angry { if a.area == HIDEOUT_CAST && a.key == key { order = a.order } }
+            if camp is .Some(_) {
+                out.push(ic_people.Part { key: key, name: ic_realm.raider_name(s.id, i), color: ic_realm.RAIDER_COLOR, look: "insurgent", from: at, safe: false, guard: true, attacker: true, health: ic_realm.RAIDER_HEALTH,
+                    armor: ic_realm.RAIDER_ARMOR, held: held_look("guard_rifle"), order: order })
+                continue
+            }
+            out.push(ic_people.Part { key: key, name: ic_realm.gang_member(g.lands.t, s.faction, key), color: ic_realm.gang_color(g.lands.t, s.faction), look: clothed(g.folk, key, nation, "gang_${s.faction}"),
+                from: at, safe: false, guard: true, attacker: true, health: ic_fight.GUARD_HEALTH, armor: ic_fight.GUARD_ARMOR, held: held_look("guard_rifle"), order: order })
+        }
+    }
+    out
+}

@@ -1,0 +1,114 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Builds what stands on a lot of the home park once it is bought, and clears the lot when it is sold back.
+
+const PARK_BLOCKS: u64 = 4500
+/// Everything up to here over the ground goes when a lot is cleared.
+const YARD_CLEAR: i64 = 40
+
+/// A lot that waits for its building, or to be cleared. Saved, and begun anew after a restart.
+@derive(Eq, bind.Pack)
+pub struct ParkJob { pub lot: str, pub clear: bool }
+
+pub struct ParkLots { pub jobs: Vec<ParkJob>, now: Option<(ParkJob, Placing)> }
+
+pub fn ParkLots.new() -> ParkLots { ParkLots { jobs: [], now: .None } }
+
+/// The last word on a lot counts.
+fn park_order(mut g: Game, lot: Option<u64>, clear: bool) {
+    let .Some(i) = lot else { return }
+    if g.realty.land.lots[i].tier < 0 { return }
+    let key = g.realty.land.lots[i].key.clone()
+    g.estate.park.jobs = g.estate.park.jobs.filter { j => j.lot != key }
+    if g.estate.park.now is .Some(n) && n.0.lot == key { g.estate.park.now = .None }
+    g.estate.park.jobs.push(ParkJob { lot: key, clear: clear })
+}
+
+/// Whether the building of this land is still to be put up.
+fn is_unbuilt(g: Game, d: ic_site.Deed) -> bool { d.what is .Lot { key } && g.estate.park.jobs.any({ j => j.lot == key && !j.clear }) }
+
+fn park_tick(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.estate.park.jobs.is_empty() { return }
+    let work = std.mem.replace(mut g.estate.park.now, .None)
+    if work is .None { work = park_next(mut g) }
+    let .Some((job, placing)) = work else { return }
+    if !placing.step(PARK_BLOCKS) {
+        g.estate.park.now = .Some((job, placing))
+        return
+    }
+    g.estate.park.jobs = g.estate.park.jobs.filter { j => j != job }
+    let .Some(i) = g.realty.land.lots.find_index({ l => l.key == job.lot }) else { return }
+    let l = g.realty.land.lots[i].clone()
+    if job.clear {
+        let _ = ic_host.set_named_block(0, l.board.0.to_i32(), l.board.1.to_i32(), l.board.2.to_i32(),
+            "$BOARD_ID[facing=${if l.board.2 > l.area.middle().1 { "south" } else { "north" }},sold=false]")
+    } else if ic_build.park_house(g.realty.land.kinds, l) is .Some(h) && g.build.firms.book.park_plan(h) is .Some(p) {
+        for n in 0..p.cells.len() { if p.cells[n] != ic_build.NOTHING && ic_build.joins(p.palette[p.cells[n].to_u64()]) { join_block(p.place(n)) } }
+    }
+}
+
+/// Begins with the first lot that is loaded.
+fn park_next(mut g: Game) -> Option<(ParkJob, Placing)> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.clock % 20 != 7 { return .None }
+    for job in g.estate.park.jobs {
+        let i = g.realty.land.lots.find_index({ l => l.key == job.lot }) ?? continue
+        let l = g.realty.land.lots[i].clone()
+        if !area_loaded(l.area.grow(1)) { continue }
+        if job.clear { return .Some((job.clone(), clear_yard(mut g, l))) }
+        let h = ic_build.park_house(g.realty.land.kinds, l) ?? continue
+        let p = g.build.firms.book.park_plan(h) ?? continue
+        let (x, y, z) = (l.board.0.to_i32(), l.board.1.to_i32(), l.board.2.to_i32())
+        if ic_host.block_name(0, x, y, z).starts_with(BOARD_ID) { ic_host.put_state(0, x, y, z, 0) }
+        return .Some((job.clone(), Placing.of_plan(p)))
+    }
+    .None
+}
+
+fn Placing.of_plan(p: ic_build.Plan) -> Placing needs { marrow.WorldRead } {
+    let pos: Vec<u64> = []
+    let idx: Vec<u16> = []
+    for i in 0..p.cells.len() { if p.cells[i] != ic_build.NOTHING {
+        pos.push(i)
+        idx.push(p.cells[i])
+    } }
+    Placing.new(ic_site.Packed { w: p.wide, h: p.tall, d: p.deep, ground_y: 0, pal: p.palette.clone(), pos: pos, idx: idx, block_entity: [], spawns: [] },
+        0, p.low.x.to_i32(), p.low.y.to_i32(), p.low.z.to_i32())
+}
+
+/// Machines and shelves drop what they hold at once; the blocks follow, and the yard comes back.
+fn clear_yard(mut g: Game, l: ic_site.Lot) -> Placing needs { marrow.WorldRead, marrow.WorldWrite } {
+    let a = l.area
+    let ours: Vec<ic_work.Pos> = []
+    for role in ic_work.ROLES { for i in 0..g.work.count_of(role) {
+        let p = g.work.place_of(ic_work.Cell { role: role, idx: i })
+        if p.dim == 0 && a.has(p.pos.x, p.pos.z) && p.pos.y > l.y && p.pos.y <= l.y + YARD_CLEAR { ours.push(p.pos) }
+    } }
+    for p in ours { let _ = work_break(mut g, 0, p) }
+    let low = ic_build.Place { x: a.x0, y: l.y + 1, z: a.z0 }
+    let states = states_of(low, a.width(), YARD_CLEAR, a.depth())
+    let cells: Vec<(i32, i32, i32, u32)> = []
+    for n in 0..states.len() {
+        if states[n] == 0 { continue }
+        let i = n.to_i64()
+        cells.push(((low.x + i % a.width()).to_i32(), (low.y + i / (a.width() * a.depth())).to_i32(), (low.z + i / a.width() % a.depth()).to_i32(), 0))
+    }
+    let park = g.realty.land.park ?? a
+    for x in a.x0..a.x1 + 1 { for z in a.z0..a.z1 + 1 {
+        cells.push((x.to_i32(), l.y.to_i32() - 1, z.to_i32(), crew_number("minecraft:dirt")))
+        cells.push((x.to_i32(), l.y.to_i32(), z.to_i32(), crew_number(ic_build.yard_block(a, park, x, z))))
+        if (x == a.x0 || x == a.x1) && (z == a.z0 || z == a.z1) {
+            for k in 0..ic_build.YARD_POST.len() { cells.push((x.to_i32(), l.y.to_i32() + 1 + k.to_i32(), z.to_i32(), crew_number(ic_build.YARD_POST[k]))) }
+        }
+    } }
+    Placing { dim: 0, cells: cells, signs: [], done: 0, bare: [] }
+}
+
+/// The owner's name on the dark board of a finished building.
+fn park_sign(g: Game, l: ic_site.Lot, name: str, mut out: SignSet) {
+    if g.estate.park.jobs.any({ j => j.lot == l.key }) { return }
+    let .Some(h) = ic_build.park_house(g.realty.land.kinds, l) else { return }
+    let .Some(n) = h.name(name) else { return }
+    for i in 0..n.lines.len() {
+        out.letters.push(Letters { text: "§l${n.lines[i]}", x: n.x, y: n.y - i.to_i64().to_f64() * 10.0 * n.size, z: n.z, size: n.size.to_f32(), turn: turn_of(n.out), rgba: 0xF4F1E4FF })
+    }
+}

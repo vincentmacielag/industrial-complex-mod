@@ -1,0 +1,234 @@
+namespace ic_host
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What armor and suits need of the game: words on items, the wearer's movement, effects and attributes.
+
+/// A number of ours on an item, `.None` when it has none.
+pub fn item_word(meta_id: u32, key: str) -> Option<i32> needs { marrow.WorldRead } {
+    if meta_id == 0 { return .None }
+    let raw: [u8; 4] = [0; 4]
+    if marrow.WorldRead.component_read(meta_id, component.component_key_hash(key), mut raw) != 4 { return .None }
+    component.decode_i32_payload(raw)
+}
+
+/// The name an item was given on an anvil, or "".
+pub fn item_called(player_id: u32, slot: u16) -> str needs { marrow.WorldRead } {
+    let raw: [u8; 128] = [0; 128]
+    let n = std.num.min(marrow.WorldRead.player_item_text(player_id, slot, marrow.ITEM_TEXT_CUSTOM_NAME, 0, mut raw).to_u64(), 128)
+    std.text.from_utf8(raw[0..n].to_vec()) ?? ""
+}
+
+/// The meta of an item with one number written on it as well.
+pub fn meta_with(meta: u32, key: str, word: i32) -> u32 needs { marrow.WorldWrite } { with_words(StackInfo { meta: meta }, [(key.clone(), word)]).meta }
+
+fn patch_of(words: [(str, i32)]) -> component.ComponentPatch {
+    let p = component.ComponentPatch.new()
+    for w in words { p.set_key(w.0, component.encode_i32_payload(w.1).view_of()) }
+    p
+}
+
+/// Writes one number on the item in a slot and leaves everything else on it as it was.
+pub fn set_item_word(player_id: u32, slot: u16, st: StackInfo, key: str, word: i32) -> bool needs { marrow.WorldWrite } {
+    set_item_words(player_id, slot, st, [(key.clone(), word)])
+}
+
+/// Writes the lines that stand below the name, "" for none, and leaves everything else on it as it was.
+pub fn set_item_about(player_id: u32, slot: u16, st: StackInfo, text: str) -> bool needs { marrow.WorldWrite } {
+    let p = component.ComponentPatch.new()
+    if text == "" { p.remove_key(KEY_ABOUT) } else { p.set_key(KEY_ABOUT, text) }
+    set_patched(player_id, slot, st, p)
+}
+
+/// The same for several numbers at once.
+pub fn set_item_words(player_id: u32, slot: u16, st: StackInfo, words: [(str, i32)]) -> bool needs { marrow.WorldWrite } {
+    set_patched(player_id, slot, st, patch_of(words))
+}
+
+fn set_patched(player_id: u32, slot: u16, st: StackInfo, p: component.ComponentPatch) -> bool needs { marrow.WorldWrite } {
+    let meta = marrow.WorldWrite.component_merge(st.meta, component.encode_patch(p).view_of())
+    meta != marrow.META_ID_INVALID && set_player_stack_meta(player_id, slot, st.bits, st.count, meta)
+}
+
+/// One change to a wearer: added to the attribute, or multiplied with all of it.
+pub struct BodyMod { pub kind: str, pub id: str, pub amount: f64, pub times: bool }
+
+fn nbt_text(mut out: Vec<u8>, s: str) {
+    out.push((s.len() >> 8).to_u8())
+    out.push((s.len() & 255).to_u8())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+}
+
+fn nbt_field(mut out: Vec<u8>, name: str, value: str) {
+    out.push(8)
+    nbt_text(mut out, name)
+    nbt_text(mut out, value)
+}
+
+/// The list as the game writes `minecraft:attribute_modifiers`, for one armor slot.
+pub fn body_mods_nbt(mods: [BodyMod], slot: str) -> Vec<u8> {
+    let out: Vec<u8> = [9, 10, 0, 0, 0, mods.len().to_u8()]
+    for m in mods {
+        nbt_field(mut out, "type", "minecraft:${m.kind}")
+        nbt_field(mut out, "id", m.id)
+        nbt_field(mut out, "operation", if m.times { "add_multiplied_total" } else { "add_value" })
+        nbt_field(mut out, "slot", slot)
+        out.push(6)
+        nbt_text(mut out, "amount")
+        let bits = m.amount.to_bits()
+        for k in 0..8u64 { out.push((bits >> (56 - 8 * k) & 255).to_u8()) }
+        out.push(0)
+    }
+    out
+}
+
+/// Puts the changes on a worn piece, and `word` under `key` to know them by.
+pub fn set_body_mods(player_id: u32, inv_slot: u16, st: StackInfo, mods: [BodyMod], slot: str, key: str, word: i32) needs { marrow.WorldWrite } {
+    let p = component.ComponentPatch.new()
+    p.set_key(component.KEY_ATTRIBUTE_MODIFIERS, body_mods_nbt(mods, slot).view_of())
+    p.set_key(key, component.encode_i32_payload(word).view_of())
+    let _ = set_patched(player_id, inv_slot, st, p)
+}
+
+/// How a player moves this tick; speeds are blocks a tick.
+@derive(Copy)
+pub struct Motion {
+    pub at: [f64; 3]
+    pub speed: [f64; 3]
+    pub on_ground: bool
+    pub in_water: bool
+    pub flying: bool
+    pub sprinting: bool
+    pub sneaking: bool
+    pub burning: bool
+}
+
+pub fn motion(player_id: u32) -> Option<Motion> needs { marrow.WorldRead } {
+    let .Some(v) = marrow.WorldRead.player_vitals(player_id) else { return .None }
+    let .Some((p, _yaw, _pitch)) = marrow.WorldRead.player_pose(player_id) else { return .None }
+    let burning = match marrow.WorldRead.entity_get(marrow.player_entity(player_id)) { .Some(e) => e.flags & marrow.ENTITY_FLAG_ON_FIRE != 0, .None => false }
+    .Some(Motion { at: [p.x, p.y, p.z], speed: [v.vx, v.vy, v.vz], on_ground: v.flags & marrow.PLAYER_FLAG_ON_GROUND != 0, in_water: v.flags & marrow.PLAYER_FLAG_IN_WATER != 0,
+        flying: v.flags & marrow.PLAYER_FLAG_FLYING != 0, sprinting: v.flags & marrow.PLAYER_FLAG_SPRINTING != 0, sneaking: v.flags & marrow.PLAYER_FLAG_SNEAKING != 0, burning: burning })
+}
+
+pub fn set_speed(player_id: u32, v: [f64; 3]) needs { marrow.WorldWrite } { let _ = marrow.player_set_velocity(player_id, v[0].to_f32(), v[1].to_f32(), v[2].to_f32()) }
+
+pub fn armor_points(player_id: u32) -> Option<i32> needs { marrow.WorldRead } {
+    match marrow.WorldRead.player_vitals(player_id) { .Some(v) => .Some(v.armor.to_i32()), .None => .None }
+}
+
+pub fn douse(player_id: u32) needs { marrow.WorldWrite } { let _ = marrow.WorldWrite.player_clear_fire(player_id) }
+
+/// How many ticks an effect still lasts, 0 when it is not there.
+pub fn effect_left(player_id: u32, name: str) -> i32 needs { marrow.WorldRead } {
+    let all: [marrow.ActiveEffect; 32] = [marrow.active_effect_empty(); 32]
+    let n = marrow.WorldRead.player_effects(player_id, mut all)
+    let want = content.canonical_parse_hash(name)
+    for e in all[0..n.to_u64()] { if e.effect_hash == want { return e.duration_ticks } }
+    0
+}
+
+/// Those of `names` a player has right now.
+pub fn effects_of(player_id: u32, names: [str]) -> Vec<str> needs { marrow.WorldRead } {
+    let all: [marrow.ActiveEffect; 64] = [marrow.active_effect_empty(); 64]
+    let n = marrow.WorldRead.player_effects(player_id, mut all)
+    let out: Vec<str> = []
+    for name in names {
+        let want = content.canonical_parse_hash(name)
+        for e in all[0..n.to_u64()] {
+            if e.effect_hash != want { continue }
+            out.push(name.clone())
+            break
+        }
+    }
+    out
+}
+
+/// One point of wear on what a player has in a slot; true when it broke.
+pub fn wear_item(player_id: u32, slot: u16) -> bool needs { marrow.WorldWrite } { marrow.WorldWrite.damage_player_item(player_id, slot, 1).broke }
+
+/// The hit the game asks about.
+@derive(Copy)
+pub struct HitInfo {
+    pub target: u64
+    /// 0 when the target is no player.
+    pub player: u32
+    /// What it was done with: the attacker's item if they hold one, or else the kind of damage.
+    pub weapon: u64
+    pub amount: f32
+    pub direct: bool
+    pub projectile: bool
+    pub blast: bool = false
+    /// The player behind it, 0 for none.
+    pub by: u32
+    /// Nobody is to blame: a fall, drowning, fire that nobody lit, or what nothing protects from.
+    pub natural: bool
+}
+
+pub fn hit_info() -> HitInfo needs { marrow.Core, marrow.WorldRead } {
+    let i = marrow.Core.combat_info()
+    HitInfo { target: i.target_id, player: player_of(i.target_id), weapon: i.weapon_hash, amount: i.damage_in,
+        direct: i.flags & marrow.COMBAT_FLAG_DIRECT != 0, projectile: i.flags & marrow.COMBAT_FLAG_PROJECTILE != 0,
+        blast: i.flags & marrow.COMBAT_FLAG_IS_EXPLOSION != 0, by: player_of(i.attacker_id),
+        natural: i.flags & (marrow.COMBAT_FLAG_BYPASSES_INVULN | marrow.COMBAT_FLAG_IS_FALL) != 0 || i.weapon_hash == marrow.damage_type_hash("minecraft:drown")
+            || i.flags & marrow.COMBAT_FLAG_IS_FIRE != 0 && i.attacker_id == 0 }
+}
+pub fn set_hit(amount: f32) needs { marrow.WorldWrite } { marrow.WorldWrite.set_damage_out(amount) }
+
+// ---- the client's side ----
+
+/// The keys of suit and goggles, as the player holds them.
+@derive(Copy, Eq)
+pub struct SuitKeys { pub jump: bool = false, pub fire: bool = false, pub missiles: bool = false, pub cycle: bool = false, pub toggle: bool = false, pub goggles: bool = false }
+
+pub fn suit_keys() -> SuitKeys needs { marrow.Input } {
+    SuitKeys { jump: marrow.Input.action_raw_down(marrow.ACTION_JUMP), fire: key_held("indcomplex:suit_fire"), missiles: key_held("indcomplex:suit_missiles"),
+        cycle: key_held("indcomplex:suit_cycle"), toggle: key_held("indcomplex:suit_toggle"), goggles: key_held("indcomplex:nvg") }
+}
+
+/// May this player do in creative mode what else only the owner may?
+pub fn operator_in_creative(player_id: u32) -> bool needs { marrow.WorldRead } { is_creative(player_id) && operator(player_id) }
+
+/// Has the player's own hand a tool that digs this block well and takes what it leaves?
+pub fn digs_well(player_id: u32, state: u32) -> bool needs { marrow.WorldRead } {
+    let good = marrow.TOOL_CHECK_KNOWN | marrow.TOOL_CHECK_ITEM_CORRECT | marrow.TOOL_CHECK_FAST_TOOL
+    marrow.WorldRead.block_tool_check(player_id, marrow.TOOL_SLOT_MAINHAND.to_u32(), state) & good == good
+}
+
+/// Does an ore give experience to this player: dug with a tool that is good for it, without silk touch, and not in creative mode?
+pub fn learns_from(player_id: u32, state: u32) -> bool needs { marrow.WorldRead } {
+    if is_creative(player_id) || marrow.WorldRead.block_tool_check(player_id, marrow.TOOL_SLOT_MAINHAND.to_u32(), state) & marrow.TOOL_CHECK_CAN_HARVEST == 0 { return false }
+    let on: [marrow.ItemEnchantment; 16] = [marrow.item_enchantment_empty(); 16]
+    let n = marrow.WorldRead.player_item_enchantments(player_id, selected_slot(player_id), mut on)
+    for i in 0..std.num.min(n.to_u64(), 16) { if on[i].hash == hash_of("minecraft:silk_touch") { return false } }
+    true
+}
+
+pub fn experience(dim: i32, at: (f64, f64, f64), amount: i32) needs { marrow.WorldWrite } {
+    if amount > 0 { let _ = marrow.WorldWrite.spawn_xp_orb(dim, marrow.Vec3d { x: at.0, y: at.1, z: at.2 }, amount) }
+}
+
+/// Takes a block away as if the player had dug it with what they hold.
+pub fn dig_away(player_id: u32, dim: i32, at: [i64; 3], state: u32, drops: bool) needs { marrow.WorldWrite } {
+    let (x, y, z) = (at[0].to_i32(), at[1].to_i32(), at[2].to_i32())
+    if drops { let _ = marrow.WorldWrite.drop_block_loot(dim, x, y, z, state, player_id, marrow.TOOL_SLOT_MAINHAND, 0, 0, marrow.DROP_LOOT_SPAWN_AFTER_BREAK | marrow.DROP_LOOT_DROP_XP) }
+    marrow.WorldWrite.set_block(dim, x, y, z, 0)
+}
+
+/// What a block leaves by the game's own loot table when it is dug with this tool. Nothing changes in the world. `ruled` asks the game rule about drops too.
+pub fn block_leaves(dim: i32, at: [i64; 3], state: u32, player_id: u32, tool: str, ruled: bool) -> Vec<StackInfo> needs { marrow.WorldWrite } {
+    let found: [marrow.LootStack; 16] = [marrow.loot_stack_empty(); 16]
+    let n = marrow.WorldWrite.roll_block_loot(dim, at[0].to_i32(), at[1].to_i32(), at[2].to_i32(), state, player_id, hash_of(tool), 0, if ruled { 0 } else { marrow.ROLL_LOOT_IGNORE_GAMERULE }, mut found)
+    let out: Vec<StackInfo> = []
+    for i in 0..std.num.min(n.to_u64(), 16) { if found[i].count > 0 { out.push(StackInfo { bits: found[i].item_hash, count: found[i].count, meta: found[i].meta_id }) } }
+    out
+}
+
+/// Bits of a block that fly up.
+pub fn crumbs(state: u32, dim: i32, at: (f64, f64, f64), spread: (f64, f64, f64), speed: f64, count: u32) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.spawn_particle(dim, hash_of("minecraft:block"), marrow.Vec3d { x: at.0, y: at.1, z: at.2 }, marrow.Vec3d { x: spread.0, y: spread.1, z: spread.2 }, speed.to_f32(), count, state.to_u64(), marrow.PARTICLE_FLAG_BLOCK)
+}
+
+/// The lowest height a block can have in a dimension.
+pub fn lowest(dim: i32) -> i32 needs { marrow.WorldRead } { match marrow.WorldRead.world_info(dim) { .Some(w) => w.min_y, .None => -64 } }
+
+/// The light of lamps and of the sky at a place, 0 to 15 each.
+pub fn light_at(dim: i32, x: i32, y: i32, z: i32) -> (u8, u8) needs { marrow.WorldRead } { marrow.WorldRead.light_at(dim, x, y, z) }

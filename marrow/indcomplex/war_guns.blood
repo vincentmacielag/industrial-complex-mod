@@ -1,0 +1,590 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Mounted guns that shoot. How they cool, reload, turn and who mans them is ic_war's, how hard they hit ic_fight's. A player
+// fires with the trigger of every other gun; guards, and a Spike left to itself, find their own targets.
+
+/// What flies from a mounted gun, next to the things of ic_fight: a shell that drops, a missile that is told its way.
+pub const MOUNT_SHELL: u8 = 40
+pub const MOUNT_MISSILE: u8 = 41
+/// No gun, in the news to whoever sat at one.
+pub const NO_MOUNT: u8 = 255
+const BULLET_BLOCKS: f64 = 170.0
+/// The middle of a target, as a part of its height.
+const MIDDLE: f64 = 0.55
+/// A missile goes off this near to its target, squared.
+const CLOSE_BY: f64 = 4.0
+/// The cosine of the 8 degrees in which a player's Spike finds a vehicle.
+const LOCK_COS: f64 = 0.9902680687415704
+/// Bullets bounce off a tank.
+const TANK_ARMOR: f64 = 0.1
+
+/// What a gun goes for, and what a shot met.
+@derive(Copy, Eq)
+enum GunPrey { Someone { who: Someone }, Ride { uid: u32 }, Air { id: u64 }, Drone { id: u64 } }
+
+/// How far along a shot it met something; `body` is the entity of somebody.
+@derive(Copy)
+struct GunStruck { t: f64, prey: GunPrey, body: u64 }
+
+/// Whose shot it is and from which gun; `player` is 0 for a guard's and for one that fires on its own.
+@derive(Copy)
+struct Side { owner: u64, at: ic_war.Spot, player: u32, rocket: bool }
+
+@derive(Copy)
+struct Flight { r: ic_war.Rocket, id: u64, side: Side, prey: Option<GunPrey> }
+
+/// Every tick of the mounted guns and of what they fired.
+fn guns_fight(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let now = g.lands.realm.now
+    let sat = std.mem.replace(mut g.combat.mounted, [])
+    for i in 0..g.camp.war.book.guns.len() {
+        let at = g.camp.war.book.guns[i].at
+        if !war_loaded(at) { continue }
+        let m = gun_muzzle(at)
+        if g.camp.war.book.guns[i].cool(now) { ic_host.noise("minecraft:block.iron_door.close", 0, m.x, m.y, m.z, 0.8, 1.3, .Players) }
+        if g.camp.war.book.guns[i].heat > 70 && now % 4 == 0 { ic_host.puff("minecraft:smoke", 0, (m.x, m.y, m.z), (0.1, 0.05, 0.1), 0.01, 1) }
+        if g.camp.war.book.guns[i].gunner is .Player { key } { gun_triggered(mut g, i, key, c) }
+        else if g.camp.war.book.guns[i].fights() { gun_hunts(mut g, i, c) }
+        else { g.camp.set_prey(at, .None) }
+    }
+    for player in sat { if !g.combat.mounted.contains(player) { tell_news(player, .Mount { gun: NO_MOUNT, rounds: 0, heat: 0, jam: false, left: 0, yaw: 0.0 }) } }
+    if g.camp.flights.len() > 0 { rockets_fly(mut g, c) }
+}
+
+/// Every half second: guards who are to man a gun go to one and are at it once they are there.
+fn guns_manned(mut g: Game) {
+    g.camp.war.stand_down()
+    for i in 0..g.camp.war.book.guards.len() {
+        if !(g.camp.war.book.guards[i].task is .Crew { .. }) || g.camp.war.book.guards[i].duty != .Here { continue }
+        // with nobody near to see them they are where they should be
+        let id = g.camp.war.book.guards[i].id
+        g.camp.war.man_gun(i, war_body(g.folk, id * 2) ?? g.camp.war.goes(i))
+        // they face the way their gun does
+        let me: ic_war.Gunner = .Guard { id: id }
+        for n in 0..g.camp.war.book.guns.len() {
+            if g.camp.war.book.guns[n].gunner != me { continue }
+            let .Some(who) = g.folk.cast.id_of(Area.War.number(), id * 2) else { continue }
+            let yaw = g.camp.war.book.guns[n].view().0
+            if g.folk.crowd.find(who) is .Some(b) { g.folk.crowd.bodies[b].yaw = (yaw - std.f64.floor((yaw + 180.0) / 360.0) * 360.0).to_f32() }
+        }
+    }
+}
+
+fn gun_muzzle(at: ic_war.Spot) -> ic_fight.Vec3 { ic_fight.vec3(at.x.to_f64() + 0.5, at.y.to_f64() + 0.95, at.z.to_f64() + 0.5) }
+
+fn Camp.prey_of(c: Camp, at: ic_war.Spot) -> Option<GunPrey> {
+    for p in c.prey { if p.0 == at { return .Some(p.1) } }
+    .None
+}
+
+fn Camp.set_prey(mut c: Camp, at: ic_war.Spot, prey: Option<GunPrey>) {
+    if c.prey.is_empty() && prey is .None { return }
+    c.prey.retain({ p => p.0 != at })
+    if prey is .Some(p) { c.prey.push((at, p)) }
+}
+
+// ---- a player at the gun ----
+
+/// The trigger of whoever sits at it.
+fn gun_triggered(mut g: Game, i: u64, key: u64, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(r) = g.garage.rider_of(key) else { return }
+    g.combat.mounted.push(r.id)
+    let now = g.lands.realm.now
+    if now % 2 == 0 { tell_news(r.id, mount_news(g.camp.war.book.guns[i])) }
+    let s = g.combat.shooter(r.id)
+    let pulls = g.combat.shooters[s].down || g.combat.shooters[s].pulled
+    g.combat.shooters[s].pulled = false
+    g.combat.shooters[s].reload = false
+    g.combat.shooters[s].throw = false
+    if !pulls || now < g.camp.war.book.guns[i].next { return }
+    if g.camp.war.knocked(g.camp.war.book.guns[i].at) {
+        ic_host.say_bar(r.id, "Knocked out until the raid is over.")
+        g.camp.war.book.guns[i].next = now + 10
+        return
+    }
+    match g.camp.war.book.guns[i].barrel {
+        .Jammed => {
+            if now % 20 == 0 { ic_host.say_bar(r.id, "Barrel too hot, wait to cool.") }
+            return
+        },
+        .Loading { .. } => return,
+        .Ready => {},
+    }
+    if g.camp.war.book.guns[i].rounds <= 0 {
+        let b = war_boss(mut g, r.id, r.key)
+        let turn = ic_war.Turn.new(realm_clock(g))
+        let _ = g.camp.war.gun_fill(g.combat.rules.t, i, b, g.trade.held(r.id), mut turn)
+        war_settle(mut g, turn)
+        if g.camp.war.book.guns[i].rounds <= 0 {
+            ic_host.say_bar(r.id, "Out of ammo. Sneak + right-click the gun to load it.")
+            g.camp.war.book.guns[i].next = now + 10
+            ic_host.sound(ic_host.hash_of("minecraft:block.dispenser.fail"), 0, at3(gun_muzzle(g.camp.war.book.guns[i].at)), 0.6, 1.6)
+            return
+        }
+    }
+    let .Some(a) = ic_host.aim(r.id) else { return }
+    if !a.alive { return }
+    gun_shoots(mut g, i, r.id, v3(a.eye), gun_look_way(g, i), c)
+}
+
+/// The way the gun points, which is as far as its gunner can turn it.
+fn gun_look_way(g: Game, i: u64) -> ic_fight.Vec3 {
+    let (yaw, pitch) = g.camp.war.book.guns[i].view()
+    ic_fight.view_vector(g.combat.rules.t.mth, pitch.to_f32(), yaw.to_f32())
+}
+
+/// What the gunner's display shows of it.
+fn mount_news(e: ic_war.Emplaced) -> FightNews {
+    .Mount { gun: e.kind.row().to_u8(), rounds: e.rounds.to_u16(), heat: e.heat.to_u8(), jam: e.barrel == .Jammed, left: match e.barrel { .Loading { left } => left.to_u16(), _ => 0 }, yaw: e.yaw.to_f32() }
+}
+
+// ---- one round ----
+
+/// One round in the way `look`, as seen from `eye`.
+fn gun_shoots(mut g: Game, i: u64, player: u32, eye: ic_fight.Vec3, look: ic_fight.Vec3, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let kind = g.camp.war.book.guns[i].kind
+    let side = Side { owner: g.camp.war.book.guns[i].owner, at: g.camp.war.book.guns[i].at, player: player, rocket: kind.launches() }
+    let m = gun_muzzle(side.at)
+    let from = ic_fight.vec_add(m, ic_fight.vec_scale(look, 1.5))
+    if g.camp.war.book.guns[i].fires(g.combat.rules.t, g.lands.realm.now) {
+        if player != 0 { ic_host.say_bar(player, "OVERHEAT") }
+        ic_host.puff("minecraft:large_smoke", 0, (m.x, m.y, m.z), (0.2, 0.2, 0.2), 0.02, 8)
+    }
+    if kind.launches() { gun_launches(mut g, kind, side, eye, from, look, c) } else { gun_bullet(mut g, kind, side, eye, from, look, c) }
+    ic_host.puff("minecraft:smoke", 0, (from.x, from.y, from.z), (0.05, 0.05, 0.05), 0.01, 2)
+    ic_host.puff("minecraft:flame", 0, (from.x, from.y, from.z), (0.03, 0.03, 0.03), 0.02, 1)
+}
+
+fn gun_strays(mut g: Game, look: ic_fight.Vec3, spread: f64) -> ic_fight.Vec3 {
+    let x = g.combat.guards.noise.next() * spread
+    let y = g.combat.guards.noise.next() * spread
+    let z = g.combat.guards.noise.next() * spread
+    ic_fight.vec_norm(ic_fight.vec_add3(look, x, y, z))
+}
+
+/// Guards shoot worse than a player. A .50 goes through as many as three.
+fn gun_bullet(mut g: Game, kind: ic_war.GunKind, side: Side, eye: ic_fight.Vec3, from: ic_fight.Vec3, look: ic_fight.Vec3, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let way = gun_strays(mut g, look, if side.player != 0 { 0.010 } else { 0.022 })
+    let end = ic_fight.vec_add(eye, ic_fight.vec_scale(way, BULLET_BLOCKS))
+    let wall = clip_blocks(0, eye, end)
+    let stop = if wall.hit { ic_fight.block_hit_pos(wall) } else { end }
+    shot_meets(mut g, side, eye, stop, 0.15)
+    let damage = g.combat.rules.t.fortify_guns[kind.row()].damage
+    let most = ic_fight.emplaced_ray_limit(g.combat.rules.t.fortify_guns[kind.row()].kind)
+    let n: u32 = 0
+    let ends = stop
+    while n < most {
+        let .Some(s) = g.camp.next_struck() else { break }
+        let there = ic_fight.clip_point_at(eye, stop, s.t)
+        let ride = s.prey is .Ride { .. } || s.prey is .Air { .. }
+        gun_harms(mut g, s, ic_fight.emplaced_ray_damage(damage, ic_fight.vec_len(ic_fight.vec_sub(there, eye)), ride), side, c)
+        ic_host.puff("minecraft:damage_indicator", 0, (there.x, there.y, there.z), (0.12, 0.12, 0.12), 0.15, 2)
+        n += 1
+        if n == most { ends = there }
+    }
+    tell_near(c, c.ids[0..c.count], 0, at3(from), 0, .Turret { gun: rifle_number(g.combat), what: if n > 0 { 2 } else if wall.hit { 1 } else { 0 }, x: from.x, y: from.y, z: from.z, tx: ends.x, ty: ends.y, tz: ends.z })
+    let jitter = g.combat.guards.rng.next_float() * 0.06
+    if kind == .Mg50 { gun_sound(g.combat, "anti_materiel_rifle", side.at, 1.4, 0.55 + jitter) } else { gun_sound(g.combat, "assault_rifle", side.at, 1.2, 0.8 + jitter) }
+}
+
+/// The sound of a gun of ic_fight at a mounted one.
+fn gun_sound(c: Combat, gun: str, at: ic_war.Spot, volume: f32, pitch: f32) needs { marrow.WorldWrite } {
+    for i in 0..c.rules.t.gun_names.len() { if c.rules.t.gun_names[i] == gun { ic_host.sound(c.sounds[i], 0, at3(gun_muzzle(at)), volume, pitch) } }
+}
+
+fn gun_launches(mut g: Game, kind: ic_war.GunKind, side: Side, eye: ic_fight.Vec3, from: ic_fight.Vec3, look: ic_fight.Vec3, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let way = if side.player != 0 { look } else { gun_strays(mut g, look, 0.012) }
+    let prey: Option<GunPrey> = if side.player == 0 { g.camp.prey_of(side.at) } else if kind == .Spike { gun_locks(g, side, eye, look) } else { .None }
+    let f = Flight { r: ic_war.Rocket { kind: kind, at: from, speed: ic_fight.vec_scale(way, kind.pace()) }, id: g.combat.rules.next_projectile, side: side, prey: prey }
+    g.combat.rules.next_projectile += 1
+    g.camp.flights.push(f)
+    tell_near(c, c.ids[0..c.count], 0, at3(from), 0, f.news())
+    let m = gun_muzzle(side.at)
+    let back = ic_fight.vec_sub(m, ic_fight.vec_scale(look, 1.4))
+    ic_host.puff("minecraft:large_smoke", 0, (back.x, back.y, back.z), (0.4, 0.2, 0.4), 0.05, 20)
+    ic_host.sound(ic_host.hash_of("indcomplex:explosion_big"), 0, at3(m), if kind == .Recoilless { 1.0 } else { 0.5 }, 1.6)
+    ic_host.sound(ic_host.hash_of("minecraft:entity.firework_rocket.launch"), 0, at3(m), 2.0, 0.6)
+}
+
+fn Flight.news(f: Flight) -> FightNews {
+    .Flight { id: f.id.to_u32(), kind: if f.r.kind == .Recoilless { MOUNT_SHELL } else { MOUNT_MISSILE }, age: f.r.life.to_u16(), x: f.r.at.x, y: f.r.at.y, z: f.r.at.z,
+        vx: f.r.speed.x.to_f32(), vy: f.r.speed.y.to_f32(), vz: f.r.speed.z.to_f32() }
+}
+
+/// The vehicle or aircraft nearest to where a player with a Spike looks.
+fn gun_locks(g: Game, side: Side, eye: ic_fight.Vec3, look: ic_fight.Vec3) -> Option<GunPrey> needs { marrow.WorldRead } {
+    let best: Option<GunPrey> = .None
+    let most = LOCK_COS
+    let range = g.combat.rules.t.fortify_guns[ic_war.GunKind.Spike.row()].range.to_f64()
+    let all: Vec<GunPrey> = []
+    for i in 0..g.garage.m.len() { if g.garage.m.v[i].dim == 0 && g.garage.m.v[i].health > 0.0 && !ride_spared(g, side, i) { all.push(.Ride { uid: g.garage.m.v[i].uid }) } }
+    for a in g.combat.aircraft { if a.dim == 0 && !air_spared(g, side, a) { all.push(.Air { id: a.id }) } }
+    for p in all {
+        let .Some(to) = prey_middle(g, p) else { continue }
+        let off = ic_fight.vec_sub(to, eye)
+        let cos = ic_fight.vec_dot(ic_fight.vec_norm(off), look)
+        if cos <= most || ic_fight.vec_len(off) > range || clip_blocks(0, gun_muzzle(side.at), to).hit { continue }
+        most = cos
+        best = .Some(p)
+    }
+    best
+}
+
+// ---- what a shot meets ----
+
+fn box_of(b: ic_host.Body) -> ic_fight.ClipBox { ic_fight.ClipBox { min_x: b.min[0], min_y: b.min[1], min_z: b.min[2], max_x: b.max[0], max_y: b.max[1], max_z: b.max[2] } }
+
+fn ride_box(g: Garage, i: u64) -> ic_fight.ClipBox {
+    let p = g.m.v[i].profile.to_u64()
+    let half = g.m.t.width[p] / 2.0
+    ic_fight.ClipBox { min_x: g.m.v[i].x - half, min_y: g.m.v[i].y, min_z: g.m.v[i].z - half, max_x: g.m.v[i].x + half, max_y: g.m.v[i].y + g.m.t.height[p], max_z: g.m.v[i].z + half }
+}
+
+fn air_box(a: Aircraft) -> ic_fight.ClipBox { ic_fight.ClipBox { min_x: a.min[0], min_y: a.min[1], min_z: a.min[2], max_x: a.max[0], max_y: a.max[1], max_z: a.max[2] } }
+
+/// How far along the way from `a` to `z` that box is met, grown by `wide` on every side.
+fn box_met(b: ic_fight.ClipBox, a: ic_fight.Vec3, z: ic_fight.Vec3, wide: f64) -> Option<f64> {
+    let grown = ic_fight.ClipBox { min_x: b.min_x - wide, min_y: b.min_y - wide, min_z: b.min_z - wide, max_x: b.max_x + wide, max_y: b.max_y + wide, max_z: b.max_z + wide }
+    if ic_fight.box_contains(grown, a) { return .Some(0.0) }
+    let c = ic_fight.aabb_clip(grown, a, z)
+    if c.hit { .Some(c.t) } else { .None }
+}
+
+/// Whether a player belongs to the gun: it is theirs, or stands on land they share.
+fn gun_friend(g: Game, side: Side, player: u32) -> bool needs { marrow.WorldRead } {
+    let .Some(key) = g.trade.accounts.lookup(player) else { return true }
+    if key == side.owner { return true }
+    let .Owned { deed } = g.realty.land.at(side.at.x, side.at.z) else { return false }
+    g.realty.land.deeds[deed].shared_with(who_is(g, player, key))
+}
+
+/// Whether one of the cast works for the owner of the gun, or came to help in a raid.
+fn gun_staff(g: Game, side: Side, m: u64) -> bool {
+    let (area, key) = (g.folk.cast.members[m].area, g.folk.cast.members[m].key)
+    if area != Area.War.number() { return side.owner != 0 && guard_owner(g, m) == side.owner }
+    if key % 2 == FIGHTER { return !g.folk.cast.members[m].raider }
+    match g.camp.war.guard(key / 2) { .Some(i) => g.camp.war.book.guards[i].owner == side.owner, .None => false }
+}
+
+/// Bullets of a player hit everybody but the owner's own people; a guard's no player either; rockets nobody who belongs there.
+fn body_spared(g: Game, side: Side, b: ic_host.Body) -> bool needs { marrow.WorldRead } {
+    if b.player != 0 { return if side.rocket { gun_friend(g, side, b.player) } else { side.player == 0 } }
+    if b.tamed { return side.rocket || side.player == 0 }
+    match cast_there(g.folk, 0, b) { .Some(m) => gun_staff(g, side, m), .None => false }
+}
+
+/// A player's bullets hit every vehicle; else none with somebody in it who belongs there.
+fn ride_spared(g: Game, side: Side, i: u64) -> bool needs { marrow.WorldRead } {
+    if side.player != 0 && !side.rocket { return false }
+    for key in g.garage.m.v[i].extra.passengers {
+        if key == side.owner { return true }
+        if g.garage.rider_of(key) is .Some(r) { if gun_friend(g, side, r.id) { return true } }
+    }
+    false
+}
+
+fn air_spared(g: Game, side: Side, a: Aircraft) -> bool needs { marrow.WorldRead } { a.pilot != 0 && (side.rocket || side.player == 0) && gun_friend(g, side, a.pilot) }
+
+/// Whether this is only what a vehicle's riders sit on, or a part of a long one. The vehicle is struck itself: a hit on this
+/// one would be lost.
+fn ride_body(g: Garage, b: ic_host.Body) -> bool {
+    g.hulls.contains(b.kind) || g.parts.any({ p => p.kind == b.kind }) || g.stands.any({ s => s.entity != 0 && (s.entity == b.id || s.live == b.id) })
+}
+
+fn part_clip(g: Garage, i: u64, row: u64) -> ic_fight.ClipBox {
+    let b = g.part_box(i, row)
+    ic_fight.ClipBox { min_x: b.lo[0], min_y: b.lo[1], min_z: b.lo[2], max_x: b.hi[0], max_y: b.hi[1], max_z: b.hi[2] }
+}
+
+/// Collects what a shot from `a` to `z` meets, for `next_struck`.
+fn shot_meets(mut g: Game, side: Side, a: ic_fight.Vec3, z: ic_fight.Vec3, wide: f64) needs { marrow.WorldRead } {
+    g.camp.struck.clear()
+    let (p, q) = (at3(a), at3(z))
+    let min = [0.0f64; 3]
+    let max = [0.0f64; 3]
+    for k in 0..3u64 {
+        min[k] = std.num.min(p[k], q[k]) - wide - 1.0
+        max[k] = std.num.max(p[k], q[k]) + wide + 1.0
+    }
+    ic_host.bodies(0, min, max, mut g.camp.around)
+    let me = if side.player == 0 { 0u64 } else { ic_host.player_body(side.player) }
+    for i in 0..g.camp.around.len() {
+        let b = g.camp.around[i]
+        if b.dead || (side.player != 0 && b.id == me) || !(b.health > 0.0 || g.combat.solid.contains(b.kind)) || ride_body(g.garage, b) { continue }
+        let .Some(t) = box_met(box_of(b), a, z, wide) else { continue }
+        if body_spared(g, side, b) { continue }
+        g.camp.struck.push(GunStruck { t: t, prey: .Someone { who: someone_there(g.folk, 0, b) ?? .Beast { body: b.id } }, body: b.id })
+    }
+    // Those in the air are among them. Each part of a long one is met by itself, as in the original.
+    for i in 0..g.garage.m.len() {
+        if g.garage.m.v[i].dim != 0 { continue }
+        for k in 0..g.garage.stands[i].parts.len() + 1 {
+            let box = if k == 0 { ride_box(g.garage, i) } else { part_clip(g.garage, i, g.garage.stands[i].parts[k - 1].row) }
+            let .Some(t) = box_met(box, a, z, wide) else { continue }
+            if ride_spared(g, side, i) { break }
+            g.camp.struck.push(GunStruck { t: t, prey: .Ride { uid: g.garage.m.v[i].uid }, body: 0 })
+        }
+    }
+    for i in 0..g.combat.drones.all.len() {
+        if g.combat.drones.all[i].d.dim != 0 || (g.combat.drones.all[i].d.owner == side.owner && (side.rocket || side.player == 0)) { continue }
+        let .Some(t) = box_met(g.combat.drones.all[i].d.box(), a, z, wide) else { continue }
+        g.camp.struck.push(GunStruck { t: t, prey: .Drone { id: g.combat.drones.all[i].d.id }, body: 0 })
+    }
+}
+
+/// The nearest of them that has not been taken yet.
+fn Camp.next_struck(mut c: Camp) -> Option<GunStruck> {
+    if c.struck.is_empty() { return .None }
+    let first: u64 = 0
+    for i in 0..c.struck.len() { if c.struck[i].t < c.struck[first].t { first = i } }
+    .Some(c.struck.swap_remove(first) ?? return .None)
+}
+
+fn gun_harms(mut g: Game, s: GunStruck, amount: f32, side: Side, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    match s.prey {
+        .Ride { uid } => ride_harmed(mut g, uid, amount.to_f64(), side),
+        .Air { id } => g.combat.shot_down.push((id, amount, side.player)),
+        .Drone { id } => g.combat.hurt_drone(id, amount, side.player, true, c.ids[0..c.count]),
+        .Someone { who } => {
+            g.combat.struck = true
+            let kind = if side.rocket { "minecraft:explosion" } else { "indcomplex:bullet" }
+            // the hooks for hits and deaths of players cannot reach the game from in here
+            if who is .Player { player } { g.desk.blows.push(Blow { player: player, kind: kind, amount: amount, from: .Nobody, by: side.player }) }
+            else { ic_host.hurt(s.body, kind, amount, side.player) }
+        },
+    }
+}
+
+fn ride_index(g: Game, uid: u32) -> Option<u64> {
+    for i in 0..g.garage.m.len() { if g.garage.m.v[i].uid == uid { return .Some(i) } }
+    .None
+}
+
+/// A vehicle nobody is near has no body and takes nothing.
+fn ride_harmed(mut g: Game, uid: u32, amount: f64, side: Side) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = ride_index(g, uid) else { return }
+    let body = g.garage.stands[i].entity
+    if body == 0 { return }
+    let kind = g.garage.m.v[i].profile.to_u64()
+    // a rocket goes through the hull, whose share `hurt` takes off
+    let harm = if side.rocket { amount / std.num.max(0.1, g.garage.m.t.armor[kind]) } else if g.garage.m.t.ids[kind] == "tank" { amount * TANK_ARMOR } else { amount }
+    let _ = g.garage.hurt(mut g.scene, ic_host.Hurt { target: body, player: side.player, attacker: if side.player == 0 { 0 } else { ic_host.player_body(side.player) },
+        amount: harm })
+}
+
+// ---- guns without a player ----
+
+/// Where the middle of a target is; `.None` once it is dead or gone.
+fn prey_middle(g: Game, p: GunPrey) -> Option<ic_fight.Vec3> needs { marrow.WorldRead } {
+    match p {
+        .Someone { who } => {
+            let t = quarry_now(g, who)?
+            .Some(ic_fight.vec_add3(t.f.at, 0.0, t.f.height * MIDDLE, 0.0))
+        },
+        .Ride { uid } => {
+            let i = ride_index(g, uid)?
+            if g.garage.m.v[i].health <= 0.0 { return .None }
+            .Some(box_middle(ride_box(g.garage, i)))
+        },
+        .Air { id } => {
+            for a in g.combat.aircraft { if a.id == id { return .Some(box_middle(air_box(a))) } }
+            .None
+        },
+        .Drone { .. } => .None,
+    }
+}
+
+fn box_middle(b: ic_fight.ClipBox) -> ic_fight.Vec3 { ic_fight.vec3((b.min_x + b.max_x) / 2.0, b.min_y + (b.max_y - b.min_y) * MIDDLE, (b.min_z + b.max_z) / 2.0) }
+
+/// Whether the gun can hit something there: near enough, in its arc and in sight.
+fn gun_sees(g: Game, i: u64, to: ic_fight.Vec3) -> bool needs { marrow.WorldRead } {
+    let m = gun_muzzle(g.camp.war.book.guns[i].at)
+    let range = g.combat.rules.t.fortify_guns[g.camp.war.book.guns[i].kind.row()].range.to_f64()
+    let way = ic_fight.vec_sub(to, m)
+    ic_fight.vec_len_sqr(way) <= range * range && g.camp.war.book.guns[i].reaches(g.combat.rules.t, way) && !clip_blocks(0, m, to).hit
+}
+
+/// Whether a vehicle is one for this gun: of raiders, or of an army that hates the owner. Bullets bounce off a tank, and a
+/// Spike left to itself lets what flies alone.
+fn gun_minds(g: Game, i: u64, v: u64) -> bool needs { marrow.WorldRead } {
+    if g.garage.stands[v].entity == 0 || g.garage.m.v[v].dim != 0 { return false }
+    let e = g.camp.war.book.guns[i]
+    let kind = g.garage.m.v[v].profile.to_u64()
+    if !e.kind.launches() && g.garage.m.t.ids[kind] == "tank" { return false }
+    if e.kind == .Spike && e.gunner == .Nobody && g.garage.m.t.hot[kind].kind >= 2 {
+        let at = ic_fight.vec3(g.garage.m.v[v].x, g.garage.m.v[v].y + 0.1, g.garage.m.v[v].z)
+        if !clip_blocks(0, at, ic_fight.vec_add3(at, 0.0, -0.6, 0.0)).hit { return false }
+    }
+    g.camp.foe_rides.contains(g.garage.m.v[v].uid) || ride_hates(g, e, v)
+}
+
+/// While the owner of the gun is here: an army's vehicle whose nation hates them, or a manned tank that would shoot at them.
+fn ride_hates(g: Game, e: ic_war.Emplaced, v: u64) -> bool needs { marrow.WorldRead } {
+    if g.garage.m.v[v].extra.faction == "" { return false }
+    let .Some(r) = g.garage.rider_of(e.owner) else { return false }
+    let army = g.garage.stands[v].crew.on && g.garage.is_armys(v)
+    let hated = g.lands.realm.standing(g.lands.t, e.owner, g.garage.m.v[v].extra.faction) <= HATED
+    if army && hated { return true }
+    if g.garage.m.t.ids[g.garage.m.v[v].profile.to_u64()] != "tank" || !(army || g.garage.m.v[v].extra.passengers.len() > 0) { return false }
+    if !ic_host.plays_along(r.id) || g.lands.realm.rule_is_spared(e.owner, g.lands.realm.now) || ride_spared(g, Side { owner: e.owner, at: e.at, player: 0, rocket: e.kind.launches() }, v) { return false }
+    if hated { return true }
+    for a in g.garage.stands[v].crew.angry { if army && a.0 == e.owner && g.clock < a.1 { return true } }
+    false
+}
+
+/// The nearest foe it can hit: vehicles, whoever goes for the owner or the owner's guards, and monsters. A launcher takes a
+/// vehicle first, a TOW and a Spike nothing else.
+fn gun_finds(mut g: Game, i: u64) -> Option<GunPrey> needs { marrow.WorldRead } {
+    let (kind, owner) = (g.camp.war.book.guns[i].kind, g.camp.war.book.guns[i].owner)
+    let m = gun_muzzle(g.camp.war.book.guns[i].at)
+    let range = g.combat.rules.t.fortify_guns[kind.row()].range.to_f64()
+    let best: Option<GunPrey> = .None
+    let near = range * range + 1.0
+    for v in 0..g.garage.m.len() {
+        if !gun_minds(g, i, v) { continue }
+        let p: GunPrey = .Ride { uid: g.garage.m.v[v].uid }
+        let .Some(to) = prey_middle(g, p) else { continue }
+        let away = ic_fight.vec_dist_sqr(to, m)
+        if away >= near || !gun_sees(g, i, to) { continue }
+        near = away
+        best = .Some(p)
+    }
+    if kind.for_rides() || (best is .Some(_) && kind.launches()) { return best }
+    ic_host.bodies(0, [m.x - range, m.y - 48.0, m.z - range], [m.x + range, m.y + 48.0, m.z + range], mut g.camp.around)
+    for n in 0..g.camp.around.len() {
+        let b = g.camp.around[n]
+        if !b.hostile || b.dead || b.health <= 0.0 || b.player != 0 { continue }
+        let to = ic_fight.vec_add3(v3(b.at), 0.0, (b.max[1] - b.min[1]) * MIDDLE, 0.0)
+        let away = ic_fight.vec_dist_sqr(to, m)
+        if away >= near || !gun_sees(g, i, to) { continue }
+        near = away
+        best = .Some(.Someone { who: .Beast { body: b.id } })
+    }
+    for n in 0..g.folk.cast.members.len() {
+        if !g.folk.cast.members[n].raider && !(owner != 0 && goes_for(g, n, owner)) { continue }
+        let .Some(t) = person_threat(g.folk, n) else { continue }
+        let to = ic_fight.vec_add3(t.f.at, 0.0, t.f.height * MIDDLE, 0.0)
+        let away = ic_fight.vec_dist_sqr(to, m)
+        if t.dim != 0 || away >= near || !gun_sees(g, i, to) { continue }
+        near = away
+        best = .Some(.Someone { who: t.someone })
+    }
+    best
+}
+
+/// One tick of a gun that a guard mans or that fires on its own.
+fn gun_hunts(mut g: Game, i: u64, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let at = g.camp.war.book.guns[i].at
+    let now = g.lands.realm.now
+    if g.camp.war.book.guns[i].rounds <= 0 || g.camp.war.knocked(at) {
+        g.camp.set_prey(at, .None)
+        return
+    }
+    let prey = g.camp.prey_of(at)
+    if now % 10 == 0 {
+        let holds = match prey { .Some(p) => match prey_middle(g, p) { .Some(to) => gun_sees(g, i, to), .None => false }, .None => false }
+        if prey is .Some(.Ride { uid }) { if ride_index(g, uid) is .Some(v) { holds = holds && gun_minds(g, i, v) } }
+        if !holds { prey = gun_finds(mut g, i) }
+        g.camp.set_prey(at, prey)
+    }
+    let .Some(p) = prey else { return }
+    let .Some(to) = prey_middle(g, p) else {
+        g.camp.set_prey(at, .None)
+        return
+    }
+    let m = gun_muzzle(at)
+    let way = g.camp.war.book.guns[i].kind.hold(ic_fight.vec_sub(to, m))
+    let aimed = g.camp.war.book.guns[i].turn_to(g.combat.rules.t, way)
+    if aimed && g.camp.war.book.guns[i].can_fire(now) { gun_shoots(mut g, i, 0, m, ic_fight.vec_norm(way), c) }
+}
+
+// ---- rockets ----
+
+fn rockets_fly(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let all = std.mem.replace(mut g.camp.flights, [])
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        let f = all[i]
+        let flies = rocket_flies(mut g, mut f, c)
+        all[i] = f
+        if !flies { let _ = all.swap_remove(i) ?? break }
+    }
+    g.camp.flights = move all
+}
+
+/// One tick of a rocket; false when it is no more.
+fn rocket_flies(mut g: Game, mut f: Flight, c: Crowd) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let middle: Option<ic_fight.Vec3> = match f.prey { .Some(p) => prey_middle(g, p), .None => .None }
+    let aim: Option<ic_fight.Vec3> = if f.r.kind == .Tow && f.side.player != 0 { rocket_wire(g, f) } else { match middle { .Some(to) => .Some(f.r.over(to)), .None => .None } }
+    if !f.r.steer(aim) || !ic_host.loaded(0, f.r.at.x, f.r.at.z) {
+        // a blast of no power only takes it off the screens
+        tell_near(c, c.ids[0..c.count], 0, at3(f.r.at), 0, .Blast { id: f.id.to_u32(), power: 0.0, x: f.r.at.x, y: f.r.at.y, z: f.r.at.z })
+        return false
+    }
+    let from = f.r.at
+    let to = ic_fight.vec_add(from, f.r.speed)
+    let wall = clip_blocks(0, from, to)
+    let end = if wall.hit { ic_fight.block_hit_pos(wall) } else { to }
+    shot_meets(mut g, f.side, from, end, 0.3)
+    if g.camp.next_struck() is .Some(s) {
+        rocket_bursts(mut g, f, .Some(s), ic_fight.clip_point_at(from, end, s.t), c)
+        return false
+    }
+    if middle is .Some(at) && ic_fight.vec_dist_sqr(at, from) < CLOSE_BY && f.prey is .Some(p) {
+        rocket_bursts(mut g, f, .Some(GunStruck { t: 0.0, prey: p, body: match p { .Someone { who } => someone_body(g, who), _ => 0 } }), from, c)
+        return false
+    }
+    if wall.hit {
+        rocket_bursts(mut g, f, .None, ic_fight.dmg_off(wall, 0.4), c)
+        return false
+    }
+    f.r.at = to
+    if f.r.kind != .Recoilless { tell_near(c, c.ids[0..c.count], 0, at3(to), 0, f.news()) }
+    true
+}
+
+/// Where the gunner of a TOW looks, as long as they sit at it; with the wire cut it flies straight on.
+fn rocket_wire(g: Game, f: Flight) -> Option<ic_fight.Vec3> needs { marrow.WorldRead } {
+    let i = g.camp.war.gun_at(f.side.at)?
+    let .Player { key } = g.camp.war.book.guns[i].gunner else { return .None }
+    let r = g.garage.rider_of(key)?
+    let a = ic_host.aim(f.side.player)?
+    if r.id != f.side.player || !a.alive { return .None }
+    .Some(f.r.wire(v3(a.eye), gun_look_way(g, i)))
+}
+
+/// The entity of somebody, 0 when they have none.
+fn someone_body(g: Game, who: Someone) -> u64 {
+    match who {
+        .Beast { body } => body,
+        .Player { player } => ic_host.player_body(player),
+        .Person { id, .. } => {
+            for a in g.folk.actors { if a.id == id { return a.entity } }
+            0
+        },
+    }
+}
+
+/// It goes off: what it struck takes the most of it, and nobody who belongs to the gun takes any. It breaks no blocks.
+fn rocket_bursts(mut g: Game, f: Flight, struck: Option<GunStruck>, at: ic_fight.Vec3, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let k = f.r.kind.row()
+    if struck is .Some(s) {
+        let damage = g.combat.rules.t.fortify_guns[k].damage
+        let ride = s.prey is .Ride { .. } || s.prey is .Air { .. }
+        if s.body != 0 || !(s.prey is .Someone { .. }) { gun_harms(mut g, s, ic_fight.rocket_hit_damage(g.combat.rules.t.fortify_guns[k].kind, damage, ride, 1.0), f.side, c) }
+    }
+    let power = ic_fight.rocket_blast_radius(g.combat.rules.t.fortify_guns[k].kind)
+    let far = (power * 2.0).to_f64() + 1.0
+    ic_host.bodies(0, [at.x - far, at.y - far, at.z - far], [at.x + far, at.y + far, at.z + far], mut g.camp.around)
+    g.combat.exempt.clear()
+    if struck is .Some(s) { g.combat.exempt.push(s.body) }
+    for i in 0..g.camp.around.len() {
+        let b = g.camp.around[i]
+        if body_spared(g, f.side, b) { g.combat.exempt.push(b.id) }
+    }
+    g.combat.blast(g.clock, 0, at, power, false, f.side.player, false, .Neutral)
+    g.combat.exempt.clear()
+    tell_near(c, c.ids[0..c.count], 0, at3(at), 0, .Blast { id: f.id.to_u32(), power: power, x: at.x, y: at.y, z: at.z })
+    g.combat.blast_drones(0, at, power, f.side.player, c.ids[0..c.count])
+}

@@ -1,0 +1,614 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Forts in the world: the land is measured a chunk a tick while somebody plans, Bastion Works' crew puts the pieces up, and
+// gates open for whoever belongs there. What may stand where, prices and blocks are ic_war's.
+
+const DEFENSES: str = "Defenses"
+/// How far round the land is looked at too: gates need their way out.
+const ROUND_LAND: i64 = 16
+/// Around a chunk while it is measured, for walls and trees on its edge.
+const EDGE: i64 = 4
+const FORT_SAY: str = "Bastion Works"
+/// A gate opens this near, up to 2 blocks above or below it, and stays shut with a raider this near.
+const GATE_NEAR: f64 = 8.0
+const GATE_RAIDER: f64 = 16.0
+
+/// Where bare rock is rock: in hills, badlands or where snow lies.
+@derive(Copy, Eq)
+enum Climate { Any, Hills, Badlands, Cold }
+
+/// One player planning a fort.
+struct FortDesk {
+    look: ic_war.FortLook
+    /// Their lands, by deed, and those that belong together with the one that is picked.
+    deeds: Vec<u64>, lots: Vec<ic_war.Lot>
+    survey: ic_war.Survey
+    /// Chunks still to measure, and how many there were.
+    waits: Vec<(i64, i64)>, all: u64
+    land: Option<ic_war.FortLand>
+}
+
+/// The world as fort crews know it.
+pub struct Forts {
+    desks: Vec<FortDesk>
+    /// Goes up with everything that is built or taken down.
+    version: u64
+    sorts: Map<u32, (ic_war.Earth, Climate)>
+    /// By order: the game's numbers for its palette.
+    numbers: Map<u64, Vec<u32>>
+    box: Vec<u32>
+}
+
+fn Forts.new() -> Forts { Forts { desks: [], version: 0, sorts: Map.new(), numbers: Map.new(), box: [] } }
+
+// ---- the ground ----
+
+const LOOSE_THINGS: [str; 4] = ["minecraft:cactus", "minecraft:sugar_cane", "minecraft:bamboo", "minecraft:snow"]
+const BANDS: [str; 7] = ["minecraft:terracotta", "minecraft:white_terracotta", "minecraft:orange_terracotta", "minecraft:yellow_terracotta", "minecraft:brown_terracotta", "minecraft:red_terracotta", "minecraft:light_gray_terracotta"]
+const HILLS: [str; 10] = ["meadow", "cherry_grove", "frozen_peaks", "jagged_peaks", "stony_peaks", "snowy_slopes", "windswept_hills", "windswept_forest", "windswept_gravelly_hills", "stony_shore"]
+const COLD: [str; 10] = ["snowy_plains", "ice_spikes", "snowy_taiga", "snowy_beach", "grove", "snowy_slopes", "jagged_peaks", "frozen_peaks", "frozen_river", "frozen_ocean"]
+
+/// What a state is to a crew, and in which climate it is bare rock instead.
+fn earth_sort(state: u32) -> (ic_war.Earth, Climate) needs { marrow.Data, marrow.WorldRead } {
+    if state == ic_host.UNLOADED { return (.Other, .Any) }
+    let m = ic_host.matter(state)
+    if m.air { return (.Open, .Any) }
+    if m.holds { return (.Other, .Any) }
+    let name = ic_host.state_name(state)
+    let block = bare_state(name)
+    if block.ends_with("leaves") { return (if name.contains("persistent=true") { .Other } else { .Leaf }, .Any) }
+    if ic_host.has_tag(block, "minecraft:logs") { return (if block.ends_with("_log") && !block.contains(":stripped") { .Log } else { .Other }, .Any) }
+    if m.fluid && m.loose { return (.Water, .Any) }
+    if m.loose || LOOSE_THINGS.any({ b => b == block }) || ic_host.has_tag(block, "minecraft:flowers") || ic_host.has_tag(block, "minecraft:saplings") { return (.Open, .Any) }
+    for tag in ["minecraft:substrate_overworld", "minecraft:sand"] { if ic_host.has_tag(block, tag) { return (.Soil, .Any) } }
+    if BANDS.any({ b => b == block }) { return (.Other, .Badlands) }
+    if block == "minecraft:snow_block" || block == "minecraft:ice" || block == "minecraft:packed_ice" { return (.Stone, .Cold) }
+    if block == "minecraft:sandstone" || block == "minecraft:red_sandstone" { return (.Stone, .Badlands) }
+    if ic_host.has_tag(block, "minecraft:base_stone_overworld") || ic_host.has_tag(block, "c:ores") || block == "minecraft:gravel" || block == "minecraft:clay" || block == "minecraft:calcite" { return (.Stone, .Hills) }
+    (.Other, .Any)
+}
+
+/// Which climates a biome has.
+fn climate_of(biome: str) -> [bool; 4] {
+    let name = biome.replace("minecraft:", "")
+    [false, HILLS.any({ b => b == name }), name.contains("badlands"), COLD.any({ b => b == name })]
+}
+
+fn earth_here(sorts: Map<u32, (ic_war.Earth, Climate)>, state: u32, climate: [bool; 4]) -> ic_war.Earth {
+    let .Some((e, c)) = sorts.lookup(state) else { return .Other }
+    let rock = match c { .Any => false, .Hills => climate[1], .Badlands => climate[2], .Cold => climate[3] }
+    if rock { .Rock } else { e }
+}
+
+/// Learns what the states of the last box are.
+fn Forts.learn(mut f: Forts) needs { marrow.Data, marrow.WorldRead } {
+    let last = ic_host.UNLOADED
+    for i in 0..f.box.len() {
+        let state = f.box[i]
+        if state == last { continue }
+        last = state
+        if !f.sorts.contains(state) { f.sorts.insert(state, earth_sort(state)) }
+    }
+}
+
+/// Measures one chunk of the land that desk `d` plans on.
+fn measure_chunk(mut g: Game, d: u64, cx: i64, cz: i64) needs { marrow.Data, marrow.WorldRead } {
+    let (x0, z0, side) = (cx * 16 - EDGE, cz * 16 - EDGE, 16 + 2 * EDGE)
+    let tops: [i64; 256] = [0; 256]
+    let low: i64 = i64.MAX
+    let high: i64 = i64.MIN
+    for i in 0..256u64 {
+        let (x, z) = (cx * 16 + (i % 16).to_i64(), cz * 16 + (i / 16).to_i64())
+        tops[i] = (ic_host.ground_top(0, x.to_i32(), z.to_i32()) ?? -64).to_i64()
+        low = std.num.min(low, tops[i])
+        high = std.num.max(high, tops[i])
+    }
+    low = std.num.max(-64, low - 26)
+    high = std.num.min(WAR_TOP.to_i64(), high + 18)
+    let tall = high - low + 1
+    g.camp.forts.box = Vec.filled<u32>((side * side * tall).to_u64(), ic_host.UNLOADED)
+    let all = g.camp.forts.box.len()
+    let _ = ic_host.blocks(0, x0, low, z0, side.to_u64(), tall.to_u64(), side.to_u64(), mut g.camp.forts.box[0..all])
+    g.camp.forts.learn()
+    let climate = climate_of(ic_host.biome_name(0, (cx * 16 + 8).to_i32(), tops[136].to_i32() + 1, (cz * 16 + 8).to_i32()))
+    let kinds = Vec.filled<ic_war.Earth>(all, .Other)
+    for i in 0..all { kinds[i] = earth_here(g.camp.forts.sorts, g.camp.forts.box[i], climate) }
+    // fort blocks that still are what the crew put there
+    for (q, o, n) in g.camp.war.fort_recorded(g.camp.forts.desks[d].lots) {
+        let (a, b, c) = (q.x - x0, q.y - low, q.z - z0)
+        if a < 0 || b < 0 || c < 0 || a >= side || b >= tall || c >= side { continue }
+        let i = ((b * side + c) * side + a).to_u64()
+        if bare_state(ic_host.state_name(g.camp.forts.box[i])) == bare_state(g.camp.war.book.forts[o].palette[n.to_u64()]) { kinds[i] = .Fort }
+    }
+    // so are fences that came with a campus
+    let firms = firms_there(g, ic_site.Area { x0: cx * 16, z0: cz * 16, x1: cx * 16 + 15, z1: cz * 16 + 15 })
+    if firms.fences.len() > 0 {
+        for i in 0..all {
+            let n = i.to_i64() % (side * side)
+            if kinds[i] == .Other && firms.fences.any({ a => a.has(x0 + n % side, z0 + n / side) }) && is_fence_stuff(g.camp.forts.box[i]) { kinds[i] = .Fort }
+        }
+    }
+    let (x1, z1) = (g.camp.forts.desks[d].survey.x0, g.camp.forts.desks[d].survey.z0)
+    let (w, deep) = (g.camp.forts.desks[d].survey.w, g.camp.forts.desks[d].survey.d)
+    for i in 0..256u64 {
+        let (x, z) = (cx * 16 + (i % 16).to_i64(), cz * 16 + (i / 16).to_i64())
+        if x < x1 || z < z1 || x >= x1 + w || z >= z1 + deep { continue }
+        let known: ic_war.Bar = if firms.works.any({ a => a.has(x, z) }) { .Busy } else if fort_armed(g, x, z) { .Armed } else { .Free }
+        if known == .Free {
+            let name = if firms.walls[i] { "builders' wall" } else { "" }
+            for h in firms.houses { if h.0.has(x, z) { name = h.1.clone() } }
+            if name != "" { known = .Building(g.camp.forts.desks[d].survey.name_of(name)) }
+        }
+        g.camp.forts.desks[d].survey.columns[((z - z1) * w + x - x1).to_u64()] = ic_war.measure(x, z, tops[i], known, { a, b, c => earth_in_box(kinds, a - x0, b - low, c - z0, side, tall) })
+    }
+}
+
+fn earth_in_box(kinds: Vec<ic_war.Earth>, a: i64, b: i64, c: i64, side: i64, tall: i64) -> ic_war.Earth {
+    if a < 0 || c < 0 || a >= side || c >= side || b >= tall { return .Open }
+    if b < 0 { return .Stone }
+    kinds[((b * side + c) * side + a).to_u64()]
+}
+
+/// What the builders have to do with a chunk: where a crew works or is ordered, their houses by name, and the columns of
+/// their walls.
+struct Firmed { works: Vec<ic_site.Area>, houses: Vec<(ic_site.Area, str)>, walls: Vec<bool>, fences: Vec<ic_site.Area> }
+
+fn firms_there(g: Game, chunk: ic_site.Area) -> Firmed {
+    let out = Firmed { works: [], houses: [], walls: Vec.filled<bool>(256, false), fences: [] }
+    for o in g.campus.orders { if o.is_open() && o.area.meets(chunk) { out.works.push(o.area) } }
+    for j in g.build.firms.jobs {
+        if !j.area.meets(chunk) { continue }
+        if j.what == CAMPUS_FENCE { out.fences.push(j.area) }
+        else if !j.done { out.works.push(j.area) }
+        else if !j.is_wall() { out.houses.push((j.area, j.what.replace("_", " "))) }
+        else if rebuilt(g.build.firms.book, j, j.tier) is .Some(p) {
+            for i in 0..p.cells.len() {
+                let n = i.to_i64()
+                let (x, z) = (p.low.x + n % p.wide, p.low.z + n / p.wide % p.deep)
+                if p.cells[i] != ic_build.NOTHING && chunk.has(x, z) { out.walls[((z - chunk.z0) * 16 + x - chunk.x0).to_u64()] = true }
+            }
+        }
+    }
+    out
+}
+
+const CAMPUS_FENCE: str = "campus_fence"
+const CAMERA_BLOCK: str = "indcomplex:security_camera"
+
+/// A fort crew may build over the fence of a campus.
+fn on_fence(g: Game, x: i64, z: i64) -> bool { g.build.firms.jobs.any({ j => j.what == CAMPUS_FENCE && j.area.has(x, z) }) }
+
+fn is_fence_stuff(state: u32) -> bool needs { marrow.WorldRead } {
+    let name = bare_state(ic_host.state_name(state))
+    ic_build.STUFF.to_vec().any({ s => s == name })
+}
+
+/// A sentry or a mounted gun stands in this column.
+fn fort_armed(g: Game, x: i64, z: i64) -> bool {
+    if g.camp.war.book.guns.any({ e => e.at.x == x && e.at.z == z }) { return true }
+    g.combat.posts.all.any({ o => o.s.dim == 0 && o.s.x.to_i64() == x && o.s.z.to_i64() == z })
+}
+
+// ---- planning ----
+
+/// A deed with everybody who may build on it.
+fn fort_lot(g: Game, deed: u64) -> ic_war.Lot {
+    let shared: Vec<u64> = []
+    for p in g.realty.land.deeds[deed].partners { shared.push(p.key) }
+    let company = g.realty.land.deeds[deed].company.clone()
+    let owner = g.realty.land.deeds[deed].owner.key
+    for b in g.trade.market.biz.list {
+        let ours = if company != "" { b.id == company } else { b.role(owner) >= 0 }
+        if ours { for m in b.members { shared.push(m.u) } }
+    }
+    ic_war.Lot { area: g.realty.land.deeds[deed].area, owner: owner, shared: shared }
+}
+
+fn Forts.desk(f: Forts, key: u64) -> Option<u64> {
+    for i in 0..f.desks.len() { if f.desks[i].look.player == key { return .Some(i) } }
+    .None
+}
+
+/// Whether a player in the overworld has land that a fort can stand on.
+fn fort_ground(g: Game, player: u32) -> bool needs { marrow.WorldRead } {
+    let (.Some(r), .Some(key)) = (ic_host.server_player_pose(player), g.trade.accounts.lookup(player)) else { return false }
+    let who = who_is(g, player, key)
+    r.0 == 0 && g.realty.land.deeds.any({ d => !(d.what is .Lot { .. }) && d.shared_with(who) })
+}
+
+/// A desk for a player who opens the app, at the land they stand on or else their first.
+fn fort_open(mut g: Game, player: u32, key: u64) needs { marrow.WorldRead } {
+    let who = who_is(g, player, key)
+    let deeds: Vec<u64> = []
+    for i in 0..g.realty.land.deeds.len() { if !(g.realty.land.deeds[i].what is .Lot { .. }) && g.realty.land.deeds[i].shared_with(who) { deeds.push(i) } }
+    let look = match g.camp.forts.desk(key) { .Some(i) => g.camp.forts.desks[i].look.clone(), .None => ic_war.FortLook.new(key) }
+    if look.land >= deeds.len() { look.land = 0 }
+    if ic_host.server_player_pose(player) is .Some((_dim, x, _y, z, _yaw)) {
+        for i in 0..deeds.len() {
+            if look.land == i || !g.realty.land.deeds[deeds[i]].area.has(whole(x), whole(z)) { continue }
+            look.land = i
+            look.start_over()
+            break
+        }
+    }
+    g.camp.forts.desks.retain({ d => d.look.player != key })
+    g.camp.forts.desks.push(FortDesk { look: look, deeds: deeds, lots: [], survey: ic_war.Survey { x0: 0, z0: 0, w: 0, d: 0, columns: [], names: [] }, waits: [], all: 0, land: .None })
+    let at = g.camp.forts.desks.len() - 1
+    fort_measure(mut g, at)
+}
+
+/// Starts to measure the land that is picked, with all of the player's land that lies against it.
+fn fort_measure(mut g: Game, d: u64) {
+    let deeds = g.camp.forts.desks[d].deeds.clone()
+    let pick = g.camp.forts.desks[d].look.land
+    g.camp.forts.desks[d].land = .None
+    g.camp.forts.desks[d].waits = []
+    if pick >= deeds.len() { return }
+    let joined: Vec<u64> = [deeds[pick]]
+    let i: u64 = 0
+    while i < joined.len() {
+        let near = g.realty.land.deeds[joined[i]].area.grow(1)
+        for b in deeds { if !joined.contains(b) && near.meets(g.realty.land.deeds[b].area) { joined.push(b) } }
+        i += 1
+    }
+    let lots: Vec<ic_war.Lot> = []
+    for b in joined { lots.push(fort_lot(g, b)) }
+    let all = lots[0].area
+    for l in lots { all = ic_site.Area { x0: std.num.min(all.x0, l.area.x0), z0: std.num.min(all.z0, l.area.z0), x1: std.num.max(all.x1, l.area.x1), z1: std.num.max(all.z1, l.area.z1) } }
+    all = all.grow(ROUND_LAND)
+    let waits: Vec<(i64, i64)> = []
+    for cx in all.x0 >> 4..(all.x1 >> 4) + 1 {
+        for cz in all.z0 >> 4..(all.z1 >> 4) + 1 {
+            let chunk = ic_site.Area { x0: cx * 16, z0: cz * 16, x1: cx * 16 + 15, z1: cz * 16 + 15 }
+            if lots.any({ l => l.area.grow(ROUND_LAND).meets(chunk) }) { waits.push((cx, cz)) }
+        }
+    }
+    let nothing = ic_war.Column { bed: -1000, water: 0, bar: .Free }
+    g.camp.forts.desks[d].survey = ic_war.Survey { x0: all.x0, z0: all.z0, w: all.width(), d: all.depth(), columns: Vec.filled<ic_war.Column>((all.width() * all.depth()).to_u64(), nothing), names: [] }
+    g.camp.forts.desks[d].all = waits.len()
+    g.camp.forts.desks[d].waits = waits
+    g.camp.forts.desks[d].lots = lots
+}
+
+/// The plan of the land once it is measured.
+fn fort_ready(mut g: Game, d: u64) {
+    let land = g.camp.war.fort_land(g.camp.forts.desks[d].lots, g.camp.forts.desks[d].look.depth, g.camp.forts.desks[d].look.player, g.camp.forts.desks[d].survey)
+    g.camp.forts.desks[d].land = .Some(land)
+}
+
+fn fort_page(mut g: Game, player: u32, key: u64, tab: u32) -> ic_ui.Page needs { marrow.WorldRead } {
+    if tab == 1 {
+        let b = war_boss(mut g, player, key)
+        let day = market_day(g)
+        let wares: Vec<ic_war.FortWare> = []
+        if g.camp.war.has_fort_post(key) { wares = ic_war.fort_wares(mut g.trade.market, day) }
+        return g.camp.war.page_fort_people(b, wares, g.trade.market.balance(key))
+    }
+    if g.camp.forts.desk(key) is .None { fort_open(mut g, player, key) }
+    let d = g.camp.forts.desk(key) ?? 0
+    let wait = ic_ui.Page.new(DEFENSES)
+    wait.tabs = ["Walls", "People"]
+    if g.camp.forts.desks[d].deeds.is_empty() {
+        wait.text("You need deed land before anything can be defended. Buy a lot in the Buy land app.", .Muted)
+        return wait
+    }
+    if g.camp.forts.desks[d].land is .None {
+        let all = g.camp.forts.desks[d].all.to_i64()
+        let far = g.camp.forts.desks[d].waits.any({ c => !ic_host.is_loaded(0, (c.0 * 16).to_i32(), (c.1 * 16).to_i32()) })
+        wait.text("The builders measure your land.", .Plain)
+        wait.bar("Measured", all - g.camp.forts.desks[d].waits.len().to_i64(), all, .Good)
+        if far { wait.text("Part of it is not loaded. Go there: they measure while you are near.", .Warn) }
+        return wait
+    }
+    let names: Vec<str> = []
+    let many = g.camp.forts.desks[d].deeds.len()
+    for i in 0..many {
+        let a = g.realty.land.deeds[g.camp.forts.desks[d].deeds[i]].area
+        names.push("Land ${i + 1} of $many, ${a.width()} x ${a.depth()}")
+    }
+    let (x, z) = fort_stands_at(player)
+    let .Some(land) = g.camp.forts.desks[d].land else { return wait }
+    g.camp.war.page_fort(land, g.camp.forts.desks[d].look, names, x, z, g.trade.market.balance(key))
+}
+
+fn fort_stands_at(player: u32) -> (f64, f64) needs { marrow.WorldRead } {
+    match ic_host.server_player_pose(player) { .Some((_dim, x, _y, z, _yaw)) => (x, z), .None => (0.0f64, 0.0f64) }
+}
+
+fn fort_act(mut g: Game, player: u32, key: u64, act: ic_ui.Action) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    match act.verb {
+        ic_war.DO_GUEST_ADD => return g.camp.war.guest_add(key, act.text.trim()),
+        ic_war.DO_GUEST_DEL => return if act.a < 0 { "" } else { g.camp.war.guest_del(key, act.a.to_u64()) },
+        ic_war.DO_FORT_HAND => {
+            g.go(player, View { area: .Build, kind: BUILDERS, tab: 1, anchored: false })
+            return ""
+        },
+        ic_war.DO_FORT_POST => return g.camp.war.post_all(key),
+        ic_war.DO_FORT_MAN => return g.camp.war.man_all(key),
+        ic_war.DO_FORT_HIRE => {
+            let b = war_boss(mut g, player, key)
+            war_places(mut g, player, key, b)
+            let day = market_day(g)
+            return g.camp.war.fort_hire(b, act.a, mut g.trade.market, day)
+        },
+        ic_war.DO_FORT_BUY => {
+            let day = market_day(g)
+            let (item, said) = g.camp.war.fort_buy(key, act.a, act.b, mut g.trade.market, day)
+            if item != "" { g.trade.give(player, ic_market.Gift { item: item, count: 1, piece: ic_market.Piece {} }) }
+            return said
+        },
+        ic_war.DO_FORT_CANCEL => {
+            let .Some(o) = g.camp.war.fort_running(key) else { return "That order is already finished." }
+            if g.camp.war.book.forts[o].id.to_i64() != act.a { return "That order is already finished." }
+            let back = fort_stop(mut g, o, "order cancelled")
+            return "Cancelled. ${ic_core.money(back)} paid back."
+        },
+        _ => {},
+    }
+    let .Some(d) = g.camp.forts.desk(key) else { return "" }
+    if g.camp.forts.desks[d].land is .None { return "" }
+    if act.verb == ic_war.DO_FORT_ORDER { return fort_order(mut g, key, d, act.a) }
+    let (x, z) = fort_stands_at(player)
+    let (was, depth) = (g.camp.forts.desks[d].look.land, g.camp.forts.desks[d].look.depth)
+    let deeds = g.camp.forts.desks[d].deeds.len()
+    let look = g.camp.forts.desks[d].look.clone()
+    let .Some(land) = g.camp.forts.desks[d].land else { return "" }
+    let said = look.click(land, act, deeds, x, z)
+    g.camp.forts.desks[d].look = look
+    g.camp.forts.desks[d].look.credit = match fort_quote(g, key, d) { .Some(deal) => deal.credit, .None => 0 }
+    if g.camp.forts.desks[d].look.land != was { fort_measure(mut g, d) }
+    else if g.camp.forts.desks[d].look.depth != depth { fort_ready(mut g, d) }
+    said
+}
+
+/// What the plan costs and changes; `.None` when no old work is under it, as then the prices alone say it.
+fn fort_quote(g: Game, key: u64, d: u64) -> Option<ic_war.FortDeal> needs { marrow.Data, marrow.WorldRead } {
+    let .Some(land) = g.camp.forts.desks[d].land else { return .None }
+    if !g.camp.forts.desks[d].look.picks.any({ k => land.built(k.cell) != .Nothing }) { return .None }
+    fort_deal_now(g, key, d)
+}
+
+fn fort_deal_now(g: Game, key: u64, d: u64) -> Option<ic_war.FortDeal> needs { marrow.Data, marrow.WorldRead } {
+    let picks = g.camp.forts.desks[d].look.picks.clone()
+    let .Some(land) = g.camp.forts.desks[d].land else { return .None }
+    let climate = climate_of(ic_host.biome_name(0, (land.survey.x0 + land.survey.w / 2).to_i32(), 80, (land.survey.z0 + land.survey.d / 2).to_i32()))
+    .Some(g.camp.war.fort_deal(land, picks, key, { i => fort_busy(g, i) }, { q, state => fort_look(g, land.survey, climate, q, state) }))
+}
+
+/// Orders what is planned, for the total the player saw.
+fn fort_order(mut g: Game, key: u64, d: u64, seen: i64) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(deal) = fort_deal_now(g, key, d) else { return "" }
+    if deal.why != "" { return deal.why.clone() }
+    if deal.total() != seen {
+        g.camp.forts.desks[d].look.credit = deal.credit
+        return "The price changed. Look at the new total and press Order again."
+    }
+    let day = market_day(g)
+    let payer = match g.trade.market.payer(key) { .Some(at) => g.trade.market.biz.list[at].id.clone(), .None => "" }
+    if deal.price > 0 && !g.trade.market.charge(key, deal.price, "$FORT_SAY: defenses", day) { return "That costs ${ic_core.money(deal.price)}. You can't afford it." }
+    let spots: Map<ic_war.Spot, bool> = Map.new()
+    if deal.order is .Some(o) { for i in o.items { for q in i.spots { spots.insert(q, true) } } }
+    // what is built over needs no repair
+    g.camp.war.walls_sweep({ _owner, i => spots.contains(i.at) || deal.down.contains(i.at) }, mut g.trade.market, day)
+    let taken = "$FORT_SAY: old work taken down"
+    for (who, company, sum) in deal.back { fort_back(mut g, who, company, sum, taken) }
+    for q in deal.down {
+        ic_host.put_state(0, q.x.to_i32(), q.y.to_i32(), q.z.to_i32(), 0)
+        g.combat.fixtures.camera_off(mut g.scene, ic_fight.Spot { dim: 0, x: q.x.to_i32(), y: q.y.to_i32(), z: q.z.to_i32() })
+    }
+    for (q, state) in deal.restore { ic_host.put_state(0, q.x.to_i32(), q.y.to_i32(), q.z.to_i32(), ic_host.state_like(state) ?? 0) }
+    g.camp.war.fort_start(deal, payer)
+    g.camp.forts.version += 1
+    g.camp.forts.desks[d].look.start_over()
+    fort_ready(mut g, d)
+    if deal.total() >= 0 { "Ordered. Bastion Works starts now." } else { "Done. You got ${ic_core.money(0 - deal.total())} back." }
+}
+
+/// Why an old piece has to stay: a gun on it, or something in it.
+fn fort_busy(g: Game, i: ic_war.FortWork) -> str needs { marrow.WorldRead } {
+    if i.spots.is_empty() { return "" }
+    let (low, high) = corners(i.spots)
+    let gun = g.camp.war.book.guns.any({ e => is_over(e.at, low, high) })
+        || g.combat.posts.all.any({ o => o.s.dim == 0 && is_over(post_spot(o.s), low, high) })
+    if gun { return "Take your gun down before changing this spot." }
+    if g.camp.war.book.dumps.any({ p => i.spots.contains(p.at) && !p.stock.is_empty() }) { return "Empty the ammo dump first." }
+    for b in ic_host.containers_in(0, low.x.to_i32(), low.y.to_i32(), low.z.to_i32(), high.x.to_i32(), high.y.to_i32(), high.z.to_i32()) {
+        for s in 0..STORAGE_SLOTS { if ic_host.storage_get(0, b.x, b.y, b.z, s).count > 0 { return "Empty the container there first." } }
+    }
+    ""
+}
+
+fn corners(all: Vec<ic_war.Spot>) -> (ic_war.Spot, ic_war.Spot) {
+    let (low, high) = (all[0], all[0])
+    for s in all {
+        low = ic_war.Spot { x: std.num.min(low.x, s.x), y: std.num.min(low.y, s.y), z: std.num.min(low.z, s.z) }
+        high = ic_war.Spot { x: std.num.max(high.x, s.x), y: std.num.max(high.y, s.y), z: std.num.max(high.z, s.z) }
+    }
+    (low, high)
+}
+
+fn is_over(s: ic_war.Spot, low: ic_war.Spot, high: ic_war.Spot) -> bool {
+    s.x >= low.x && s.x <= high.x && s.y >= low.y && s.y <= high.y + 3 && s.z >= low.z && s.z <= high.z
+}
+
+/// How a block looks to the crew. Ground is known by the height that was measured there.
+fn fort_look(g: Game, land: ic_war.Survey, climate: [bool; 4], q: ic_war.Spot, state: str) -> ic_war.Seen needs { marrow.Data, marrow.WorldRead } {
+    let now = ic_host.get_block(0, q.x.to_i32(), q.y.to_i32(), q.z.to_i32())
+    if now == 0 { return ic_war.Seen { air: true, same: state == "minecraft:air", block: false, clear: true } }
+    let clear = match earth_at(g, climate, q.x, q.y, q.z) {
+        .Open | .Water | .Leaf | .Fort => true,
+        .Soil | .Stone | .Rock => q.y <= land.at(q.x, q.z).bed,
+        .Log => ic_war.is_tree(q.x, q.y, q.z, { x, y, z => earth_at(g, climate, x, y, z) }),
+        .Other => on_fence(g, q.x, q.z) && is_fence_stuff(now),
+    }
+    ic_war.Seen { air: false, same: now == (ic_host.state_like(state) ?? 0), block: bare_state(ic_host.state_name(now)) == bare_state(state), clear: clear }
+}
+
+fn earth_at(g: Game, climate: [bool; 4], x: i64, y: i64, z: i64) -> ic_war.Earth needs { marrow.Data, marrow.WorldRead } {
+    let state = ic_host.get_block(0, x.to_i32(), y.to_i32(), z.to_i32())
+    if g.camp.forts.sorts.contains(state) { return earth_here(g.camp.forts.sorts, state, climate) }
+    earth_sort(state).0
+}
+
+// ---- the crew ----
+
+/// Gives money back to the account that paid, whoever pays for this player now. A company that is gone leaves it to them.
+fn fort_back(mut g: Game, who: u64, company: str, sum: i64, why: str) {
+    if sum <= 0 { return }
+    let day = market_day(g)
+    if g.trade.market.biz_find(company) is .Some(at) { g.trade.market.biz_income(at, who, sum, why, day) } else { g.trade.market.pay(who, sum, why, day) }
+}
+
+/// Ends a running order and pays back what is not built.
+fn fort_stop(mut g: Game, o: u64, why: str) -> i64 {
+    let back = g.camp.war.book.forts[o].cancel()
+    let (owner, id, payer) = (g.camp.war.book.forts[o].owner, g.camp.war.book.forts[o].id, g.camp.war.book.forts[o].payer.clone())
+    fort_back(mut g, owner, payer, back, "$FORT_SAY: $why")
+    if g.camp.forts.numbers.contains(id) { let _ = g.camp.forts.numbers.remove(id) }
+    g.camp.forts.version += 1
+    back
+}
+
+fn forts_tick(mut g: Game, c: Crowd) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let version = g.camp.forts.version
+    for o in 0..g.camp.war.book.forts.len() { if g.camp.war.book.forts[o].state == .Building { fort_work(mut g, o) } }
+    if g.lands.realm.now % 10 == 4 { gates_tend(mut g, c) }
+    for d in 0..g.camp.forts.desks.len() {
+        if g.camp.forts.desks[d].waits.is_empty() {
+            // somebody's crew has changed the land they plan on
+            if version != g.camp.forts.version && g.camp.forts.desks[d].land is .Some(_) { fort_ready(mut g, d) }
+            continue
+        }
+        for i in 0..g.camp.forts.desks[d].waits.len() {
+            let (cx, cz) = g.camp.forts.desks[d].waits[i]
+            if !chunk_ringed(cx, cz) { continue }
+            measure_chunk(mut g, d, cx, cz)
+            let _ = g.camp.forts.desks[d].waits.swap_remove(i) ?? return
+            break
+        }
+        if g.camp.forts.desks[d].waits.is_empty() { fort_ready(mut g, d) }
+    }
+}
+
+/// The crew's tick on an order whose ground is here.
+fn fort_work(mut g: Game, o: u64) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let (owner, id, i) = (g.camp.war.book.forts[o].owner, g.camp.war.book.forts[o].id, g.camp.war.book.forts[o].next)
+    let cell = g.camp.war.book.forts[o].items[i].cell
+    let (x, z) = (cell.x * ic_war.CELL + 4, cell.z * ic_war.CELL + 4)
+    if g.lands.realm.now % 20 == 3 {
+        let holds = if g.realty.land.at(x, z) is .Owned { deed } { fort_lot(g, deed).open_to(owner) } else { false }
+        if !holds {
+            let _ = fort_stop(mut g, o, "the land changed hands, order cancelled")
+            g.trade.market.tell(owner, "$FORT_SAY: the land changed hands, order cancelled.")
+            return
+        }
+    }
+    // a piece reaches two cells to every side at most
+    if !chunk_ringed(x >> 4, z >> 4) { return }
+    if !g.camp.forts.numbers.contains(id) { g.camp.forts.numbers.insert(id, g.camp.war.book.forts[o].palette.map({ s => ic_host.state_like(s) ?? 0 })) }
+    let numbers = g.camp.forts.numbers.lookup(id) ?? return
+    for _ in 0..g.camp.war.book.forts[o].due() {
+        let n = g.camp.war.book.forts[o].items[i].placed
+        let q = g.camp.war.book.forts[o].items[i].spots[n]
+        let want = numbers[g.camp.war.book.forts[o].items[i].states[n].to_u64()]
+        let now = ic_host.get_block(0, q.x.to_i32(), q.y.to_i32(), q.z.to_i32())
+        // something placed there since the order stays
+        if now != want && (now == 0 || fort_gives_way(g.camp.war.book.forts[o].palette, now)) { ic_host.put_state(0, q.x.to_i32(), q.y.to_i32(), q.z.to_i32(), want) }
+        g.camp.war.book.forts[o].items[i].placed += 1
+    }
+    if !g.camp.war.book.forts[o].ticked() { return }
+    fort_up(mut g, o, i)
+    g.camp.forts.version += 1
+    if g.camp.war.book.forts[o].state == .Done {
+        if g.camp.forts.numbers.contains(id) { let _ = g.camp.forts.numbers.remove(id) }
+        g.trade.market.tell(owner, "$FORT_SAY: your defenses are finished.")
+    }
+}
+
+/// Nature gives way to a crew, and so do the blocks of the builders themselves.
+fn fort_gives_way(palette: Vec<str>, now: u32) -> bool needs { marrow.Data, marrow.WorldRead } {
+    if earth_sort(now).0 != .Other { return true }
+    let block = bare_state(ic_host.state_name(now))
+    block.starts_with("indcomplex:fort_") || palette.any({ s => bare_state(s) == block })
+}
+
+/// A piece is finished: cameras watch, command post, barracks and dump go to work, if nobody has broken them on the way.
+fn fort_up(mut g: Game, o: u64, i: u64) needs { marrow.WorldRead } {
+    for n in 0..g.camp.war.book.forts[o].items[i].spots.len() {
+        if !g.camp.war.book.forts[o].palette[g.camp.war.book.forts[o].items[i].states[n].to_u64()].starts_with(CAMERA_BLOCK) { continue }
+        let q = g.camp.war.book.forts[o].items[i].spots[n]
+        let at = ic_fight.Spot { dim: 0, x: q.x.to_i32(), y: q.y.to_i32(), z: q.z.to_i32() }
+        if ic_host.block_name(0, at.x, at.y, at.z).starts_with(CAMERA_BLOCK) { g.combat.fixtures.camera_up(at) }
+    }
+    for (kind, at) in g.camp.war.book.forts[o].items[i].marks {
+        if kind != COMMAND_POST && kind != BARRACKS && kind != AMMO_DUMP { continue }
+        if !ic_host.block_name(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32()).starts_with("indcomplex:$kind") { return }
+    }
+    g.camp.war.fort_stands(o, i)
+}
+
+// ---- gates ----
+
+/// Opens the gates of forts for whoever belongs there, and shuts them behind them.
+fn gates_tend(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for o in 0..g.camp.war.book.forts.len() {
+        for i in 0..g.camp.war.book.forts[o].items.len() {
+            if g.camp.war.book.forts[o].items[i].gate.is_empty() || !g.camp.war.book.forts[o].items[i].built { continue }
+            let (low, high) = corners(g.camp.war.book.forts[o].items[i].gate)
+            if !near_somebody(c, low) { continue }
+            let from = (low.x.to_f64(), low.y.to_f64(), low.z.to_f64())
+            let to = (high.x.to_f64() + 1.0, high.y.to_f64() + 1.0, high.z.to_f64() + 1.0)
+            let open = !gate_threatened(g, from, to) && gate_wanted(g, c, from, to)
+            if open == g.camp.war.book.forts[o].items[i].open { continue }
+            // nobody is shut in between the leaves
+            if !open && ic_host.is_taken(0, from, to, 0.0, true) { continue }
+            gate_swing(mut g, o, i, open)
+        }
+    }
+}
+
+fn at_gate(x: f64, y: f64, z: f64, low: (f64, f64, f64), high: (f64, f64, f64), wide: f64, tall: f64) -> bool {
+    x > low.0 - wide - 0.3 && x < high.0 + wide + 0.3 && y > low.1 - tall - 1.8 && y < high.1 + tall && z > low.2 - wide - 0.3 && z < high.2 + wide + 0.3
+}
+
+fn gate_threatened(g: Game, low: (f64, f64, f64), high: (f64, f64, f64)) -> bool {
+    for m in g.folk.cast.members {
+        if !m.raider || m.health <= 0.0 { continue }
+        let .Some(n) = g.folk.crowd.find(m.id) else { continue }
+        let b = g.folk.crowd.bodies[n]
+        if b.dim == 0 && at_gate(b.x, b.y, b.z, low, high, GATE_RAIDER, 6.0) { return true }
+    }
+    false
+}
+
+/// The owner of the land, their partners and guests, and guards of theirs who are on the way. Sold land opens for the new owner.
+fn gate_wanted(g: Game, c: Crowd, low: (f64, f64, f64), high: (f64, f64, f64)) -> bool needs { marrow.WorldRead } {
+    let .Owned { deed } = g.realty.land.at(whole((low.0 + high.0) / 2.0), whole((low.2 + high.2) / 2.0)) else { return false }
+    let lot = fort_lot(g, deed)
+    for n in 0..c.count {
+        if c.dims[n] != 0 || (c.xs[n].to_f64() - low.0).abs() > 32.0 || (c.zs[n].to_f64() - low.2).abs() > 32.0 { continue }
+        let .Some((_dim, x, y, z, _yaw)) = ic_host.server_player_pose(c.ids[n]) else { continue }
+        if !at_gate(x, y, z, low, high, GATE_NEAR, 2.0) || !ic_host.is_alive(c.ids[n]) { continue }
+        let .Some(key) = g.trade.accounts.lookup(c.ids[n]) else { continue }
+        if lot.open_to(key) || g.camp.war.is_guest(lot.owner, g.trade.market.player_name(key)) { return true }
+    }
+    for i in 0..g.camp.war.book.guards.len() {
+        if g.camp.war.book.guards[i].task == .Post || !lot.open_to(g.camp.war.book.guards[i].owner) { continue }
+        let .Some(s) = war_body(g.folk, g.camp.war.book.guards[i].id * 2) else { continue }
+        if at_gate(s.x.to_f64() + 0.5, s.y.to_f64(), s.z.to_f64() + 0.5, low, high, GATE_NEAR, 2.0) { return true }
+    }
+    false
+}
+
+fn gate_swing(mut g: Game, o: u64, i: u64, open: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let gate = g.camp.war.book.forts[o].items[i].gate.clone()
+    for s in gate {
+        let state = g.camp.war.book.forts[o].leaf(i, s)
+        let (x, y, z) = (s.x.to_i32(), s.y.to_i32(), s.z.to_i32())
+        // a leaf that somebody broke or changed stays as it is
+        if open && bare_state(ic_host.block_name(0, x, y, z)) == bare_state(state) { ic_host.put_state(0, x, y, z, 0) }
+        if !open && ic_host.get_block(0, x, y, z) == 0 { ic_host.put_state(0, x, y, z, ic_host.state_like(state) ?? 0) }
+    }
+    g.camp.war.book.forts[o].items[i].open = open
+    ic_host.noise(if open { "minecraft:block.iron_door.open" } else { "minecraft:block.iron_door.close" }, 0, gate[0].x.to_f64(), gate[0].y.to_f64(), gate[0].z.to_f64(), 1.0, 0.7)
+}

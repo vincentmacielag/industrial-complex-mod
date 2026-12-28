@@ -1,0 +1,227 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What fits on a piece of land: every building takes a lot with its sides, the apron and road in front and a gap behind.
+
+/// Edge slope and fence; gap at the sides; truck apron, parking and road in front; gap behind; how far apart spots are tried.
+const lot_edge: i64 = 8
+pub const LOT_SIDE: i64 = 3
+pub const LOT_FRONT: i64 = 18
+pub const LOT_BACK: i64 = 3
+const lot_step: i64 = 4
+/// A launch pad keeps this far from every town.
+const launch_far: f64 = 600.0
+const pad_piece: str = "space_orbit_site"
+
+/// Every kind of facility there is, with the piece of the price list it is.
+const facility_kinds: [(str, str); 19] = [("Small headquarters", "hq_small"), ("Headquarters", "hq_medium"), ("Large headquarters", "hq_large"),
+    ("Machine shop and factory", "factory"), ("Industrial complex", "complex"), ("Warehouse", "estate_warehouse_a"),
+    ("Shipping company yard", "estate_yard"), ("Pharma factory", "med_works"), ("Chip factory", "estate_chip_factory"),
+    ("Chip fab", "chip_fab_shell"), ("Computer factory", "computer_factory"), ("Data center", "data_hall"),
+    ("Command center", "command_center_hall"), ("Rocket factory", "estate_rocket_factory"), ("Mission control", "space_mission_control"),
+    ("Launch pad", "space_orbit_site"), ("Engine test site", "test_site"), ("Jet engine plant", "estate_jet_a"), ("Aircraft plant", "estate_aircraft_a")]
+/// Those that come in four looks, each a piece of its own that ends in a, b, c or d.
+const looked: [str; 3] = ["estate_warehouse_", "estate_jet_", "estate_aircraft_"]
+/// The largest box of each class, turned either way: small, medium, big.
+const classes: [(i64, i64); 3] = [(33, 25), (51, 39), (97, 65)]
+
+/// These two are planned by their walls: steps and canopies reach up to three blocks into the gap around them.
+const by_walls: [(str, i64, i64); 2] = [("factory", 40, 32), ("complex", 64, 48)]
+
+/// `w` and `d` are those of its largest look.
+pub struct Facility { pub label: str, pub piece: str, pub w: i64, pub d: i64 }
+
+pub fn Book.facilities(b: Book) -> Vec<Facility> {
+    let out: Vec<Facility> = []
+    for (label, piece) in facility_kinds {
+        let .Some(i) = b.piece(piece) else { continue }
+        let f = Facility { label: label.clone(), piece: piece.clone(), w: 0, d: 0 }
+        for look in b.pieces[i].looks {
+            let (w, d, _) = b.size(piece, 0, look) ?? continue
+            f.w = std.num.max(f.w, w)
+            f.d = std.num.max(f.d, d)
+        }
+        for (id, w, d) in by_walls { if id == piece {
+            f.w = w
+            f.d = d
+        } }
+        out.push(f)
+    }
+    out
+}
+
+/// The piece that stands for all four looks of a building.
+pub fn first_look_of(piece: str) -> str {
+    for stem in looked { if piece.starts_with(stem) { return "${stem}a" } }
+    piece.clone()
+}
+
+fn Facility.class(f: Facility) -> u64 {
+    let (low, high) = (std.num.min(f.w, f.d), std.num.max(f.w, f.d))
+    for i in 0..classes.len() { if high <= classes[i].0 && low <= classes[i].1 { return i } }
+    classes.len() - 1
+}
+
+// ---- free spots ----
+
+/// The ground a building takes; its front looks south before it is turned `rot` times to the right.
+pub fn lot_of(a: ic_site.Area, rot: i64) -> ic_site.Area {
+    let around: [i64; 4] = [LOT_SIDE; 4]
+    let front = (rot & 3).to_u64()
+    around[front] = LOT_FRONT
+    around[(front + 2) % 4] = LOT_BACK
+    ic_site.Area { x0: a.x0 - around[1], z0: a.z0 - around[2], x1: a.x1 + around[3], z1: a.z1 + around[0] }
+}
+
+pub fn bounds(land: Vec<ic_site.Area>) -> ic_site.Area {
+    let b = land[0]
+    for a in land {
+        b = ic_site.Area { x0: std.num.min(b.x0, a.x0), z0: std.num.min(b.z0, a.z0), x1: std.num.max(b.x1, a.x1), z1: std.num.max(b.z1, a.z1) }
+    }
+    b
+}
+
+/// Whether pieces of land that do not overlap cover the whole area.
+pub fn covers(land: Vec<ic_site.Area>, a: ic_site.Area) -> bool {
+    let have: i64 = 0
+    for l in land {
+        let w = std.num.min(l.x1, a.x1) - std.num.max(l.x0, a.x0) + 1
+        let d = std.num.min(l.z1, a.z1) - std.num.max(l.z0, a.z0) + 1
+        if w > 0 && d > 0 { have += w * d }
+    }
+    have == a.size()
+}
+
+/// The lot for a w x d building on the first free spot, turned if need be.
+pub fn free_lot(land: Vec<ic_site.Area>, taken: Vec<ic_site.Area>, w: i64, d: i64) -> Option<ic_site.Area> {
+    if land.is_empty() { return .None }
+    let all = bounds(land)
+    let (wide, deep) = (w + 2 * LOT_SIDE, d + LOT_FRONT + LOT_BACK)
+    for (a, b) in [(wide, deep), (deep, wide)] {
+        let z = all.z0
+        while z + b - 1 <= all.z1 {
+            let x = all.x0
+            while x + a - 1 <= all.x1 {
+                let lot = ic_site.Area { x0: x, z0: z, x1: x + a - 1, z1: z + b - 1 }
+                let past = x - 1
+                for t in taken { if t.meets(lot) { past = std.num.max(past, t.x1) } }
+                if past < x && covers(land, lot.grow(lot_edge)) { return .Some(lot) }
+                // On to the first spot of the grid behind what is in the way.
+                x += if past < x { lot_step } else { ((past - x) / lot_step + 1) * lot_step }
+            }
+            z += lot_step
+        }
+    }
+    .None
+}
+
+pub fn Facility.fits(f: Facility, land: Vec<ic_site.Area>, taken: Vec<ic_site.Area>) -> bool { free_lot(land, taken, f.w, f.d) is .Some(_) }
+
+/// How many facilities of each class still fit.
+@derive(Copy, Eq)
+pub struct Fits { pub small: i64, pub medium: i64, pub big: i64 }
+
+pub fn Fits.total(r: Fits) -> i64 { r.small + r.medium + r.big }
+
+/// "2 big", "1 medium" and so on, big ones first, without those there are none of.
+fn Fits.words(r: Fits) -> Vec<str> {
+    let out: Vec<str> = []
+    for (n, word) in [(r.big, "big"), (r.medium, "medium"), (r.small, "small")] { if n > 0 { out.push("$n $word") } }
+    out
+}
+
+pub fn Fits.say(r: Fits) -> str {
+    let n = r.total()
+    if n == 0 { return "Fits no more facilities." }
+    let first = if r.big > 0 && n > r.big { " (order big ones first)" } else { "" }
+    "Fits about $n ${if n == 1 { "facility" } else { "facilities" }}: ${std.text.join(r.words(), ", ")}$first."
+}
+
+/// "a", "a and b", "a, b and c".
+fn in_words(parts: Vec<str>) -> str {
+    let n = parts.len()
+    if n < 2 { return if n == 0 { "" } else { parts[0].clone() } }
+    "${std.text.join(parts.slice(0, n - 1), ", ")} and ${parts[n - 1]}"
+}
+
+/// Fills the land with one big, two medium and one small lot in turn until none of them fits any more.
+pub fn count_room(land: Vec<ic_site.Area>, taken: Vec<ic_site.Area>) -> Fits {
+    let used = taken.clone()
+    let n: [i64; 3] = [0; 3]
+    let full: [bool; 3] = [false; 3]
+    let turn: u64 = 0
+    while !(full[0] && full[1] && full[2]) {
+        let class = [2u64, 1, 1, 0][turn % 4]
+        turn += 1
+        if full[class] { continue }
+        match free_lot(land, used, classes[class].0, classes[class].1) {
+            .Some(lot) => {
+                used.push(lot)
+                n[class] += 1
+            },
+            .None => full[class] = true,
+        }
+    }
+    Fits { small: n[0], medium: n[1], big: n[2] }
+}
+
+/// Which kinds of facility fit, in words.
+pub fn kinds_that_fit(kinds: Vec<Facility>, land: Vec<ic_site.Area>, taken: Vec<ic_site.Area>) -> str {
+    let (yes, no): (Vec<str>, Vec<str>) = ([], [])
+    let (big, small): (Vec<str>, Vec<str>) = ([], [])
+    for f in kinds {
+        let name = f.label.lower()
+        if !f.fits(land, taken) {
+            no.push(name)
+            continue
+        }
+        if f.class() == 2 { big.push(name.clone()) }
+        if f.class() == 0 { small.push(name.clone()) }
+        yes.push(name)
+    }
+    if yes.is_empty() { return "No kind of facility fits." }
+    let out = if no.is_empty() { "Any kind of facility fits." }
+        else if no.len() < yes.len() { "Every kind fits except: ${std.text.join(no, ", ")}." }
+        else { "Kinds that fit: ${std.text.join(yes, ", ")}." }
+    if !big.is_empty() { out.push(" Big, order these first: ${std.text.join(big, ", ")}.") }
+    if !small.is_empty() { out.push(" Small: ${std.text.join(small, ", ")}.") }
+    out
+}
+
+/// What an empty square of land holds, for whoever thinks of buying it.
+pub fn about_empty(kinds: Vec<Facility>, side: i64) -> (str, str) {
+    let land = [ic_site.Area { x0: 0, z0: 0, x1: side - 1, z1: side - 1 }].to_vec()
+    let room = count_room(land, [])
+    let one = room.big == 0 && kinds.any({ f => f.class() == 2 && f.fits(land, []) })
+    ("${room.say()}${if one { " Or one big one instead." } else { "" }}", kinds_that_fit(kinds, land, []))
+}
+
+// ---- launch pads ----
+
+/// Why no launch pad may stand here, "" when one may.
+pub fn launch_refused(map: ic_site.NatMap, a: ic_site.Area) -> str {
+    let (x, z, _) = map.spawn
+    if a.gap(x, z) < launch_far { return "No launch pad here: the town at $x, $z is closer than 600 blocks." }
+    for s in map.sites {
+        if s.kind != "town" && s.kind != "capital" && s.kind != "city" { continue }
+        if a.gap(s.x, s.z) - s.size.to_f64() / 2.0 < launch_far { return "No launch pad here: ${s.name} at ${s.x}, ${s.z} is closer than 600 blocks." }
+    }
+    ""
+}
+
+/// The pad alone keeps its distance from towns, not the whole site: tried in the corners of every piece of land.
+pub fn launch_line(kinds: Vec<Facility>, map: ic_site.NatMap, land: Vec<ic_site.Area>) -> str {
+    let why = "No room for a launch pad."
+    let .Some(k) = index_by(kinds, { f => f.piece == pad_piece }) else { return why }
+    let (w, d) = (kinds[k].w + 2 * LOT_SIDE, kinds[k].d + LOT_FRONT + LOT_BACK)
+    for a in land {
+        if a.width() < w + 2 * lot_edge || a.depth() < d + 2 * lot_edge { continue }
+        for x in [a.x0 + lot_edge, a.x1 - lot_edge - w + 1] {
+            for z in [a.z0 + lot_edge, a.z1 - lot_edge - d + 1] {
+                let no = launch_refused(map, ic_site.Area { x0: x, z0: z, x1: x + w - 1, z1: z + d - 1 })
+                if no == "" { return "A launch pad can go here." }
+                why = no
+            }
+        }
+    }
+    why
+}

@@ -1,0 +1,210 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Who shoots at whom in a war. How they aim, take cover and hit is `fight`'s: garrison guards are among its hired guards,
+// attackers and the soldiers who help are steered from here. Here is who stands on which side, and how good they are.
+
+const FIGHTER_HEALTH: f64 = 30.0
+const FIGHTER_ARMOR: f64 = 6.0
+/// How far a garrison's guard looks round, by day and by night.
+const GUARD_SEES: f64 = 32.0
+const GUARD_SEES_DARK: f64 = 16.0
+/// How long somebody may stay on land that is guarded, and how near its guards notice them.
+const LEAVE_TICKS: i64 = 160
+const NOTICE_BLOCKS: f64 = 48.0
+/// Rounds at a vehicle: one so often, how far off, and what it does before the guard's own skill counts.
+const RIDE_SHOT: i64 = 25
+const RIDE_SEES: f64 = 40.0
+const RIDE_SEES_UP: f64 = 12.0
+const RIDE_HARM: f64 = 6.0
+
+/// Everybody of one raid by their number in the cast, and the players on the defending side.
+struct Sides { owner: u64, attack: Vec<u32>, defend: Vec<u32>, players: Vec<u32> }
+
+/// Somebody told to leave, by which guard and when.
+@derive(Copy)
+struct Intruder { guard: u64, player: u64, since: i64 }
+
+/// Garrison guards with a body fight like Ironclad's: with nobody there, in a raid, and for their owner.
+fn garrison_arms(mut g: Game) needs { marrow.WorldRead } {
+    let dark = ic_people.is_night(realm_clock(g).time, false)
+    for m in 0..g.folk.cast.members.len() {
+        let (area, key, id) = (g.folk.cast.members[m].area, g.folk.cast.members[m].key, g.folk.cast.members[m].id)
+        if area != Area.War.number() || key % 2 == FIGHTER { continue }
+        let owner = g.camp.war.guarded(key / 2)
+        let .Some(i) = g.camp.war.guard(key / 2) else { continue }
+        if owner == 0 { continue }
+        if g.camp.war.book.guards[i].task is .Crew { .. } {
+            // whoever mans a gun leaves the rifle alone
+            g.combat.guards.angry.retain({ a => a.id != id })
+            g.folk.cast.members[m].aims = false
+            g.folk.cast.members[m].fights = false
+            continue
+        }
+        let at = g.combat.guards.angry.len()
+        for k in 0..g.combat.guards.angry.len() { if g.combat.guards.angry[k].id == id { at = k } }
+        if at == g.combat.guards.angry.len() {
+            let .Some(f) = Fighter.new(g, area, key) else { continue }
+            f.owner = owner
+            f.garrison = true
+            g.combat.guards.angry.push(f)
+        }
+        let (harm, spread, pause) = g.camp.war.shoots(i, dark)
+        g.combat.guards.angry[at].skill = ic_fight.Skill { damage: harm.to_f32(), spread: spread, pause: pause.to_f32() }
+        g.combat.guards.angry[at].reach = if dark && !g.camp.war.book.guards[i].goggles { GUARD_SEES_DARK } else { GUARD_SEES }
+    }
+}
+
+/// Vehicles are no people: a guard who has nobody on foot to fight fires at the first of the raiders' that is in sight.
+fn garrison_rides(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.camp.foe_rides.is_empty() { return }
+    for a in 0..g.combat.guards.angry.len() {
+        let (id, key, owner) = (g.combat.guards.angry[a].id, g.combat.guards.angry[a].key, g.combat.guards.angry[a].owner)
+        if !g.combat.guards.angry[a].garrison || g.combat.guards.angry[a].g.target != 0 || (g.lands.realm.now + id.to_i64()) % RIDE_SHOT != 0 { continue }
+        let (.Some(i), .Some(b)) = (g.camp.war.guard(key / 2), g.folk.crowd.find(id)) else { continue }
+        let at = body_at(g.folk.crowd.bodies[b])
+        if g.folk.crowd.bodies[b].dim != 0 || !is_actor(g.folk, id) { continue }
+        let eyes = ic_fight.vec_add3(at, 0.0, GUARD_EYES, 0.0)
+        for n in 0..g.camp.foe_rides.len() {
+            let uid = g.camp.foe_rides[n]
+            let .Some(v) = ride_index(g, uid) else { continue }
+            let to = box_middle(ride_box(g.garage, v))
+            if (to.x - at.x).abs() > RIDE_SEES || (to.z - at.z).abs() > RIDE_SEES || (to.y - at.y).abs() > RIDE_SEES_UP || clip_blocks(0, eyes, to).hit { continue }
+            let harm = RIDE_HARM * g.combat.guards.angry[a].skill.damage.to_f64()
+            // the machine gun of the best equipped
+            if g.camp.war.book.guards[i].gun == 2 { harm *= 2.0 }
+            tell_near(c, c.ids[0..c.count], 0, at3(eyes), 0, .Turret { gun: rifle_number(g.combat), what: 0, x: eyes.x, y: eyes.y, z: eyes.z, tx: to.x, ty: to.y, tz: to.z })
+            ic_host.sound(ic_host.hash_of("indcomplex:gun_rifle"), 0, at3(eyes), 2.0, 1.0, .Hostile)
+            ride_harmed(mut g, uid, harm, Side { owner: owner, at: ic_war.Spot { x: whole(at.x), y: whole(at.y), z: whole(at.z) }, player: 0, rocket: false })
+            break
+        }
+    }
+}
+
+/// Once a second: guards who are badly hurt use a medkit, and near their barracks they get better on their own.
+fn garrison_mends(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let mine = Area.War.number()
+    for a in 0..g.folk.actors.len() {
+        let .Some(m) = g.folk.cast.find(g.folk.actors[a].id) else { continue }
+        let (area, key) = (g.folk.cast.members[m].area, g.folk.cast.members[m].key)
+        if area != mine || key % 2 == FIGHTER { continue }
+        let .Some(i) = g.camp.war.guard(key / 2) else { continue }
+        let body = g.folk.actors[a]
+        let left = ic_host.person_health(body.entity) ?? 0.0
+        let at = ic_war.Spot { x: whole(body.x), y: whole(body.y), z: whole(body.z) }
+        let (more, kit) = g.camp.war.mends(i, left, g.folk.cast.members[m].full, at, g.folk.cast.members[m].aims, g.lands.realm.now)
+        if more <= 0.0 { continue }
+        ic_host.heal_person(body.entity, more)
+        if kit {
+            ic_host.puff("minecraft:heart", 0, (body.x, body.y + 2.0, body.z), (0.3, 0.3, 0.3), 0.02, 6)
+            ic_host.noise("minecraft:block.amethyst_block.chime", 0, body.x, body.y, body.z, 1.0, 1.4, .Neutral)
+        }
+    }
+}
+
+/// Once a second: strangers on land that is guarded are told to leave, and shot at when they do not.
+fn garrison_warns(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.camp.war.book.guards.is_empty() { return }
+    let still: Vec<Intruder> = []
+    for m in 0..g.folk.cast.members.len() {
+        let (area, key) = (g.folk.cast.members[m].area, g.folk.cast.members[m].key)
+        if area != Area.War.number() || key % 2 == FIGHTER { continue }
+        let owner = g.camp.war.guarded(key / 2)
+        // whoever mans a gun has no eyes for that
+        if g.camp.war.guard(key / 2) is .Some(i) { if g.camp.war.book.guards[i].task is .Crew { .. } { continue } }
+        let .Some(b) = g.folk.crowd.find(g.folk.cast.members[m].id) else { continue }
+        let body = g.folk.crowd.bodies[b]
+        if owner == 0 || body.dim != 0 { continue }
+        let .Owned { deed } = g.realty.land.at(whole(body.x), whole(body.z)) else { continue }
+        // on a company's land the company decides who is welcome
+        if g.realty.land.deeds[deed].company != "" || !g.realty.land.deeds[deed].shared_with(ic_site.Who { key: owner, name: "" }) { continue }
+        for n in 0..c.count {
+            let player = c.ids[n]
+            let .Some(me) = g.trade.accounts.lookup(player) else { continue }
+            if c.dims[n] != 0 || !g.realty.land.deeds[deed].area.has(c.xs[n], c.zs[n]) || g.realty.land.deeds[deed].shared_with(who_is(g, player, me)) || g.camp.war.is_guest(owner, g.trade.market.player_name(me)) { continue }
+            let (dx, dy, dz) = (c.xs[n].to_f64() - body.x, c.ys[n].to_f64() - body.y, c.zs[n].to_f64() - body.z)
+            if dx * dx + dy * dy + dz * dz > NOTICE_BLOCKS * NOTICE_BLOCKS || !ic_host.is_alive(player) || !ic_host.plays_along(player) { continue }
+            let had = g.camp.intruders.find({ q => q.guard == key && q.player == me })
+            if had is .None { ic_host.say_bar(player, "Private property. Garrison guards on duty: leave now.") }
+            let since = match had { .Some(q) => q.since, .None => g.lands.realm.now }
+            still.push(Intruder { guard: key, player: me, since: since })
+            if g.lands.realm.now - since >= LEAVE_TICKS && !g.folk.cast.members[m].aims { guard_provoke(mut g, m, player) }
+        }
+    }
+    g.camp.intruders = still
+}
+
+/// Every half second while there are raids: who is on which side, and a `Fighter` for each who has none yet.
+fn raid_sides(mut g: Game, c: Crowd) {
+    g.camp.sides.clear()
+    let mine = Area.War.number()
+    for r in 0..g.camp.war.raids.len() {
+        let owner = g.camp.war.raids[r].owner
+        let s = Sides { owner: owner, attack: [], defend: [], players: [] }
+        for m in 0..g.folk.cast.members.len() {
+            let (area, key, id) = (g.folk.cast.members[m].area, g.folk.cast.members[m].key, g.folk.cast.members[m].id)
+            if guard_owner(g, m) == owner { s.defend.push(id) }
+            if area != mine || key % 2 != FIGHTER { continue }
+            for u in g.camp.war.raids[r].units { if u.id == key / 2 && !u.down { if u.ally { s.defend.push(id) } else { s.attack.push(id) } } }
+        }
+        let keys = g.camp.war.defenders(g.camp.war.raids[r])
+        for n in 0..c.count { if g.trade.accounts.lookup(c.ids[n]) is .Some(key) { if keys.contains(key) { s.players.push(c.ids[n]) } } }
+        g.camp.sides.push(s)
+    }
+    for m in 0..g.folk.cast.members.len() {
+        let (area, key, id) = (g.folk.cast.members[m].area, g.folk.cast.members[m].key, g.folk.cast.members[m].id)
+        if area != mine || key % 2 != FIGHTER || g.camp.fighters.any({ f => f.id == id }) { continue }
+        if Fighter.new(g, mine, key) is .Some(f) { g.camp.fighters.push(f) }
+    }
+}
+
+/// One tick of everybody who came for a raid, while some player is near enough for bodies to be there.
+fn raid_fights(mut g: Game, c: Crowd) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.camp.war.raids.is_empty() {
+        if g.camp.sides.len() > 0 {
+            g.camp.sides.clear()
+            g.camp.fighters.clear()
+        }
+        return
+    }
+    if g.camp.fighters.is_empty() || !g.camp.war.raids.any({ r => r.seen }) { return }
+    let players = c.ids[0..c.count]
+    let near = threats(g, players, true)
+    let sides = std.mem.replace(mut g.camp.sides, [])
+    let all = std.mem.replace(mut g.camp.fighters, [])
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        let id = all[i].id
+        let there = false
+        for s in sides {
+            let attacks = s.attack.contains(id)
+            if !attacks && !s.defend.contains(id) { continue }
+            let skill = fighter_skill(g, all[i], attacks, near)
+            there = person_fights(mut g, mut all[i], near, skill, c, players, { x => match x {
+                .Player { player } => attacks && s.players.contains(player),
+                .Person { id: other, .. } => if attacks { s.defend.contains(other) } else { s.attack.contains(other) },
+                .Beast { .. } => false,
+            } }) != .Gone
+            break
+        }
+        if !there { let _ = all.swap_remove(i) ?? break }
+    }
+    g.camp.fighters = move all
+    g.camp.sides = move sides
+}
+
+/// A soldier shoots the same at every difficulty: 3 damage, wider the farther, an attacker wider still, and a shot every 16
+/// to 29 ticks, where a guard needs 15.5 on average.
+fn fighter_skill(g: Game, f: Fighter, attacks: bool, near: [Threat]) -> ic_fight.Skill {
+    let skill = ic_fight.Skill { hit: 3.0, pause: 1.45, sees: 34.0, fires: 36.0 }
+    let .Some(b) = g.folk.crowd.find(f.id) else { return skill }
+    for t in near {
+        if t.f.id != f.g.target { continue }
+        let far = std.f64.sqrt(ic_fight.vec_dist_sqr(t.f.at, body_at(g.folk.crowd.bodies[b])))
+        // what `fight` takes for a guard, in degrees, and more for somebody who runs, which a soldier does not mind
+        let usual: f64 = match g.combat.fixtures.security.difficulty { .Easy => 2.8, .Normal => 1.4, .Hard => 0.7 }
+        if ic_fight.vec_horiz_sqr(t.f.speed) > 0.01 { usual *= 1.7 }
+        skill.spread = (0.018 + far * 0.0011) * (if attacks { 1.7 } else { 1.0 }) * 57.29577951308232 / usual
+    }
+    skill
+}

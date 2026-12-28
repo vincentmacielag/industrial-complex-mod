@@ -1,0 +1,301 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(bind.Pack)
+pub struct FreightShow {
+    pub owner: u64
+    pub ax: i64
+    pub ay: i64
+    pub az: i64
+    pub boxes: i64
+    pub delivery: bool
+    pub phase: i64
+    pub why: str
+    pub born: i64
+    pub age: i64
+    pub is_test: bool
+    pub speed: f64
+    pub s: f64
+    pub total: f64
+    pub stop_ticks: i64
+    pub trips: i64
+    pub trip: i64
+    pub pause: i64
+    pub walked: f64
+    pub step: i64
+    pub waited: i64
+    pub blocked_now: bool
+    pub reverse_out: bool
+}
+
+@derive(Copy, bind.Pack)
+pub struct FreightWaiting {
+    pub owner: u64
+    pub ax: i64
+    pub ay: i64
+    pub az: i64
+    pub boxes: i64
+    pub delivery: bool
+    pub from: i64
+}
+
+@derive(bind.Pack)
+pub struct FreightState {
+    pub shows: Vec<FreightShow>
+    pub waiting: Vec<FreightWaiting>
+    pub complained: Vec<CooldownEntry>
+}
+
+pub fn FreightState.new() -> FreightState {
+    FreightState { shows: [], waiting: [], complained: [] }
+}
+
+pub fn freight_boxes(tables: Tables, items: i64) -> i64 {
+    let raw = 1 + (items - 1) / rule_int(tables, "freight_items_per_box", 64)
+    if raw < 1 { 1 } else if raw > rule_int(tables, "freight_max_boxes", 4) { rule_int(tables, "freight_max_boxes", 4) } else { raw }
+}
+
+pub fn freight_method_valid(method: str) -> bool {
+    method == "truck" || method == "train" || method == "ship"
+}
+
+pub fn freight_at_near(ax: i64, ay: i64, az: i64, bx: i64, by: i64, bz: i64, range_sq: f64) -> bool {
+    let dx = (ax - bx).to_f64()
+    let dy = (ay - by).to_f64()
+    let dz = (az - bz).to_f64()
+    dx * dx + dy * dy + dz * dz <= range_sq
+}
+
+@derive(Copy)
+pub struct FreightRequest {
+    pub accepted: bool
+    pub merged: bool
+    pub queued: bool
+    pub boxes: i64
+    pub show_index: i64
+}
+
+fn empty_request() -> FreightRequest {
+    FreightRequest { accepted: false, merged: false, queued: false, boxes: 0, show_index: -1 }
+}
+
+@derive(Copy)
+pub struct FreightRequestState {
+    pub delivery: bool
+    pub is_test: bool
+    pub now: i64
+}
+
+pub fn Realm.freight_request(mut realm: Realm, tables: Tables, owner: u64, ax: i64, ay: i64,
+    az: i64, boxes: i64, state: FreightRequestState) -> FreightRequest {
+    let merge_sq = rule_float(tables, "freight_merge_sq", 144.0)
+    let delivery = state.delivery
+    for index in 0..realm.freight.shows.len() {
+        let show = realm.freight.shows[index]
+        if show.phase != 4 && show.delivery == delivery
+            && freight_at_near(show.ax, show.ay, show.az, ax, ay, az, merge_sq) {
+            if show.phase != 3 {
+                let max_boxes = rule_int(tables, "freight_max_boxes", 4)
+                let sum = show.boxes + boxes
+                realm.freight.shows[index].boxes = if sum > max_boxes { max_boxes } else { sum }
+                return FreightRequest {
+                    accepted: true, merged: true, queued: false,
+                    boxes: realm.freight.shows[index].boxes, show_index: index.to_i64(),
+                }
+            }
+            let has_waiting = false
+            for w in 0..realm.freight.waiting.len() {
+                let wait = realm.freight.waiting[w]
+                if wait.delivery == delivery
+                    && freight_at_near(wait.ax, wait.ay, wait.az, ax, ay, az, merge_sq) {
+                    has_waiting = true
+                }
+            }
+            if !has_waiting {
+                realm.freight.waiting.push(FreightWaiting {
+                    owner: owner, ax: ax, ay: ay, az: az, boxes: boxes, delivery: delivery, from: 0,
+                })
+            }
+            return FreightRequest {
+                accepted: true, merged: true, queued: true,
+                boxes: show.boxes, show_index: index.to_i64(),
+            }
+        }
+    }
+    if realm.freight.shows.len() >= rule_int(tables, "freight_max_shows", 3).to_u64() {
+        return empty_request()
+    }
+    realm.freight.shows.push(FreightShow {
+        owner: owner, ax: ax, ay: ay, az: az, boxes: boxes, delivery: delivery, phase: 0,
+        why: "", born: state.now, age: 0, is_test: state.is_test, speed: 0.0, s: 0.0, total: 0.0,
+        stop_ticks: 0, trips: 0, trip: 0, pause: 0, walked: 0.0, step: 0, waited: 0,
+        blocked_now: false, reverse_out: false,
+    })
+    FreightRequest {
+        accepted: true, merged: false, queued: false, boxes: boxes,
+        show_index: realm.freight.shows.len().to_i64() - 1,
+    }
+}
+
+@derive(Copy)
+pub struct FreightVisit {
+    pub requested: bool
+    pub boxes: i64
+    pub request: FreightRequest
+}
+
+pub struct FreightVisitInput {
+    pub lane_on: bool
+    pub method: str
+    pub near_player: bool
+    pub no_player_needed: bool
+    pub items: i64
+    pub delivery: bool
+    pub owner: u64
+    pub ax: i64
+    pub ay: i64
+    pub az: i64
+    pub now: i64
+    pub is_test: bool
+}
+
+pub fn Realm.freight_visit(mut realm: Realm, tables: Tables, input: FreightVisitInput
+    ) -> FreightVisit {
+    let ignored = FreightVisit {
+        requested: false, boxes: 0,
+        request: FreightRequest { accepted: false, merged: false, queued: false, boxes: 0, show_index: -1 },
+    }
+    if !input.lane_on || !freight_method_valid(input.method) { return ignored }
+    if !input.no_player_needed && !input.near_player { return ignored }
+    let boxes = freight_boxes(tables, input.items)
+    let request = realm.freight_request(tables, input.owner, input.ax, input.ay, input.az, boxes,
+        FreightRequestState { delivery: input.delivery, is_test: input.is_test, now: input.now })
+    FreightVisit { requested: request.accepted, boxes: boxes, request: request }
+}
+
+pub fn Realm.freight_end_show(mut realm: Realm, tables: Tables, show_index: u64, why: str,
+    now: i64) {
+    if show_index >= realm.freight.shows.len() { return }
+    if realm.freight.shows[show_index].phase != 4 {
+        realm.freight.shows[show_index].phase = 4
+        realm.freight.shows[show_index].why = why.clone()
+    }
+    let show = realm.freight.shows[show_index].clone()
+    let delay = rule_int(tables, "freight_retry_delay", 100)
+    let merge_sq = rule_float(tables, "freight_merge_sq", 144.0)
+    for index in 0..realm.freight.waiting.len() {
+        let wait = realm.freight.waiting[index]
+        if wait.delivery == show.delivery && wait.from == 0
+            && freight_at_near(wait.ax, wait.ay, wait.az, show.ax, show.ay, show.az, merge_sq) {
+            realm.freight.waiting[index].from = now + delay
+        }
+    }
+}
+
+pub fn Realm.freight_tick_waiting(mut realm: Realm, tables: Tables, now: i64) {
+    let max_shows = rule_int(tables, "freight_max_shows", 3).to_u64()
+    let index: i64 = 0
+    while index < realm.freight.waiting.len().to_i64() {
+        let slot = index.to_u64()
+        let wait = realm.freight.waiting[slot]
+        if wait.from != 0 && now >= wait.from && realm.freight.shows.len() < max_shows {
+            realm.freight.waiting = realm.freight.waiting.filter { entry =>
+                !(entry.owner == wait.owner && entry.ax == wait.ax && entry.ay == wait.ay
+                    && entry.az == wait.az && entry.from == wait.from && entry.delivery == wait.delivery)
+            }
+            let _ = realm.freight_request(tables, wait.owner, wait.ax, wait.ay, wait.az,
+                wait.boxes, FreightRequestState {
+                    delivery: wait.delivery, is_test: false, now: now,
+                })
+        } else {
+            index += 1
+        }
+    }
+}
+
+@derive(Copy)
+pub struct ShowSpeedState {
+    pub reverse_out: bool
+    pub blocked: bool
+}
+
+pub fn show_speed_step(tables: Tables, speed: f64, left_in: f64, phase: i64,
+    state: ShowSpeedState) -> (f64, f64) {
+    if state.blocked { return (0.0, 0.0) }
+    let accel = rule_float(tables, "show_accel", 0.02)
+    let base_top = rule_float(tables, "show_top_speed", 0.42)
+    let rev_top = rule_float(tables, "show_reverse_top", 0.252)
+    let top = if phase == 3 && state.reverse_out { rev_top } else { base_top }
+    let left = if left_in < 0.0 { 0.0 } else { left_in }
+    let want = if phase == 1 {
+        let root = ic_core.sqrt(rule_float(tables, "show_brake_factor", 0.036) * left)
+            + rule_float(tables, "show_brake_base", 0.03)
+        if root > top { top } else { root }
+    } else {
+        top
+    }
+    let next_speed = if speed + accel > want { want } else { speed + accel }
+    (next_speed, next_speed)
+}
+
+pub fn show_arrived(total: f64, s: f64) -> bool {
+    s >= total - 0.02
+}
+
+pub fn show_walk_length(points: i64, walk_length: f64) -> f64 {
+    if points < 2 { 0.0 } else { walk_length }
+}
+
+pub fn show_unload_trips(tables: Tables, boxes: i64, points: i64, walk_length: f64) -> i64 {
+    if points < 2 { return 0 }
+    let walk = rule_float(tables, "show_walk_speed", 0.18)
+    let budget = rule_float(tables, "show_walk_budget", 420.0)
+    let pause = rule_float(tables, "show_trip_pause", 30.0)
+    let round_trip = 2.0 * walk_length / walk + pause
+    let raw = (budget / round_trip).to_i64()
+    let max = if raw > 1 { raw } else { 1 }
+    let low = if boxes < 1 { 1 } else if boxes > max { max } else { boxes }
+    low
+}
+
+pub fn show_whistle_offset(dx: f64, dz: f64, reach: f64, roll: i64) -> (i64, i64) {
+    let len = ic_core.sqrt(dx * dx + dz * dz)
+    let basis = if len < 1.0 { 1.0 } else { len }
+    let jitter_x = roll % 5 - 2
+    let jitter_z = (roll / 5) % 5 - 2
+    let x = (dx / basis * reach).to_i64() + jitter_x
+    let z = (dz / basis * reach).to_i64() + jitter_z
+    (x, z)
+}
+
+pub fn dock_lift_pose(tables: Tables, t: i64) -> (f64, f64, f64, bool, i64) {
+    let time = rule_int(tables, "dock_show_ticks", 100)
+    if t < time {
+        let rise = rule_int(tables, "dock_lift_rise_ticks", 60).to_f64()
+        let up_part = if t.to_f64() / rise > 1.0 { 1.0 } else { t.to_f64() / rise }
+        let lift_height = up_part * rule_float(tables, "dock_lift_height", 3.0)
+        let over_ticks = (time - rule_int(tables, "dock_lift_rise_ticks", 60)).to_f64()
+        let out_part = if t.to_f64() > rise { (t.to_f64() - rise) / over_ticks } else { 0.0 }
+        let out = out_part * rule_float(tables, "dock_lift_out", 2.0)
+        let sound: i64 = if t == rule_int(tables, "dock_lift_sound_a", 20)
+            || t == rule_int(tables, "dock_lift_sound_b", 45) { 1i64 }
+            else if t == rule_int(tables, "dock_lift_close", 60) { 2i64 } else { 0i64 }
+        (0.5f64 + out, 1.0f64 + lift_height, 0.5f64, true, sound)
+    } else {
+        (0.5f64, 1.0f64, 0.5f64, false, 0i64)
+    }
+}
+
+pub fn Realm.freight_may_complain(mut realm: Realm, tables: Tables, player: u64, now: i64) -> bool {
+    let window = rule_int(tables, "freight_complain_ticks", 6000)
+    for index in 0..realm.freight.complained.len() {
+        if realm.freight.complained[index].player == player
+            && realm.freight.complained[index].action == "freight" {
+            let last = realm.freight.complained[index].until
+            if now - last < window && now >= last { return false }
+            realm.freight.complained[index].until = now
+            return true
+        }
+    }
+    realm.freight.complained.push(CooldownEntry { player: player, action: "freight", until: now })
+    true
+}

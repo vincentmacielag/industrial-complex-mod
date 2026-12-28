@@ -1,0 +1,811 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The screens of this area. A page only shows records; what it sends back goes through `Space.act`.
+
+@derive(Copy, Eq)
+pub enum Screen { Mount, Fire, Console, Gantry, Trip, Base }
+
+pub const SCREENS: [Screen; 6] = [.Mount, .Fire, .Console, .Gantry, .Trip, .Base]
+
+/// Who looks at a screen, where, and what the rules have to know of the world.
+pub struct Viewer {
+    pub player: u64
+    pub person: str
+    /// Whose site, gantry or base this is, and the name players know them by.
+    pub owner: str
+    pub owner_name: str
+    pub pos: Pos
+    pub tab: u32
+    pub place: World
+    pub world: Conditions
+    pub day: i64
+    pub now_ms: i64
+    /// Research: a Moon flight needs less propellant, cargo flies in half the time.
+    pub saver: bool = false
+    pub fast_cargo: bool = false
+    /// Nations that do not deal with this player.
+    pub shunned_by: Vec<str> = []
+    /// The launch crew on the owner's pay, and whether this player may give it orders.
+    pub hired: Hired = Hired {}
+    pub decides: bool = true
+    /// What the player carries, when it matters; whether service costs the owner no parts; no sky over the mount.
+    pub carries: Vec<Part> = []
+    pub free_service: bool = false
+    pub roof: bool = false
+}
+
+pub const DO_KIND: u32 = 10
+pub const DO_DELIVER: u32 = 11
+pub const DO_ORDER: u32 = 12
+pub const DO_BUILD: u32 = 13
+pub const DO_FUEL: u32 = 14
+pub const DO_UNLOAD: u32 = 15
+pub const DO_SERVICE: u32 = 16
+pub const DO_TEST: u32 = 17
+pub const DO_GO: u32 = 18
+pub const DO_ABORT: u32 = 19
+pub const DO_APART: u32 = 20
+pub const DO_SATELLITE: u32 = 21
+pub const DO_REPAIR: u32 = 22
+pub const DO_HOME: u32 = 23
+pub const DO_ACCEPT: u32 = 24
+pub const DO_DROP: u32 = 25
+/// `a` is a place in `GANTRY_BUTTONS`.
+pub const DO_GANTRY: u32 = 26
+pub const DO_HOLD: u32 = 27
+pub const DO_MOON: u32 = 28
+pub const DO_LOAD_HELD: u32 = 29
+pub const DO_LOAD_KITS: u32 = 30
+pub const DO_TAKE_BACK: u32 = 31
+pub const DO_CARGO: u32 = 32
+pub const DO_TAKE: u32 = 33
+pub const DO_MODULE: u32 = 34
+pub const DO_STARTER: u32 = 35
+pub const DO_CANCEL: u32 = 36
+pub const DO_RECOVER: u32 = 37
+pub const DO_HIRE: u32 = 38
+pub const DO_LET_GO: u32 = 39
+pub const DO_AUTO: u32 = 40
+pub const DO_MYSELF: u32 = 41
+/// `a` is the mount's place in the site list, -1 for the job and every mount.
+pub const DO_CREW: u32 = 42
+/// `a` is the flight.
+pub const DO_WATCH: u32 = 43
+
+pub const GANTRY_BUTTONS: [GantryButton; 8] =
+    [.FitCabin, .FitCapsule, .FitLander, .Fuel, .Board, .Unfit, .LoadStation, .StationBack]
+
+const LAUNCH_KINDS: [Kind; 3] = [.Cricket, .Heron, .Anvil]
+const CONSOLE_TABS: [str; 6] = ["Launch", "Jobs", "Fleet", "Map", "Reports", "Crew"]
+const FLIGHTS_ON_MAP: u64 = 6
+/// From the burn in orbit until the Argosy stands at its tower.
+const RETURN_TICKS: i64 = 2460
+
+pub fn Space.page(space: Space, catalog: Catalog, screen: Screen, who: Viewer) -> ic_ui.Page {
+    match screen {
+        .Mount => space.mount_page(catalog, who),
+        .Fire => space.fire_page(catalog, who),
+        .Console => space.console_page(catalog, who),
+        .Gantry => space.gantry_page(catalog, who),
+        .Trip => space.trip_page(catalog, who),
+        .Base => space.base_page(catalog, who),
+    }
+}
+
+/// `4:05`
+fn minutes(ticks: i64) -> str {
+    let seconds = std.num.max(0, ticks + 19) / 20
+    let rest = seconds % 60
+    if rest < 10 { "${seconds / 60}:0$rest" } else { "${seconds / 60}:$rest" }
+}
+
+fn icon(item: str) -> u64 { ic_ui.item_id("indcomplex:$item") }
+
+fn ask(mut page: ic_ui.Page, verb: u32, a: i64, b: i64, label: str) {
+    page.widgets.push(.Button { verb, a, b, label: label.clone(), why: "", ask: true, tone: .Accent })
+}
+
+// ---- the launch mount
+
+/// What the mount is for: the rocket on it, else what the player picked.
+pub fn Space.kind_at(space: Space, mount: Pos, owner: str, tab: u32) -> Kind {
+    if space.rocket_at(mount, owner) is .Some(i) { return space.rockets[i].kind }
+    if space.ship_stands(mount, owner) { return .Anvil }
+    LAUNCH_KINDS[std.num.min(tab.to_u64(), 2)]
+}
+
+/// The tab a mount opens on: the big stack when its ship waits in orbit.
+pub fn Space.first_tab(space: Space, mount: Pos, owner: str) -> u32 {
+    if space.ship_in_orbit(mount, owner).is_some() { 2 } else { 0 }
+}
+
+fn state_words(rocket: Rocket, now: i64) -> str {
+    let left = rocket.ready_at - now
+    match rocket.state {
+        .Flying => if rocket.in_orbit { "in orbit" } else { "flying" },
+        .Building => if rocket.ready_at > 0 { "being built, ${minutes(left)}" } else { "parts" },
+        .NeedsService => if rocket.ready_at > 0 { "in service, ${minutes(left)}" } else { "needs service" },
+        .Ready => "ready",
+    }
+}
+
+/// One line of the parts list.
+pub struct PartRow {
+    pub kind: Kind
+    pub part: KitPart
+    pub item: str
+    pub need: i64
+    pub missing: i64
+    /// What Atlas asks for all that is missing, 0 when it does not sell it.
+    pub price: i64
+}
+
+pub fn Space.parts(space: Space, catalog: Catalog, mount: Pos, owner: str, kind: Kind) -> Vec<PartRow> {
+    let rows: Vec<PartRow> = []
+    let halves: Vec<Kind> = if kind == .Anvil { [.Anvil, .Argosy] } else { [kind] }
+    for half in halves {
+        let at = if half == .Argosy { space.ship_at(mount, owner) } else { space.rocket_at(mount, owner) }
+        let rocket = match at {
+            .Some(i) => space.rockets[i].clone(),
+            .None => Rocket { id: 0, owner: owner.clone(), kind: half, mount },
+        }
+        for part in [KitPart.Body, KitPart.Upper] {
+            if part is .Body && rocket.built { continue }
+            for need in catalog.kit(half, part) { rows.push(rocket.part_row(catalog, part, need.item, need.count, "")) }
+        }
+        if half == .Heron {
+            let satellite = space.wanted(catalog, owner) ?? rocket.satellite()
+            if satellite != "" { rows.push(rocket.part_row(catalog, .Upper, satellite, 1, satellite)) }
+        }
+    }
+    rows
+}
+
+fn Rocket.part_row(rocket: Rocket, catalog: Catalog, part: KitPart, item: str, need: i64, satellite: str) -> PartRow {
+    let missing = rocket.missing(catalog, part, item, satellite)
+    PartRow { kind: rocket.kind, part, item: item.clone(), need, missing, price: catalog.atlas_price(item) * missing }
+}
+
+fn Space.running_from(space: Space, mount: Pos) -> Option<u64> {
+    for i in 0..space.flights.len() {
+        if space.flights[i].mount == mount && space.flights[i].active() { return .Some(i) }
+    }
+    .None
+}
+
+fn Space.mount_page(space: Space, catalog: Catalog, who: Viewer) -> ic_ui.Page {
+    let mount = who.pos
+    let now = who.world.now
+    let kind = space.kind_at(mount, who.owner, who.tab)
+    let at = space.rocket_at(mount, who.owner)
+    let ship: Option<u64> = if kind == .Anvil { space.ship_at(mount, who.owner) } else { .None }
+    let running = space.running_from(mount)
+    let page = ic_ui.Page.new("Launch Mount of ${who.owner_name}")
+    if at is .None && !space.ship_stands(mount, who.owner) {
+        page.tabs = ["Cricket (hop)", "Heron (orbit)", "Anvil + Argosy"]
+        page.tab = std.num.min(who.tab, 2)
+    }
+    page.widgets.push(.Split { shares: [1, 1] })
+    for index in [at, ship] {
+        let .Some(i) = index else { continue }
+        page.row(catalog.rocket(space.rockets[i].kind).name, state_words(space.rockets[i], now), .Accent)
+        page.row("Flights, landings, engines", "${space.rockets[i].flights}, ${space.rockets[i].landings}, grade ${["A", "B", "C"][space.rockets[i].grade.to_u64()]}", .Muted)
+    }
+    for need in space.site.needs(catalog, mount, who.owner, kind) {
+        let ok = need.have >= need.need
+        page.row(need.label, if ok { "OK" } else { "${need.have}/${need.need}, ${need.reach}" }, if ok { .Good } else { .Warn })
+    }
+    let parts = space.parts(catalog, mount, who.owner, kind)
+    let lines: Vec<ic_ui.Line> = []
+    for i in 0..parts.len() {
+        let row = parts[i]
+        let half = if row.kind == .Argosy { " (ship)" } else if row.part is .Upper { " (upper)" } else { "" }
+        lines.push(ic_ui.Line {
+            a: i.to_i64(),
+            cells: ["${catalog.item_name(row.item)}$half", "${row.need - row.missing}/${row.need}"],
+            item: icon(row.item),
+            tone: if row.missing == 0 { .Good } else { .Plain },
+        })
+    }
+    let rocket = catalog.rocket(kind)
+    let tanks: (i64, i64) = if at is .Some(i) { (space.rockets[i].oxygen, space.rockets[i].fuel) } else { (0, 0) }
+    lines.push(catalog.tank_line("liquid_oxygen", tanks.0, rocket.oxygen))
+    lines.push(catalog.tank_line(rocket.fuel_item, tanks.1, rocket.fuel))
+    for i in space.standing_here(mount, who.owner) {
+        let half = space.rockets[i].kind
+        if !(space.rockets[i].state is .NeedsService) || space.rockets[i].ready_at > 0 || who.free_service && (half == .Heron || half == .Anvil) { continue }
+        for need in catalog.kit(half, .Service) { lines.push(who.carried(need, "service")) }
+    }
+    if space.site.tower(mount, who.owner) is .Some(tower) && tower.bent { for need in catalog.kit(.Anvil, .Repair) { lines.push(who.carried(need, "repair")) } }
+    page.widgets.push(.List { verb: 0, heads: ["Parts", "Have"], widths: [4, 1], lines, show: 9 })
+    if running is .None {
+        for i in 0..parts.len() {
+            if parts[i].price > 0 {
+                ask(mut page, DO_ORDER, i.to_i64(), parts[i].price, "Order ${parts[i].missing} ${catalog.item_name(parts[i].item)}: ${ic_core.money(parts[i].price)}")
+            }
+        }
+    }
+    page.widgets.push(.Next)
+    if who.roof { page.text(catalog.say("mount_roof", []), .Warn) }
+    if running is .Some(i) {
+        space.flights[i].live(catalog, now, mut page)
+        page.button(DO_WATCH, space.flights[i].id.to_i64(), 0, "Watch live")
+        if space.flights[i].phase is .Countdown { page.button(DO_ABORT, 0, 0, "ABORT") }
+    } else {
+        space.mount_buttons(catalog, who, kind, mut page)
+        space.mount_words(catalog, who, mount, kind, mut page)
+    }
+    page.widgets.push(.End)
+    page
+}
+
+/// A part that is used from the player's own hands.
+fn Viewer.carried(who: Viewer, need: Need, what: str) -> ic_ui.Line {
+    let held = have(who.carries, need.item)
+    ic_ui.Line { a: -1, cells: ["${need.name} ($what)", "$held/${need.count}"], item: icon(need.item), tone: if held >= need.count { .Good } else { .Plain } }
+}
+
+fn Catalog.tank_line(catalog: Catalog, item: str, have: i64, need: i64) -> ic_ui.Line {
+    ic_ui.Line { a: -1, cells: ["${catalog.item_name(item)} (load)", "$have/$need"], item: icon(item), tone: if have >= need { .Good } else { .Plain } }
+}
+
+fn Space.mount_buttons(space: Space, catalog: Catalog, who: Viewer, kind: Kind, mut page: ic_ui.Page) {
+    let mount = who.pos
+    let here = space.standing_here(mount, who.owner)
+    let build = false
+    let service = false
+    for i in here {
+        let idle = space.rockets[i].ready_at <= 0
+        if space.rockets[i].state is .Building && idle { build = true }
+        if space.rockets[i].state is .NeedsService && idle { service = true }
+    }
+    let cost = space.build_cost(catalog, mount, who.owner)
+    page.button(DO_DELIVER, 0, 0, "Deliver the parts you carry")
+    if build && cost > 0 {
+        ask(mut page, DO_BUILD, 0, cost, "Build: assembly costs ${ic_core.money(cost)}")
+    } else if build {
+        page.button(DO_BUILD, 0, 0, "Build")
+    }
+    if service { page.button(DO_SERVICE, 0, 0, "Service") }
+    if space.site.tower(mount, who.owner) is .Some(tower) && tower.bent { page.button(DO_REPAIR, 0, 0, "Repair tower") }
+    if !here.is_empty() {
+        let hold = space.poll(catalog, mount, who.owner, space.wanted(catalog, who.owner))
+        page.button(DO_FUEL, 0, 0, "Load propellant")
+        page.button(DO_UNLOAD, 0, 0, "Unload propellant")
+        page.button(DO_TEST, 0, 0, "Static fire")
+        page.widgets.push(.Button { verb: DO_GO, a: 0, b: 0, label: if kind == .Cricket { "HOP" } else { "LAUNCH" }, why: hold, ask: true, tone: .Accent })
+        for i in here { if space.rockets[i].satellite() != "" { page.button(DO_SATELLITE, 0, 0, "Take satellite back") } }
+        page.button_ask(DO_APART, space.apart(mount, who.owner).len().to_i64(), 0, space.apart_text(catalog, mount, who.owner, who.world.now).replace(": sure?", ""), "")
+    }
+    if space.ship_in_orbit(mount, who.owner).is_some() && kind == .Anvil {
+        let hold = space.return_problem(catalog, mount, who.owner)
+        page.widgets.push(.Button { verb: DO_HOME, a: 0, b: 0, label: "BRING SHIP HOME", why: hold, ask: true, tone: .Accent })
+    }
+}
+
+/// The poll, what is at stake and every part of the chances, before anything is pressed.
+fn Space.mount_words(space: Space, catalog: Catalog, who: Viewer, mount: Pos, kind: Kind, mut page: ic_ui.Page) {
+    let at = space.rocket_at(mount, who.owner)
+    let help = match kind {
+        .Cricket => "help_cricket",
+        .Heron => "help_heron",
+        _ => "help_stack",
+    }
+    match at {
+        .None => page.text(catalog.say(help, []), .Muted),
+        .Some(i) => {
+            let hold = space.poll(catalog, mount, who.owner, space.wanted(catalog, who.owner))
+            page.text(if hold == "" { "Poll: all go." } else { "Hold: $hold" }, if hold == "" { .Good } else { .Warn })
+            let used = ic_core.money(catalog.rocket(kind).propellant)
+            match kind {
+                .Cricket => page.text(catalog.say("stake_cricket", [used]), .Muted),
+                .Heron => {
+                    page.text(catalog.say("stake_heron", [ic_core.money(catalog.rocket(kind).value), ic_core.money(catalog.job("weather").expended), used]), .Muted)
+                },
+                _ => page.text(catalog.say("stake_stack", [ic_core.money(catalog.rocket(.Anvil).value), ic_core.money(catalog.rocket(.Argosy).value), used]), .Muted),
+            }
+            let plan: Plan = match kind {
+                .Cricket => .Hop,
+                .Heron => .Orbit,
+                _ => .Ascent,
+            }
+            for line in space.odds(i, plan, who.world).lines(catalog, plan) { page.text(line, .Plain) }
+            if kind != .Cricket { space.job_words(catalog, who.owner, mut page) }
+        },
+    }
+    if space.ship_in_orbit(mount, who.owner) is .Some(ship) {
+        let hold = space.return_problem(catalog, mount, who.owner)
+        if hold == "" { page.text(catalog.say("home_ready", []), .Good) } else { page.text(catalog.say("home_waits", [hold]), .Warn) }
+        page.text(catalog.say("stake_home", [ic_core.money(catalog.rocket(.Argosy).value)]), .Muted)
+        for line in space.odds(ship, .Return, who.world).lines(catalog, .Return) { page.text(line, .Plain) }
+        page.text(catalog.say("home_long", ["${RETURN_TICKS / 1200}"]), .Muted)
+    }
+    let last: Option<u64> = .None
+    for i in 0..space.flights.len() {
+        if space.flights[i].mount == mount && !space.flights[i].active() { last = .Some(i) }
+    }
+    if last is .Some(i) { for line in space.flights[i].report { page.text("Last time: $line", .Muted) } }
+}
+
+fn Space.job_words(space: Space, catalog: Catalog, owner: str, mut page: ic_ui.Page) {
+    match space.jobs.accepted(owner) {
+        .None => page.text(catalog.say("stake_no_job", []), .Muted),
+        .Some(at) => {
+            let job = space.jobs.boards[at.0].offers[at.1]
+            if job.pay > 0 { page.text(catalog.say("stake_job", [catalog.job(job.kind).words.clone(), job.customer.clone(), ic_core.money(job.pay)]), .Accent) }
+        },
+    }
+}
+
+/// The countdown or the clock, how high and how fast each part flies, and what has happened so far.
+fn Flight.live(flight: Flight, catalog: Catalog, now: i64, mut page: ic_ui.Page) {
+    let tick = now - flight.start
+    if tick < 0 {
+        page.heading("T-${(19 - tick) / 20} s")
+        page.text(catalog.say("live_countdown", []), .Muted)
+    } else {
+        page.heading("T+${minutes(tick)}")
+    }
+    for body in 0..flight.bodies() {
+        let pose = flight.pose(catalog, body, tick.to_f64())
+        if tick >= 0 && pose.visible { page.row(flight.model(catalog, body).replace("_", " "), "${distance(pose.height)}, ${speed(pose.speed)}", .Plain) }
+    }
+    for moment in flight.timeline {
+        if moment.tick <= tick { page.text(catalog.events[moment.event].label, .Plain) }
+    }
+}
+
+fn distance(metres: f64) -> str {
+    if metres < 1000.0 { "${metres.to_i64()} m" } else { "${(metres / 100.0).to_i64() / 10}.${(metres / 100.0).to_i64() % 10} km" }
+}
+
+fn speed(metres: f64) -> str {
+    if metres < 1000.0 { "${metres.to_i64()} m/s" } else { "${(metres / 100.0).to_i64() / 10}.${(metres / 100.0).to_i64() % 10} km/s" }
+}
+
+// ---- the engine test site
+
+fn Space.fire_page(space: Space, catalog: Catalog, who: Viewer) -> ic_ui.Page {
+    let page = ic_ui.Page.new("Engine test site of ${who.owner_name}")
+    let problem = space.site.test_problem(catalog, who.pos, who.owner)
+    page.text(if problem == "" { catalog.say("fire_ready", []) } else { problem.clone() }, if problem == "" { .Good } else { .Warn })
+    let any = false
+    for rocket in space.rockets {
+        if rocket.owner != who.owner || !rocket.built { continue }
+        any = true
+        let name = catalog.rocket(rocket.kind).name.clone()
+        let done = if rocket.fired { " (already fired)" } else { "" }
+        page.button_if(DO_TEST, rocket.id.to_i64(), 0, "Test-fire the engines of $name$done", space.test_problem(catalog, rocket.id, who.pos, who.world.now))
+    }
+    if !any { page.text(catalog.say("fire_none", []), .Muted) }
+    page
+}
+
+// ---- the flight console
+
+fn Space.console_page(space: Space, catalog: Catalog, who: Viewer) -> ic_ui.Page {
+    let page = ic_ui.Page.new("Flight Console of ${who.owner_name}")
+    for tab in CONSOLE_TABS { page.tabs.push(tab.clone()) }
+    page.tab = std.num.min(who.tab, 5)
+    match page.tab {
+        0 => space.launch_tab(catalog, who, mut page),
+        1 => space.jobs_tab(catalog, who, mut page),
+        2 => space.fleet_tab(catalog, who, mut page),
+        3 => space.map_tab(catalog, who, mut page),
+        4 => space.reports_tab(catalog, who, mut page),
+        _ => space.crew_tab(catalog, who, mut page),
+    }
+    page
+}
+
+fn Space.launch_tab(space: Space, catalog: Catalog, who: Viewer, mut page: ic_ui.Page) {
+    let any = false
+    for i in 0..space.site.pieces.len() {
+        let piece = space.site.pieces[i]
+        if piece.kind != .Mount || piece.owner != who.owner { continue }
+        any = true
+        let at = space.rocket_at(piece.pos, who.owner)
+        page.heading(if at is .Some(r) { "${catalog.rocket(space.rockets[r].kind).name} at ${place_words(piece.pos)}" } else { "Mount at ${place_words(piece.pos)}" })
+        if space.running_from(piece.pos) is .Some(f) {
+            space.flights[f].live(catalog, who.world.now, mut page)
+            page.button(DO_WATCH, space.flights[f].id.to_i64(), 0, "Watch live")
+            if space.flights[f].phase is .Countdown { page.button(DO_ABORT, i.to_i64(), 0, "Abort") }
+            continue
+        }
+        let hold = space.poll(catalog, piece.pos, who.owner, space.wanted(catalog, who.owner))
+        space.mount_words(catalog, who, piece.pos, space.kind_at(piece.pos, who.owner, space.first_tab(piece.pos, who.owner)), mut page)
+        page.widgets.push(.Button { verb: DO_GO, a: i.to_i64(), b: 0, label: "Launch", why: hold, ask: true, tone: .Accent })
+    }
+    if !any { page.text(catalog.say("no_mount", []), .Muted) }
+}
+
+fn place_words(pos: Pos) -> str { "${pos.x}, ${pos.y}, ${pos.z}" }
+
+fn Space.jobs_tab(space: Space, catalog: Catalog, who: Viewer, mut page: ic_ui.Page) {
+    let used = space.ledger.used(who.person, who.now_ms)
+    let cap = catalog.rules.hour_cap
+    page.bar("Space pay this hour: ${ic_core.money(used)} of ${ic_core.money(cap)}, waiting ${ic_core.money(space.ledger.waiting(who.owner))}", used, cap, .Good)
+    let taken = space.jobs.accepted(who.owner)
+    match taken {
+        .None => page.text("No job accepted.", .Muted),
+        .Some(at) => {
+            let job = space.jobs.boards[at.0].offers[at.1]
+            page.row(if job.kind == "own" { "Next launch: your own satellite" } else { "${job.customer}, ${catalog.job(job.kind).words}" },
+                if job.kind == "own" { "" } else { ic_core.money(job.pay) }, .Accent)
+            page.text(job.supply, .Muted)
+            if job.days_left(who.world.now) is .Some(days) { page.row("Days left", "$days", .Plain) }
+            page.button_ask(DO_DROP, 0, 0, "Give up", "")
+        },
+    }
+    let mine: i64 = 0
+    for satellite in space.satellites { if satellite.owner == who.owner { mine += 1 } }
+    page.row("Satellites launched", "$mine", .Plain)
+    let lines: Vec<ic_ui.Line> = []
+    for board in space.jobs.boards {
+        if board.owner != who.owner { continue }
+        for offer in board.offers {
+            if !(offer.state is .Open) { continue }
+            let own = offer.kind == "own"
+            lines.push(ic_ui.Line {
+                a: offer.id.to_i64(),
+                cells: [if own { "Your own satellite" } else { "${offer.customer}: ${catalog.job(offer.kind).words}" }, if own { "" } else { ic_core.money(offer.pay) }, offer.supply.clone()],
+            })
+        }
+    }
+    if lines.is_empty() { page.text(catalog.say("no_offers", []), .Muted) }
+    else { page.widgets.push(.List { verb: if taken is .None { DO_ACCEPT } else { 0 }, heads: ["Click a job to take it", "Pays", ""], widths: [4, 2, 5], lines, show: 6 }) }
+}
+
+fn Space.fleet_tab(space: Space, catalog: Catalog, who: Viewer, mut page: ic_ui.Page) {
+    let lines: Vec<ic_ui.Line> = []
+    for rocket in space.rockets {
+        if rocket.owner != who.owner { continue }
+        lines.push(ic_ui.Line {
+            a: rocket.id.to_i64(),
+            cells: [catalog.rocket(rocket.kind).name.clone(), state_words(rocket, who.world.now), "${rocket.flights}", "${rocket.landings}", place_words(rocket.rest ?? rocket.mount)],
+        })
+    }
+    if lines.is_empty() { page.text(catalog.say("no_rockets", []), .Muted) }
+    else { page.widgets.push(.List { verb: 0, heads: ["Rocket", "State", "Flights", "Landings", "Stands at"], widths: [2, 3, 1, 1, 2], lines, show: 10 }) }
+}
+
+fn Space.newest(space: Space, owner: str) -> Vec<u64> {
+    let mine = [i for i in 0..space.flights.len() if space.flights[i].owner == owner]
+    mine.sort_by { a, b => space.flights[b].start.cmp(space.flights[a].start) }
+    mine
+}
+
+fn flight_name(plan: Plan) -> str {
+    match plan {
+        .Hop => "Cricket hop",
+        .Fire => "Static fire",
+        .Orbit => "Heron launch",
+        .Ascent => "Anvil launch",
+        .Return => "Argosy return",
+    }
+}
+
+fn phase_words(phase: Phase) -> str {
+    match phase {
+        .Countdown => "countdown",
+        .Done => "done",
+        .Aborted => "aborted",
+        .Failed => "failed",
+        _ => "flying",
+    }
+}
+
+fn Space.reports_tab(space: Space, catalog: Catalog, who: Viewer, mut page: ic_ui.Page) {
+    let mine = space.newest(who.owner)
+    if mine.is_empty() { page.text("No flights yet.", .Muted) }
+    for i in mine {
+        let flight = space.flights[i]
+        page.row("Day ${flight.start / DAY_TICKS + 1}: ${flight_name(flight.plan)}", phase_words(flight.phase), if flight.phase is .Failed { .Bad } else { .Plain })
+        for line in flight.report { page.text(line, .Muted) }
+        page.button(DO_WATCH, flight.id.to_i64(), 0, if flight.active() { "Watch" } else { "Replay" })
+    }
+}
+
+fn Space.map_tab(space: Space, catalog: Catalog, who: Viewer, mut page: ic_ui.Page) {
+    let markers: Vec<ic_ui.Marker> = []
+    let words = space.track(catalog, who.owner, who.world.now, mut markers)
+    page.widgets.push(.Map { verb: 0, across: MAP_ACROSS.to_u16(), cells: catalog.land.clone(), palette: [0x0D2A45FF, 0x2F5A36FF], markers })
+    page.text(words, .Muted)
+}
+
+/// Marks the pads, orbits and satellites of an owner's last flights, and tells about the newest orbit. A pad in use blinks red.
+pub fn Space.track(space: Space, catalog: Catalog, owner: str, now: i64, mut markers: Vec<ic_ui.Marker>) -> str {
+    let words = catalog.say("map_pads", [])
+    let shown: u64 = 0
+    for i in space.newest(owner) {
+        let flight = space.flights[i]
+        if flight.plan is .Fire || shown >= FLIGHTS_ON_MAP { continue }
+        shown += 1
+        let pad = map_spot(flight.mount)
+        markers.push(on_map(pad, flight_name(flight.plan), if flight.active() && now / 10 % 2 == 0 { .Bad } else { .Plain }))
+        if !(flight.plan is .Orbit | .Ascent) || flight.phase is .Aborted | .Failed { continue }
+        let orbit = Orbit.of(space.load_of(flight))
+        if shown == 1 { words = orbit.words() }
+        let since = now - flight.start - flight.deployed_at(catalog)
+        let first = if since > 0 { since.to_f64() - TURN_TICKS * 0.75 } else { 0.0 }
+        for k in 0..60 { markers.push(on_map(orbit.track(pad.1, first + k.to_f64() * 60.0), "", .Muted)) }
+        if since > 0 { markers.push(on_map(orbit.track(pad.1, since.to_f64()), orbit.name, .Accent)) }
+    }
+    words
+}
+
+fn Space.load_of(space: Space, flight: Flight) -> str {
+    for satellite in space.satellites { if satellite.flight == flight.id { return satellite.name.clone() } }
+    ""
+}
+
+fn Flight.deployed_at(flight: Flight, catalog: Catalog) -> i64 {
+    for moment in flight.timeline { if catalog.events[moment.event].name == "deploy" { return moment.tick } }
+    0
+}
+
+// ---- crews
+
+fn Space.gantry_page(space: Space, catalog: Catalog, who: Viewer) -> ic_ui.Page {
+    let page = ic_ui.Page.new("Crew Gantry")
+    let gantry = Gantry { pos: who.pos, owner: who.owner.clone() }
+    for known in space.gantries { if known.pos == who.pos { gantry = known.clone() } }
+    let ship = if space.site.mount_for(who.pos, who.owner) is .Some(mount) { space.ship_at(mount, who.owner).is_some() } else { false }
+    let need = moon_fuel(if ship { .Argosy } else { .Heron }, who.saver)
+    let seated = gantry.seats.contains(who.player)
+    let fitted = if ship { gantry.deck >= CABIN_CAPSULES } else { gantry.capsule }
+    let seats = if ship { CABIN_CAPSULES * SEATS } else { SEATS }
+    if ship { page.row("Crew cabin", "${gantry.deck} of $CABIN_CAPSULES capsules", if fitted { .Good } else { .Warn }) }
+    else {
+        page.row("Crew Capsule", if fitted { "fitted" } else { "none" }, if fitted { .Good } else { .Warn })
+        page.row("Moon Lander", if gantry.lander { "fitted" } else { "none, only needed for the Moon" }, if gantry.lander { .Good } else { .Muted })
+    }
+    page.row("Seats taken", "${gantry.seats.len()} of $seats", .Plain)
+    page.bar("Liquid oxygen for the Moon and back", gantry.oxygen, need.0, .Accent)
+    page.bar("Liquid methane for the Moon and back", gantry.methane, need.1, .Accent)
+    page.text(catalog.say(if ship { "gantry_ship" } else { "gantry_heron" }, []), .Muted)
+    if ship { page.button(DO_GANTRY, 0, 0, "Fit crew cabin") } else { page.button(DO_GANTRY, 1, 0, "Fit capsule") }
+    page.button(DO_GANTRY, 4, 0, if seated { "Leave seat" } else { "Board" })
+    if !ship { page.button(DO_GANTRY, 2, 0, "Fit Moon Lander") }
+    page.button(DO_GANTRY, 3, 0, "Load propellant")
+    if ship {
+        page.text(catalog.say("hold_used", ["${gantry.hold.len()}", "$HOLD_SLOTS"]), .Muted)
+        page.button(DO_HOLD, 0, 0, "Cargo hold")
+    }
+    if gantry.station { page.button(DO_GANTRY, 7, 0, "Take station module back") }
+    else if !ship { page.button(DO_GANTRY, 6, 0, "Load station module") }
+    page.button(DO_GANTRY, 5, 0, "Take everything back")
+    let loaded = if gantry.station { catalog.say("station_waits", []) } else { "" }
+    page.text(catalog.say("station_line", ["${space.stations_of(who.owner)}", "$STATION_MOST", ic_core.money(STATION_PAY), loaded]), .Muted)
+    page
+}
+
+/// The cabin panel in orbit, and the lander or the ship's hatch on the Moon.
+fn Space.trip_page(space: Space, catalog: Catalog, who: Viewer) -> ic_ui.Page {
+    let orbit = who.place is .Orbit
+    let at = space.traveller(who.player)
+    let ship = if at is .Some(i) { space.away[i].ship.is_some() } else { false }
+    let page = ic_ui.Page.new(if orbit { if ship { "Argosy cabin panel" } else { "Capsule panel" } } else if ship { "Argosy hatch" } else { "Moon Lander" })
+    page.text(catalog.say(if !orbit { "trip_moon" } else if ship { "trip_cabin" } else { "trip_capsule" }, []), .Muted)
+    if ship { page.text(catalog.say("trip_last", []), .Muted) }
+    if at is .Some(i) {
+        let trip = space.away[i]
+        if trip.phase is .Transit { page.row("Landing in", minutes(trip.arrive_at - who.world.now), .Accent) }
+        if orbit && trip.phase is .Orbit { ask(mut page, DO_MOON, 0, 0, "Fly to the Moon") }
+        if ship && !orbit { page.button(DO_HOLD, 0, 0, "Cargo hold") }
+    }
+    ask(mut page, DO_HOME, 0, 0, "Return home")
+    page
+}
+
+// ---- the Moon base
+
+fn cargo_words(catalog: Catalog, cargo: Cargo) -> str { "${cargo.count} x ${catalog.item_name(cargo.item)}" }
+
+fn Space.base_page(space: Space, catalog: Catalog, who: Viewer) -> ic_ui.Page {
+    let page = ic_ui.Page.new("Moon base of ${who.owner_name}")
+    let base = Base { owner: who.owner.clone(), kits: Vec.filled<i64>(catalog.modules.len(), 0) }
+    for known in space.bases { if known.owner == who.owner { base = known.clone() } }
+    let moon = who.place is .Moon
+    let powered = base.powered(catalog)
+    page.widgets.push(.Split { shares: [1, 1] })
+    match base.slot {
+        .Some(slot) => {
+            page.row("Site", "${slot + 1} of 5, ${place_words(base.site())}", .Plain)
+            page.row("Power", if powered { "on" } else { "none, no air until a solar array is up" }, if powered { .Good } else { .Warn })
+        },
+        .None => page.text(catalog.say("base_no_site", []), .Muted),
+    }
+    page.row("Robots", "${base.robots} of $MAX_HELPERS", .Plain)
+    let unpaid = base.crew > 0 && base.paid <= 0 && base.modules.any { module => !module.done() }
+    page.row("Crew", "${base.crew} of $MAX_HELPERS, ${ic_core.money(CREW_WAGE)} a day each${if unpaid { " (waiting for pay)" } else { "" }}", if unpaid { .Warn } else { .Plain })
+    page.button(DO_HIRE, 0, 0, "Hire")
+    if base.crew > 0 { page.button(DO_LET_GO, 0, 0, "Let go") }
+    if base.transit is .Some(flight) { page.row("Cargo lands in", minutes(flight.left), .Accent) }
+    if moon {
+        ask(mut page, DO_HOME, 0, 0, "Go home (free)")
+        page.heading("Base store")
+        for i in 0..base.store.len() { page.button(DO_TAKE, i.to_i64(), 0, "Take ${cargo_words(catalog, base.store[i])}") }
+    } else {
+        page.heading("Cargo ship: ${ic_core.money(space.cargo_fee(who.owner))}, ${FLIGHT_TICKS / 1200} minutes")
+        page.button(DO_LOAD_HELD, 0, 0, "Load the stack you hold")
+        page.button(DO_LOAD_KITS, 0, 0, "Load kits and robots")
+        for i in 0..base.manifest.len() { page.button(DO_TAKE_BACK, i.to_i64(), 0, "Unload ${cargo_words(catalog, base.manifest[i])}") }
+        ask(mut page, DO_CARGO, 0, 0, "Launch the cargo ship")
+        for cargo in base.store { page.row("Base store", cargo_words(catalog, cargo), .Plain) }
+    }
+    page.widgets.push(.Next)
+    page.text(catalog.say("base_build", []), .Muted)
+    page.button(DO_STARTER, 0, 0, "Starter base")
+    for i in 0..catalog.modules.len() {
+        let kind = catalog.modules[i]
+        page.button(DO_MODULE, i.to_i64(), 0, "${kind.name}: ${base.count(i)} of ${kind.spots.len()}, kits there ${base.kits[i]}")
+    }
+    for i in 0..base.modules.len() {
+        let module = base.modules[i]
+        let name = "${catalog.modules[module.kind].name} ${module.number + 1}"
+        if module.done() {
+            page.row(name, "finished", .Good)
+            continue
+        }
+        page.bar(name, steps_built(module), STEPS, if module.stall > 0 { .Bad } else { .Accent })
+        if module.stall > 0 { page.button(DO_RECOVER, i.to_i64(), 0, "Recover the stuck robot") }
+        else if base.robots + base.crew == 0 { page.text(catalog.say("base_no_builder", []), .Warn) }
+        if module.ticks == 0 { page.button(DO_CANCEL, i.to_i64(), 0, "Cancel $name") }
+    }
+    page.widgets.push(.End)
+    page
+}
+
+// ---- buttons
+
+/// Carries out one button and gives the sentence to show. The hold, the cargo a player holds and what
+/// comes out of a base go through the mod, which knows real item stacks.
+pub fn Space.act(mut space: Space, catalog: Catalog, screen: Screen, who: Viewer, act: ic_ui.Action, mut deal: Deal) -> str {
+    if act.verb == DO_WATCH {
+        for flight in space.flights { if flight.id.to_i64() == act.a && flight.owner == who.owner { space.notices.push(.Watch(who.player, flight.id)) } }
+        return ""
+    }
+    if !catalog.rules.open {
+        if screen is .Gantry && act.verb == DO_GANTRY { return catalog.say("crewed_off", []) }
+        let works = match act.verb {
+            DO_DELIVER | DO_ORDER | DO_BUILD | DO_FUEL | DO_SERVICE | DO_REPAIR => true,
+            _ => false,
+        }
+        if screen is .Mount && works { return catalog.say("space_off", []) }
+    }
+    match screen {
+        .Mount => space.act_mount(catalog, who, act, mut deal),
+        .Fire => if act.verb == DO_TEST && act.a >= 0 { space.fire(catalog, act.a.to_u64(), who) } else { "" },
+        .Console => space.act_console(catalog, who, act),
+        .Gantry => {
+            if act.verb != DO_GANTRY || act.a < 0 || act.a >= 8 { return "" }
+            let at = space.gantry(who.pos, who.owner)
+            space.press_gantry(catalog, at, who.player, GANTRY_BUTTONS[act.a.to_u64()], who.saver, mut deal)
+        },
+        .Trip => {
+            if act.verb == DO_HOME { space.return_home(catalog, who.player, catalog.say("came_down", []), who.world) }
+            ""
+        },
+        .Base => space.act_base(catalog, who, act, mut deal),
+    }
+}
+
+fn Space.fire(mut space: Space, catalog: Catalog, id: u64, who: Viewer) -> str {
+    let .Some(i) = space.index_by_id(id) else { return "" }
+    if space.rockets[i].owner != who.owner { return "" }
+    let problem = space.test_problem(catalog, id, who.pos, who.world.now)
+    if problem != "" { return problem }
+    space.test_fire(catalog, id, who.pos, who.world)
+    catalog.say("fire_started", [])
+}
+
+fn Space.go(mut space: Space, catalog: Catalog, mount: Pos, who: Viewer) -> str {
+    let hold = space.poll(catalog, mount, who.owner, space.wanted(catalog, who.owner))
+    if hold != "" { return hold }
+    let _ = space.launch(catalog, mount, who.owner, who.player, who.world)
+    catalog.say("go_started", [])
+}
+
+fn Space.stop(mut space: Space, catalog: Catalog, mount: Pos, who: Viewer) -> str {
+    let no = space.abort(catalog, mount, who.world.now)
+    if no != "" { return no }
+    space.crew_off(mount, who.owner)
+    catalog.say("go_stopped", [])
+}
+
+fn Space.act_mount(mut space: Space, catalog: Catalog, who: Viewer, act: ic_ui.Action, mut deal: Deal) -> str {
+    let mount = who.pos
+    let kind = space.kind_at(mount, who.owner, who.tab)
+    let satellite = space.wanted(catalog, who.owner) ?? ""
+    // The crew would put back what a person takes out.
+    if act.verb == DO_UNLOAD || act.verb == DO_SATELLITE { space.crew_off(mount, who.owner) }
+    match act.verb {
+        DO_DELIVER => space.deliver(catalog, mount, who.owner, kind, satellite, mut deal),
+        DO_ORDER => {
+            let parts = space.parts(catalog, mount, who.owner, kind)
+            if act.a < 0 || act.a.to_u64() >= parts.len() { return catalog.say("atlas_nothing", []) }
+            let row = parts[act.a.to_u64()]
+            let order = Order { kind: row.kind, part: row.part, item: row.item.clone(), shown: act.b }
+            space.order(catalog, mount, who.owner, order, satellite, mut deal)
+        },
+        DO_BUILD => {
+            let cost = space.build_cost(catalog, mount, who.owner)
+            if act.b != cost { return catalog.say("build_changed", [ic_core.money(cost)]) }
+            space.build(catalog, mount, who.owner, kind, mut deal)
+        },
+        DO_FUEL => space.load_fuel(catalog, mount, who.owner, kind, mut deal),
+        DO_UNLOAD => space.unload_fuel(catalog, mount, who.owner, mut deal),
+        DO_SERVICE => space.service(catalog, mount, who.owner, kind, mut deal),
+        DO_REPAIR => space.repair_tower(catalog, mount, who.owner, mut deal),
+        DO_SATELLITE => space.satellite_back(catalog, mount, who.owner, mut deal),
+        DO_APART => {
+            if act.a != space.apart(mount, who.owner).len().to_i64() { return catalog.say("apart_changed", []) }
+            space.crew_off(mount, who.owner)
+            space.take_apart(catalog, mount, who.owner, mut deal)
+        },
+        DO_TEST => match space.rocket_at(mount, who.owner) {
+            .Some(i) => space.fire(catalog, space.rockets[i].id, who),
+            .None => catalog.say("apart_none", []),
+        },
+        DO_GO => space.go(catalog, mount, who),
+        DO_ABORT => space.stop(catalog, mount, who),
+        DO_HOME => {
+            let hold = space.return_problem(catalog, mount, who.owner)
+            if hold != "" { return hold }
+            space.bring_home(catalog, mount, who.owner, who.world)
+            catalog.say("home_started", [])
+        },
+        _ => "",
+    }
+}
+
+fn Space.act_console(mut space: Space, catalog: Catalog, who: Viewer, act: ic_ui.Action) -> str {
+    match act.verb {
+        DO_ACCEPT => {
+            if act.a < 0 { return "" }
+            space.accept_job(catalog, who.owner, act.a.to_u64(), Visitor { player: who.player, person: who.person.clone(), day: who.day }, {
+                nation => if who.shunned_by.contains(nation) { MIN_STANDING - 1 } else { 0 }
+            })
+        },
+        DO_DROP => space.drop_job(catalog, who.owner),
+        DO_AUTO | DO_MYSELF | DO_CREW => space.act_crew(catalog, who, act),
+        DO_GO | DO_ABORT => {
+            if act.a < 0 || act.a.to_u64() >= space.site.pieces.len() { return "" }
+            let mount = space.site.pieces[act.a.to_u64()].pos
+            if !space.site.is(mount, .Mount, who.owner) { return catalog.say("not_your_mount", []) }
+            if act.verb == DO_GO { space.go(catalog, mount, who) } else { space.stop(catalog, mount, who) }
+        },
+        _ => "",
+    }
+}
+
+fn Space.act_base(mut space: Space, catalog: Catalog, who: Viewer, act: ic_ui.Action, mut deal: Deal) -> str {
+    let at = space.base(catalog, who.owner)
+    let index = if act.a < 0 { u64.MAX } else { act.a.to_u64() }
+    match act.verb {
+        DO_CARGO => {
+            if who.place is .Moon { return "" }
+            space.launch_cargo(catalog, at, who.player, who.fast_cargo, mut deal)
+        },
+        DO_MODULE => if index < catalog.modules.len() { space.bases[at].build(catalog, index) } else { "" },
+        DO_STARTER => {
+            let said: Vec<str> = []
+            for id in ["power", "hab", "pad", "hab"] {
+                for kind in 0..catalog.modules.len() {
+                    if catalog.modules[kind].id == id { said.push(space.bases[at].build(catalog, kind)) }
+                }
+            }
+            std.text.join(said, " ")
+        },
+        DO_CANCEL => if index < space.bases[at].modules.len() { space.bases[at].cancel(catalog, index) } else { "" },
+        DO_RECOVER => if index < space.bases[at].modules.len() { space.bases[at].recover(catalog, index) } else { catalog.say("recover_none", []) },
+        DO_HIRE => space.bases[at].hire(catalog, who.player),
+        DO_LET_GO => space.bases[at].let_go(catalog),
+        DO_HOME => {
+            if who.place is .Moon { space.to_bed(who.player, catalog.say("base_home", [])) }
+            ""
+        },
+        _ => "",
+    }
+}

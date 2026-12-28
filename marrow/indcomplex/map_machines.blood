@@ -1,0 +1,117 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The machines that came with the map: nobody put them down, so nothing is saved about them until a player may use one.
+// The original has three sorts: a field operator's pumpjack, which always runs and gives nothing; a machine of a company
+// (`company=true`), which always looks busy and is not to be touched; and a free one, which whoever comes first works at.
+
+/// Ticks a machine of a company takes for what it seems to make.
+const COMPANY_CYCLE: f64 = 400.0
+
+@derive(Copy)
+pub struct MapMachine { pub at: ic_work.Place, pub company: bool }
+
+/// Shows such a machine by the state of its first block, like "indcomplex:oil_pumpjack[company=false,facing=west]", for
+/// buildings that no player put up. Nothing of it is saved: call it again after a start. False for any other block, and for
+/// machines that are blocks to look at, like belts and lamps.
+pub fn show_machine(mut g: Game, dim: i32, x: i32, y: i32, z: i32, state: str) -> bool {
+    let whole = bare_name(state)
+    let name = if whole.starts_with("indcomplex:") { whole[11..whole.len()].clone() } else { whole }
+    let .Some(kind) = kind_of(g, content.id_hash("indcomplex", name)) else { return false }
+    let role = g.work.t.machines[kind.to_u64()].role
+    if role != .Machine && role != .Smelter && role != .Generator && role != .Cnc && role != .Pump && role != .Refinery { return false }
+    let face = state_face(state) ?? 0
+    let at = ic_work.Place { kind: kind, pos: ic_work.Pos.new(x.to_i64(), y.to_i64(), z.to_i64()), face: face, dim: dim }
+    // One that a player uses is drawn with the rest.
+    if g.work.cell_at(dim, at.pos) is .Some(_) { return true }
+    if !g.map_machines.any({ m => m.at == at }) {
+        forget_map_machine(mut g, dim, at.pos)
+        g.map_machines.push(MapMachine { at: at, company: state.contains("company=true") })
+    }
+    let block = g.kinds[kind.to_u64()]
+    if block.model == 0 { return true }
+    let company = state.contains("company=true")
+    let runs = role == .Pump || company
+    g.scene.put(work_prop_id(at), ic_scene.Prop {
+        model: block.model, flags: if runs { 1 } else { 0 }, dim: dim, x: x.to_f64() + 0.5, y: y.to_f64(), z: z.to_f64() + 0.5,
+        yaw: at.face.to_f64() / 4.0 + block.turn, spin: if company { 20.0 / COMPANY_CYCLE } else if runs { 20.0 / ic_work.PUMP_STROKE.to_f64() } else { 0.0 },
+    })
+    true
+}
+
+/// Takes it off the stage, when its building is torn down or it became somebody's.
+pub fn forget_map_machine(mut g: Game, dim: i32, pos: ic_work.Pos) {
+    for i in 0..g.map_machines.len() {
+        if g.map_machines[i].at.dim != dim || g.map_machines[i].at.pos != pos { continue }
+        g.scene.remove(work_prop_id(g.map_machines[i].at))
+        let _ = g.map_machines.swap_remove(i) ?? return
+        return
+    }
+}
+
+/// Looks at one of them each tick: its block may have gone with the whole building, and nobody says so.
+fn miss_machine(mut g: Game) needs { marrow.Core, marrow.WorldRead } {
+    if g.map_machines.is_empty() { return }
+    let at = g.map_machines[ic_host.tick() % g.map_machines.len()].at
+    let (x, y, z) = (at.pos.x.to_i32(), at.pos.y.to_i32(), at.pos.z.to_i32())
+    if !ic_host.is_loaded(at.dim, x, z) { return }
+    let name = bare_name(ic_host.block_name(at.dim, x, y, z)).replace("indcomplex:", "")
+    if kind_of(g, content.id_hash("indcomplex", name)) != .Some(at.kind) { forget_map_machine(mut g, at.dim, at.pos) }
+}
+
+fn state_face(state: str) -> Option<u8> {
+    if state.contains("facing=north") { .Some(0) } else if state.contains("facing=east") { .Some(1) } else if state.contains("facing=south") { .Some(2) }
+    else if state.contains("facing=west") { .Some(3) } else { .None }
+}
+
+/// The machine of the map that the block belongs to: a shown one by any of its blocks, one not shown yet by its first.
+fn map_machine_at(g: Game, ev: ic_host.Event) -> Option<MapMachine> needs { marrow.WorldRead } {
+    if g.block_area.lookup(ev.block_hash) != .Some(.Work) { return .None }
+    let pos = ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    if g.work.cell_at(ev.dim, pos) is .Some(_) { return .None }
+    for m in g.map_machines {
+        if m.at.dim == ev.dim && ic_work.cell_contains(g.work.t.machines[m.at.kind.to_u64()], m.at.pos, m.at.face, pos) { return .Some(m) }
+    }
+    // A block that is gone was taken away by us or blown up: a machine made of it would put its blocks there again, without end.
+    if ev.flags & ic_host.FLAG_GONE != 0 { return .None }
+    let kind = kind_of(g, ev.block_hash)?
+    let state = ic_host.block_name(ev.dim, ev.x, ev.y, ev.z)
+    .Some(MapMachine { at: ic_work.Place { kind: kind, pos: pos, face: state_face(state) ?? face_of(ev.player_id), dim: ev.dim }, company: state.contains("company=true") })
+}
+
+/// A click on a machine of the map; true when that is all that happens. A free one becomes an ordinary machine here, and
+/// the click goes on to it.
+fn map_machine_click(mut g: Game, ev: ic_host.Event, breaks: bool) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(m) = map_machine_at(g, ev) else { return false }
+    let def = g.work.t.machines[m.at.kind.to_u64()].clone()
+    // a click does nothing to a lamp; on the books it would be a player's, and dark without power of theirs
+    if def.role == .Light && !breaks { return false }
+    let gone = ev.flags & ic_host.FLAG_GONE != 0
+    if m.company && !gone && !(breaks && ev.flags & ic_host.FLAG_CREATIVE != 0) {
+        let _ = ic_host.hint(ev.player_id, "Company property: it is not yours to use or take.")
+        return true
+    }
+    if m.company || gone || def.role == .Pump {
+        if !breaks {
+            let _ = ic_host.hint(ev.player_id, "This well belongs to the field operator.")
+            return true
+        }
+        // Gives nothing, whichever of its blocks was hit.
+        forget_map_machine(mut g, m.at.dim, m.at.pos)
+        for p in ic_work.cells(def, m.at.pos, m.at.face) { let _ = ic_host.set_block(m.at.dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32(), 0) }
+        return true
+    }
+    let part = g.part.hash
+    let fits = ic_work.can_fit(def, m.at.pos, m.at.face, { y => y >= -64 && y < 320 }, { x, y, z =>
+        ic_host.is_free(m.at.dim, x.to_i32(), y.to_i32(), z.to_i32()) || part_there(part, m.at.dim, x, y, z)
+    })
+    if !fits { return false }
+    forget_map_machine(mut g, m.at.dim, m.at.pos)
+    let _ = g.work.put(m.at)
+    repaint(mut g)
+    false
+}
+
+fn part_there(part: u64, dim: i32, x: i64, y: i64, z: i64) -> bool needs { marrow.WorldRead } {
+    let name = bare_name(ic_host.block_name(dim, x.to_i32(), y.to_i32(), z.to_i32()))
+    name.starts_with("indcomplex:") && content.id_hash("indcomplex", name[11..name.len()].clone()) == part
+}

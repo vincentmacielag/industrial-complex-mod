@@ -1,0 +1,280 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Sorters in the world: hired on a site, paid like every other worker, and once a second a round through the chests of its
+// buildings. Loot chests nobody has opened, chests of other workers and those the owner marked stay as they are.
+
+const SORT_EVERY: u64 = 20
+/// The chests of a site are looked for this often.
+const CHESTS_LAST: u64 = 100
+
+/// A storage in a building, with every block of it and the machines it touches.
+struct SortBox { at: ic_work.Pos, cells: Vec<ic_work.Pos>, slots: u16, job: u64, beside: Vec<ic_work.Pos> }
+
+pub struct SortDesk { site: u64, shelves: Vec<SortBox>, until: u64, next: u64 }
+
+fn pile_info(p: ic_work.Pile) -> ic_host.StackInfo { ic_host.StackInfo { bits: p.bits, count: p.count, meta: p.meta } }
+
+layer Shelves.World: ic_work.Shelves needs { marrow.WorldRead, marrow.WorldWrite } {
+    fn put(at: ic_work.Pos, pile: ic_work.Pile, simulate: bool) -> u32 { ic_host.storage_put(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), pile_info(pile), simulate) }
+    fn take(at: ic_work.Pos, pile: ic_work.Pile) -> u32 { ic_host.storage_take(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), pile_info(pile)) }
+}
+
+/// Inside a building, from its cellar to above its roof.
+fn is_indoors(j: ic_build.Job, x: i64, y: i64, z: i64) -> bool { j.area.has(x, z) && y >= j.floor - 6 && y <= j.floor + 40 }
+
+/// The finished buildings of a site, but for those of a company that may not be there any more.
+fn site_halls(g: Game, i: u64) -> Vec<u64> {
+    let s = g.estate.book.sites[i]
+    let deeds = s.deeds(g.realty.land)
+    if deeds.is_empty() { return [] }
+    let firms = tenants_for(g, deeds[0])
+    let jobs = g.build.firms.jobs
+    ic_build.built_on(s.land(g.realty.land), jobs).filter { k =>
+        let run = s.runner(jobs[k].id)
+        jobs[k].done && (run == "" || firms.any({ f => f.0 == run }))
+    }
+}
+
+/// The sorters of a site, as places in the book of workers: those its owner has standing on it.
+fn sorters_of(g: Game, i: u64) -> Vec<(u64, u64)> {
+    let s = g.estate.book.sites[i]
+    let deeds = s.deeds(g.realty.land)
+    let land = s.land(g.realty.land)
+    let out: Vec<(u64, u64)> = []
+    for slot in 0..g.folk.people.workers.workers.len() {
+        for k in 0..g.folk.people.workers.workers[slot].len() {
+            let w = g.folk.people.workers.workers[slot][k]
+            let at = w.post.hired_at
+            if w.role == "sorter" && !deeds.is_empty() && w.owner == g.realty.land.deeds[deeds[0]].owner.key && land.any({ a => a.has(at.x.to_i64(), at.z.to_i64()) }) { out.push((slot, k)) }
+        }
+    }
+    out
+}
+
+/// Whether a sorter still has a site to work on.
+fn has_site(g: Game, w: ic_people.Worker) -> bool {
+    let at = w.post.hired_at
+    g.estate.book.site_at(g.realty.land, at.x.to_i64(), at.z.to_i64()) is .Some(i) && g.realty.land.deeds[g.estate.book.sites[i].deeds(g.realty.land)[0]].owner.key == w.owner
+}
+
+// ---- hiring ----
+
+fn stand_inside(mut g: Game, j: ic_build.Job, player: u32) -> Option<ic_people.Block> needs { marrow.WorldRead } {
+    if ic_host.server_player_pose(player) is .Some((dim, x, y, z, _)) && dim == 0 && is_indoors(j, whole(x), whole(y), whole(z)) {
+        return .Some(ic_people.block(0, whole(x).to_i32(), whole(y).to_i32(), whole(z).to_i32()))
+    }
+    let (mx, mz) = j.area.middle()
+    for r in 0i64..9 { for dx in -r..r + 1 { for dz in -r..r + 1 {
+        if std.num.max(std.i64.abs(dx), std.i64.abs(dz)) != r || !ic_host.is_loaded(0, (mx + dx).to_i32(), (mz + dz).to_i32()) { continue }
+        for y in j.floor..j.floor + 5 {
+            let at = ic_people.block(0, (mx + dx).to_i32(), y.to_i32(), (mz + dz).to_i32())
+            if can_stand(mut g, at) { return .Some(at) }
+        }
+    } } }
+    .None
+}
+
+fn hire_sorter(mut g: Game, player: u32, i: u64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let who = who_is(g, player, g.trade.account(player))
+    if !g.estate.book.sites[i].is_owner(g.realty.land, who) { return "That is not your plot." }
+    if sorters_of(g, i).len() >= ic_work.SORTERS_MOST { return "This plot already has ${ic_work.SORTERS_MOST} sorters." }
+    let halls = site_halls(g, i)
+    if halls.is_empty() { return "Order a facility with Build here first: sorters work inside builder-made buildings." }
+    let spot: Option<ic_people.Block> = .None
+    for stores in [true, false] { for k in halls {
+        let j = g.build.firms.jobs[k].clone()
+        if spot is .None && j.what.contains("warehouse") == stores { spot = stand_inside(mut g, j, player) }
+    } }
+    let .Some(at) = spot else { return "Go to your plot first: it isn't loaded." }
+    let fee = ic_people.worker_wage(g.folk.people.t, "sorter")
+    people_clock(mut g)
+    if !g.trade.market.charge(who.key, fee, "Hire sorter", g.folk.day) { return "You need ${ic_core.money(fee)} for the signing fee." }
+    let name = new_name(mut g, player)
+    let _ = take_on(mut g, player, "sorter", name, at, .None)
+    let site = g.estate.book.sites[i].name
+    "$name hired as sorter (${ic_core.money(fee)}/day) and working on ${if site == "" { "your plot" } else { site }}. Sneak + empty hand on a chest to have it left alone."
+}
+
+/// Hires one from the tablet: for the plot under the player's feet, or else for the first of theirs that has a building awake.
+fn hire_sorter_near(mut g: Game, player: u32) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let who = who_is(g, player, g.trade.account(player))
+    let (x, z) = player_spot(player)
+    let at = g.estate.book.site_at(g.realty.land, x, z)
+    if at is .Some(i) && !g.estate.book.sites[i].is_owner(g.realty.land, who) { at = .None }
+    for i in 0..g.estate.book.sites.len() {
+        if at is .Some(_) { break }
+        if !g.estate.book.sites[i].is_owner(g.realty.land, who) { continue }
+        for k in site_halls(g, i) {
+            let (mx, mz) = g.build.firms.jobs[k].area.middle()
+            if ic_host.is_loaded(0, mx.to_i32(), mz.to_i32()) { at = .Some(i) }
+        }
+    }
+    let .Some(i) = at else { return "Stand on your own plot with a facility on it, then hire." }
+    hire_sorter(mut g, player, i)
+}
+
+/// What a sorter does between two rounds: walks to where they carried something last. False when their site is gone.
+fn sorter_step(mut g: Game, mut w: ic_people.Worker, body: ic_people.Body) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !has_site(g, w) { return false }
+    if w.paused { w.order_status = "Paused." }
+    if body.act == .Stuck { w.post.source = .None } else { let _ = go_to_work(mut g, mut w, body, .None) }
+    true
+}
+
+// ---- the round ----
+
+fn sorters_tick(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.estate.book.sites.len() {
+        if (g.clock + g.estate.book.sites[i].id) % SORT_EVERY != 0 { continue }
+        let crew = sorters_of(g, i).filter { at =>
+            let w = g.folk.people.workers.workers[at.0][at.1]
+            !w.paused && ic_host.is_loaded(0, w.post.hired_at.x, w.post.hired_at.z)
+        }
+        if !crew.is_empty() { sort_site(mut g, i, crew) }
+    }
+}
+
+/// Marks of chests that are gone, and what such a chest was sending.
+fn forget_marks(mut g: Game, i: u64) needs { marrow.WorldRead } {
+    g.estate.book.sites[i].keep = g.estate.book.sites[i].keep.filter { p => !ic_host.is_loaded(0, p.x.to_i32(), p.z.to_i32()) || is_shelf(g, p) }
+    let ship = g.estate.book.sites[i].ship.filter { p => !ic_host.is_loaded(0, p.x.to_i32(), p.z.to_i32()) || is_shelf(g, p) }
+    g.estate.book.sites[i].sent = g.estate.book.sites[i].sent.filter { x => ship.contains(x.at) }
+    g.estate.book.sites[i].ship = ship
+}
+
+fn sort_site(mut g: Game, i: u64, crew: Vec<(u64, u64)>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id = g.estate.book.sites[i].id
+    let jobs = site_halls(g, i)
+    let d = ic_build.index_by(g.estate.sorting, { s => s.site == id }) ?? g.estate.sorting.len()
+    if d == g.estate.sorting.len() { g.estate.sorting.push(SortDesk { site: id, shelves: [], until: 0, next: 0 }) }
+    if g.clock >= g.estate.sorting[d].until {
+        g.estate.sorting[d].shelves = shelves_in(g, jobs)
+        g.estate.sorting[d].until = g.clock + CHESTS_LAST
+        forget_marks(mut g, i)
+    }
+    if g.estate.goods.is_empty() { g.estate.goods = g.work.t.made() }
+    let halls: Vec<ic_work.Hall> = []
+    for k in jobs {
+        let j = g.build.firms.jobs[k]
+        let machines: Vec<u64> = []
+        for m in 0..g.work.machines.len() {
+            let at = g.work.machines[m].pos
+            if g.work.machines[m].dim == 0 && is_indoors(j, at.x, at.y, at.z) { machines.push(m) }
+        }
+        let s = g.estate.book.sites[i]
+        halls.push(g.work.hall(g.build.firms.book.label(j), s.runner(j.id), j.what.contains("warehouse"), s.apart.contains(j.id), machines))
+    }
+    let chests = chests_now(g, i, d, jobs)
+    let (from, sent) = (g.estate.sorting[d].next, g.estate.book.sites[i].sent.map { x => x.item })
+    let round = provide { Shelves.World } {
+        let run = g.work.sort_goods(halls, mut chests, g.estate.goods, sent, crew.len(), from)
+        ship_round(mut g, i, jobs, mut chests, mut run)
+        g.work.sort_tidy(halls, mut chests, crew.len(), from, move run)
+    }
+    g.estate.sorting[d].next = round.next
+    for n in 0..crew.len() { g.folk.people.workers.workers[crew[n].0][crew[n].1].order_status = round.said.clone() }
+    for n in 0..round.went.len() {
+        let (slot, k) = crew[n % crew.len()]
+        g.folk.people.workers.workers[slot][k].post.source = .Some(block_of(chests[round.went[n]].at, 0))
+    }
+}
+
+fn is_shelf(g: Game, p: ic_build.Place) -> bool needs { marrow.WorldRead } {
+    g.work.cell_at(0, ic_work.Pos.new(p.x, p.y, p.z)) is .Some(c) && c.role == .Store || ic_host.has_inside(0, p.x.to_i32(), p.y.to_i32(), p.z.to_i32())
+}
+
+/// Every storage in these buildings.
+fn shelves_in(g: Game, jobs: Vec<u64>) -> Vec<SortBox> needs { marrow.WorldRead } {
+    let out: Vec<SortBox> = []
+    let known: Map<ic_work.Pos, u64> = Map.new()
+    for k in jobs {
+        let j = g.build.firms.jobs[k]
+        let a = j.area
+        for c in ic_host.containers_in(0, a.x0.to_i32(), (j.floor - 6).to_i32(), a.z0.to_i32(), a.x1.to_i32(), (j.floor + 40).to_i32(), a.z1.to_i32()) {
+            if ic_host.is_unopened(0, c.x, c.y, c.z) { continue }
+            let .Some((x, y, z, slots)) = ic_host.storage_whole(0, c.x, c.y, c.z) else { continue }
+            let at = ic_work.Pos.new(x.to_i64(), y.to_i64(), z.to_i64())
+            let me = ic_work.Pos.new(c.x.to_i64(), c.y.to_i64(), c.z.to_i64())
+            let n = known.lookup(at) ?? out.len()
+            if n == out.len() { out.push(SortBox { at: at, cells: [], slots: slots, job: j.id, beside: [] }) }
+            known.insert(at, n)
+            known.insert(me, n)
+            out[n].cells.push(me)
+        }
+        for n in 0..g.work.count_of(.Store) {
+            let p = g.work.place_of(ic_work.Cell { role: .Store, idx: n })
+            if p.dim != 0 || !is_indoors(j, p.pos.x, p.pos.y, p.pos.z) { continue }
+            known.insert(p.pos, out.len())
+            out.push(SortBox { at: p.pos, cells: [p.pos], slots: 0, job: j.id, beside: [] })
+        }
+    }
+    for m in g.work.machines {
+        if m.dim != 0 { continue }
+        for cell in ic_work.cells(g.work.t.machines[m.kind.to_u64()], m.pos, m.face) { for (dx, dy, dz) in NEXT_TO {
+            if known.lookup(ic_work.Pos.new(cell.x + dx, cell.y + dy, cell.z + dz)) is .Some(n) && !out[n].beside.contains(m.pos) { out[n].beside.push(m.pos) }
+        } }
+    }
+    out.sort_by { a, b => if a.at.x != b.at.x { if a.at.x < b.at.x { .Less } else { .Greater } } else if a.at.z != b.at.z { if a.at.z < b.at.z { .Less } else { .Greater } } else if a.at.y < b.at.y { .Less } else { .Greater } }
+    out
+}
+
+/// What is in them now, without those that are left alone.
+fn chests_now(g: Game, i: u64, d: u64, jobs: Vec<u64>) -> Vec<ic_work.SortChest> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let others: Set<ic_work.Pos> = Set.new()
+    for workers in g.folk.people.workers.workers { for w in workers { if w.role != "sorter" { for end in [w.post.source, w.post.target] {
+        if end is .Some(b) && b.dim == 0 { others.insert(ic_work.Pos.new(b.x.to_i64(), b.y.to_i64(), b.z.to_i64())) }
+    } } } }
+    for p in g.estate.book.sites[i].keep { others.insert(ic_work.Pos.new(p.x, p.y, p.z)) }
+    let out: Vec<ic_work.SortChest> = []
+    for s in g.estate.sorting[d].shelves {
+        if s.cells.any({ c => others.contains(c) }) { continue }
+        let .Some(hall) = ic_build.index_by(jobs, { k => g.build.firms.jobs[k].id == s.job }) else { continue }
+        let store: Option<ic_work.Cell> = match g.work.cell_at(0, s.at) { .Some(c) => if c.role == .Store { .Some(c) } else { .None }, .None => .None }
+        if store is .None && !ic_host.has_inside(0, s.at.x.to_i32(), s.at.y.to_i32(), s.at.z.to_i32()) { continue }
+        let piles: Vec<ic_work.Pile> = []
+        for n in 0..(if store is .Some(c) { g.work.slot_count(c) } else { s.slots.to_u64() }) {
+            let (h, st) = if store is .Some(c) {
+                let st = g.work.slot(c, n)
+                (held_of(g, st), st)
+            } else {
+                let h = known(g, ic_host.storage_get(0, s.at.x.to_i32(), s.at.y.to_i32(), s.at.z.to_i32(), n.to_u16()))
+                (h, stack_of(g, h))
+            }
+            if h.count > 0 { piles.push(ic_work.Pile { bits: h.bits, meta: h.meta, count: h.count, stack: st, slot: n }) }
+        }
+        let holds = s.beside.any({ p => machine_of(g, block_of(p, 0)) is .Some(m) && g.work.is_idle(m) })
+        let ship = s.cells.any({ c => g.estate.book.sites[i].ship.contains(ic_build.Place { x: c.x, y: c.y, z: c.z }) })
+        out.push(ic_work.SortChest { at: s.at, store: store, hall: hall, piles: piles, feeds: !s.beside.is_empty(), holds: holds, ship: ship })
+    }
+    out
+}
+
+/// Sneaking with an empty hand on a chest of the own site: sorters leave it alone, then in a warehouse its goods are shipped
+/// out, then sorters use it again. True when it was that.
+fn sorter_click(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.dim != 0 || ev.item_hash != 0 || ev.flags & ic_host.FLAG_SNEAK == 0 || ev.flags & ic_host.FLAG_OFFHAND != 0 { return false }
+    let (x, y, z) = (ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    let .Some(i) = g.estate.book.site_at(g.realty.land, x, z) else { return false }
+    let at = ic_build.Place { x: x, y: y, z: z }
+    if !g.estate.book.sites[i].is_owner(g.realty.land, who_is(g, ev.player_id, g.trade.account(ev.player_id))) || !is_shelf(g, at) { return false }
+    let .Some(hall) = g.build.firms.jobs.find_index({ j => j.done && !j.is_wall() && is_indoors(j, x, y, z) }) else { return false }
+    let cells: Vec<ic_build.Place> = [at]
+    if ic_host.storage_whole(0, ev.x, ev.y, ev.z) is .Some(whole) {
+        for (dx, dz) in SIDES { if ic_host.storage_whole(0, ev.x + dx, ev.y, ev.z + dz) == .Some(whole) { cells.push(ic_build.Place { x: x + dx.to_i64(), y: y, z: z + dz.to_i64() }) } }
+    }
+    let (marked, ships) = (g.estate.book.sites[i].keep.contains(at), g.estate.book.sites[i].ship.contains(at))
+    g.estate.book.sites[i].keep = g.estate.book.sites[i].keep.filter { p => !cells.contains(p) }
+    g.estate.book.sites[i].ship = g.estate.book.sites[i].ship.filter { p => !cells.contains(p) }
+    // What this chest was sending goes to the warehouse again.
+    g.estate.book.sites[i].sent = g.estate.book.sites[i].sent.filter { x => !cells.contains(x.at) }
+    let says = "Sorters use this one again."
+    if marked && g.build.firms.jobs[hall].what.contains("warehouse") {
+        for c in cells { g.estate.book.sites[i].ship.push(c) }
+        says = "Ship out: your shipping company collects what you put here."
+    } else if !marked && !ships {
+        for c in cells { g.estate.book.sites[i].keep.push(c) }
+        says = "Leave alone: sorters will not touch this one."
+    }
+    let _ = ic_host.tell(ev.player_id, says)
+    true
+}

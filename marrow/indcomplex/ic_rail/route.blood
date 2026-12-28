@@ -1,0 +1,482 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The way of a new line or road over the land: round water, steep ground, towns, stations and other lines. What a train and
+// a car can take differs only in numbers.
+// It is searched a little at a time, for heights of land nobody has been to are slow to come by.
+
+/// The land as it was made, whether anybody is there or not.
+pub service Terrain {
+    /// The first free block over the ground, or over the sea floor.
+    fn height(x: i64, z: i64) -> i64
+}
+
+/// What a way costs and where it may run.
+@derive(Copy)
+pub struct Manner {
+    /// The search looks at one place every so many metres, and so many such places past either end.
+    pub cell: i64
+    pub beyond: i64
+    pub most_places: u64
+    /// How far from the straight line: a share of its length between two bounds, and more past its ends.
+    pub least_room: f64
+    pub most_room: f64
+    pub room_share: f64
+    pub room_past: f64
+    /// How much dearer a metre is by its slope, and on top of that when it is steeper than `cliff`.
+    pub steep: f64
+    pub cliff: f64
+    pub cliff_costs: f64
+    /// A metre over water, whether that also counts where it begins, a metre on a shore, and a shore as such.
+    pub water: f64
+    pub water_begins: bool
+    pub shore: f64
+    pub shore_fee: f64
+    /// Blocks kept clear beside kept land. A tract that holds an end does not count this near to it.
+    pub margin: i64
+    pub own: i64
+    /// Kept land does not count at the goal, nor on a straight this near to an end.
+    pub goal_free: bool
+    pub ends_free: f64
+    /// A straight is looked at this often, and no step on it is higher.
+    pub look_every: f64
+    pub step_high: i64
+    /// A route that leaves less than this in a corner is made straighter.
+    pub corner: f64
+}
+
+const LINE_WAY: Manner = Manner { cell: 20, beyond: 10, most_places: 60000, least_room: 160.0, most_room: 320.0, room_share: 0.35, room_past: 60.0,
+    steep: 22.0, cliff: 0.45, cliff_costs: 40.0, water: 7.0, water_begins: true, shore: 3.0, shore_fee: 0.0,
+    margin: 6, own: 0, goal_free: true, ends_free: 140.0, look_every: 8.0, step_high: 4, corner: 60.0 }
+
+const MOST_CORNERS: u64 = 50
+/// Longer bridges, in metres, or a larger part of the line over water are not built.
+const LONGEST_BRIDGE: f64 = 260.0
+const MOST_WATER: f64 = 0.35
+const AROUND: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)]
+
+/// A piece of land, both edges included.
+@derive(Copy, Eq)
+pub struct Tract { pub x0: i64, pub z0: i64, pub x1: i64, pub z1: i64 }
+
+pub fn Tract.around(x: i64, z: i64, by: i64) -> Tract { Tract { x0: x - by, z0: z - by, x1: x + by, z1: z + by } }
+
+pub fn Tract.has(p: Tract, x: i64, z: i64) -> bool { x >= p.x0 && x <= p.x1 && z >= p.z0 && z <= p.z1 }
+
+pub fn Tract.grow(p: Tract, by: i64) -> Tract { Tract { x0: p.x0 - by, z0: p.z0 - by, x1: p.x1 + by, z1: p.z1 + by } }
+
+@derive(Copy, Eq)
+enum Hunt { Search, Pull, Thin, Done, Lost }
+
+/// A route being looked for between two places.
+pub struct Search {
+    how: Manner
+    ax: i64
+    az: i64
+    bx: i64
+    bz: i64
+    sea: i64
+    /// Land to stay off, and points of other lines.
+    kept: Vec<Tract>
+    others: Vec<(i64, i64)>
+    /// The places: the first column and row, how many rows, and what is known of each.
+    i0: i64
+    j0: i64
+    wide: i64
+    deep: i64
+    heights: Vec<Option<i64>>
+    free: Vec<Option<bool>>
+    cost: Vec<f64>
+    from: Vec<Option<u64>>
+    closed: Vec<bool>
+    open: Open
+    looked: u64
+    /// The place whose neighbours are being looked at, and every height seen so far.
+    here: Option<u64>
+    known: Map<(i64, i64), i64>
+    stage: Hunt
+    /// All places of the way found, and those left of it.
+    way: Vec<(f64, f64)>
+    pub route: Vec<(f64, f64)>
+    at: u64
+    to: u64
+    thinned: u64
+    /// The straight that is being tried: its next point, and the height of the one before.
+    on: i64
+    was: i64
+}
+
+pub fn Search.new(how: Manner, a: (i64, i64), b: (i64, i64), sea: i64, move kept: Vec<Tract>, move others: Vec<(i64, i64)>) -> Search {
+    let (gi, gj) = (how.cells(b.0 - a.0), how.cells(b.1 - a.1))
+    let (i0, j0) = (std.num.min(0, gi) - how.beyond, std.num.min(0, gj) - how.beyond)
+    let (wide, deep) = (std.num.max(0, gi) + how.beyond - i0 + 1, std.num.max(0, gj) + how.beyond - j0 + 1)
+    let n = (wide * deep).to_u64()
+    let s = Search { how: how, ax: a.0, az: a.1, bx: b.0, bz: b.1, sea: sea, kept: kept, others: others, i0: i0, j0: j0, wide: wide, deep: deep,
+        heights: Vec.filled<Option<i64>>(n, .None), free: Vec.filled<Option<bool>>(n, .None), cost: Vec.filled<f64>(n, FAR_AWAY), from: Vec.filled<Option<u64>>(n, .None),
+        closed: Vec.filled<bool>(n, false), open: Open { heap: [] }, looked: 0, here: .None, known: Map.new(), stage: .Search, way: [], route: [], at: 0, to: 0, thinned: 0, on: 0, was: 0 }
+    let first = s.place(0, 0)
+    s.cost[first] = 0.0
+    s.open.push(ic_core.hypot(gi.to_f64(), gj.to_f64()) * how.cell.to_f64(), first)
+    s
+}
+
+fn Manner.cells(m: Manner, blocks: i64) -> i64 { std.f64.floor(blocks.to_f64() / m.cell.to_f64() + 0.5).to_i64() }
+
+fn Search.place(s: Search, i: i64, j: i64) -> u64 { ((i - s.i0) * s.deep + (j - s.j0)).to_u64() }
+
+fn Search.goal(s: Search) -> u64 { s.place(s.how.cells(s.bx - s.ax), s.how.cells(s.bz - s.az)) }
+
+/// Whether the search is over, and whether it found a way.
+pub fn Search.over(s: Search) -> bool { s.stage == .Done || s.stage == .Lost }
+pub fn Search.found(s: Search) -> bool { s.stage == .Done }
+
+/// Goes on with the search for so many steps, each of which looks at the land once at most. What it finds does not depend on
+/// how many are done at a time.
+pub fn Search.run(mut s: Search, looks: u64) needs { Terrain } {
+    for _ in 0..looks {
+        if s.over() { return }
+        s.step()
+    }
+}
+
+/// No place is looked at twice.
+fn Search.height(mut s: Search, x: i64, z: i64) -> i64 needs { Terrain } {
+    if s.known.lookup((x, z)) is .Some(h) { return h }
+    let h = Terrain.height(x, z)
+    s.known.insert((x, z), h)
+    h
+}
+
+/// One look at a place or one beside it, or at one point of a straight.
+fn Search.step(mut s: Search) needs { Terrain } {
+    match s.stage {
+        .Search => s.look(),
+        .Pull => s.pull(),
+        .Thin => s.thin(),
+        _ => {}
+    }
+}
+
+fn Search.look(mut s: Search) needs { Terrain } {
+    let goal = s.goal()
+    if s.here is .None {
+        let next: Option<(f64, u64)> = if s.looked > s.how.most_places { .None } else { s.open.pop() }
+        let .Some((_, k)) = next else {
+            s.walk_back(goal)
+            return
+        }
+        if s.closed[k] { return }
+        s.closed[k] = true
+        s.looked += 1
+        if k == goal {
+            s.walk_back(goal)
+            return
+        }
+        s.here = .Some(k)
+    }
+    let .Some(here) = s.here else { return }
+    let (ci, cj) = (here.to_i64() / s.deep + s.i0, here.to_i64() % s.deep + s.j0)
+    if s.learns(here, ci, cj, goal) { return }
+    s.here = .None
+    let (gi, gj) = (s.how.cells(s.bx - s.ax), s.how.cells(s.bz - s.az))
+    let cell = s.how.cell
+    let low = s.height_of(here, ci, cj)
+    for (di, dj) in AROUND {
+        let (ni, nj) = (ci + di, cj + dj)
+        if ni < s.i0 || ni >= s.i0 + s.wide || nj < s.j0 || nj >= s.j0 + s.deep { continue }
+        let k = s.place(ni, nj)
+        if s.closed[k] { continue }
+        let free = s.free[k] ?? s.is_free(s.ax + ni * s.how.cell, s.az + nj * s.how.cell, k == goal)
+        s.free[k] = .Some(free)
+        if !free { continue }
+        let high = s.height_of(k, ni, nj)
+        let long = cell.to_f64() * (if di != 0 && dj != 0 { 1.414 } else { 1.0 })
+        let slope = std.f64.abs((high - low).to_f64()) / long
+        let dear = 1.0 + s.how.steep * slope * slope + (if slope > s.how.cliff { s.how.cliff_costs } else { 0.0 })
+        let shore = (low < s.sea) != (high < s.sea)
+        if high < s.sea && (s.how.water_begins || !shore) { dear += s.how.water }
+        if shore { dear += s.how.shore }
+        let cost = s.cost[here] + (long * dear + (if shore { s.how.shore_fee } else { 0.0 }))
+        if cost < s.cost[k] {
+            s.cost[k] = cost
+            s.from[k] = .Some(here)
+            s.open.push(cost + ic_core.hypot((gi - ni).to_f64(), (gj - nj).to_f64()) * cell.to_f64(), k)
+        }
+    }
+}
+
+/// Looks at the first of a place and the eight around it whose height is needed and not known; false when there is none.
+fn Search.learns(mut s: Search, here: u64, ci: i64, cj: i64, goal: u64) -> bool needs { Terrain } {
+    if s.heights[here] is .None {
+        let _ = s.height_of(here, ci, cj)
+        return true
+    }
+    for (di, dj) in AROUND {
+        let (ni, nj) = (ci + di, cj + dj)
+        if ni < s.i0 || ni >= s.i0 + s.wide || nj < s.j0 || nj >= s.j0 + s.deep { continue }
+        let k = s.place(ni, nj)
+        if s.closed[k] || s.heights[k] is .Some(_) { continue }
+        let free = s.free[k] ?? s.is_free(s.ax + ni * s.how.cell, s.az + nj * s.how.cell, k == goal)
+        s.free[k] = .Some(free)
+        if !free { continue }
+        let _ = s.height_of(k, ni, nj)
+        return true
+    }
+    false
+}
+
+fn Search.height_of(mut s: Search, k: u64, i: i64, j: i64) -> i64 needs { Terrain } {
+    if s.heights[k] is .Some(h) { return h }
+    let h = s.height(s.ax + i * s.how.cell, s.az + j * s.how.cell)
+    s.heights[k] = .Some(h)
+    h
+}
+
+/// Near enough to the straight line, on land nobody keeps and clear of other lines.
+fn Search.is_free(s: Search, x: i64, z: i64, is_goal: bool) -> bool {
+    let (dx, dz) = ((s.bx - s.ax).to_f64(), (s.bz - s.az).to_f64())
+    let long = ic_core.hypot(dx, dz)
+    let whole = std.f64.max(1.0, long)
+    let t = ((x - s.ax).to_f64() * dx + (z - s.az).to_f64() * dz) / (whole * whole)
+    let off = ic_core.hypot(x.to_f64() - (s.ax.to_f64() + t * dx), z.to_f64() - (s.az.to_f64() + t * dz))
+    let room = std.f64.max(s.how.least_room, std.f64.min(s.how.most_room, long * s.how.room_share))
+    off <= room + (if t < 0.0 || t > 1.0 { s.how.room_past } else { 0.0 }) && (is_goal && s.how.goal_free || !s.is_kept(x, z)) && !s.meets_line(x, z)
+}
+
+fn Search.is_kept(s: Search, x: i64, z: i64) -> bool {
+    s.kept.any({ p => p.grow(s.how.margin).has(x, z) && !s.is_own(p, s.ax, s.az, x, z) && !s.is_own(p, s.bx, s.bz, x, z) })
+}
+
+/// Whether a tract holds one end of the way and the place is near that end.
+fn Search.is_own(s: Search, p: Tract, ex: i64, ez: i64, x: i64, z: i64) -> bool {
+    std.i64.abs(x - ex) + std.i64.abs(z - ez) < s.how.own && p.grow(2).has(ex, ez)
+}
+
+fn Search.meets_line(s: Search, x: i64, z: i64) -> bool { s.others.any({ p => std.i64.abs(p.0 - x) < 26 && std.i64.abs(p.1 - z) < 26 }) }
+
+fn Search.walk_back(mut s: Search, goal: u64) {
+    if s.from[goal] is .None && goal != s.place(0, 0) {
+        s.stage = .Lost
+        return
+    }
+    let back: Vec<(f64, f64)> = []
+    let k: Option<u64> = .Some(goal)
+    while k is .Some(at) {
+        back.push(((s.ax + (at.to_i64() / s.deep + s.i0) * s.how.cell).to_f64(), (s.az + (at.to_i64() % s.deep + s.j0) * s.how.cell).to_f64()))
+        k = s.from[at]
+    }
+    for i in 0..back.len() { s.way.push(back[back.len() - 1 - i]) }
+    let last = s.way.len() - 1
+    s.way[0] = (s.ax.to_f64(), s.az.to_f64())
+    s.way[last] = (s.bx.to_f64(), s.bz.to_f64())
+    s.route.push(s.way[0])
+    s.to = last
+    s.stage = if last == 0 { .Done } else { .Pull }
+}
+
+/// Goes straight to the farthest place of the way that can be reached so.
+fn Search.pull(mut s: Search) needs { Terrain } {
+    if s.to > s.at + 1 {
+        let (p, q) = (s.way[s.at], s.way[s.to])
+        let .Some(clear) = s.straight(p, q) else { return }
+        if !clear {
+            s.to -= 1
+            return
+        }
+    }
+    s.route.push(s.way[s.to])
+    s.at = s.to
+    s.to = s.way.len() - 1
+    if s.at == s.to {
+        s.at = 1
+        s.stage = .Thin
+    }
+}
+
+/// Takes out a corner that leaves no room for a curve, when the way is clear without it.
+fn Search.thin(mut s: Search) needs { Terrain } {
+    if s.at + 1 >= s.route.len() || s.thinned >= MOST_CORNERS {
+        s.stage = .Done
+        return
+    }
+    let (p, q, r) = (s.route[s.at - 1], s.route[s.at], s.route[s.at + 1])
+    let (la, lb) = (ic_core.hypot(q.0 - p.0, q.1 - p.1), ic_core.hypot(r.0 - q.0, r.1 - q.1))
+    let dot = ((q.0 - p.0) * (r.0 - q.0) + (q.1 - p.1) * (r.1 - q.1)) / std.f64.max(1.0e-6, la * lb)
+    let turn = ic_core.acos(std.f64.max(-1.0, std.f64.min(1.0, dot)))
+    let have = std.f64.min(la * (if s.at == 1 { 0.98 } else { 0.5 }), lb * (if s.at + 2 == s.route.len() { 0.98 } else { 0.5 }))
+    if turn >= 2.0 / 180.0 * PI && s.how.corner * ic_core.tan(turn / 2.0) > have {
+        let .Some(clear) = s.straight(p, r) else { return }
+        if clear {
+            let _ = s.route.remove(s.at) ?? (0.0, 0.0)
+            s.thinned += 1
+            s.at = 1
+            return
+        }
+    }
+    s.at += 1
+}
+
+/// Whether a way may run straight between two places: all land or all water, no high step, nothing in the way.
+/// It looks at one point at a time; `.None` until it knows.
+fn Search.straight(mut s: Search, p: (f64, f64), q: (f64, f64)) -> Option<bool> needs { Terrain } {
+    let steps = std.f64.ceil(ic_core.hypot(q.0 - p.0, q.1 - p.1) / s.how.look_every).to_i64()
+    let i = s.on
+    if i > steps {
+        s.on = 0
+        return .Some(true)
+    }
+    let (x, z) = if i == 0 { (p.0.to_i64(), p.1.to_i64()) } else {
+        (nearest_block(p.0 + (q.0 - p.0) * i.to_f64() / steps.to_f64()), nearest_block(p.1 + (q.1 - p.1) * i.to_f64() / steps.to_f64()))
+    }
+    let clear = i == 0 || !(s.is_kept(x, z) && s.off_ends(x, z)) && !s.meets_line(x, z)
+    if clear {
+        let h = s.height(x, z)
+        clear = i == 0 || (h < s.sea) == (s.was < s.sea) && std.i64.abs(h - s.was) <= s.how.step_high
+        s.was = h
+    }
+    s.on = if clear { i + 1 } else { 0 }
+    if clear { .None } else { .Some(false) }
+}
+
+fn Search.off_ends(s: Search, x: i64, z: i64) -> bool {
+    ic_core.hypot((x - s.ax).to_f64(), (z - s.az).to_f64()) > s.how.ends_free && ic_core.hypot((x - s.bx).to_f64(), (z - s.bz).to_f64()) > s.how.ends_free
+}
+
+fn nearest_block(v: f64) -> i64 { std.f64.floor(v + 0.5).to_i64() }
+
+/// How much of a route lies over water, found out point by point.
+pub struct Wade { i: u64 = 1, k: i64 = 0, all: i64 = 0, wet: i64 = 0, run: f64 = 0.0, pub longest: f64 = 0.0 }
+
+/// Looks at the next point of the route; false when there is none.
+pub fn Wade.step(mut w: Wade, px: [f64], pz: [f64], sea: i64) -> bool needs { Terrain } {
+    if w.i >= px.len() { return false }
+    let (dx, dz) = (px[w.i] - px[w.i - 1], pz[w.i] - pz[w.i - 1])
+    let steps = std.num.max(1, (ic_core.hypot(dx, dz) / 8.0).to_i64())
+    let part = w.k.to_f64()
+    w.all += 1
+    if Terrain.height((px[w.i - 1] + dx * part / steps.to_f64()).to_i64(), (pz[w.i - 1] + dz * part / steps.to_f64()).to_i64()) < sea {
+        w.wet += 1
+        w.run += 8.0
+        w.longest = std.f64.max(w.longest, w.run)
+    } else { w.run = 0.0 }
+    w.k += 1
+    if w.k == steps {
+        w.k = 0
+        w.i += 1
+    }
+    true
+}
+
+/// The part of the route that is over water; `longest` is its longest bridge in metres.
+pub fn Wade.part(w: Wade) -> f64 { if w.all == 0 { 0.0 } else { w.wet.to_f64() / w.all.to_f64() } }
+
+/// A line that is being planned: its two stations, and as much as is known of the way between them.
+pub struct Plan {
+    pub name: str
+    pub a: Station
+    pub b: Station
+    /// The heights of stations that stand already.
+    pins: (Option<i64>, Option<i64>)
+    sea: i64
+    search: Search
+    /// The way with both stations, and how much of it was looked at for water.
+    x: Vec<f64>
+    z: Vec<f64>
+    wade: Wade
+    track: Option<Path>
+    ground: Vec<i64>
+}
+
+/// How a plan stands after a step.
+pub enum Planned { Going, Ready(Line), Failed(str) }
+
+/// Stations at two places, each facing the other, and a line to be found between them.
+pub fn Plan.new(mut n: Net, name: str, from: Stop, to: Stop, sea: i64, move kept: Vec<Tract>) -> Plan {
+    let a = from.station(n.fresh_id(), to)
+    let b = to.station(n.fresh_id(), from)
+    for s in n.stations { kept.push(Tract.around(s.x, s.z, 100)) }
+    let others: Vec<(i64, i64)> = []
+    for l in n.lines { for i in 0..(l.track.len() + 7) / 8 { others.push((l.track.x[i * 8].to_i64(), l.track.z[i * 8].to_i64())) } }
+    let search = Search.new(LINE_WAY, a.spot(OUT, 0), b.spot(OUT, 0), sea, move kept, move others)
+    Plan { name: name.clone(), a: a, b: b, pins: (from.y, to.y), sea: sea, search: search, x: [], z: [], wade: Wade {}, track: .None, ground: [] }
+}
+
+/// Where somebody wants a station.
+pub struct Stop {
+    pub name: str
+    pub nation: str
+    pub x: i64
+    pub z: i64
+    /// The way the line leaves it, when that does not follow from where the line goes.
+    pub out: Option<(i64, i64)> = .None
+    /// The height of a station that stands already, along x with its office to the north.
+    pub y: Option<i64> = .None
+}
+
+fn Stop.station(s: Stop, id: u32, other: Stop) -> Station {
+    let (ux, uz) = s.out ?? heading(other.x - s.x, other.z - s.z)
+    Station { id: id, name: s.name.clone(), nation: s.nation.clone(), x: s.x, y: s.y ?? 0, z: s.z, ux: ux, uz: uz, side: if s.y is .Some(_) { -ux } else { 1 } }
+}
+
+/// The step along x or z that leads the most of a way.
+fn heading(dx: i64, dz: i64) -> (i64, i64) { if std.i64.abs(dx) >= std.i64.abs(dz) { (sign(dx), 0) } else { (0, sign(dz)) } }
+fn sign(v: i64) -> i64 { if v > 0 { 1 } else if v < 0 { -1 } else { 0 } }
+
+/// Goes on with a plan, looking at the land at most `looks` times.
+pub fn Plan.step(mut p: Plan, mut n: Net, looks: u64) -> Planned needs { Terrain } {
+    if !p.search.over() {
+        p.search.run(looks)
+        return .Going
+    }
+    if !p.search.found() { return .Failed("no way leads there") }
+    if p.track is .None {
+        if p.x.is_empty() {
+            let (x, z) = p.corners()
+            p.x = x
+            p.z = z
+        }
+        for _ in 0..looks { if !p.wade.step(p.x, p.z, p.sea) {
+            let (part, bridge) = (p.wade.part(), p.wade.longest)
+            if bridge > LONGEST_BRIDGE || part > MOST_WATER { return .Failed("too much water: a bridge of ${bridge.to_i64()} m, ${(part * 100.0).to_i64()}% of the way") }
+            p.track = .Some(rails(p.x, p.z, CURVE))
+            return .Going
+        } }
+        return .Going
+    }
+    let .Some(track) = std.mem.take(mut p.track) else { return .Going }
+    for _ in 0..looks {
+        let i = p.ground.len()
+        if i == track.len() { break }
+        p.ground.push(Terrain.height(std.f64.floor(track.x[i]).to_i64(), std.f64.floor(track.z[i]).to_i64()))
+    }
+    if p.ground.len() < track.len() {
+        p.track = .Some(track)
+        return .Going
+    }
+    let _ = profile(mut track, p.ground, p.sea, p.pins.0, p.pins.1)
+    p.a.y = std.f64.floor(track.y[OVERRUN.to_u64()]).to_i64()
+    p.b.y = std.f64.floor(track.y[(track.length() - OVERRUN).to_u64()]).to_i64()
+    .Ready(Line.new(n.fresh_id(), p.name, move track, p.a.id, p.b.id))
+}
+
+/// The route with both stations, straight for ninety metres on either side of them.
+fn Plan.corners(p: Plan) -> (Vec<f64>, Vec<f64>) {
+    let (x, z): (Vec<f64>, Vec<f64>) = ([], [])
+    let put = [p.a.spot(-OUT, 0), p.a.spot(0, 0), p.a.spot(OUT, 0), p.b.spot(OUT, 0), p.b.spot(0, 0), p.b.spot(-OUT, 0)]
+    for (cx, cz) in put[0..3] {
+        x.push(cx.to_f64() + 0.5)
+        z.push(cz.to_f64() + 0.5)
+    }
+    for i in 1..p.search.route.len() - 1 {
+        x.push(p.search.route[i].0)
+        z.push(p.search.route[i].1)
+    }
+    for (cx, cz) in put[3..6] {
+        x.push(cx.to_f64() + 0.5)
+        z.push(cz.to_f64() + 0.5)
+    }
+    relax(mut x, mut z)
+    (x, z)
+}
+
+/// How far a line runs straight out of its station.
+const OUT: i64 = 90

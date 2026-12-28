@@ -1,0 +1,96 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What is to be seen at the places: which truck, ship or plane comes, loads, unloads, waits or leaves there now. The trips
+// go by their own clock, whether anybody looks or not; this only says what a visitor sees of them.
+
+/// How near somebody must be, and how long an arrival or a departure is shown.
+pub const SHOW_RANGE: f64 = 96.0
+pub const SHOW_MOVE: i64 = 200
+/// What the big firms' vehicles are taken to hold; the more there is, the more loaders carry it.
+const SHOW_LOADS: i64 = 8
+
+@derive(Copy, Eq)
+pub enum Doing { Arrive, Load, Leave, Unload, Wait, Berth }
+
+/// `trip` is 0 for a ship that lies idle. `ride` is .None for a firm's own ship, plane or truck.
+pub struct Shown {
+    pub trip: u32, pub ride: Option<u64>, pub mode: Mode, pub doing: Doing, pub place: u32
+    pub start: i64, pub end: i64, pub account: str, pub loads: i64
+    /// Who drives it, for the sign above it.
+    pub crew: str = ""
+}
+
+/// Of two at one place and of one kind only the first is shown.
+fn show(mut out: Vec<Shown>, move s: Shown, near: (u32) -> bool) {
+    if near(s.place) && !out.any({ o => o.place == s.place && o.mode == s.mode }) { out.push(s) }
+}
+
+/// How far an arrival or a departure has come, from 0 to 1. An arrival ends with its step, a departure starts with it.
+pub fn Shown.part(s: Shown, now: f64) -> f64 {
+    let from = if s.doing == .Arrive { s.end - SHOW_MOVE } else { s.start }
+    std.f64.max(0.0, std.f64.min(1.0, (now - from.to_f64()) / SHOW_MOVE.to_f64()))
+}
+
+/// What a trip shows, wherever it is. .None while it is on its way.
+fn Cargo.shows(c: Cargo, t: Trip, now: i64) -> Option<Shown> {
+    let ride: Option<u64> = .None
+    if c.vehicles.find_index({ v => v.id == t.vehicle }) is .Some(i) { ride = .Some(c.vehicles[i].ride) }
+    let mode: Mode = if ride is .Some(r) { RIDES[r].mode } else { (t.carrier ?? .Line).mode() }
+    let s = Shown { trip: t.id, ride: ride, mode: mode, doing: .Load, place: t.from, start: t.start, end: t.end, account: t.account.clone(),
+        loads: if ride is .Some(r) { RIDES[r].loads } else { SHOW_LOADS } }
+    if c.crew.find_index({ h => h.id == t.crew }) is .Some(h) { s.crew = c.crew[h].name.clone() }
+    match t.step {
+        .Position => {
+            if t.end - now > SHOW_MOVE { return .None }
+            s.doing = .Arrive
+        },
+        // A truck that was there already drives in all the same.
+        .Load => if mode == .Truck && t.ticks[0] <= 0 && now - t.start < SHOW_MOVE {
+            s.doing = .Arrive
+            s.end = t.start + SHOW_MOVE
+        },
+        .Travel => {
+            if now - t.start < SHOW_MOVE { s.doing = .Leave } else if t.end - now < SHOW_MOVE {
+                s.doing = .Arrive
+                s.place = t.to
+            } else { return .None }
+        },
+        .Unload | .Wait => {
+            s.doing = if t.step == .Wait { .Wait } else { .Unload }
+            if !t.turned { s.place = t.to }
+        },
+        _ => return .None,
+    }
+    .Some(s)
+}
+
+/// All that is shown at the places that are `near` somebody. `parted` keeps the trucks that have unloaded, so that they are
+/// still seen to drive away when their trip is over; it is the caller's to keep between two calls.
+pub fn Cargo.shown(c: Cargo, now: i64, mut parted: Vec<Shown>, near: (u32) -> bool) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    parted.retain { p => now - p.start < SHOW_MOVE }
+    for t in c.trips {
+        let .Some(s) = c.shows(t, now) else { continue }
+        if s.mode == .Truck && t.step == .Unload {
+            parted.retain { p => p.trip != t.id }
+            parted.push(Shown { trip: t.id, ride: s.ride, mode: .Truck, doing: .Leave, place: s.place, start: t.end, end: t.end + SHOW_MOVE, account: t.account.clone(), loads: s.loads, crew: s.crew.clone() })
+        }
+        show(mut out, s, near)
+    }
+    for p in parted {
+        if now < p.start || c.trips.any({ t => t.id == p.trip && (t.step == .Unload || t.step == .Wait) }) { continue }
+        show(mut out, p.clone(), near)
+    }
+    for v in c.vehicles {
+        if RIDES[v.ride].mode != .Sea || c.trip_of(v.id) is .Some(_) { continue }
+        show(mut out, Shown { trip: 0, ride: .Some(v.ride), mode: .Sea, doing: .Berth, place: v.place, start: now, end: now + 1200, account: v.account.clone(), loads: 0 }, near)
+    }
+    // A truck at a port or an airport works with a ship or plane: the line's or the air firm's, when no other is there.
+    for i in 0..out.len() {
+        let place = out[i].place
+        if out[i].mode != .Truck || out[i].doing == .Arrive || out[i].doing == .Leave || out.any({ o => o.place == place && o.mode != .Truck }) || !c.known(place) { continue }
+        let mode: Mode = if c.atlas.is(place, .Port) { .Sea } else if c.atlas.is(place, .Airport) { .Air } else { continue }
+        out.push(Shown { trip: 0, ride: .None, mode: mode, doing: .Wait, place: place, start: now, end: now, account: "", loads: 0 })
+    }
+    out
+}

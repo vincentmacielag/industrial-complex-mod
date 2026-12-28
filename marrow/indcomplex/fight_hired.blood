@@ -1,0 +1,485 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Ironclad's hired guards. A contract posts one, a radio gives orders: hold this place, follow me, walk between two points.
+// They shoot monsters and raiders near their owner, and anybody else who hurt the owner or them, and never the owner's company on its
+// own land. How they fight is the same as for every other guard, see fight_guards.
+
+/// Paid at Ironclad's counter; posting the guard costs nothing more.
+pub const CONTRACT_PRICE: i64 = 2500
+const FOLLOW_FROM: f64 = 36.0
+const FOLLOW_TO: f64 = 9.0
+const FOLLOW_JUMP: f64 = 900.0
+const DEFEND_BLOCKS: f64 = 32.0
+const ROUTE_POINTS: u64 = 8
+const BEAST_FOE: u64 = 1u64 << 62
+
+@derive(Copy, Eq, bind.Pack)
+enum Duty { Hold, Follow, Patrol }
+
+@derive(Copy)
+struct Hired {
+    key: u64, owner: u64
+    at: ic_people.Block, health: f64
+    duty: Duty, order: ic_people.Order
+    a: ic_people.Block, b: ic_people.Block
+    to_b: bool = true, walks: bool = false
+    /// Has a body and is among the fighters.
+    shown: bool = false
+}
+
+/// What a player clicked with the radio: up to eight points for a garrison's guards; Ironclad's walk between the first two.
+@derive(bind.Pack)
+pub struct Radio { key: u64, pub route: Vec<ic_people.Block> }
+
+fn guard_order(place: ic_people.Block, pace: f64) -> ic_people.Order { ic_people.Order { role: ic_people.STEADY, place: place, goal: .Guard, speed: ic_people.walk_speed(ic_fight.GUARD_SPEED, pace) } }
+
+fn Guards.hired_at(gs: Guards, key: u64) -> Option<u64> {
+    for i in 0..gs.hired.len() { if gs.hired[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Whose guard one of the cast is, 0 for everybody else.
+fn guard_owner(g: Game, m: u64) -> u64 { g.combat.guards.owner_of(g.camp.war, g.folk.cast.members[m].area, g.folk.cast.members[m].key) }
+
+/// The same for sentries: Ironclad's guards are here, those of a garrison in `war`.
+fn Guards.owner_of(gs: Guards, w: ic_war.War, area: u8, key: u64) -> u64 {
+    if area == Area.War.number() { return if key % 2 == FIGHTER { 0 } else { w.guarded(key / 2) } }
+    if area != Area.Fight.number() { return 0 }
+    match gs.hired_at(key) { .Some(i) => gs.hired[i].owner, .None => 0 }
+}
+
+/// Guards who keep the law, officers, and everybody who never fights: nobody a hired guard would shoot at.
+fn is_law(f: Folk, id: u32) -> bool {
+    match f.cast.find(id) { .Some(m) => f.cast.members[m].area == Area.Fight.number() || f.cast.members[m].guard && !f.cast.members[m].attacker, .None => true }
+}
+
+/// One of the insurgents or the syndicate, no guard by trade.
+fn is_insurgent(f: Folk, m: u64) -> bool { f.cast.members[m].look == "insurgent" || f.cast.members[m].look == "syndicate" }
+
+/// A crime group's own guard: they and all other guards are enemies.
+fn is_gang_guard(f: Folk, m: u64) -> bool { f.cast.members[m].guard && f.cast.members[m].attacker && !is_insurgent(f, m) }
+
+/// Does this one of the cast fight that player or one of the player's guards right now?
+fn goes_for(g: Game, m: u64, owner: u64) -> bool {
+    let after = g.folk.cast.members[m].after
+    if after == 0 || is_law(g.folk, g.folk.cast.members[m].id) { return false }
+    if after == owner { return true }
+    if after & PERSON_FOE == 0 { return false }
+    let .Some(k) = g.folk.cast.find((after ^ PERSON_FOE).to_u32()) else { return false }
+    guard_owner(g, k) == owner
+}
+
+/// Is that place land of a company this player belongs to?
+fn on_company_land(g: Game, at: ic_people.Block, key: u64) -> bool {
+    if at.dim != 0 || g.realty.land.deeds.len() == 0 { return false }
+    match g.realty.land.at(at.x.to_i64(), at.z.to_i64()) {
+        .Owned { deed } => {
+            let company = g.realty.land.deeds[deed].company
+            company != "" && g.trade.market.companies_of(key).any({ i => g.trade.market.biz.list[i].id == company })
+        },
+        _ => false,
+    }
+}
+
+// ---- hiring ----
+
+/// Ironclad's counter: a contract, and a radio for who has none.
+pub fn ironclad_counter(mut g: Game, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if key == 0 { return }
+    if !g.trade.market.charge(key, CONTRACT_PRICE, "Ironclad guard contract", g.trade.market.now / 24000) {
+        let _ = ic_host.tell(player, "Ironclad Security: a guard contract is ${ic_core.money(CONTRACT_PRICE)}.")
+        return
+    }
+    let radio = find_item(player, item_hash("guard_radio")) is .Some(_)
+    g.trade.give(player, ic_market.Gift { item: "ironclad_guard_contract", count: 1, piece: ic_market.Piece {} })
+    if !radio { g.trade.give(player, ic_market.Gift { item: "guard_radio", count: 1, piece: ic_market.Piece {} }) }
+    let _ = ic_host.tell(player, "Ironclad: contract signed. Use it on a block to post your guard. (Radio included.)")
+}
+
+/// The bank app's button: a guard right where the player stands.
+fn hire_at_home(mut g: Game, player: u32) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return "" }
+    let at = ic_people.block(dim, std.f64.floor(x).to_i32(), std.f64.floor(y + 0.01).to_i32(), std.f64.floor(z).to_i32())
+    let .Some(spot) = floor_under(at) else { return "Ironclad has no guards available here: stand on solid ground." }
+    let before = g.trade.market.balance(key)
+    let said = g.trade.market.hire_guard(key, g.trade.market.now / 24000)
+    if g.trade.market.balance(key) < before { post_guard(mut g, key, spot) }
+    said
+}
+
+/// The first free place at or below a block, where somebody who is put there would come to stand.
+fn floor_under(at: ic_people.Block) -> Option<ic_people.Block> needs { marrow.WorldRead } {
+    for d in 0..24i32 { if stands_free(at.dim, at.x, at.y - d, at.z) { return .Some(ic_people.block(at.dim, at.x, at.y - d, at.z)) } }
+    .None
+}
+
+fn post_guard(mut g: Game, owner: u64, at: ic_people.Block) {
+    let key = g.combat.guards.next
+    g.combat.guards.next += 1
+    g.combat.guards.hired.push(Hired { key: key, owner: owner, at: at, health: ic_fight.GUARD_HEALTH, duty: .Hold, order: guard_order(at, 0.9), a: at, b: at })
+}
+
+/// On land that is somebody else's.
+fn no_place_for(g: Game, player: u32, at: ic_people.Block) -> bool needs { marrow.WorldRead } {
+    g.realty.asked && at.dim == 0 && g.realty.land.refuses(who_is(g, player, ic_host.account_key(player)), at.x.to_i64(), at.z.to_i64()).len() > 0
+}
+
+/// A contract or radio used on a block. False when it is neither.
+fn guard_item(mut g: Game, ev: ic_host.Event, slot: u16, st: ic_host.StackInfo) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.entity != 0 || ev.face == ic_host.FACE_AIR { return false }
+    let player = ev.player_id
+    let clicked = ic_people.block(ev.dim, ev.x, ev.y, ev.z)
+    if is_item(st.bits, item_hash("guard_radio")) {
+        let n = g.combat.guards.radio_point(g.trade.account(player), ic_people.block(ev.dim, ev.x, ev.y + 1, ev.z))
+        let _ = ic_host.set_item_word(player, slot, st, KEY_POINTS, n.to_i32())
+        ic_host.say_bar(player, if n == 1 { "Point A set." } else if n == 2 { "Point B set. Now click the guard to patrol A-B." } else { "Point $n of $ROUTE_POINTS set." })
+        return true
+    }
+    if !is_item(st.bits, item_hash("ironclad_guard_contract")) { return false }
+    let key = g.trade.account(player)
+    let at = beyond_face(clicked, ev.face)
+    let spot: Option<ic_people.Block> = if no_place_for(g, player, at) || key == 0 { .None } else { floor_under(at) }
+    let .Some(there) = spot else {
+        ic_host.say_bar(player, "You can't post a guard here.")
+        return true
+    }
+    // first the contract, then the guard
+    if !ic_host.is_creative(player) && !take_one(player, slot, st) { return true }
+    post_guard(mut g, key, there)
+    ic_host.say_bar(player, "Ironclad guard posted. Right-click it with a guard radio for orders.")
+    true
+}
+
+// ---- orders ----
+
+fn Guards.radio(gs: Guards, key: u64) -> Option<u64> {
+    for i in 0..gs.radios.len() { if gs.radios[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Notes a point and says how many there are now. After eight the next one starts a new round.
+fn Guards.radio_point(mut gs: Guards, key: u64, at: ic_people.Block) -> u64 {
+    let i = gs.radio(key) ?? gs.radios.len()
+    if i == gs.radios.len() { gs.radios.push(Radio { key: key, route: [] }) }
+    if gs.radios[i].route.len() >= ROUTE_POINTS { gs.radios[i].route.clear() }
+    gs.radios[i].route.push(at)
+    gs.radios[i].route.len()
+}
+
+/// The way a player clicked with the radio, for guards of a garrison; `radio_clear` once they walk it.
+pub fn radio_route(g: Game, key: u64) -> Vec<ic_people.Block> { match g.combat.guards.radio(key) { .Some(i) => g.combat.guards.radios[i].route.clone(), .None => [] } }
+pub fn radio_clear(mut g: Game, key: u64) { g.combat.guards.radios.retain({ r => r.key != key }) }
+
+/// The radios a player carries say no more that points are set.
+fn radios_blank(player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let radio = item_hash("guard_radio")
+    for s in 0u16..41u16 {
+        let st = ic_host.player_stack_get(player, s)
+        if is_item(st.bits, radio) && (ic_host.item_word(st.meta, KEY_POINTS) ?? 0) != 0 { let _ = ic_host.set_item_word(player, s, st, KEY_POINTS, 0) }
+    }
+}
+
+/// Somebody of the cast was clicked with the radio who is none of Ironclad's. `radio_route` is the patrol of a garrison's
+/// guard. True when it was an order.
+fn garrison_orders(mut g: Game, ev: ic_host.Event, m: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    g.folk.cast.members[m].area == Area.War.number() && war_radio(mut g, ev.player_id, g.folk.cast.members[m].key)
+}
+
+/// Somebody was clicked. True when it was a hired guard whose owner, or somebody of the owner's company on its land, did it.
+fn guard_click(mut g: Game, ev: ic_host.Event, id: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (.Some(m), .Some(b)) = (g.folk.cast.find(id), g.folk.crowd.find(id)) else { return false }
+    let radio = is_item(ev.item_hash, item_hash("guard_radio"))
+    let owner = guard_owner(g, m)
+    if owner == 0 || g.folk.cast.members[m].area == Area.War.number() { return radio && garrison_orders(mut g, ev, m) }
+    let key = g.trade.account(ev.player_id)
+    let here = ic_people.body_block(g.folk.crowd.bodies[b])
+    if owner != key && !(on_company_land(g, here, owner) && on_company_land(g, here, key)) { return false }
+    let i = g.combat.guards.hired_at(g.folk.cast.members[m].key) ?? return false
+    let h = g.combat.guards.hired[i]
+    if !radio {
+        let does = match h.duty { .Follow => "following you", .Patrol => "patrolling", .Hold => "holding post" }
+        ic_host.say_bar(ev.player_id, "Ironclad guard (${cast_health(g.folk, m).to_i32()}/40): $does. Orders: guard radio.")
+        return true
+    }
+    let points: Option<(ic_people.Block, ic_people.Block)> = .None
+    let route = radio_route(g, key)
+    if route.len() >= 2 { points = .Some((route[0], route[1])) }
+    h.walks = false
+    let said = ""
+    if points is .Some((p, q)) {
+        h.a = p
+        h.b = q
+        h.to_b = true
+        h.duty = .Patrol
+        radio_clear(mut g, key)
+        radios_blank(ev.player_id)
+        said = "Guard: patrolling A-B."
+    } else if h.duty == .Follow {
+        h.duty = .Hold
+        said = "Guard: holding this post."
+    } else {
+        h.duty = .Follow
+        said = "Guard: following you."
+    }
+    g.combat.guards.hired[i] = h
+    if h.duty != .Patrol { hired_send(mut g, i, m, guard_order(here, 0.9)) }
+    ic_host.say_bar(ev.player_id, said)
+    true
+}
+
+/// Sends a hired guard somewhere, once the fight they may be in is over.
+fn hired_send(mut g: Game, i: u64, m: u64, order: ic_people.Order) {
+    g.combat.guards.hired[i].order = order
+    g.folk.cast.members[m].post = order
+    if !g.folk.cast.members[m].fights { let _ = g.folk.crowd.give(g.folk.cast.members[m].id, order, g.folk.now) }
+}
+
+// ---- every tick ----
+
+/// Puts new and loaded ones in the world, forgets the dead, and walks those who follow or patrol.
+fn hired_tick(mut g: Game, near: [Threat]) needs { marrow.WorldRead } {
+    if g.combat.guards.hired.any({ h => !h.shown }) {
+        show_fighters(mut g)
+        for i in 0..g.combat.guards.hired.len() {
+            let h = g.combat.guards.hired[i]
+            if h.shown { continue }
+            let .Some(id) = g.folk.cast.id_of(Area.Fight.number(), h.key) else { continue }
+            if g.folk.cast.find(id) is .Some(m) { g.folk.cast.members[m].health = h.health }
+            if Fighter.new(g, Area.Fight.number(), h.key) is .Some(f) {
+                f.owner = h.owner
+                g.combat.guards.angry.push(f)
+                g.combat.guards.hired[i].shown = true
+            }
+        }
+    }
+    let i = g.combat.guards.hired.len()
+    while i > 0 {
+        i -= 1
+        let h = g.combat.guards.hired[i]
+        if !h.shown { continue }
+        let m: Option<u64> = match g.folk.cast.id_of(Area.Fight.number(), h.key) { .Some(id) => g.folk.cast.find(id), .None => .None }
+        let .Some(k) = m else {
+            let _ = g.combat.guards.hired.swap_remove(i) ?? return
+            continue
+        }
+        hired_walk(mut g, i, k, near)
+    }
+}
+
+fn hired_walk(mut g: Game, i: u64, m: u64, near: [Threat]) needs { marrow.WorldRead } {
+    let id = g.folk.cast.members[m].id
+    let b = g.folk.crowd.find(id) ?? return
+    let body = g.folk.crowd.bodies[b]
+    let here = ic_people.body_block(body)
+    let h = g.combat.guards.hired[i]
+    let turn = g.lands.realm.now + h.key.to_i64()
+    if turn % 20 == 0 {
+        g.combat.guards.hired[i].at = here
+        g.combat.guards.hired[i].health = cast_health(g.folk, m)
+    }
+    if g.folk.cast.members[m].aims { return }
+    match h.duty {
+        .Hold => {},
+        .Patrol => {
+            let to = if h.to_b { h.b } else { h.a }
+            if ic_people.block_dist_sqr(here, to) < 4.0 || body.act == .Stuck && body.tries >= 3 {
+                h.to_b = !h.to_b
+                g.combat.guards.hired[i].to_b = h.to_b
+                to = if h.to_b { h.b } else { h.a }
+            }
+            if !ic_people.same_block(to, h.order.place) && to.dim == here.dim { hired_send(mut g, i, m, guard_order(to, 0.6)) }
+        },
+        .Follow => {
+            for t in near {
+                if t.f.id != h.owner || t.dim != body.dim { continue }
+                let far = ic_fight.vec_dist_sqr(t.f.at, body_at(body))
+                let there = ic_people.block(t.dim, std.f64.floor(t.f.at.x).to_i32(), std.f64.floor(t.f.at.y + 0.01).to_i32(), std.f64.floor(t.f.at.z).to_i32())
+                if far > FOLLOW_JUMP {
+                    let spot = floor_under(there) ?? return
+                    let order = guard_order(spot, 1.15)
+                    g.folk.crowd.remove(id)
+                    g.folk.crowd.add(id, spot, body.yaw, order)
+                    g.combat.guards.hired[i].walks = false
+                    hired_send(mut g, i, m, order)
+                    return
+                }
+                let walks = far > FOLLOW_FROM || h.walks && far > FOLLOW_TO
+                if walks && (turn % 8 == 0 || !h.walks) {
+                    let spot = floor_under(there) ?? there
+                    if !ic_people.same_block(spot, h.order.place) { hired_send(mut g, i, m, guard_order(spot, 1.15)) }
+                }
+                if !walks && h.walks { hired_send(mut g, i, m, guard_order(here, 1.15)) }
+                g.combat.guards.hired[i].walks = walks
+                return
+            }
+        },
+    }
+}
+
+/// Somebody a guard protects their owner from, as they stand now; `.None` when they are dead or gone.
+fn quarry_now(g: Game, who: Someone) -> Option<Threat> needs { marrow.WorldRead } {
+    match who {
+        .Player { .. } => .None,
+        .Beast { body } => {
+            let b = ic_host.body(body)?
+            if b.dead || b.health <= 0.0 { return .None }
+            .Some(beast_threat(b, b.eyes()))
+        },
+        .Person { id, .. } => {
+            let m = g.folk.cast.find(id)?
+            person_threat(g.folk, m)
+        },
+    }
+}
+
+fn beast_threat(b: ic_host.Body, eye: f64) -> Threat {
+    // the dimension is filled in by whoever looked round them
+    Threat { someone: .Beast { body: b.id }, dim: i32.MIN, eye: ic_fight.vec3(b.at[0], b.at[1] + eye, b.at[2]),
+        f: ic_fight.Foe { id: BEAST_FOE ^ b.id, at: v3(b.at), speed: v3(b.speed), height: b.max[1] - b.min[1], fair: true } }
+}
+
+/// The nearest monster in sight round the owner, or round the guard when the owner is far; else the nearest
+/// raider. A garrison's guard looks round their own place, as far as `reach`, takes whichever is nearest, guards of a crime
+/// group too, and also steps in as soon as somebody goes for the owner or one of the owner's guards.
+fn look_for_quarry(mut g: Game, owner: u64, garrison: bool, reach: f64, me: ic_people.Body, near: [Threat]) -> Option<Someone> needs { marrow.WorldRead } {
+    let at = body_at(me)
+    let eyes = ic_fight.vec_add3(at, 0.0, GUARD_EYES, 0.0)
+    let c = at
+    if !garrison { for t in near { if t.f.id == owner && t.dim == me.dim && ic_fight.vec_dist_sqr(t.f.at, at) < FOLLOW_JUMP { c = t.f.at } } }
+    let found: Option<Someone> = .None
+    let least: f64 = reach * reach
+    let wide = if garrison { reach } else { 16.0f64 }
+    let tall = if garrison { 10.0f64 } else { 6.0f64 }
+    ic_host.bodies(me.dim, [c.x - wide, c.y - tall, c.z - wide], [c.x + wide, c.y + tall, c.z + wide], mut g.combat.bodies)
+    for b in g.combat.bodies {
+        if !b.hostile || b.dead || b.health <= 0.0 || b.player != 0 { continue }
+        let d = ic_fight.vec_dist_sqr(v3(b.at), at)
+        if d >= least || clip_blocks(me.dim, eyes, ic_fight.vec3(b.at[0], b.at[1] + b.eyes(), b.at[2])).hit { continue }
+        least = d
+        found = .Some(.Beast { body: b.id })
+    }
+    if found is .Some(_) && !garrison { return found }
+    for m in 0..g.folk.cast.members.len() {
+        if !g.folk.cast.members[m].raider && !(garrison && (is_gang_guard(g.folk, m) || goes_for(g, m, owner))) { continue }
+        let .Some(t) = person_threat(g.folk, m) else { continue }
+        let off = ic_fight.vec_sub(t.f.at, at)
+        if t.dim != me.dim || std.f64.abs(off.x) > 48.0 || std.f64.abs(off.y) > 12.0 || std.f64.abs(off.z) > 48.0 { continue }
+        let d = ic_fight.vec_dist_sqr(t.f.at, at)
+        if d >= least || clip_blocks(me.dim, eyes, t.eye).hit { continue }
+        least = d
+        found = .Some(t.someone)
+    }
+    found
+}
+
+/// One tick of a guard as a fighter. Nobody's guards are only after whom they have a grudge against and who shot them. For
+/// a hired one players who wronged them come first, then monsters, then raiders.
+fn guard_fights(mut g: Game, mut a: Fighter, near: [Threat], who: Crowd, players: [u32]) -> Fray needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let b = g.folk.crowd.find(a.id) ?? return .Gone
+    let body = g.folk.crowd.bodies[b]
+    let here = ic_people.body_block(body)
+    let now = g.lands.realm.now
+    let foes: Vec<Threat> = []
+    let wronged = false
+    for t in near {
+        if a.owner != 0 && (t.f.id == a.owner || on_company_land(g, here, t.f.id)) { continue }
+        wronged = wronged || t.dim == body.dim && t.f.fair && a.g.angry_at(t.f.id, now) && ic_fight.vec_dist_sqr(t.f.at, body_at(body)) < 3136.0
+        foes.push(t)
+    }
+    if a.g.target == 0 {
+        a.quarry = .None
+        // the rule looks round every tenth tick of theirs, which is the coming one
+        if a.owner != 0 && !wronged && (a.age + 1) % 10 == 0 { a.quarry = look_for_quarry(mut g, a.owner, a.garrison, a.reach, body, near) }
+    }
+    if a.quarry is .Some(q) { if quarry_now(g, q) is .Some(t) { foes.push(Threat { dim: if t.someone is .Beast { .. } { body.dim } else { t.dim }, ..t }) } }
+    let quarry = a.quarry
+    let skill = a.skill
+    person_fights(mut g, mut a, foes, skill, who, players, { s => quarry == .Some(s) })
+}
+
+/// A player was hurt by somebody: their guards within 32 blocks who have nobody to fight yet turn on whoever did it.
+fn hired_defend(mut g: Game, player: u32, by: Someone) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.combat.guards.angry.len() == 0 { return }
+    let key = g.trade.account(player)
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    for i in 0..g.combat.guards.angry.len() {
+        if g.combat.guards.angry[i].owner != key || key == 0 || g.combat.guards.angry[i].g.target != 0 { continue }
+        let id = g.combat.guards.angry[i].id
+        let (.Some(m), .Some(b)) = (g.folk.cast.find(id), g.folk.crowd.find(id)) else { continue }
+        let body = g.folk.crowd.bodies[b]
+        if body.dim != dim || std.f64.abs(body.x - x) > DEFEND_BLOCKS || std.f64.abs(body.y - y) > DEFEND_BLOCKS || std.f64.abs(body.z - z) > DEFEND_BLOCKS { continue }
+        if by is .Player { player: p } { guard_provoke(mut g, m, p) } else { hired_turn(mut g, i, by) }
+    }
+}
+
+/// Sets a guard who has nobody to fight on somebody who is no player.
+fn hired_turn(mut g: Game, i: u64, by: Someone) needs { marrow.WorldRead } {
+    if g.combat.guards.angry[i].g.target != 0 { return }
+    let .Some(t) = quarry_now(g, by) else { return }
+    g.combat.guards.angry[i].quarry = .Some(by)
+    g.combat.guards.angry[i].g.turn_on(t.f.id)
+}
+
+/// One of the cast was shot by another: a hired guard shoots back.
+fn hired_struck(mut g: Game, id: u32, by: Someone) needs { marrow.WorldRead } {
+    for i in 0..g.combat.guards.angry.len() { if g.combat.guards.angry[i].id == id && g.combat.guards.angry[i].owner != 0 { hired_turn(mut g, i, by) } }
+}
+
+/// Number `from` of the cast shot number `id`. The law and hired guards shoot at no guard but a crime group's, who shoots
+/// back at them; at anybody else only hired ones do.
+fn guard_shot(mut g: Game, id: u32, from: u32, by: Someone) needs { marrow.WorldRead } {
+    let m = g.folk.cast.find(id) ?? return
+    if !is_gang_guard(g.folk, m) {
+        if !is_law(g.folk, from) { hired_struck(mut g, id, by) }
+        return
+    }
+    let guard = g.folk.cast.find(from) is .Some(k) && g.folk.cast.members[k].guard && !g.folk.cast.members[k].attacker
+    if !guard { return }
+    let i = g.combat.guards.angry.len()
+    for k in 0..g.combat.guards.angry.len() { if g.combat.guards.angry[k].id == id { i = k } }
+    if i == g.combat.guards.angry.len() { if Fighter.new(g, g.folk.cast.members[m].area, g.folk.cast.members[m].key) is .Some(f) { g.combat.guards.angry.push(f) } else { return } }
+    hired_turn(mut g, i, by)
+}
+
+/// The game says that something was hurt: is it a player with guards?
+fn hired_see(mut g: Game, h: ic_host.Hurt) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.combat.guards.angry.len() == 0 { return }
+    let owner = ic_host.player_of(h.target)
+    if owner == 0 || h.attacker == h.target { return }
+    if h.player != 0 {
+        hired_defend(mut g, owner, .Player { player: h.player })
+        return
+    }
+    let .Some(b) = ic_host.body(h.attacker) else { return }
+    match someone_there(g.folk, h.dim, b) {
+        .None => if b.health > 0.0 { hired_defend(mut g, owner, .Beast { body: b.id }) },
+        .Some(.Person { area, key, id }) => {
+            if !is_law(g.folk, id) { hired_defend(mut g, owner, .Person { area: area, key: key, id: id }) }
+        },
+        _ => {},
+    }
+}
+
+// ---- save ----
+
+fn save_block(b: ic_people.Block, mut w: ic_core.SaveWriter) { for n in [b.dim, b.x, b.y, b.z] { w.i64(n.to_i64()) } }
+fn load_block(mut r: ic_core.SaveReader) -> ic_people.Block fails { ic_core.SaveError } { ic_people.block(r.i64()?.to_i32(), r.i64()?.to_i32(), r.i64()?.to_i32(), r.i64()?.to_i32()) }
+
+/// Of a hired guard: whose, their health and duty; where they are and belong; the two ends of a walk.
+fn Guards.save_hired(gs: Guards, mut out: Vec<u8>) {
+    let hired: Vec<((u64, f64, Duty), (ic_people.Block, ic_people.Block), (ic_people.Block, ic_people.Block))> = [((h.owner, h.health, h.duty), (h.at, h.order.place), (h.a, h.b)) for h in gs.hired]
+    bind.Pack.pack(hired, mut out.items)
+    bind.Pack.pack(gs.radios, mut out.items)
+}
+
+fn Guards.load_hired(mut gs: Guards, bytes: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    let hired: Vec<((u64, f64, Duty), (ic_people.Block, ic_people.Block), (ic_people.Block, ic_people.Block))> = bind.Pack.unpack(bytes, mut r)?
+    gs.hired = []
+    for (who, places, walk) in hired {
+        gs.hired.push(Hired { key: gs.next, owner: who.0, at: places.0, health: who.1, duty: who.2, order: guard_order(places.1, 0.9), a: walk.0, b: walk.1 })
+        gs.next += 1
+    }
+    gs.radios = bind.Pack.unpack(bytes, mut r)?
+}

@@ -1,0 +1,222 @@
+namespace ic_site
+// The land of the nation map as pictures, for every map there is. It is painted in square tiles, a little at a time,
+// and all tiles share one texture: a map only says which of them it wants, and shows a coarser one until it has it.
+
+/// Pixels along a side of a tile; a pixel of level n is `1 << n` blocks.
+pub const LAND_TILE: i64 = 128
+/// On this level a few tiles show the whole map. They are painted first and never given up.
+pub const LAND_TOP: i64 = 6
+/// Tiles in a line of the texture, and how many it holds.
+pub const LAND_ACROSS: u64 = 16
+pub const LAND_SLOTS: u64 = 126
+/// Unpacked pieces of the map kept in memory, of 8 kB each.
+const pieces_most: u64 = 512
+/// How strongly a slope shows, by level: from further away the same hill is steeper from pixel to pixel.
+const relief: [f64; 7] = [0.36, 0.22, 0.13, 0.08, 0.048, 0.029, 0.017]
+const ink_built: u32 = 0xA9A59A
+/// The ground from the shore up, and the sea from the shore down: a height and its colour.
+const ground_inks: [(f64, u32); 7] = [(63.0, 0xD8C88E), (66.0, 0x86A854), (80.0, 0x6B9447), (100.0, 0x8C9A58), (125.0, 0x9A8A66), (150.0, 0x9B9893), (185.0, 0xF3F6F8)]
+const sea_inks: [(f64, u32); 4] = [(0.0, 0x3E93C4), (8.0, 0x2A6FAE), (22.0, 0x17478A), (45.0, 0x0D2C66)]
+
+/// The colour a nation is shown in, in the order of `NatMap.nations`.
+pub const NATION_INKS: [u32; 10] = [0xE05B4B, 0x4FC3D9, 0xE39A2D, 0x5CC25A, 0x2F8F9C, 0x9A4FB0, 0x3C8F4A, 0xE8ECF0, 0xE07FD0, 0xEBD75A]
+
+@derive(Copy, Eq)
+pub struct Tile { pub level: i64, pub x: i64, pub z: i64 }
+
+@derive(Copy)
+struct Slot { tile: Tile, ready: bool, used: u64 }
+
+pub struct LandMap {
+    pub map: NatMap
+    slots: Vec<Slot>
+    /// Counts the pictures drawn, to know which tile was not wanted for longest.
+    frame: u64
+    /// The tile being painted and the next line of it.
+    at: Option<u64>
+    row: i64
+    /// Height and owner of the line above.
+    above: Vec<(f64, i64)>
+    /// The tile that `paint` finished last, in RGBA.
+    pub pixels: Vec<u8>
+}
+
+pub fn LandMap.new(move map: NatMap) -> LandMap {
+    let l = LandMap { map: map, slots: [], frame: 1, at: .None, row: 0, above: Vec.filled(LAND_TILE.to_u64(), (0.0, 0)),
+        pixels: Vec.filled((LAND_TILE * LAND_TILE * 4).to_u64(), 255u8) }
+    let side = 2 * nat_edge / (LAND_TILE << LAND_TOP)
+    for z in 0..side { for x in 0..side { l.slots.push(Slot { tile: Tile { level: LAND_TOP, x: x, z: z }, ready: false, used: u64.MAX }) } }
+    while l.slots.len() < LAND_SLOTS { l.slots.push(Slot { tile: Tile { level: -1, x: 0, z: 0 }, ready: true, used: 0 }) }
+    l
+}
+
+/// A new picture begins: tiles wanted from now on are not given up for one another.
+pub fn LandMap.begin(mut l: LandMap) { l.frame += 1 }
+
+/// Where in the texture the tile is, `.None` until it is painted. Asking for it has it painted.
+pub fn LandMap.find(mut l: LandMap, t: Tile) -> Option<u64> {
+    let oldest: u64 = 0
+    for i in 0..l.slots.len() {
+        let s = l.slots[i]
+        if s.tile == t {
+            if s.used != u64.MAX { l.slots[i].used = l.frame }
+            return if s.ready { .Some(i) } else { .None }
+        }
+        if s.used < l.slots[oldest].used { oldest = i }
+    }
+    if l.slots[oldest].used < l.frame {
+        l.slots[oldest] = Slot { tile: t, ready: false, used: l.frame }
+        if l.at == .Some(oldest) { l.at = .None }
+    }
+    .None
+}
+
+/// Where the tile is if it is painted, without asking for it.
+pub fn LandMap.have(mut l: LandMap, t: Tile) -> Option<u64> {
+    let i = l.slots.find_index({ s => s.ready && s.tile == t })?
+    if l.slots[i].used != u64.MAX { l.slots[i].used = l.frame }
+    .Some(i)
+}
+
+/// The tile wanted last of those not painted yet.
+fn LandMap.next(l: LandMap) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..l.slots.len() {
+        if l.slots[i].ready { continue }
+        if best is .Some(b) && l.slots[b].used >= l.slots[i].used { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+/// Paints until `work` is used up or a tile is done, whose place in the texture it gives. One line of the finest tile is one of work.
+pub fn LandMap.paint(mut l: LandMap, mut work: i64) -> Option<u64> {
+    while work > 0 {
+        if l.at is .None {
+            l.at = l.next()
+            l.row = -1
+        }
+        let .Some(i) = l.at else { return .None }
+        let t = l.slots[i].tile
+        l.line(t)
+        l.row += 1
+        work -= std.num.max(1, (1i64 << t.level) / 4)
+        if l.row < LAND_TILE { continue }
+        l.draw_built(t)
+        l.map.trim(pieces_most)
+        l.slots[i].ready = true
+        l.at = .None
+        return .Some(i)
+    }
+    .None
+}
+
+fn channel(ink: u32, shift: u32) -> f64 { ((ink >> shift) & 255).to_f64() }
+
+/// The colour at `v` in a table of steps, blended between two of them.
+fn ramp(steps: [(f64, u32)], v: f64) -> (f64, f64, f64) {
+    let i: u64 = 1
+    while i + 1 < steps.len() && steps[i].0 < v { i += 1 }
+    let (low, high) = (steps[i - 1], steps[i])
+    let t = std.num.clamp((v - low.0) / (high.0 - low.0), 0.0, 1.0)
+    blend((channel(low.1, 16), channel(low.1, 8), channel(low.1, 0)), high.1, t)
+}
+
+fn blend(a: (f64, f64, f64), ink: u32, t: f64) -> (f64, f64, f64) {
+    (a.0 + (channel(ink, 16) - a.0) * t, a.1 + (channel(ink, 8) - a.1) * t, a.2 + (channel(ink, 0) - a.2) * t)
+}
+
+/// One line of land. Line -1 lies in the tile above and is only looked at, for the slopes and borders of line 0.
+fn LandMap.line(mut l: LandMap, t: Tile) {
+    let step = 1i64 << t.level
+    let x0 = t.x * LAND_TILE * step - nat_edge + step / 2
+    let z = (t.z * LAND_TILE + l.row) * step - nat_edge + step / 2
+    let gain = relief[t.level.to_u64()]
+    let west = l.sample(x0 - step, z, step)
+    for i in 0..LAND_TILE.to_u64() {
+        let here = l.sample(x0 + i.to_i64() * step, z, step)
+        let north = l.above[i]
+        l.above[i] = here
+        let slope = (here.0 * 2.0 - west.0 - north.0) * gain
+        let border = here.1 != west.1 && west.1 != 0 || here.1 != north.1 && north.1 != 0
+        west = here
+        if l.row < 0 { continue }
+        let sea = here.0 < 63.0
+        let light = 1.0 + std.num.clamp(if sea { slope * 0.4 } else { slope }, -0.38, 0.28)
+        let ink = if sea { ramp(sea_inks, 63.0 - here.0) } else { ramp(ground_inks, here.0) }
+        if !sea && here.1 > 0 { ink = blend(ink, NATION_INKS[((here.1 - 1) % 10).to_u64()], if border { 0.85 } else { 0.24 }) }
+        let at = (l.row.to_u64() * LAND_TILE.to_u64() + i) * 4
+        l.pixels[at] = std.num.clamp(ink.0 * light, 0.0, 255.0).to_u8()
+        l.pixels[at + 1] = std.num.clamp(ink.1 * light, 0.0, 255.0).to_u8()
+        l.pixels[at + 2] = std.num.clamp(ink.2 * light, 0.0, 255.0).to_u8()
+    }
+}
+
+/// Height and owner of the ground a pixel shows. Pixels smaller than the cells of the map lie between their heights.
+fn LandMap.sample(mut l: LandMap, x: i64, z: i64, step: i64) -> (f64, i64) {
+    (if step < 8 { l.map.height(x.to_f64(), z.to_f64()) } else { l.map.ground(x, z).to_f64() }, l.map.owner(x, z))
+}
+
+/// Mixes `ink` into a pixel.
+fn LandMap.dab(mut l: LandMap, px: i64, py: i64, ink: u32, t: f64) {
+    let at = ((py * LAND_TILE + px) * 4).to_u64()
+    let (r, g, b) = blend((l.pixels[at].to_f64(), l.pixels[at + 1].to_f64(), l.pixels[at + 2].to_f64()), ink, t)
+    l.pixels[at] = r.to_u8()
+    l.pixels[at + 1] = g.to_u8()
+    l.pixels[at + 2] = b.to_u8()
+}
+
+/// The towns, roads and railways on a tile, over its land.
+fn LandMap.draw_built(mut l: LandMap, t: Tile) {
+    let step = (1i64 << t.level).to_f64()
+    let x0 = (t.x * LAND_TILE - (nat_edge >> t.level)).to_f64()
+    let z0 = (t.z * LAND_TILE - (nat_edge >> t.level)).to_f64()
+    for i in 0..l.map.sites.len() {
+        let s = l.map.sites[i]
+        if s.kind == "area_pad" { continue }
+        let (px, py) = (s.x.to_f64() / step - x0, s.z.to_f64() / step - z0)
+        let (w, h) = (s.w.to_f64() / step / 2.0, s.d.to_f64() / step / 2.0)
+        for y in pixel(py - h)..pixel(py + h) { for x in pixel(px - w)..pixel(px + w) { l.dab(x, y, ink_built, 0.55) } }
+    }
+    for i in 0..l.map.lines.len() {
+        let line = l.map.lines[i]
+        let (wide, ink): (f64, u32) = if line.kind == "rail" { (4.0, 0x26262Bu32) } else if line.kind == "track" { (5.0, 0x7D6C49u32) } else { (9.0, 0x54492Fu32) }
+        let half = std.f64.max(wide / step / 2.0, 0.55)
+        let reach = half + 1.0
+        if line.high.0.to_f64() / step - x0 < -reach || line.low.0.to_f64() / step - x0 > LAND_TILE.to_f64() + reach { continue }
+        if line.high.1.to_f64() / step - z0 < -reach || line.low.1.to_f64() / step - z0 > LAND_TILE.to_f64() + reach { continue }
+        let points = line.points.clone()
+        for n in 1..points.len() {
+            let (a, b) = (points[n - 1], points[n])
+            l.stroke((a.0.to_f64() / step - x0, a.1.to_f64() / step - z0), (b.0.to_f64() / step - x0, b.1.to_f64() / step - z0), half, ink)
+        }
+    }
+}
+
+/// The nearest line between pixels, kept on the tile.
+fn pixel(v: f64) -> i64 { std.num.clamp(std.f64.floor(v + 0.5).to_i64(), 0, LAND_TILE) }
+
+/// A straight line with soft edges, `half` pixels to either side.
+fn LandMap.stroke(mut l: LandMap, a: (f64, f64), b: (f64, f64), half: f64, ink: u32) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let long = dx * dx + dy * dy
+    for y in pixel(std.f64.min(a.1, b.1) - half - 0.5)..pixel(std.f64.max(a.1, b.1) + half + 0.5) {
+        for x in pixel(std.f64.min(a.0, b.0) - half - 0.5)..pixel(std.f64.max(a.0, b.0) + half + 0.5) {
+            let (px, py) = (x.to_f64() + 0.5 - a.0, y.to_f64() + 0.5 - a.1)
+            let t = if long > 0.0 { std.num.clamp((px * dx + py * dy) / long, 0.0, 1.0) } else { 0.0 }
+            let cover = half + 0.5 - ic_core.hypot(px - dx * t, py - dy * t)
+            if cover > 0.0 { l.dab(x, y, ink, std.f64.min(cover, 1.0)) }
+        }
+    }
+}
+
+fn LandMap.finish(mut l: LandMap, t: Tile) -> u64 {
+    l.begin()
+    let _ = l.find(t)
+    loop {
+        let work: i64 = 100
+        if l.paint(mut work) is .Some(i) && l.slots[i].tile == t { return i }
+    }
+}
+
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only

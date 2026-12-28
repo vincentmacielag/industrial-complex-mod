@@ -1,0 +1,171 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The edge of the war to its mounted guns: putting them up, loading, manning and packing them up. How they shoot is in war_guns.
+
+/// In the order of ic_war.GUN_KINDS.
+const GUN_MODELS: [str; 5] = ["mount_mg50", "mount_mg30", "mount_recoilless", "mount_tow", "mount_spike"]
+/// What takes the clicks and hits of each and carries its gunner.
+const GUN_TYPES: [str; 5] = ["heavy_mg", "emplacement_mg30", "emplacement_recoilless", "emplacement_tow", "emplacement_spike"]
+const GUN_FAR: f64 = 128.0
+
+/// A gun in the hand goes up on top of the block that was clicked, pointing where the player looks.
+fn gun_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let found: Option<ic_war.GunKind> = .None
+    for k in ic_war.GUN_KINDS { if is_item(ev.item_hash, item_hash(g.combat.rules.t.fortify_guns[k.row()].item)) { found = .Some(k) } }
+    let .Some(kind) = found else { return false }
+    let .Some(r) = ic_host.rider(ev.player_id) else { return true }
+    if ev.at is .None || ev.face != 1 || ev.dim != 0 || r.watching { return true }
+    let slot: u16 = if ev.flags & OFF_HAND_USE != 0 { 40 } else { r.slot }
+    let held = ic_host.player_stack_get(r.id, slot)
+    if held.count == 0 || !is_item(held.bits, ev.item_hash) { return true }
+    let at = ic_war.Spot { x: ev.x.to_i64(), y: ev.y.to_i64() + 1, z: ev.z.to_i64() }
+    if stands_solid(at) { return true }
+    let rounds = match ic_host.stack_meta_read(held.meta) { .Some((_grade, _seen, n)) => n.to_i64(), .None => 0 }
+    if !g.camp.war.gun_up(g.combat.rules.t, kind, at, r.yaw.to_f64(), r.key, rounds) { return true }
+    if !r.creative {
+        let left = some_of(held, held.count - 1)
+        let _ = ic_host.set_player_stack_meta(r.id, slot, left.bits, left.count, left.meta)
+    }
+    guns_draw(mut g, true)
+    true
+}
+
+const LOW_WALLS: [str; 2] = ["emplacement_sandbag", "emplacement_concrete"]
+/// Steps ahead and to the right of the middle; behind it stays open for the gunner.
+/// South, west, north and east, as the game counts them.
+const AHEAD: [(i32, i32); 4] = [(0, 1), (-1, 0), (0, -1), (1, 0)]
+const LOW_RING: [(i32, i32); 7] = [(1, -1), (1, 0), (1, 1), (0, -1), (0, 1), (-1, -1), (-1, 1)]
+
+/// Sneaking with a low wall in the hand on top of a block lays a ring round the block above, as far as the stack goes.
+fn ring_item(g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.at is .None || ev.face != 1 || ev.flags & SNEAKING_USE == 0 { return false }
+    let .Some(name) = LOW_WALLS.to_vec().find({ n => is_item(ev.item_hash, item_hash(n)) }) else { return false }
+    let (.Some(state), .Some(r)) = (ic_host.state_id("indcomplex:$name"), ic_host.rider(ev.player_id)) else { return false }
+    if r.watching { return true }
+    let slot: u64 = if ev.flags & OFF_HAND_USE != 0 { 40 } else { r.slot.to_u64() }
+    let left = ic_host.player_stack_get(r.id, slot.to_u16()).count
+    let who = who_is(g, r.id, r.key)
+    let turn = std.f64.floor(r.yaw.to_f64() / 90.0 + 0.5).to_i64() & 3
+    let (fx, fz) = AHEAD[turn.to_u64()]
+    for (on, side) in LOW_RING {
+        if left == 0 { break }
+        let (x, y, z) = (ev.x + fx * on - fz * side, ev.y + 1, ev.z + fz * on + fx * side)
+        let there = ic_host.matter(ic_host.get_block(ev.dim, x, y, z))
+        if !(there.air || there.loose) || !ic_host.is_firm(ev.dim, x, y - 1, z) { continue }
+        if g.realty.open && ev.dim == 0 && g.realty.land.refuses(who, x.to_i64(), z.to_i64()) != "" { continue }
+        ic_host.put_state(ev.dim, x, y, z, state)
+        if r.creative { continue }
+        let _ = take_stack(r.id, slot, 1)
+        left -= 1
+    }
+    true
+}
+
+/// Whether somebody would bump into the block there.
+fn stands_solid(at: ic_war.Spot) -> bool needs { marrow.WorldRead } {
+    let boxes: [f32; 6] = [0.0; 6]
+    ic_host.block_shape(ic_host.get_block(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32()), mut boxes).1 > 0
+}
+
+/// A click on a gun that stands: ammo in the hand goes in, sneaking opens its screen, else the player mans it.
+fn gun_click(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.camp.war.book.guns.is_empty() { return false }
+    let .Some(prop) = g.garage.prop_under(ev.entity) else { return false }
+    let hit: Option<u64> = .None
+    for i in 0..g.camp.war.book.guns.len() { if proving_prop(g.camp.war.book.guns[i].at) == prop { hit = .Some(i) } }
+    let .Some(i) = hit else { return false }
+    let .Some(r) = ic_host.rider(ev.player_id) else { return true }
+    if ev.flags & OFF_HAND_USE != 0 || r.watching { return true }
+    let b = war_boss(mut g, r.id, r.key)
+    if !g.camp.war.gun_open(i, b) {
+        ic_host.say_bar(r.id, "This gun belongs to someone else.")
+        return true
+    }
+    let kind = g.camp.war.book.guns[i].kind
+    let held = ic_host.player_stack_get(r.id, r.slot)
+    for item in kind.takes(g.combat.rules.t) {
+        if held.count == 0 || !is_item(held.bits, item_hash(item)) { continue }
+        let n = g.camp.war.book.guns[i].load(g.combat.rules.t, item, held.count.to_i64())
+        if n == 0 {
+            ic_host.say_bar(r.id, "${g.combat.rules.t.fortify_guns[kind.row()].title} is full.")
+            return true
+        }
+        if !r.creative { let _ = take_stack(r.id, r.slot.to_u64(), n) }
+        ic_host.say_bar(r.id, g.camp.war.book.guns[i].says_loaded())
+        let at = g.camp.war.book.guns[i].at
+        ic_host.noise("minecraft:block.iron_trapdoor.close", 0, at.x.to_f64() + 0.5, at.y.to_f64(), at.z.to_f64() + 0.5, 0.8, 1.5, .Players)
+        return true
+    }
+    let at = g.camp.war.book.guns[i].at
+    if ev.flags & SNEAKING_USE != 0 { let _ = g.open(r.id, View { area: .War, kind: ic_war.PAGE_GUN, dim: 0, x: at.x.to_i32(), y: at.y.to_i32(), z: at.z.to_i32() }) }
+    else { gun_man(mut g, i, r) }
+    true
+}
+
+fn gun_man(mut g: Game, i: u64, r: ic_host.Rider) needs { marrow.WorldWrite } {
+    let prop = proving_prop(g.camp.war.book.guns[i].at)
+    if g.garage.first_aboard(prop) != 0 || !g.garage.board(prop, r, g.clock) { return }
+    ic_host.say_bar(r.id, "Manning the ${g.combat.rules.t.fortify_guns[g.camp.war.book.guns[i].kind.row()].title}. Left-click to fire, sneak to dismount.")
+}
+
+/// The buttons of its screen.
+fn gun_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = g.camp.war.gun_at(view_spot(v)) else { return "" }
+    let .Some(r) = ic_host.rider(player) else { return "" }
+    let b = war_boss(mut g, player, r.key)
+    if !g.camp.war.gun_open(i, b) { return "This gun belongs to someone else." }
+    if act.verb == ic_war.DO_LOAD {
+        let turn = ic_war.Turn.new(realm_clock(g))
+        let said = g.camp.war.gun_fill(g.combat.rules.t, i, b, g.trade.held(player), mut turn)
+        war_settle(mut g, turn)
+        return said
+    }
+    if g.garage.first_aboard(proving_prop(g.camp.war.book.guns[i].at)) != 0 { return "Somebody mans it." }
+    if act.verb == ic_war.DO_AUTO { g.camp.war.book.guns[i].auto = ic_fight.emplaced_toggle_auto(g.combat.rules.t.fortify_guns[g.camp.war.book.guns[i].kind.row()].kind, g.camp.war.book.guns[i].auto) }
+    if act.verb == ic_war.DO_MAN { gun_man(mut g, i, r) }
+    if act.verb == ic_war.DO_PACK { hand_over(mut g, player, gun_packed(mut g, i)) }
+    ""
+}
+
+/// Takes it down; its item keeps the rounds that were in it.
+fn gun_packed(mut g: Game, i: u64) -> ic_host.StackInfo needs { marrow.WorldWrite } {
+    let e = g.camp.war.book.guns.remove(i) ?? return ic_host.StackInfo {}
+    g.scene.remove(proving_prop(e.at))
+    ic_host.StackInfo { bits: item_hash(g.combat.rules.t.fortify_guns[e.kind.row()].item), count: 1, meta: ic_host.stack_meta_write(-1, false, e.rounds.to_u16()) }
+}
+
+fn mounts_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.camp.war.book.guns.is_empty() && g.camp.flights.is_empty() && g.combat.mounted.is_empty() { return }
+    let now = g.lands.realm.now
+    if now % 10 == 3 { guns_manned(mut g) }
+    guns_draw(mut g, now % DRAW_STEP == 6)
+    guns_fight(mut g, c)
+    if now % 20 != 9 { return }
+    let i: u64 = 0
+    while i < g.camp.war.book.guns.len() {
+        let at = g.camp.war.book.guns[i].at
+        if !war_loaded(at) || stands_solid(at) || stands_solid(ic_war.Spot { y: at.y - 1, ..at }) {
+            i += 1
+            continue
+        }
+        // Nothing carries it any more: it lies there packed up.
+        drop_held(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), gun_packed(mut g, i))
+    }
+}
+
+/// Every tick those that somebody mans or that have a target, now and then all of them.
+fn guns_draw(mut g: Game, all: bool) needs { marrow.WorldRead } {
+    for i in 0..g.camp.war.book.guns.len() {
+        let at = g.camp.war.book.guns[i].at
+        let prop = proving_prop(at)
+        let gunner = g.garage.first_aboard(prop)
+        g.camp.war.sits(i, gunner)
+        if gunner == 0 && !all && g.camp.prey_of(at) is .None || !war_loaded(at) { continue }
+        if g.garage.rider_of(gunner) is .Some(r) { g.camp.war.book.guns[i].aim(g.combat.rules.t, r.yaw.to_f64(), r.pitch.to_f64()) }
+        let e = g.camp.war.book.guns[i].clone()
+        let fresh = g.scene.get(prop) is .None
+        g.scene.put(prop, ic_scene.Prop { model: ic_scene.model_key(GUN_MODELS[e.kind.row()]), look: if e.rounds > 0 { 1 } else { 0 }, x: at.x.to_f64() + 0.5, y: at.y.to_f64(), z: at.z.to_f64() + 0.5,
+            yaw: e.yaw / 360.0, aim_yaw: e.turned / 360.0, aim_pitch: e.lifted / 360.0, far: GUN_FAR })
+        if fresh { g.garage.long_bench(prop, GUN_TYPES[e.kind.row()], LongBench { seats: 1 }) }
+    }
+}

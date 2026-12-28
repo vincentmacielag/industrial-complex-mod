@@ -1,0 +1,175 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Which block, in which state, belongs at each place where something stands. The host draws them.
+
+/// A line for one player (`to`), or for everyone within `range` blocks.
+@derive(bind.Pack)
+pub struct Notice {
+    pub to: str,
+    pub dim: i32,
+    pub pos: Pos,
+    pub range: i64,
+    pub text: str
+    /// Good news, which comes with a jingle.
+    pub win: bool = false
+}
+
+// The four sides a machine can face, and for what hangs on a ceiling or stands on a floor.
+const SIDES: [str; 6] = ["north", "east", "south", "west", "up", "down"]
+
+const SLOPES: [str; 3] = ["flat", "up", "down"]
+
+pub const FACE_UP: u8 = 4
+pub const FACE_DOWN: u8 = 5
+
+// How full a store looks: empty, up to a third, up to two thirds, more.
+fn store_fill(items: Vec<Stack>) -> u8 {
+    let used: u64 = 0
+    for st in items {
+        if !st.is_empty() {
+            used += 1
+        }
+    }
+    if used == 0 {
+        0
+    } else if used * 3 <= items.len() {
+        1
+    } else if used * 3 <= items.len() * 2 {
+        2
+    } else {
+        3
+    }
+}
+
+/// "id" or "id[state]" of the block at one place of something that stands.
+pub fn Work.look(w: Work, dim: i32, pos: Pos) -> Option<str> {
+    let c = w.cell_at(dim, pos)?
+    let at = w.place_of(c)
+    let def = w.t.machines[at.kind.to_u64()]
+    let n = cell_index(def, at.pos, at.face, pos)
+    let side = SIDES[at.face.to_u64()]
+    let state = match c.role {
+        .Light => {
+            let l = w.lights[c.idx]
+            if l.street {
+                "facing=${side},lit=${l.lit},off=${l.off},part=${if n == 0 { "base" } else if n == STREET_HEAD { "head" } else { "pole" }}"
+            } else {
+                "alt=${l.alt},facing=${side},lit=${l.lit},off=${l.off}"
+            }
+        },
+        .Switch => "facing=${side},on=${w.switches[c.idx].on}",
+        .Belt => "facing=${side},slope=${SLOPES[w.belts[c.idx].slope.to_u64()]}",
+        .Store => {
+            let bin = w.containers[c.idx]
+            if def.w * def.h > 1 {
+                "facing=${side},fill=${bin.fill},part=${n}"
+            } else if def.kind == "SHELF" {
+                "facing=${side},fill=${bin.fill}"
+            } else if def.kind == "DOCK" {
+                let busy = false
+                for b in w.bots { if b.dim == dim && b.on_dock() == .Some(pos) { busy = true } }
+                "charging=${busy},facing=${side}"
+            } else {
+                "facing=${side}"
+            }
+        },
+        .Tank | .Battery | .Panel => "",
+        _ => if n == 0 { "facing=${side}" } else { return .Some("machine_part") },
+    }
+    .Some(if state.len() == 0 { def.id.clone() } else { "${def.id}[${state}]" })
+}
+
+/// Tubes lie along the way the player looks when that is east or west.
+pub fn Work.turn_tube(mut w: Work, c: Cell, along: bool) {
+    if c.role == .Light && w.t.machines[w.lights[c.idx].at.kind.to_u64()].kind == "TUBE" {
+        w.lights[c.idx].alt = along
+        w.repaint(c)
+    }
+}
+
+/// Marks everything a thing stands on to be drawn again.
+fn Work.repaint(mut w: Work, c: Cell) {
+    let at = w.place_of(c)
+    if at.dim == BAG_DIM { return }
+    for p in cells(w.t.machines[at.kind.to_u64()], at.pos, at.face) {
+        w.stale.push((at.dim, p))
+    }
+}
+
+// Shelves show how full they are; looked at once a second.
+fn refill_look(mut w: Work, i: u64) {
+    let fill = store_fill(w.containers[i].items)
+    if fill != w.containers[i].fill {
+        w.containers[i].fill = fill
+        w.repaint(Cell { role: .Store, idx: i })
+    }
+}
+
+/// Something heard once, and with `puff` seen, at a block.
+@derive(Copy)
+pub struct Noise { pub dim: i32, pub pos: Pos, pub sound: Sound, pub volume: f64 = 1.0, pub pitch: f64 = 1.0, pub puff: Puff = .No }
+
+@derive(Copy)
+pub enum Sound { Quiet, Done, Quench, Grab, Reach, Rotors }
+
+@derive(Copy)
+pub enum Puff { No, Dust, Spark }
+
+pub fn Sound.name(s: Sound) -> str {
+    match s {
+        .Quiet => "",
+        .Done => "indcomplex:machine_done",
+        .Quench => "minecraft:block.lava.extinguish",
+        .Grab => "minecraft:block.piston.contract",
+        .Reach => "minecraft:block.piston.extend",
+        .Rotors => "minecraft:entity.bee.loop_aggressive",
+    }
+}
+
+pub fn Puff.name(p: Puff) -> str { match p { .No => "", .Dust => "minecraft:poof", .Spark => "minecraft:electric_spark" } }
+
+/// More than this in one tick nobody could tell apart, and the list never grows.
+const MAX_NOISES: u64 = 64
+
+fn Work.noise(mut w: Work, dim: i32, pos: Pos, sound: Sound, volume: f64, pitch: f64) { w.heard(Noise { dim: dim, pos: pos, sound: sound, volume: volume, pitch: pitch }) }
+
+fn Work.heard(mut w: Work, n: Noise) { if w.noises.len() < MAX_NOISES { w.noises.push(n) } }
+
+/// The metals whose chips fly, as `Motion.metal` counts them from 1.
+pub const CHIP_METALS: [str; 5] = ["steel", "aluminum", "titanium", "nickel", "inconel"]
+
+fn chip_metal(name: str) -> u8 {
+    for i in 0..CHIP_METALS.len() { if CHIP_METALS[i] == name { return (i + 1).to_u8() } }
+    0
+}
+
+/// How a thing that is drawn as a model moves now. `cycles` are all it has done, one takes `ticks`.
+@derive(Copy)
+pub struct Motion {
+    pub brand: u8 = 0,
+    pub on: bool = false,
+    pub powered: bool = false,
+    pub cycles: f64 = 0.0,
+    pub ticks: i64 = 20,
+    pub metal: u8 = 0
+}
+
+/// Ticks of one stroke of a pumpjack.
+pub const PUMP_STROKE: i64 = 100
+
+pub fn Work.motion(w: Work, c: Cell) -> Option<Motion> {
+    match c.role {
+        .Machine => {
+            let m = w.machines[c.idx]
+            .Some(Motion { brand: m.brand, on: m.running && m.status == ST_WORKING, powered: m.powered, cycles: m.cycle_no.to_f64(), ticks: m.total.to_i64(),
+                metal: if m.job > 0 && m.job.to_u64() <= w.t.jobs.len() { chip_metal(w.t.jobs[m.job.to_u64() - 1].metal) } else { 0 } })
+        },
+        .Smelter => .Some(Motion { on: w.smelters[c.idx].running, ticks: w.smelters[c.idx].cycle }),
+        .Generator => .Some(Motion { on: w.gens[c.idx].enabled && w.gens[c.idx].running }),
+        .Cnc => .Some(Motion { on: w.cncs[c.idx].state == CNC_RUNNING, metal: chip_metal(w.cncs[c.idx].material), ticks: 100 }),
+        .Pump => .Some(Motion { on: w.pumps[c.idx].running, ticks: PUMP_STROKE }),
+        .Refinery => .Some(Motion { on: w.refineries[c.idx].running }),
+        .Node => if is_robot(w.nodes[c.idx].is) { .Some(Motion { on: w.nodes[c.idx].busy }) } else { .None },
+        _ => .None,
+    }
+}

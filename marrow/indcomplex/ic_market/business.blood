@@ -1,0 +1,811 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+pub const EMPLOYEE: i64 = 0
+pub const PARTNER: i64 = 1
+pub const OWNER: i64 = 2
+
+/// Companies one player may belong to; a parent company is not counted.
+pub const MAX_COMPANIES: u64 = 5
+priv const FOUNDING_FEE: i64 = 500
+priv const TOO_MANY: str = "You already have 5 companies. Leave or close one first."
+priv const NO_COMPANY: str = "You are not in a business."
+priv const BAD_NAME: str = "Pick a name of 3 to 24 letters or numbers."
+
+@derive(bind.Pack)
+pub struct Member { pub u: u64, pub role: i64, pub name: str, pub share: i64 = 0, pub limit: i64 = 0 }
+
+/// Money of one kind in one week; week -1 is the sum of all weeks.
+@derive(bind.Pack)
+pub struct Book { pub week: i64, pub line: str, pub sum: i64 }
+
+@derive(bind.Pack)
+pub struct Biz {
+    pub id: str
+    pub name: str
+    pub color: i64
+    pub balance: i64 = 0
+    /// Contract and sale money goes to the company while its member pays as the company.
+    pub income: bool = true
+    pub emp_limit: i64 = 500
+    pub weekly: bool = false
+    pub start_total: i64 = 0
+    pub last_pay: i64 = 0
+    pub holding: bool = false
+    /// The parent company this one is listed under, or "".
+    pub parent: str = ""
+    pub members: Vec<Member> = []
+    /// Oldest line first, at most 200.
+    pub log: Vec<str> = []
+    pub books: Vec<Book> = []
+    pub today_day: i64 = -1
+    pub today: i64 = 0
+    /// What the company calls itself, see KINDS in company_pages.blood; "" is a general one.
+    pub kind: str = ""
+    /// The first choice of a kind is free.
+    pub kind_set: bool = false
+    /// The logo beside `color`: its border and the item in the middle.
+    pub color2: i64 = 0xFFFFFF
+    pub icon: str = "gear"
+}
+
+@derive(bind.Pack)
+pub struct Part {
+    pub u: u64
+    pub name: str
+    pub share: i64
+    pub start: i64
+    pub limit: i64
+    pub signed: bool = false
+    /// In an amendment: this partner is new to the company.
+    pub joins: bool = false
+    pub escrow: i64 = 0
+}
+
+/// A partnership agreement waiting for signatures; what the signers put in is held in it.
+@derive(bind.Pack)
+pub struct Draft {
+    pub id: str
+    pub name: str
+    pub color: i64
+    pub proposer: u64
+    pub weekly: bool
+    pub day: i64
+    pub parts: Vec<Part>
+    pub fee: i64 = 0
+    /// The company this paper changes, or "" for a new one.
+    pub amend: str = ""
+}
+
+/// A player and a company: an invite, the company their screens act on, or the one they pay as.
+@derive(bind.Pack)
+pub struct Link { pub u: u64, pub biz: str }
+
+pub struct PartIn { pub u: u64 = 0, pub name: str = "", pub share: i64 = 0, pub start: i64 = 0, pub limit: i64 = 0 }
+
+/// A signed copy or certificate still to be handed to a player.
+@derive(bind.Pack)
+pub struct Paper {
+    pub u: u64 = 0
+    pub kind: str = ""
+    pub name: str = ""
+    pub day: i64 = 0
+    pub amend: bool = false
+    pub lines: Vec<str> = []
+    pub sig: Vec<str> = []
+}
+
+@derive(bind.Pack)
+pub struct BizState {
+    pub next_id: u64
+    /// Founding fees, which leave the world.
+    pub sunk: i64
+    pub list: Vec<Biz>
+    pub drafts: Vec<Draft>
+    pub invites: Vec<Link>
+    pub selected: Vec<Link>
+    pub pay_as: Vec<Link>
+    pub papers: Vec<Paper>
+}
+
+pub fn BizState.new() -> BizState {
+    BizState { next_id: 1, sunk: 0, list: [], drafts: [], invites: [], selected: [], pay_as: [], papers: [] }
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.len() < 3 || name.len() > 24 { return false }
+    let name_bytes: [u8] = name
+    for byte in name_bytes {
+        let is_valid = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9')
+        || byte == ' '
+        || byte == '\'' || byte == '&' || byte == '.' || byte == '-'
+        if !is_valid { return false }
+    }
+    true
+}
+
+priv fn lower(byte: u8) -> u8 { if byte >= 'A' && byte <= 'Z' { byte + 32 } else { byte } }
+
+priv fn eq_ci(first: str, second: str) -> bool {
+    if first.len() != second.len() { return false }
+    for index in 0..first.len() { if lower(first.byte(index)) != lower(second.byte(index)) { return false } }
+    true
+}
+
+/// Why a company may not take this name, or "". `except` is a company that already has it.
+priv fn name_error(market: Market, name: str, except: str) -> str {
+    if !valid_name(name) { return BAD_NAME }
+    for biz in market.biz.list { if biz.id != except && eq_ci(biz.name, name) { return "That name is taken." } }
+    ""
+}
+
+pub fn Market.biz_find(market: Market, biz_id: str) -> Option<u64> {
+    for index in 0..market.biz.list.len() { if market.biz.list[index].id == biz_id { return .Some(index) } }
+    .None
+}
+
+priv fn seat(biz: Biz, player: u64) -> Option<u64> {
+    for index in 0..biz.members.len() { if biz.members[index].u == player { return .Some(index) } }
+    .None
+}
+
+pub fn Biz.role(biz: Biz, player: u64) -> i64 { if seat(biz, player) is .Some(at) { biz.members[at].role } else { -1 } }
+
+pub fn Biz.share(biz: Biz, player: u64) -> i64 { if seat(biz, player) is .Some(at) { biz.members[at].share } else { 0 } }
+
+pub fn Biz.member_name(biz: Biz, player: u64) -> str {
+    if seat(biz, player) is .Some(at) { biz.members[at].name.clone() } else { "?" }
+}
+
+pub fn Biz.owners(biz: Biz) -> u64 { biz.members.filter { member => member.role == OWNER }.len() }
+
+/// Every company of this player, oldest first.
+pub fn Market.companies_of(market: Market, player: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for index in 0..market.biz.list.len() { if market.biz.list[index].role(player) >= 0 { found.push(index) } }
+    found
+}
+
+priv fn full(market: Market, player: u64) -> bool {
+    market.companies_of(player).filter { at => !market.biz.list[at].holding }.len() >= MAX_COMPANIES
+}
+
+/// True when some company holds both players: they may use each other's machines.
+pub fn Market.together(market: Market, first: u64, second: u64) -> bool {
+    for biz in market.biz.list { if biz.role(first) >= 0 && biz.role(second) >= 0 { return true } }
+    false
+}
+
+priv fn linked(market: Market, links: Vec<Link>, player: u64) -> Option<u64> {
+    for link in links {
+        if link.u != player { continue }
+        if market.biz_find(link.biz) is .Some(at) { if market.biz.list[at].role(player) >= 0 { return .Some(at) } }
+    }
+    .None
+}
+
+/// The company this player's screens act on.
+pub fn Market.selected(market: Market, player: u64) -> Option<u64> { linked(market, market.biz.selected, player) }
+
+/// The company this player pays as, or none for their own money.
+pub fn Market.payer(market: Market, player: u64) -> Option<u64> { linked(market, market.biz.pay_as, player) }
+
+priv fn set_link(mut links: Vec<Link>, player: u64, biz: str) {
+    links = links.filter { link => link.u != player }
+    if biz != "" { links.push(Link { u: player, biz: biz.clone() }) }
+}
+
+/// Choose which of your companies the screens act on. Never changes who pays.
+pub fn Market.select_biz(mut market: Market, player: u64, biz_id: str) -> str {
+    let at = market.biz_find(biz_id)
+    if at is .Some(index) {
+        if market.biz.list[index].role(player) >= 0 {
+            set_link(mut market.biz.selected, player, biz_id)
+            return ""
+        }
+    }
+    "You are not in that company."
+}
+
+/// Keeps the selection and the payer valid after a player left or a company closed.
+priv fn reselect(mut market: Market, player: u64) {
+    if market.payer(player) is .None { set_link(mut market.biz.pay_as, player, "") }
+    if market.selected(player) is .Some(_at) { return }
+    let left = market.companies_of(player)
+    let id = if left.len() == 0 { "" } else { market.biz.list[left[0]].id.clone() }
+    set_link(mut market.biz.selected, player, id)
+}
+
+/// The one who just acted gets the new company selected; for others it only counts when they had none.
+priv fn joined(mut market: Market, player: u64, biz_id: str, actor: u64) {
+    if player == actor || market.selected(player) is .None { set_link(mut market.biz.selected, player, biz_id) }
+}
+
+priv fn note(mut biz: Biz, line: str) {
+    biz.log.push(line.clone())
+    if biz.log.len() > 200 { biz.log = biz.log.slice(1, biz.log.len()) }
+}
+
+priv fn add_book(mut biz: Biz, week: i64, line: str, amount: i64) {
+    for book in mut biz.books {
+        if book.week == week && book.line == line {
+            book.sum += amount
+            return
+        }
+    }
+    biz.books.push(Book { week: week, line: line.clone(), sum: amount })
+}
+
+priv fn book(mut biz: Biz, day: i64, line: str, amount: i64) {
+    if amount == 0 { return }
+    if day != biz.today_day {
+        biz.today_day = day
+        biz.today = 0
+    }
+    if line == "sales" || line == "contracts" || line == "orders" { biz.today += amount }
+    if line == "spending" { biz.today -= amount }
+    add_book(mut biz, day / 7, line, amount)
+    add_book(mut biz, -1, line, amount)
+    biz.books = biz.books.filter { entry => entry.week < 0 || entry.week > day / 7 - 8 }
+}
+
+pub fn Market.set_pay_as(mut market: Market, player: u64, biz: bool) -> str {
+    if !biz {
+        set_link(mut market.biz.pay_as, player, "")
+        return "Now paying with your own money."
+    }
+    let .Some(at) = market.selected(player) else { return NO_COMPANY }
+    set_link(mut market.biz.pay_as, player, market.biz.list[at].id.clone())
+    "Now paying with the business account."
+}
+
+pub fn Market.payer_name(market: Market, player: u64) -> str {
+    if market.payer(player) is .Some(at) { market.biz.list[at].name.clone() } else { "your own money" }
+}
+
+/// The company pays for something a member does. "" = paid, else why not.
+pub fn Market.biz_spend(mut market: Market, at: u64, player: u64, amount: i64, why: str, day: i64) -> str {
+    let biz = market.biz.list[at]
+    let .Some(place) = seat(biz, player) else { return "You are not in that business." }
+    let member = biz.members[place]
+    if member.role == PARTNER && member.limit > 0 && amount > member.limit {
+        return "Your agreement lets you spend up to ${ic_core.money(member.limit)} at a time."
+    }
+    if member.role == EMPLOYEE && amount > biz.emp_limit {
+        return "Employees can spend up to ${ic_core.money(biz.emp_limit)} at a time."
+    }
+    let line = "D$day  -${ic_core.money(amount)}  ${member.name}: $why"
+    market.biz_cost(at, amount, line, day)
+}
+
+/// The company pays, whoever asks.
+pub fn Market.biz_cost(mut market: Market, at: u64, amount: i64, line: str, day: i64) -> str {
+    if amount < 0 { return "Enter an amount." }
+    if market.biz.list[at].balance < amount {
+        return "${market.biz.list[at].name} only has ${ic_core.money(market.biz.list[at].balance)}."
+    }
+    if amount == 0 { return "" }
+    market.biz.list[at].balance -= amount
+    book(mut market.biz.list[at], day, "spending", amount)
+    note(mut market.biz.list[at], line)
+    ""
+}
+
+/// Money the company had spent on something comes back.
+pub fn Market.biz_back(mut market: Market, at: u64, amount: i64, why: str, day: i64) {
+    if amount <= 0 { return }
+    market.biz.list[at].balance += amount
+    book(mut market.biz.list[at], day, "spending", -amount)
+    note(mut market.biz.list[at], "D$day  +${ic_core.money(amount)}  $why")
+}
+
+pub fn Market.biz_income(mut market: Market, at: u64, player: u64, amount: i64, why: str, day: i64) {
+    if amount <= 0 { return }
+    let who = if player == 0 { "" } else { "${market.biz.list[at].member_name(player)}: " }
+    let line = if why.starts_with("Contract #") || why.starts_with("Export #") {
+        "contracts"
+    } else if why.starts_with("Company order") { "orders" } else { "sales" }
+    market.biz.list[at].balance += amount
+    book(mut market.biz.list[at], day, line, amount)
+    note(mut market.biz.list[at], "D$day  +${ic_core.money(amount)}  $who$why")
+}
+
+priv fn new_biz(mut market: Market, name: str, color: i64) -> Biz {
+    let id = "b${market.biz.next_id}"
+    market.biz.next_id += 1
+    Biz { id: id, name: name.clone(), color: color & 16777215 }
+}
+
+/// Checks the people on a paper; `at` is the company an amendment changes.
+priv fn parts_error(market: Market, by: u64, parts: Vec<PartIn>, at: Option<u64>) -> str {
+    let word = if at is .Some(_index) { "has" } else { "needs" }
+    if parts.len() < 1 || parts.len() > 6 { return "An agreement $word 1 to 6 partners." }
+    let sum: i64 = 0
+    let seen: Vec<u64> = []
+    for part in parts {
+        if part.u == 0 || seen.contains(part.u) { return "Each partner can only appear once." }
+        seen.push(part.u)
+        let inside = if at is .Some(index) { market.biz.list[index].role(part.u) >= 0 } else { false }
+        if !inside && full(market, part.u) { return "${part.name} already has 5 companies." }
+        if part.share < 1 || part.share > 100 { return "Every partner needs a share of 1 to 100 percent." }
+        if part.start < 0 || part.start > 10000000 || part.limit < 0 { return "Check the start money and limits." }
+        sum += part.share
+    }
+    if !seen.contains(by) { return "You must be one of the partners." }
+    if at is .Some(index) {
+        for member in market.biz.list[index].members {
+            if member.share > 0 && !seen.contains(member.u) {
+                return "Every current partner must stay on the paper. Remove people from the People tab."
+            }
+        }
+    }
+    if sum != 100 { return "Shares add up to $sum%. They must add up to 100%." }
+    ""
+}
+
+priv fn add_draft(mut market: Market, by: u64, name: str, color: i64, weekly: bool, parts: Vec<PartIn>,
+    amend: str, day: i64) {
+    let rows: Vec<Part> = []
+    for part in parts {
+        let joins = if market.biz_find(amend) is .Some(at) { market.biz.list[at].role(part.u) < 0 } else { false }
+        rows.push(Part {
+                u: part.u, name: part.name.clone(), share: part.share, limit: part.limit, joins: joins,
+                start: if amend == "" || joins { part.start } else { 0 },
+            })
+    }
+    market.biz.drafts.push(Draft {
+            id: "a${market.biz.next_id}", name: name.clone(), color: color & 16777215, proposer: by, weekly: weekly,
+            day: day, parts: rows, amend: amend.clone(),
+        })
+    market.biz.next_id += 1
+}
+
+/// Nobody pays or joins until they sign. A sole business is a draft with one partner.
+pub fn Market.draft_biz(mut market: Market, by: u64, raw_name: str, color: i64, weekly: bool, parts: Vec<PartIn>,
+    day: i64) -> str {
+    let name = raw_name.trim().clone()
+    let wrong = name_error(market, name, "")
+    if wrong != "" { return wrong }
+    for draft in market.biz.drafts {
+        if eq_ci(draft.name, name) { return "An agreement with that name is already waiting." }
+    }
+    let wrong = parts_error(market, by, parts, .None)
+    if wrong != "" { return wrong }
+    if market.biz.drafts.filter({ draft => draft.proposer == by }).len() >= 3 {
+        return "You already have 3 agreements waiting."
+    }
+    add_draft(mut market, by, name, color, weekly, parts, "", day)
+    ""
+}
+
+/// Adds a partner or changes shares and limits; nothing changes until every partner signed.
+pub fn Market.amend_biz(mut market: Market, by: u64, biz_id: str, weekly: bool, parts: Vec<PartIn>,
+    day: i64) -> str {
+    let owned_by = if market.biz_find(biz_id) is .Some(at) { market.biz.list[at].role(by) == OWNER } else { false }
+    if !owned_by { return "Only an owner can draw up an amendment." }
+    for draft in market.biz.drafts {
+        if draft.amend == biz_id { return "An amendment is already waiting for signatures. Withdraw it first." }
+    }
+    let at = market.biz_find(biz_id) ?? 0
+    let wrong = parts_error(market, by, parts, .Some(at))
+    if wrong != "" { return wrong }
+    let name = market.biz.list[at].name.clone()
+    add_draft(mut market, by, name, market.biz.list[at].color, weekly, parts, biz_id, day)
+    ""
+}
+
+priv fn find_draft(market: Market, draft_id: str) -> Option<u64> {
+    for index in 0..market.biz.drafts.len() { if market.biz.drafts[index].id == draft_id { return .Some(index) } }
+    .None
+}
+
+priv fn part_at(draft: Draft, player: u64) -> Option<u64> {
+    for index in 0..draft.parts.len() { if draft.parts[index].u == player { return .Some(index) } }
+    .None
+}
+
+/// Takes a paper off the table; whoever calls this owns the money held in it.
+priv fn take_draft(mut market: Market, index: u64) -> Draft {
+    let draft = market.biz.drafts[index].clone()
+    market.biz.drafts = market.biz.drafts.filter { entry => entry.id != draft.id }
+    draft
+}
+
+/// The start money (and the fee, for the one who drafted it) is held until everybody has signed.
+pub fn Market.sign_draft(mut market: Market, player: u64, draft_id: str, day: i64) -> str {
+    let .Some(index) = find_draft(market, draft_id) else { return "That agreement is gone." }
+    let draft = market.biz.drafts[index].clone()
+    let .Some(place) = part_at(draft, player) else { return "You are not a partner in that agreement." }
+    let part = draft.parts[place]
+    if part.signed { return "You already signed." }
+    let inside = if market.biz_find(draft.amend) is .Some(at) { market.biz.list[at].role(player) >= 0 } else { false }
+    if draft.amend != "" && part.joins && inside { return "You are already in that company." }
+    if draft.amend != "" && !part.joins && !inside {
+        return "You are no longer in that company. Decline the paper."
+    }
+    if (draft.amend == "" || part.joins) && full(market, player) { return TOO_MANY }
+    let fee = if draft.amend == "" && player == draft.proposer { FOUNDING_FEE } else { 0 }
+    let need = part.start + fee
+    if market.personal_balance(player) < need {
+        let plus = if fee > 0 { " plus the $500 fee" } else { "" }
+        return "You need ${ic_core.money(need)} in your own account (start money$plus)."
+    }
+    if need > 0 { market.add_personal(player, -need, "Signed agreement: ${draft.name}", day) }
+    market.biz.drafts[index].parts[place].signed = true
+    market.biz.drafts[index].parts[place].escrow = part.start
+    if fee > 0 { market.biz.drafts[index].fee = fee }
+    if market.biz.drafts[index].parts.filter({ entry => !entry.signed }).len() == 0 {
+        let ready = take_draft(mut market, index)
+        if ready.amend == "" {
+            open_draft(mut market, ready, player, day)
+        } else {
+            apply_amend(mut market, ready, player, day)
+        }
+    }
+    ""
+}
+
+/// Everything held in a paper goes back to who paid it.
+priv fn refund_draft(mut market: Market, draft: Draft, word: str, day: i64) {
+    for part in draft.parts {
+        let back = part.escrow + if part.u == draft.proposer { draft.fee } else { 0 }
+        if back > 0 { market.add_personal(part.u, back, "$word cancelled: ${draft.name}", day) }
+    }
+}
+
+priv fn issue_papers(mut market: Market, draft: Draft, day: i64) {
+    let lines: Vec<str> = []
+    let names: Vec<str> = []
+    for part in draft.parts {
+        let start = if part.start > 0 { ", puts in ${ic_core.money(part.start)}" } else { "" }
+        let limit = if part.limit > 0 { ", spends up to ${ic_core.money(part.limit)}" } else { "" }
+        lines.push("${part.name}: ${part.share}%$start$limit")
+        names.push(part.name.clone())
+    }
+    lines.push(if draft.weekly { "Profit paid out weekly by share." } else { "Profit stays in the account." })
+    let amend = draft.amend != ""
+    for part in draft.parts {
+        market.biz.papers.push(Paper {
+                u: part.u, kind: "agr", name: draft.name.clone(), day: day, amend: amend, lines: lines.clone(),
+                sig: names.clone(),
+            })
+        if !amend { market.biz.papers.push(Paper { u: part.u, kind: "cert", name: draft.name.clone(), day: day }) }
+    }
+}
+
+priv fn enter(mut biz: Biz, part: Part, role: i64, day: i64) {
+    biz.members.push(Member { u: part.u, role: role, name: part.name.clone(), share: part.share, limit: part.limit })
+    biz.balance += part.escrow
+    biz.start_total += part.escrow
+    book(mut biz, day, "paid in", part.escrow)
+}
+
+priv fn drop_invite(mut market: Market, player: u64, biz_id: str) {
+    let all = full(market, player)
+    market.biz.invites = market.biz.invites.filter { link => link.u != player || (!all && link.biz != biz_id) }
+}
+
+priv fn signers(draft: Draft) -> str { if draft.parts.len() > 1 { " by all ${draft.parts.len()} partners" } else { "" } }
+
+priv fn open_draft(mut market: Market, draft: Draft, signer: u64, day: i64) {
+    // a partner may have reached the company limit while this waited
+    if draft.parts.filter({ part => full(market, part.u) }).len() > 0 {
+        refund_draft(mut market, draft, "Agreement", day)
+        return
+    }
+    let biz = new_biz(mut market, draft.name, draft.color)
+    biz.weekly = draft.weekly
+    biz.last_pay = day / 7
+    for part in draft.parts { enter(mut biz, part, if part.u == draft.proposer { OWNER } else { PARTNER }, day) }
+    let opened = ic_core.money(biz.balance)
+    note(mut biz, "D$day  Agreement signed${signers(draft)}. Business opened with $opened")
+    let id = biz.id.clone()
+    market.biz.sunk += draft.fee
+    market.biz.list.push(biz)
+    for part in draft.parts {
+        joined(mut market, part.u, id, signer)
+        drop_invite(mut market, part.u, id)
+    }
+    issue_papers(mut market, draft, day)
+}
+
+priv fn amend_fits(market: Market, draft: Draft, at: u64) -> bool {
+    let biz = market.biz.list[at]
+    for part in draft.parts {
+        let inside = biz.role(part.u) >= 0
+        if part.joins == inside || (part.joins && full(market, part.u)) { return false }
+    }
+    for member in biz.members { if member.share > 0 && part_at(draft, member.u).is_none() { return false } }
+    true
+}
+
+priv fn apply_amend(mut market: Market, draft: Draft, signer: u64, day: i64) {
+    let found = market.biz_find(draft.amend)
+    let fits = if found is .Some(index) { amend_fits(market, draft, index) } else { false }
+    if !fits {
+        refund_draft(mut market, draft, "Amendment", day)
+        if found is .Some(index) {
+            note(mut market.biz.list[index],
+                "D$day  Amendment cancelled (the partners changed while it waited). Money paid back")
+        }
+        return
+    }
+    let at = found ?? 0
+    for part in draft.parts {
+        if part.joins {
+            enter(mut market.biz.list[at], part, PARTNER, day)
+            joined(mut market, part.u, draft.amend, signer)
+            drop_invite(mut market, part.u, draft.amend)
+        } else {
+            for member in mut market.biz.list[at].members {
+                if member.u == part.u {
+                    member.share = part.share
+                    member.limit = part.limit
+                }
+            }
+        }
+    }
+    market.biz.list[at].weekly = draft.weekly
+    note(mut market.biz.list[at],
+        "D$day  Amendment signed${signers(draft)}. Shares and limits changed")
+    issue_papers(mut market, draft, day)
+}
+
+/// A partner declines, or the one who drafted it withdraws: everything held is paid back.
+pub fn Market.cancel_draft(mut market: Market, player: u64, draft_id: str, day: i64) -> str {
+    let .Some(index) = find_draft(market, draft_id) else { return "That agreement is gone." }
+    if part_at(market.biz.drafts[index], player).is_none() { return "You are not a partner in that agreement." }
+    let draft = take_draft(mut market, index)
+    refund_draft(mut market, draft, "Agreement", day)
+    ""
+}
+
+/// Papers waiting for this player's signature, plus job offers.
+pub fn Market.pending_papers(market: Market, player: u64) -> u64 {
+    let count = market.biz.invites.filter { link => link.u == player }.len()
+    for draft in market.biz.drafts {
+        if part_at(draft, player) is .Some(place) { if !draft.parts[place].signed { count += 1 } }
+    }
+    count += market.firm.sales.filter({ s => s.buyer == player }).len()
+    for ask in market.group { if market.asked_group(ask, player) { count += 1 } }
+    count
+}
+
+/// The company this player's screens act on, when their role there is high enough; else why not.
+priv fn acting(market: Market, player: u64, role: i64, refusal: str) -> Result<u64, str> {
+    let .Some(at) = market.selected(player) else { return .Err(NO_COMPANY) }
+    if market.biz.list[at].role(player) < role { return .Err(refusal.clone()) }
+    .Ok(at)
+}
+
+pub fn Market.invite(mut market: Market, by: u64, target: u64, target_name: str) -> str {
+    let at = match acting(market, by, PARTNER, "Only partners and owners can invite.") {
+        .Ok(index) => index
+        .Err(why) => return why
+    }
+    let id = market.biz.list[at].id.clone()
+    if market.biz.list[at].role(target) >= 0 {
+        return "$target_name is already in ${market.biz.list[at].name}."
+    }
+    if full(market, target) { return "$target_name already has 5 companies." }
+    for link in market.biz.invites { if link.u == target && link.biz == id { return "" } }
+    market.biz.invites.push(Link { u: target, biz: id })
+    ""
+}
+
+pub fn Market.accept_invite(mut market: Market, player: u64, player_name: str, biz_id: str, day: i64) -> str {
+    if full(market, player) { return TOO_MANY }
+    let asked = market.biz.invites.filter { link => link.u == player && link.biz == biz_id }.len() > 0
+    let .Some(at) = market.biz_find(biz_id) else { return "That invite is no longer valid." }
+    if market.biz.list[at].role(player) >= 0 { return "You are already in that company." }
+    if !asked { return "That invite is no longer valid." }
+    market.decline_invite(player, biz_id)
+    market.biz.list[at].members.push(Member { u: player, role: EMPLOYEE, name: player_name.clone() })
+    set_link(mut market.biz.selected, player, biz_id)
+    note(mut market.biz.list[at], "D$day  $player_name joined")
+    ""
+}
+
+pub fn Market.decline_invite(mut market: Market, player: u64, biz_id: str) {
+    market.biz.invites = market.biz.invites.filter { link => link.u != player || link.biz != biz_id }
+}
+
+pub fn Market.deposit_biz(mut market: Market, player: u64, amount: i64, day: i64) -> str {
+    let .Some(at) = market.selected(player) else { return NO_COMPANY }
+    if amount <= 0 { return "Enter an amount." }
+    if market.personal_balance(player) < amount {
+        return "You don't have ${ic_core.money(amount)} in your own account."
+    }
+    let name = market.biz.list[at].name.clone()
+    market.add_personal(player, -amount, "Paid into $name", day)
+    market.biz.list[at].balance += amount
+    book(mut market.biz.list[at], day, "paid in", amount)
+    let who = market.biz.list[at].member_name(player)
+    note(mut market.biz.list[at], "D$day  $who deposited ${ic_core.money(amount)}")
+    ""
+}
+
+pub fn Market.withdraw_biz(mut market: Market, player: u64, amount: i64, day: i64) -> str {
+    let at = match acting(market, player, PARTNER, "Only partners and owners can withdraw.") {
+        .Ok(index) => index
+        .Err(why) => return why
+    }
+    if amount <= 0 { return "Enter an amount." }
+    if market.biz.list[at].balance < amount {
+        return "The business only has ${ic_core.money(market.biz.list[at].balance)}."
+    }
+    let name = market.biz.list[at].name.clone()
+    market.biz.list[at].balance -= amount
+    book(mut market.biz.list[at], day, "taken out", amount)
+    market.add_personal(player, amount, "Taken from $name", day)
+    let who = market.biz.list[at].member_name(player)
+    note(mut market.biz.list[at], "D$day  $who withdrew ${ic_core.money(amount)}")
+    ""
+}
+
+/// A leaving partner is paid their signed share; the others' shares are scaled back up to 100.
+priv fn leave_seat(mut market: Market, at: u64, player: u64, day: i64) {
+    let share = market.biz.list[at].share(player)
+    let who = market.biz.list[at].member_name(player)
+    let pay = market.biz.list[at].balance * share / 100
+    if pay > 0 {
+        let name = market.biz.list[at].name.clone()
+        market.biz.list[at].balance -= pay
+        book(mut market.biz.list[at], day, "payouts", pay)
+        market.add_personal(player, pay, "Buy-out from $name", day)
+        note(mut market.biz.list[at], "D$day  $who bought out for ${ic_core.money(pay)}")
+    }
+    market.biz.list[at].members = market.biz.list[at].members.filter { member => member.u != player }
+    reselect(mut market, player)
+    let left: i64 = 0
+    for member in market.biz.list[at].members { left += member.share }
+    if share <= 0 || left <= 0 || left == 100 { return }
+    let missing: i64 = 100
+    for member in mut market.biz.list[at].members {
+        member.share = member.share * 100 / left
+        missing -= member.share
+    }
+    for member in mut market.biz.list[at].members {
+        if member.share > 0 {
+            member.share += missing
+            return
+        }
+    }
+}
+
+pub fn Market.leave_biz(mut market: Market, player: u64, day: i64) -> str {
+    let .Some(at) = market.selected(player) else { return NO_COMPANY }
+    let biz = market.biz.list[at]
+    if biz.role(player) == OWNER && biz.owners() == 1 && biz.members.len() > 1 {
+        return "Make someone else an owner first, or close the business."
+    }
+    if biz.members.len() == 1 { return "You are the only member. Close the business instead." }
+    let who = biz.member_name(player)
+    leave_seat(mut market, at, player, day)
+    note(mut market.biz.list[at], "D$day  $who left")
+    ""
+}
+
+pub fn Market.remove_member(mut market: Market, by: u64, target: u64, day: i64) -> str {
+    let .Some(at) = market.selected(by) else { return NO_COMPANY }
+    let biz = market.biz.list[at]
+    if biz.role(target) < 0 { return "They are not in your business." }
+    if by == target { return "Use Leave for yourself." }
+    if biz.role(by) < PARTNER { return "Only partners and owners can remove people." }
+    if biz.role(target) >= biz.role(by) { return "You can only remove people below your role." }
+    let line = "D$day  ${biz.member_name(target)} was removed by ${biz.member_name(by)}"
+    leave_seat(mut market, at, target, day)
+    note(mut market.biz.list[at], line)
+    ""
+}
+
+priv fn set_role(mut biz: Biz, player: u64, role: i64) {
+    for member in mut biz.members { if member.u == player { member.role = role } }
+}
+
+pub fn Market.set_role_biz(mut market: Market, by: u64, target: u64, role: i64, day: i64) -> str {
+    let at = match acting(market, by, OWNER, "Only owners can change roles.") {
+        .Ok(index) => index
+        .Err(why) => return why
+    }
+    let biz = market.biz.list[at]
+    if biz.role(target) < 0 { return "They are not in your business." }
+    if role < EMPLOYEE || role > OWNER { return "Unknown role." }
+    if biz.role(target) == OWNER && role < OWNER && biz.owners() <= 1 { return "A business needs an owner." }
+    let block = if role == OWNER { market.owner_block(at, target) } else { "" }
+    if block != "" { return block }
+    let word = if role == EMPLOYEE { "Employee" } else if role == PARTNER { "Partner" } else { "Owner" }
+    let line = "D$day  ${biz.member_name(target)} is now $word"
+    set_role(mut market.biz.list[at], target, role)
+    note(mut market.biz.list[at], line)
+    ""
+}
+
+pub fn Market.transfer_biz(mut market: Market, by: u64, target: u64, day: i64) -> str {
+    let at = match acting(market, by, OWNER, "Only owners can hand over ownership.") {
+        .Ok(index) => index
+        .Err(why) => return why
+    }
+    let biz = market.biz.list[at]
+    if target == by || biz.role(target) < 0 { return "Pick another member." }
+    let block = market.owner_block(at, target)
+    if block != "" { return block }
+    let line = "D$day  ${biz.member_name(by)} handed ownership to ${biz.member_name(target)}"
+    set_role(mut market.biz.list[at], target, OWNER)
+    set_role(mut market.biz.list[at], by, PARTNER)
+    note(mut market.biz.list[at], line)
+    ""
+}
+
+/// Splits money by signed shares; with no shares at all it goes equally to the owners. The last one gets the rest.
+priv fn split_by_shares(mut market: Market, at: u64, amount: i64, why: str, day: i64) {
+    for part in market.biz.list[at].shares_of(amount) { if part.1 > 0 { market.add_personal(part.0, part.1, why, day) } }
+}
+
+fn Biz.shares_of(biz: Biz, amount: i64) -> Vec<(u64, i64)> {
+    let payees = biz.members.filter { member => member.share > 0 }
+    let shared = payees.len() > 0
+    if !shared { payees = biz.members.filter { member => member.role == OWNER } }
+    let out: Vec<(u64, i64)> = []
+    let total: i64 = 0
+    for payee in payees { total += if shared { payee.share } else { 1 } }
+    let left = amount
+    for index in 0..payees.len() {
+        let weight = if shared { payees[index].share } else { 1 }
+        let pay = if index + 1 == payees.len() { left } else { amount * weight / total }
+        left -= pay
+        out.push((payees[index].u, pay))
+    }
+    out
+}
+
+/// Closes the company: its money is split among the partners. Returns "" or why not.
+pub fn Market.close_biz(mut market: Market, by: u64, day: i64) -> str {
+    let at = match acting(market, by, OWNER, "Only owners can close the business.") {
+        .Ok(index) => index
+        .Err(why) => return why
+    }
+    let biz = market.biz.list[at].clone()
+    split_by_shares(mut market, at, biz.balance, "Share of closed ${biz.name}", day)
+    market.biz.invites = market.biz.invites.filter { link => link.biz != biz.id }
+    market.biz.list = market.biz.list.filter { entry => entry.id != biz.id }
+    for member in biz.members { reselect(mut market, member.u) }
+    market.group_closed(biz.id)
+    firm_closed(mut market, biz.id)
+    clients_closed(mut market, biz.id)
+    for shop in mut market.shops.shops { if shop.biz == biz.id { shop.biz = "" } }
+    for project in mut market.projects { if project.biz == biz.id { project.biz = "" } }
+    market.away.earned = market.away.earned.filter { entry => entry.key != "a:b:${biz.id}" }
+    ""
+}
+
+pub fn Market.settings_biz(mut market: Market, by: u64, raw_name: str, color: i64, income: bool, limit: i64) -> str {
+    let at = match acting(market, by, OWNER, "Only owners can change settings.") {
+        .Ok(index) => index
+        .Err(why) => return why
+    }
+    let name = raw_name.trim().clone()
+    if name != market.biz.list[at].name {
+        let wrong = name_error(market, name, market.biz.list[at].id)
+        if wrong != "" { return wrong }
+        market.biz.list[at].name = name
+    }
+    market.biz.list[at].color = color & 16777215
+    market.biz.list[at].income = income
+    market.biz.list[at].emp_limit = std.num.clamp(limit, 0, 100000)
+    ""
+}
+
+/// Every seven days a company that wants it pays out everything above what its partners put in.
+pub fn Market.weekly_biz(mut market: Market, day: i64) {
+    for at in 0..market.biz.list.len() {
+        if !market.biz.list[at].weekly || day / 7 <= market.biz.list[at].last_pay { continue }
+        market.biz.list[at].last_pay = day / 7
+        let profit = market.biz.list[at].balance - market.biz.list[at].start_total
+        if profit < 100 { continue }
+        let name = market.biz.list[at].name.clone()
+        market.biz.list[at].balance -= profit
+        book(mut market.biz.list[at], day, "payouts", profit)
+        split_by_shares(mut market, at, profit, "Weekly profit of $name", day)
+        note(mut market.biz.list[at], "D$day  Weekly profit ${ic_core.money(profit)} paid out by share")
+    }
+}

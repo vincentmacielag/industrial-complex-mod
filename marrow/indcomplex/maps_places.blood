@@ -1,0 +1,217 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Finding places: by coming close, with the GPS unit, for a tip, or with a satellite; and the Trade Atlas that keeps them.
+// The rules are ic_realm's, and so is the list of places. It holds every kind on the map; players find those of the region table.
+
+const ATLAS: u32 = 1
+const ATLAS_PICK: u32 = 10
+const ATLAS_WAY: u32 = 11
+/// The least the atlas' map shows, in blocks.
+const ATLAS_WIDE: i64 = 1024
+const FOUND_NEAR: f64 = 64.0
+const TIP_REACH: f64 = 3500.0
+const SAT_REACH: f64 = 4000.0
+const CONSOLE: u32 = 3
+const RECON_REACH: f64 = 3000.0
+const RECON_MOST: u64 = 40
+/// What satellites tell apart besides the nations' towns and the kinds of the region table.
+const SEEN: [str; 9] = ["base", "steel_mill", "aluminum_smelter", "titanium_works", "superalloy_foundry", "defense_hq", "military_base", "launch_facility", "scrapyard"]
+
+/// A place satellites see; `more` is what kind of place it is where the name does not say.
+struct Sight { name: str, more: str, x: i64, z: i64 }
+
+fn map_places(all: Vec<ic_site.Place>) -> Vec<ic_realm.RegionPlace> {
+    let out: Vec<ic_realm.RegionPlace> = []
+    for p in all { out.push(ic_realm.RegionPlace { id: p.kind.clone(), x: p.x, z: p.z }) }
+    out
+}
+
+fn map_sights(regions: ic_realm.Tables, all: Vec<ic_site.Place>) -> Vec<Sight> {
+    let out: Vec<Sight> = []
+    for p in all {
+        let kind = p.kind.clone()
+        let name = ic_realm.region_name(regions, kind)
+        let more = ""
+        if name != "" { more = if ic_realm.region_is_market(regions, kind) { " (${ic_realm.region_biome(regions, kind).lower()} market)" } else { " (industry)" } }
+        else if kind == "capital" { name = "${ic_realm.nation_name(regions, p.nation)} capital" }
+        else if kind == "town" || kind == "outpost" || kind == "hamlet" || kind == "colony" { name = "${ic_realm.nation_name(regions, p.nation)} outpost" }
+        else if kind == "aerolite_plant" { name = "Aerolite Composites plant" }
+        else if SEEN.any({ k => k == kind }) { name = p.name.clone() }
+        else { continue }
+        out.push(Sight { name: name, more: more, x: p.x, z: p.z })
+    }
+    out
+}
+
+// ---- coming close ----
+
+/// Once a second for each player: places within reach go into their atlas, and a place the GPS unit marked is found.
+fn find_places(mut g: Game, player: u32, key: u64, x: i64, z: i64) needs { marrow.WorldWrite } {
+    for said in g.lands.realm.region_discover_near(g.lands.t, key, x.to_f64(), z.to_f64()) { let _ = ic_host.tell(player, said) }
+    let t = g.lands.realm.region_track_of(key)
+    if t.id != "" && ic_realm.region_dist(t.x, t.z, x, z) < FOUND_NEAR { g.lands.realm.regions.track = g.lands.realm.regions.track.filter { r => r.player != key } }
+}
+
+/// The nearest place of a kind that this player does not know.
+fn nearest_new(g: Game, key: u64, id: str, x: i64, z: i64) -> Option<ic_realm.RumorCandidate> {
+    let best = TIP_REACH
+    let out: Option<ic_realm.RumorCandidate> = .None
+    for p in g.lands.realm.regions.places {
+        if p.id != id { continue }
+        let far = ic_realm.region_dist(p.x, p.z, x, z)
+        if far > best || g.lands.realm.region_knows(key, p.id, p.x, p.z) { continue }
+        best = far
+        out = .Some(ic_realm.RumorCandidate { id: p.id.clone(), x: p.x, z: p.z, available: true })
+    }
+    out
+}
+
+/// Asks `who` for a tip and gives the sentence they answer with, whatever comes of it. It puts the nearest place of some kind
+/// the player does not know into their atlas and takes the $25 for it itself; an answer without a place costs nothing.
+pub fn tip_from(mut g: Game, player: u32, who: str) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((dim, px, _y, pz, _yaw)) = ic_host.server_player_pose(player) else { return "" }
+    let key = g.trade.account(player)
+    if key == 0 { return "" }
+    let (x, z) = (whole(px), whole(pz))
+    let known: Vec<ic_realm.RumorCandidate> = []
+    // Nobody off the Earth has heard of places on it.
+    if dim == 0 { for row in 0..ic_realm.region_rows(g.lands.t) { if nearest_new(g, key, ic_realm.region_id(g.lands.t, row), x, z) is .Some(c) { known.push(c) } } }
+    let order = ic_realm.region_rumor_order(g.lands.t, known, mut g.lands.rng)
+    let any = !order.is_empty()
+    let pick = if any { order[0].clone() } else { ic_realm.RumorCandidate { id: "", x: 0, z: 0, available: false } }
+    let out = g.lands.realm.region_rumor(g.lands.t, mut g.trade.market, key, x, z, who, pick, any, g.trade.market.now / DAY)
+    if out.added { let _ = ic_host.tell(player, out.atlas_message) }
+    out.message
+}
+
+// ---- the GPS unit ----
+
+fn maps_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(n) = g.trade.by_bits.lookup(ev.item_hash) else { return false }
+    let (player, name) = (ev.player_id, g.trade.names[n].clone())
+    let key = g.trade.account(player)
+    if key == 0 || name != "gps_unit" && name != "trade_atlas" && name != "satellite_uplink" { return false }
+    if name == "trade_atlas" { return g.open(player, atlas_view(0)) }
+    if name == "satellite_uplink" {
+        if g.combat.rules.perk_has(key, "recon") { return g.open(player, View { area: .Maps, kind: CONSOLE, anchored: false }) }
+        ic_host.say_bar(player, "No recon satellite in orbit. Launch one from a Launch Pad.")
+        return true
+    }
+    let .Some((dim, x, _y, z, yaw)) = ic_host.server_player_pose(player) else { return false }
+    let known: Vec<ic_realm.GpsCandidate> = []
+    if dim == 0 { for p in g.lands.realm.regions.places { known.push(ic_realm.GpsCandidate { id: p.id.clone(), x: p.x, z: p.z }) } }
+    let own = g.combat.rules.perk_has(key, "gps")
+    let out = g.lands.realm.region_gps(g.lands.t, mut g.trade.market, key, x, z, yaw.to_f64(), known, own, g.trade.market.now / DAY)
+    if out.system != "" { let _ = ic_host.tell(player, out.system) }
+    if out.message != "" { send_parts(player, CH_MAP, ic_site.pack_tell(.Said { text: out.message })) }
+    true
+}
+
+/// The place the GPS unit marked, while the unit is in either hand.
+fn gps_way(g: Game, player: u32, key: u64) -> Option<ic_site.Goal> needs { marrow.WorldRead } {
+    let t = g.lands.realm.region_track_of(key)
+    if t.id == "" { return .None }
+    for slot in [ic_host.selected_slot(player), ic_host.OFF_HAND] {
+        if g.trade.name_of(ic_host.player_stack_get(player, slot).bits) == "gps_unit" {
+            return .Some(ic_site.Goal { name: ic_realm.region_name(g.lands.t, t.id), x: t.x, z: t.z, near: 64, ink: 0xFFAA00 })
+        }
+    }
+    .None
+}
+
+// ---- satellites ----
+
+/// What a satellite sees around a place, the nearest first: how far it is, and its place in the list.
+fn sights_near(g: Game, x: i64, z: i64, reach: f64) -> Vec<(f64, u64)> {
+    let out: Vec<(f64, u64)> = []
+    if !g.has_towns() { return out }
+    for i in 0..g.maps.sights.len() {
+        let far = ic_realm.region_dist(g.maps.sights[i].x, g.maps.sights[i].z, x, z)
+        if far <= reach { out.push((far, i)) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// What the GPS satellite shows its owner all the time.
+fn sat_goal(g: Game, x: i64, z: i64) -> Option<ic_site.Goal> {
+    let near = sights_near(g, x, z, SAT_REACH)
+    if near.is_empty() { return .None }
+    let s = g.maps.sights[near[0].1]
+    .Some(ic_site.Goal { name: s.name.clone(), x: s.x, z: s.z })
+}
+
+/// The recon satellite's list, for the satellite uplink.
+fn console_page(g: Game, player: u32) -> Option<ic_ui.Page> needs { marrow.WorldRead } {
+    let (dim, x, _y, z, _yaw) = ic_host.server_player_pose(player)?
+    let near = if dim == 0 { sights_near(g, whole(x), whole(z), RECON_REACH) } else { [] }
+    if near.len() > RECON_MOST { near = near.slice(0, RECON_MOST) }
+    let p = ic_ui.Page.new("Satellite Console")
+    p.heading("SATELLITE RECON UPLINK")
+    p.text("${near.len()} structures detected", .Muted)
+    let lines: Vec<ic_ui.Line> = []
+    for (far, i) in near {
+        let s = g.maps.sights[i]
+        lines.push(ic_ui.Line { a: i.to_i64(), cells: ["${s.name}${s.more}", "${s.x}, ${s.z}", "${whole(far + 0.5)} m"] })
+    }
+    if lines.is_empty() { p.text("Nothing in range.", .Plain) } else { p.widgets.push(.List { verb: 0, heads: ["Structure", "At", "Away"], widths: [60, 24, 16], lines: lines, show: 14 }) }
+    .Some(p)
+}
+
+// ---- the Trade Atlas ----
+
+/// `pick` is the place looked at, counted from 1.
+fn atlas_view(pick: i64) -> View { View { area: .Maps, kind: ATLAS, id: pick, anchored: false } }
+
+fn atlas_of(g: Game, key: u64) -> Vec<ic_realm.RegionKnown> { g.lands.realm.regions.known.filter { k => k.player == key && ic_realm.region_name(g.lands.t, k.id) != "" } }
+
+fn atlas_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (_dim, px, _y, pz, _yaw) = ic_host.server_player_pose(player)?
+    let (x, z) = (whole(px), whole(pz))
+    let known = atlas_of(g, g.trade.account(player))
+    let t = g.lands.t
+    let p = ic_ui.Page.new("Trade Atlas")
+    p.row("Discovered", "${known.len()}", .Plain)
+    if known.is_empty() { p.text("Nothing yet. Sneak and right-click a trader or worker for rumors, or ping with a GPS Unit.", .Muted) }
+    p.widgets.push(.Split { shares: [52, 48] })
+    let lines: Vec<ic_ui.Line> = []
+    let markers: Vec<ic_ui.Marker> = []
+    let wide = ATLAS_WIDE
+    if g.town_middle() is .Some((mx, _my, mz)) { markers.push(ic_ui.Marker { x: mx.to_f32(), y: mz.to_f32(), label: "Town", tone: .Plain, a: -1 }) }
+    for i in 0..known.len() {
+        let k = known[i]
+        let far = whole(ic_realm.region_dist(k.x, k.z, x, z) + 0.5)
+        let picked = v.id == i.to_i64() + 1
+        // The map shows the place looked at, however far it is.
+        if picked { wide = std.num.max(wide, far * 5 / 2) }
+        let name = ic_realm.region_name(t, k.id)
+        let tone: ic_ui.Tone = if ic_realm.region_is_market(t, k.id) { .Warn } else { .Muted }
+        lines.push(ic_ui.Line { a: i.to_i64(), cells: [name.clone(), "${ic_site.grouped(far)} m ${ic_realm.region_compass((k.x - x).to_f64(), (k.z - z).to_f64())}"], tone: tone, chosen: picked })
+        markers.push(ic_ui.Marker { x: k.x.to_f32(), y: k.z.to_f32(), label: name, tone: tone, a: i.to_i64() })
+    }
+    markers.push(ic_ui.Marker { x: x.to_f32(), y: z.to_f32(), label: "You", tone: .Good, a: -2 })
+    if !lines.is_empty() { p.widgets.push(.List { verb: ATLAS_PICK, heads: ["Place", "Away"], widths: [58, 42], lines: lines, show: 9 }) }
+    if v.id >= 1 && v.id.to_u64() <= known.len() {
+        let k = known[v.id.to_u64() - 1]
+        p.heading(ic_realm.region_name(t, k.id))
+        p.row("Where", "${ic_realm.region_biome(t, k.id)}, x ${k.x}, z ${k.z}", .Plain)
+        p.text("Sells ${ic_realm.region_sells(t, k.id)}.", .Plain)
+        p.button(ATLAS_WAY, 0, 0, "Set waypoint")
+    }
+    p.widgets.push(.Next)
+    p.widgets.push(.Land { verb: ATLAS_PICK, x: x, z: z, wide: wide, patches: [], markers: markers })
+    p.widgets.push(.End)
+    .Some(p)
+}
+
+fn maps_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if v.kind == DIRECTORY { return board_act(g, player, v, act) }
+    if v.kind != ATLAS { return "" }
+    if act.verb == ATLAS_PICK && act.a >= 0 { g.go(player, atlas_view(act.a + 1)) }
+    if act.verb != ATLAS_WAY { return "" }
+    let known = atlas_of(g, g.trade.account(player))
+    if v.id < 1 || v.id.to_u64() > known.len() { return "" }
+    let k = known[v.id.to_u64() - 1]
+    point_to(player, ic_site.Goal { name: ic_realm.region_name(g.lands.t, k.id), x: k.x, z: k.z })
+    "Waypoint set: follow the arrow at the top of the screen."
+}

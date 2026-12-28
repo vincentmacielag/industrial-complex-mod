@@ -1,0 +1,371 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The proving ground: a stand that fires rocket engines, a range that certifies whoever hits its targets with
+// missiles, and what a player has earned there or in orbit. The caller tells time, impacts and what blocks stand.
+
+pub const COUNT_TICKS: i64 = 100
+pub const BURN_TICKS: i64 = 160
+pub const RANGE_BLOCKS: i64 = 260
+pub const RANGE_TICKS: i64 = 14400
+const COOL_TICKS: i64 = 60
+const WRECK_TICKS: i64 = 100
+pub const TOP_TIER: i64 = 3
+/// An impact this much higher or lower than a target is no hit.
+const HIT_HEIGHT: f64 = 14.0
+
+/// The certificate of the engine stand. It and those of the range lie with the satellites among the perks `ic_fight` keeps.
+pub const ENGINE_PASS: str = "cert_engine"
+
+/// The certificate of a tier of the missile range.
+pub fn missile_pass(tier: i64) -> str { "cert_missile_$tier" }
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Satellite { Recon, Comms, Gps }
+
+/// The perk it gives its owner once it is in orbit.
+pub fn Satellite.perk(s: Satellite) -> str { match s { .Recon => "recon", .Comms => "comms", .Gps => "gps" } }
+
+// ---- the engine stand ----
+
+/// Grade 0 is A, 1 is B, 2 is C, -1 not known.
+@derive(Eq, bind.Pack)
+pub struct Engine { pub grade: i64, pub inspected: bool }
+
+/// `ends` is the tick of the burn at which the engine bursts, -1 for a good one.
+@derive(Eq, bind.Pack)
+pub enum Fire { Idle, Count { left: i64 }, Burn { at: i64, ends: i64 }, Cool { left: i64, lost: bool } }
+
+@derive(bind.Pack)
+pub struct Stand { pub at: Spot, pub engine: Option<Engine>, pub fire: Fire, pub by: u64, pub thrust: i64 }
+
+/// What a tick of a stand calls for.
+@derive(Eq)
+pub enum Burnt { Nothing, Say { left: i64 }, Lit, Passed { peak: i64 }, Burst { at: i64 } }
+
+/// Peak thrust in kN. An engine of unknown grade burns like a B.
+pub fn peak_for(grade: i64) -> i64 { if grade == 0 { 185 } else if grade == 1 || grade < 0 { 160 } else { 118 } }
+
+/// How hard it roars, 0 to 1.
+pub fn Stand.strength(s: Stand) -> f64 { std.num.min(1.0, s.thrust.to_f64() / 170.0) }
+
+pub fn Stand.start(mut s: Stand, by: u64) -> str {
+    if s.fire != .Idle { return "" }
+    if s.engine is .None { return "Bolt a rocket engine into the stand first." }
+    s.by = by
+    s.thrust = 0
+    s.fire = .Count { left: COUNT_TICKS }
+    ""
+}
+
+pub fn Stand.tick(mut s: Stand, mut rng: ic_core.Rng) -> Burnt {
+    let grade = match s.engine { .Some(e) => if e.grade < 0 { 1 } else { e.grade }, .None => 1 }
+    match s.fire {
+        .Idle => .Nothing,
+        .Count { left } => {
+            if left > 1 {
+                s.fire = .Count { left: left - 1 }
+                return if left % 20 == 0 { .Say { left: left / 20 } } else { .Nothing }
+            }
+            // Three of four engines of grade C burst, somewhere in the burn.
+            let ends = if grade == 2 && rng.next_float() < 0.75 { 45 + rng.next_int(95).to_i64() } else { -1 }
+            s.fire = .Burn { at: 0, ends: ends }
+            .Lit
+        },
+        .Burn { at, ends } => {
+            let now = at + 1
+            let ramp = std.num.min(1.0, now.to_f64() / 30.0)
+            let tail = std.num.min(1.0, (BURN_TICKS - now).to_f64() / 12.0)
+            s.thrust = (peak_for(grade).to_f64() * ramp * tail * (0.97 + 0.03 * rng.next_float().to_f64())).to_i64()
+            if ends >= 0 && now >= ends {
+                s.engine = .None
+                s.thrust = 0
+                s.fire = .Cool { left: WRECK_TICKS, lost: true }
+                return .Burst { at: now }
+            }
+            if now >= BURN_TICKS {
+                s.thrust = 0
+                s.fire = .Cool { left: COOL_TICKS, lost: false }
+                return .Passed { peak: peak_for(grade) }
+            }
+            s.fire = .Burn { at: now, ends: ends }
+            .Nothing
+        },
+        .Cool { left, lost } => {
+            s.fire = if left > 1 { .Cool { left: left - 1, lost: lost } } else { .Idle }
+            .Nothing
+        },
+    }
+}
+
+// ---- the range ----
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Mark { Board, Hulk, Radar }
+
+pub fn Mark.label(m: Mark) -> str { match m { .Board => "Target Board", .Hulk => "Tank Hulk", .Radar => "Radar Reflector" } }
+fn Mark.reach(m: Mark) -> f64 { if m == .Hulk { 7.5 } else { 5.5 } }
+
+@derive(bind.Pack)
+pub struct Target { pub at: Spot, pub mark: Mark }
+
+/// How far a target that was hit falls over, in turns.
+pub fn Mark.falls(m: Mark) -> f64 { match m { .Board => 78.0 / 360.0, .Hulk => 0.0, .Radar => 24.0 / 360.0 } }
+
+/// A tick later: the board tips over faster and faster within 14 ticks, the radar leans over evenly within 20.
+pub fn Mark.falling(m: Mark, was: f64) -> f64 {
+    let goal = m.falls()
+    if was >= goal { return goal }
+    match m {
+        .Board => {
+            let part = std.num.min(1.0, ic_core.sqrt(was / goal) + 1.0 / 14.0)
+            goal * part * part
+        },
+        _ => std.num.min(goal, was + goal / 20.0),
+    }
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum ShownKind { Dish, Gun, Sam }
+
+/// A radar dish, an anti-aircraft gun or a launcher: blocks that are only models.
+@derive(bind.Pack)
+pub struct ShownPost { pub at: Spot, pub kind: ShownKind }
+
+pub fn War.show(mut w: War, at: Spot, kind: ShownKind) {
+    if !w.book.shown.any({ p => p.at == at }) { w.book.shown.push(ShownPost { at: at, kind: kind }) }
+}
+
+@derive(Eq, bind.Pack)
+pub enum Trial { Ready, Hot { by: u64, fired: i64, until: i64 }, Passed, Failed }
+
+/// `hits` are the targets hit in this test.
+@derive(bind.Pack)
+pub struct Desk { pub at: Spot, pub tier: i64, pub trial: Trial, pub marks: Vec<Target>, pub hits: Vec<Spot> }
+
+pub fn Desk.new(at: Spot) -> Desk { Desk { at: at, tier: 1, trial: .Ready, marks: [], hits: [] } }
+
+fn plural(n: i64) -> str { if n > 1 { "s" } else { "" } }
+
+fn Desk.goal(d: Desk) -> str { "hit ${d.tier} target${plural(d.tier)} with ${d.tier + 1} missiles" }
+
+fn Desk.score(d: Desk, fired: i64) -> str { "${d.hits.len()}/${d.tier} hit, $fired/${d.tier + 1} missiles" }
+
+/// A click on the console, `sneak` to start or stop, by somebody who has passed the tiers up to `have`. What it says goes
+/// above the hotbar, `loud` lines to the chat.
+pub struct Told { pub text: str, pub loud: bool }
+
+pub fn War.range_click(mut w: War, i: u64, by: u64, have: i64, sneak: bool, now: i64) -> Told {
+    let d = w.book.desks[i].clone()
+    if d.trial is .Hot { fired, .. } {
+        if !sneak { return Told { text: "Test running: ${d.score(fired)}  (sneak + use to cancel)", loud: false } }
+        w.book.desks[i].trial = .Failed
+        return Told { text: "TEST FAILED. Test cancelled.", loud: true }
+    }
+    if !sneak {
+        w.book.desks[i].tier = d.tier % TOP_TIER + 1
+        return Told { text: "Missile certification tier ${w.book.desks[i].tier}: ${w.book.desks[i].goal()}   [sneak + use to start]", loud: false }
+    }
+    if d.tier > have + 1 { return Told { text: "Pass tier ${d.tier - 1} first (${missile_pass(d.tier - 1)}).", loud: false } }
+    let marks: Vec<Target> = []
+    for t in w.book.targets {
+        let (x, z) = (t.at.x - d.at.x, t.at.z - d.at.z)
+        if x * x + z * z <= RANGE_BLOCKS * RANGE_BLOCKS { marks.push(t.clone()) }
+    }
+    if marks.len().to_i64() < d.tier {
+        return Told { text: "Tier ${d.tier} needs ${d.tier} range targets within $RANGE_BLOCKS blocks (found ${marks.len()}).", loud: false }
+    }
+    let n = marks.len()
+    w.book.desks[i].marks = marks
+    w.book.desks[i].hits = []
+    w.book.desks[i].trial = .Hot { by: by, fired: 0, until: now + RANGE_TICKS }
+    Told { text: "Range hot. Tier ${d.tier}: ${d.goal()}. $n targets in range. Fire when ready.", loud: true }
+}
+
+/// A tactical missile of `by` came down here. Answers the lines for whoever shot it, and the desk that passed: the caller
+/// hands out the certificate of its tier.
+pub fn War.range_impact(mut w: War, by: u64, x: f64, y: f64, z: f64) -> (Vec<str>, Option<u64>) {
+    let said: Vec<str> = []
+    for i in 0..w.book.desks.len() {
+        let .Hot { by: tested, fired, until } = w.book.desks[i].trial else { continue }
+        if tested != by { continue }
+        let d = w.book.desks[i].clone()
+        for t in d.marks {
+            if d.hits.contains(t.at) || !w.book.targets.any({ b => b.at == t.at }) { continue }
+            let far = ic_core.hypot(x - t.at.x.to_f64() - 0.5, z - t.at.z.to_f64() - 0.5)
+            if far > t.mark.reach() || std.f64.abs(y - t.at.y.to_f64()) >= HIT_HEIGHT { continue }
+            w.book.desks[i].hits.push(t.at)
+            said.push("HIT: ${t.mark.label()}  (${w.book.desks[i].hits.len()}/${d.tier})")
+        }
+        let shots = fired + 1
+        let score = w.book.desks[i].score(shots)
+        w.book.desks[i].trial = .Hot { by: by, fired: shots, until: until }
+        if w.book.desks[i].hits.len().to_i64() >= d.tier {
+            w.book.desks[i].trial = .Passed
+            said.push("TEST PASSED. Certification ${missile_pass(d.tier)} granted ($score).")
+            return (said, .Some(i))
+        }
+        if shots > d.tier {
+            w.book.desks[i].trial = .Failed
+            said.push("TEST FAILED. Out of missiles for this test.")
+        } else {
+            said.push("Impact ${if w.book.desks[i].hits.len() > 0 { "" } else { "missed all targets. " }}$score")
+        }
+    }
+    (said, .None)
+}
+
+/// Ends the tests whose time is up and answers who took them.
+pub fn War.range_late(mut w: War, now: i64) -> Vec<u64> {
+    let late: Vec<u64> = []
+    for d in mut w.book.desks {
+        let .Hot { by, fired: _, until } = d.trial else { continue }
+        if now < until { continue }
+        d.trial = .Failed
+        late.push(by)
+    }
+    late
+}
+
+/// A burn or a test that was cut off starts from the beginning, as in the original.
+pub fn War.proving_rest(mut w: War) {
+    for s in mut w.book.stands {
+        s.fire = .Idle
+        s.thrust = 0
+    }
+    for d in mut w.book.desks { d.trial = .Ready }
+}
+
+/// Removes what stood here. The caller drops the engine it answers.
+pub fn War.proving_gone(mut w: War, at: Spot) -> Option<Engine> {
+    let lost: Option<Engine> = .None
+    for s in w.book.stands { if s.at == at { lost = s.engine.clone() } }
+    w.book.stands = w.book.stands.filter { s => s.at != at }
+    w.book.desks = w.book.desks.filter { d => d.at != at }
+    w.book.targets = w.book.targets.filter { t => t.at != at }
+    w.book.shown = w.book.shown.filter { p => p.at != at }
+    lost
+}
+
+/// The stand here; one that a command put down is known from its first use.
+pub fn War.stand(mut w: War, at: Spot) -> u64 {
+    for i in 0..w.book.stands.len() { if w.book.stands[i].at == at { return i } }
+    w.book.stands.push(Stand { at: at, engine: .None, fire: .Idle, by: 0, thrust: 0 })
+    w.book.stands.len() - 1
+}
+
+pub fn War.desk(mut w: War, at: Spot) -> u64 {
+    for i in 0..w.book.desks.len() { if w.book.desks[i].at == at { return i } }
+    w.book.desks.push(Desk.new(at))
+    w.book.desks.len() - 1
+}
+
+pub fn War.launch_at(w: War, at: Spot) -> Option<u64> {
+    for i in 0..w.book.launches.len() { if w.book.launches[i].at == at { return .Some(i) } }
+    .None
+}
+
+pub fn Stand.page(s: Stand, move holds: Vec<ic_ui.Stack>) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Engine Test Stand")
+    let (word, tone) = match s.fire {
+        .Idle => if s.engine is .Some(_) { ("READY", ic_ui.Tone.Good) } else { ("NO ENGINE", ic_ui.Tone.Muted) },
+        .Count { left } => ("T-${left / 20 + 1}", ic_ui.Tone.Good),
+        .Burn { .. } => ("BURN", ic_ui.Tone.Warn),
+        .Cool { lost, .. } => if lost { ("ENGINE LOST", ic_ui.Tone.Bad) } else { ("COOLDOWN", ic_ui.Tone.Good) },
+    }
+    p.row("Status", word, tone)
+    p.bar("Thrust ${s.thrust} kN", s.thrust, 190, if s.thrust > 150 { .Warn } else { .Accent })
+    p.grid("Engine", 0, 1, holds)
+    p.button(DO_BURN, 0, 0, "STATIC FIRE")
+    p.widgets.push(.Inventory)
+    p
+}
+
+pub fn Launch.page(l: Launch, move holds: Vec<ic_ui.Stack>) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Launch Pad")
+    p.row("Status", match l.pad { .Standby => "STANDBY", .Count { left } => "T-${left / 20 + 1}", .Resetting { .. } => "PAD RESETTING" }, .Warn)
+    p.grid("Rocket, payload", 0, 2, holds)
+    p.button(DO_COUNT, 0, 0, "START COUNTDOWN")
+    p.button(DO_ABORT, 0, 0, "Abort")
+    p.text("Satellites unlock perks once in orbit", .Muted)
+    p.widgets.push(.Inventory)
+    p
+}
+
+// ---- the launch pad ----
+
+pub const PAD_COUNT: i64 = 200
+pub const PAD_IGNITE: i64 = 40
+const PAD_RESET: i64 = 260
+const HOLD: i64 = 24
+
+@derive(Eq, bind.Pack)
+pub enum Pad { Standby, Count { left: i64 }, Resetting { left: i64 } }
+
+@derive(bind.Pack)
+pub struct Launch { pub at: Spot, pub rocket: bool, pub payload: Option<Satellite>, pub by: u64, pub pad: Pad }
+
+/// A rocket on its way up; `y` is where its engines are.
+@derive(bind.Pack)
+pub struct Climb { pub id: u64, pub x: f64, pub y: f64, pub z: f64, pub from: f64, pub age: i64, pub payload: Option<Satellite>, pub by: u64 }
+
+@derive(Eq)
+pub enum Counted { Nothing, Call { left: i64 }, Ignite, Liftoff }
+
+pub fn payload_of(item: str) -> Option<Satellite> {
+    match item { "recon_satellite" => .Some(.Recon), "comms_satellite" => .Some(.Comms), "gps_satellite" => .Some(.Gps), _ => .None }
+}
+
+pub fn payload_item(s: Satellite) -> str { match s { .Recon => "recon_satellite", .Comms => "comms_satellite", .Gps => "gps_satellite" } }
+
+pub fn Launch.start(mut l: Launch, by: u64) -> str {
+    if l.pad != .Standby { return "" }
+    if !l.rocket { return "Load an orbital rocket first" }
+    l.by = by
+    l.pad = .Count { left: PAD_COUNT }
+    if l.payload is .None { "Warning: no payload loaded. Counting down anyway." } else { "Countdown started" }
+}
+
+pub fn Launch.abort(mut l: Launch) -> str {
+    let .Count { left } = l.pad else { return "" }
+    if left < PAD_IGNITE + 10 { return "Too late to abort" }
+    l.pad = .Standby
+    "Launch aborted"
+}
+
+/// At `Liftoff` the caller takes the rocket off the pad with `Launch.leave`.
+pub fn Launch.tick(mut l: Launch) -> Counted {
+    match l.pad {
+        .Standby => .Nothing,
+        .Count { left } => {
+            if left <= 0 { return .Liftoff }
+            l.pad = .Count { left: left - 1 }
+            if left == PAD_IGNITE { .Ignite } else if left % 20 == 0 { .Call { left: left / 20 } } else { .Nothing }
+        },
+        .Resetting { left } => {
+            l.pad = if left > 0 { .Resetting { left: left - 1 } } else { .Standby }
+            .Nothing
+        },
+    }
+}
+
+pub fn Launch.leave(mut l: Launch, id: u64, x: f64, y: f64, z: f64) -> Climb {
+    let c = Climb { id: id, x: x, y: y, z: z, from: y, age: 0, payload: l.payload.clone(), by: l.by }
+    l.rocket = false
+    l.payload = .None
+    l.pad = .Resetting { left: PAD_RESET }
+    c
+}
+
+/// Blocks a tick at this age.
+pub fn climb_speed(age: i64) -> f64 { std.num.min(4.2, std.num.max(0, age - HOLD).to_f64() * 0.018) }
+
+/// True once it is in orbit.
+pub fn Climb.tick(mut c: Climb) -> bool {
+    c.age += 1
+    c.y += climb_speed(c.age)
+    c.y >= std.num.max(400.0, c.from + 340.0)
+}
+
+/// Its engines burn what is under them while it is young. The original strikes every tick, of which the game lets the first
+/// and then every tenth through.
+pub fn Climb.scorches(c: Climb) -> bool { c.age < HOLD + 40 && c.age % 10 == 1 }

@@ -1,0 +1,182 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// An oil plot as land. Its deed is one of ic_site's like any other, so building, opening and selling go by the rules of land;
+// here the plot's record follows the deed, and what the crews put up stays with the ground.
+
+/// How long a warning counts as read.
+const OIL_SURE_TICKS: u64 = 1200
+
+/// The plan of a refinery building, turned as its plot lies.
+struct OilPlan { row: u64, look: u8, plan: ic_site.Packed }
+
+pub struct OilLand {
+    /// Deeds whose owner was told what a change of hands costs, and until when.
+    warned: Vec<(u64, u64)>
+    plans: Vec<OilPlan>
+}
+
+pub fn OilLand.new() -> OilLand { OilLand { warned: [], plans: [] } }
+
+/// The sold plot this deed is for.
+fn oil_of(w: ic_work.Work, d: ic_site.Deed) -> Option<u64> {
+    if !(d.what is .Oil { .. }) { return .None }
+    for i in 0..w.oil.plots.len() { if area_of(ic_work.plot_rect(w.t, w.plot_row(i), "box")) == d.area { return .Some(i) } }
+    .None
+}
+
+// ---- buying ----
+
+fn oil_areas(t: ic_work.Tables) -> Vec<ic_site.Area> {
+    let out: Vec<ic_site.Area> = []
+    for row in 0..t.oil_plots.len() { out.push(area_of(ic_work.plot_rect(t, row, "box"))) }
+    out
+}
+
+fn oil_buy(mut g: Game, player: u32, key: u64, row: u64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.work.plot_of(row) is .Some(_) { return "This oil plot is already sold." }
+    if !g.realty.open { return "Land is only sold in a world made from the nation map." }
+    let a = area_of(ic_work.plot_rect(g.work.t, row, "box"))
+    let nation = g.work.t.oil_plots.text(row, 1).to_owned()
+    let who = who_buys(g, player, key)
+    let why = g.realty.land.oil_refused(who, nation, a)
+    if why != "" { return why }
+    if !area_loaded(a) {
+        hold_area(a)
+        return "Still looking at the ground. Press Buy again in a few seconds."
+    }
+    if others_things(mut g, who, a) is .Some((x, z)) { return "Somebody's containers, machines or signs stand on this plot at $x, $z." }
+    let no = g.work.buy_plot(row, g.trade.pays_with(key), g.trade.market.payer_name(key))
+    work_books(mut g, key)
+    if no != "" { return no }
+    let _ = g.realty.land.sign(who, .Oil { nation: nation }, a, ic_work.PLOT_PRICE)
+    for o in mut g.realty.offices { o.page = .None }
+    mark_edges(mut g, player, [a, area_of(ic_work.plot_rect(g.work.t, row, "field"))])
+    "Bought. Its edges are marked while you are there. Next: order the refinery building."
+}
+
+/// Where on this land somebody else's containers, machines or signs stand, empty or not. What the crews put up is part of the
+/// land, unless something lies in it.
+fn others_things(mut g: Game, who: ic_site.Who, a: ic_site.Area) -> Option<(i64, i64)> needs { marrow.WorldRead } {
+    let mine: Vec<ic_site.Area> = []
+    for d in g.realty.land.deeds { if d.area.meets(a) && d.shared_with(who) { mine.push(d.area) } }
+    for c in ic_host.placed_in(0, a.x0.to_i32(), WORLD_FLOOR, a.z0.to_i32(), a.x1.to_i32(), WORLD_TOP.to_i32() - 1, a.z1.to_i32()) {
+        let (x, y, z) = (c.x.to_i64(), c.y.to_i64(), c.z.to_i64())
+        if mine.any({ m => m.has(x, z) }) || ic_host.is_unopened(0, c.x, c.y, c.z) || oil_part(mut g, x, y, z, c.state_id) { continue }
+        return .Some((x, z))
+    }
+    for role in ic_work.ROLES { for i in 0..g.work.count_of(role) {
+        let p = g.work.place_of(ic_work.Cell { role: role, idx: i })
+        if p.dim == 0 && a.has(p.pos.x, p.pos.z) && !mine.any({ m => m.has(p.pos.x, p.pos.z) }) { return .Some((p.pos.x, p.pos.z)) }
+    } }
+    for (x, _, z) in full_in(g, a) { if !mine.any({ m => m.has(x, z) }) { return .Some((x, z)) } }
+    .None
+}
+
+// ---- selling and handing on ----
+
+/// Why this land may not change hands now, "" when it may. What is lost with it is told once and asked again.
+fn oil_held(mut g: Game, deed: u64) -> str {
+    let i = oil_of(g.work, g.realty.land.deeds[deed]) ?? return ""
+    let (no, lost) = g.work.plot_held(i)
+    if no != "" || lost == "" { return no }
+    let (id, clock) = (g.realty.land.deeds[deed].id, g.clock)
+    g.oil_land.warned.retain({ w => clock < w.1 })
+    if g.oil_land.warned.any({ w => w.0 == id }) { return "" }
+    g.oil_land.warned.push((id, clock + OIL_SURE_TICKS))
+    "${lost}Press again within a minute to go on."
+}
+
+/// The record of a plot goes with its deed: to another owner, or away when the land was sold back.
+fn oil_follow(mut g: Game, key: u64) {
+    let i: u64 = 0
+    while i < g.work.oil.plots.len() {
+        let a = area_of(ic_work.plot_rect(g.work.t, g.work.plot_row(i), "box"))
+        if g.realty.land.deeds.find_index({ d => d.what is .Oil { .. } && d.area == a }) is .Some(d) {
+            let owner = deed_account(g.realty.land.deeds[d])
+            if g.work.oil.plots[i].owner != owner { g.work.oil.plots[i].owner = owner }
+            i += 1
+        } else {
+            g.work.plot_sold(i)
+            // The crew knows its plot by the number in the list.
+            g.oil_crew = OilCrew.new()
+        }
+    }
+    work_books(mut g, key)
+}
+
+/// Whether the company this player looks at still holds an oil plot: nobody could run or empty it afterwards.
+fn holds_oil(g: Game, key: u64) -> bool {
+    let .Some(at) = g.trade.market.selected(key) else { return false }
+    let id = g.trade.market.biz.list[at].id
+    g.realty.land.deeds.any({ d => d.what is .Oil { .. } && d.company == id })
+}
+
+// ---- the building ----
+
+/// The refineries that stand, finished or not, with an owner or without.
+fn oil_buildings(g: Game) -> Vec<ic_work.Plot> {
+    let out: Vec<ic_work.Plot> = []
+    for s in g.work.oil.plots { if s.built > 0 && s.floor != ic_work.NO_FLOOR { out.push(s.clone()) } }
+    for s in g.work.oil.left { if s.built > 0 && s.floor != ic_work.NO_FLOOR { out.push(s.clone()) } }
+    out
+}
+
+/// The number of the plan for this plot and look, read when it is first needed.
+fn oil_plan(mut g: Game, row: u64, look: u8) -> Option<u64> {
+    if g.oil_land.plans.find_index({ p => p.row == row && p.look == look }) is .Some(k) { return .Some(k) }
+    let name = ic_work.OIL_LOOKS[look.to_u64()].0
+    let plan = g.grid.sheds.pack.load("tpl:oil/$name") ?? return .None
+    g.oil_land.plans.push(OilPlan { row: row, look: look, plan: ic_site.transform_packed(plan, 0, ic_work.plot_turn(g.work.t, row)) })
+    .Some(g.oil_land.plans.len() - 1)
+}
+
+/// Whether the crews put this block of the overworld up: a part of a refinery building, a unit or a tank.
+fn oil_part(mut g: Game, x: i64, y: i64, z: i64, state: u32) -> bool needs { marrow.WorldRead } {
+    if state == 0 || g.work.oil.plots.is_empty() && g.work.oil.left.is_empty() { return false }
+    for s in oil_buildings(g) {
+        let row = ic_work.oil_row(g.work.t, s.id)
+        let pad = area_of(ic_work.plot_rect(g.work.t, row, "pad"))
+        if !pad.has(x, z) { continue }
+        let name = bare_state(ic_host.state_name(state))
+        if name == "indcomplex:oil_unit_core" || name == "indcomplex:oil_unit_part" { return true }
+        let k = oil_plan(mut g, row, s.look) ?? return false
+        let p = g.oil_land.plans[k].plan
+        return bare_state(p.at(x - pad.x0, y - s.floor + p.ground_y, z - pad.z0)) == name
+    }
+    false
+}
+
+/// The building is not mined away by mistake: a block of it comes down while sneaking.
+fn oil_stands(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.dim != 0 || ev.player_id == 0 || ev.flags & (ic_host.FLAG_SNEAK | ic_host.FLAG_CREATIVE) != 0 { return false }
+    if !oil_part(mut g, ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64(), dug_state(g, ev)) { return false }
+    let _ = ic_host.hint(ev.player_id, "Part of your refinery building. Sneak while breaking to take it down.")
+    true
+}
+
+/// Whether nothing of somebody's is where the body of a unit on this spot goes.
+fn oil_spot_clear(g: Game, row: u64, x: i64, z: i64) -> bool needs { marrow.WorldRead } {
+    let n = ic_work.spot_at(g.work.t, row, x, z) ?? return true
+    let i = g.work.plot_of(row) ?? return true
+    let floor = g.work.oil.plots[i].floor
+    if floor == ic_work.NO_FLOOR { return true }
+    let ours: [u32; 2] = [state_number("indcomplex:oil_unit_core"), state_number("indcomplex:oil_unit_part")]
+    let spot = ic_work.oil_spot(g.work.t, n)
+    for (u, h, v) in ic_work.unit_cells(spot.gear) {
+        let p = ic_work.pad_cell(g.work.t, row, spot.u + u, spot.v + v, floor + 1 + h)
+        if !is_free(0, p.x, p.y, p.z) && !one_of(ours[0..2], ic_host.get_block(0, p.x.to_i32(), p.y.to_i32(), p.z.to_i32())) { return false }
+    }
+    true
+}
+
+/// The pad of a refinery that was sold back and waits for a buyer.
+fn on_left_pad(g: Game, x: i64, z: i64) -> bool {
+    if g.work.oil.left.is_empty() || !on_oil_pad(g.work.t, 0, x, z) { return false }
+    let .Some(row) = ic_work.plot_row_at(g.work.t, x, z) else { return false }
+    g.work.oil.left.any({ p => p.id == g.work.t.oil_plots.text(row, 0) })
+}
+
+/// The ground for the refinery of a plot, sold or not.
+fn on_oil_pad(t: ic_work.Tables, dim: i32, x: i64, z: i64) -> bool {
+    dim == 0 && ic_work.plot_row_at(t, x, z) is .Some(row) && ic_work.within(ic_work.plot_rect(t, row, "pad"), x, z)
+}

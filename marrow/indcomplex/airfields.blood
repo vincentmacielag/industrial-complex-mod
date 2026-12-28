@@ -1,0 +1,521 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// `/indc air`: an operator opens one of the 23 airports the map keeps closed. First all its ground is looked over; what players built, claimed
+// or parked there holds it. Then it is written into the world from its own files, chunk by chunk from its middle.
+
+/// A tick's time for looking a site over.
+const AIR_NS: u64 = 1_500_000
+/// Chunks asked for ahead, and for how many ticks.
+const AIR_AHEAD: u64 = 4
+const AIR_HOLD: u64 = 200
+/// Layers looked at in one go, and in a whole chunk.
+const AIR_SLAB: i32 = 32
+const AIR_TOP: i32 = 320
+/// Shafts, chambers and dungeons lie under at least so many blocks of ground.
+const AIR_COVER: u8 = 3
+/// More stones than this in one clump are no work of water and lava.
+const POURED: u64 = 300
+
+const SHAFT_IDS: [str; 2] = ["minecraft:mineshaft", "minecraft:mineshaft_mesa"]
+const CHAMBER_IDS: [str; 1] = ["minecraft:trial_chambers"]
+
+/// An airport of which something stands: its blocks belong to the map from then on.
+pub struct AirLaid { id: str, folder: str, area: ic_site.Area, whole: bool, done: Vec<(i32, i32)> }
+
+/// What a block state means to the check.
+@derive(Copy)
+struct AirKind { origin: ic_site.Origin, solid: bool }
+
+/// A chunk that is being looked over, from the top down. `covers` says of each column whether the airport works it, `depth` how much ground
+/// was passed there.
+struct AirScan { cx: i32, cz: i32, top: i32, covers: Vec<bool>, depth: Vec<u8>, map: Option<ic_site.Built>, shaft: bool, chamber: bool, clear: Set<(i32, i32, i32)> }
+
+/// The airport worked on. Not saved: after a start its check begins anew, and its building goes on with what does not stand yet.
+pub struct AirWorks {
+    pub sites: Vec<ic_site.Field>
+    /// All their lots, each with the folder of its airport.
+    lots: Vec<(str, ic_site.Lot)>
+    /// The lettering on their buildings, with the folder too.
+    letters: Vec<(str, Letters)>
+    id: str
+    checking: bool
+    order: Vec<(i32, i32)>
+    next: u64
+    /// Until when the chunks ahead are asked for.
+    until: u64
+    scan: Option<AirScan>
+    kinds: Vec<Option<AirKind>>
+}
+
+pub fn AirWorks.new() -> AirWorks { AirWorks { sites: ic_site.read_fields(site_table("world/airfields.tsv")), lots: ic_site.read_air_lots(site_table("property/air_lots.tsv")), letters: air_letters(site_table("world/air_letters.tsv")), id: "", checking: false, order: [], next: 0, until: 0, scan: .None, kinds: [] } }
+
+/// The rows of data/world/air_letters.tsv, laid out like letters.tsv with the folder behind; a place there is the lower middle of its text.
+fn air_letters(text: str) -> Vec<(str, Letters)> {
+    let t = ic_core.Table.parse(text)
+    let out: Vec<(str, Letters)> = []
+    for r in 0..t.len() {
+        let size = t.num(r, 4) * LETTER_PIXEL
+        out.push((t.text(r, 8).to_owned(), Letters { text: "l${t.text(r, 7)}", x: t.num(r, 0), y: t.num(r, 1) + 9.0 * size, z: t.num(r, 2), size: size.to_f32(), turn: t.int(r, 3).to_u8(), rgba: t.int(r, 5).to_u32() << 8 | 255 }))
+    }
+    out
+}
+
+/// What is written on the opened airports near a player, where their buildings stand by now.
+fn air_signs(g: Game, px: i64, pz: i64, mut out: SignSet) {
+    for (folder, l) in g.realty.works.letters {
+        if std.f64.abs(l.x - px.to_f64()) > LETTERS_FAR || std.f64.abs(l.z - pz.to_f64()) > LETTERS_FAR || out.weight() >= SIGN_BYTES { continue }
+        let chunk = ((whole(l.x) >> 4).to_i32(), (whole(l.z) >> 4).to_i32())
+        if g.built.air.any({ a => a.folder == folder && (a.whole || a.done.contains(chunk)) }) { out.letters.push(l.clone()) }
+    }
+}
+
+fn AirWorks.site(w: AirWorks, id: str) -> Option<u64> { w.sites.find_index { s => s.id == id } }
+
+fn AirWorks.kind(mut w: AirWorks, state: u32) -> AirKind needs { marrow.WorldRead } {
+    let at = state.to_u64()
+    if at < w.kinds.len() && w.kinds[at] is .Some(known) { return known }
+    let raw: [u8; 256] = [0; 256]
+    let n = marrow.WorldRead.block_state_name(state, mut raw)
+    let name = if n <= 0 || n > 256 { "" } else { std.text.from_utf8_lossy(raw[0..n.to_u64()].to_vec()) }
+    let k = AirKind { origin: if state == 0 { .World } else { ic_site.origin_of(name) }, solid: state != 0 && ic_site.stuff_of(name) == .Solid }
+    if at < 1 << 20 {
+        while w.kinds.len() <= at { w.kinds.push(.None) }
+        w.kinds[at] = .Some(k)
+    }
+    k
+}
+
+// ---- its blocks ----
+
+/// What an airport's own file has for a chunk.
+fn MapBuild.air_at(mut m: MapBuild, folder: str, cx: i32, cz: i32) -> Option<ic_site.Built> needs { marrow.Assets } {
+    let i = m.air_square(folder, cx >> 7, cz >> 7)
+    m.air_squares[i].1.built(cx, cz)
+}
+
+fn MapBuild.air_square(mut m: MapBuild, folder: str, x: i32, z: i32) -> u64 needs { marrow.Assets } {
+    for i in 0..m.air_squares.len() { if m.air_squares[i].0 == folder && m.air_squares[i].1.x == x && m.air_squares[i].1.z == z { return i } }
+    if m.air_squares.len() >= SQUARES_KEPT { let _ = try m.air_squares.remove(0) }
+    m.air_squares.push((folder.clone(), ic_site.MapSquare.new(x, z, read_asset_file("${ic_site.MAP_FOLDER}air/$folder/${x}_$z.bin") ?? [])))
+    m.air_squares.len() - 1
+}
+
+/// The chunks its files may have something for, from its middle outwards.
+fn MapBuild.air_chunks(mut m: MapBuild, folder: str, site: ic_site.Field) -> Vec<(i32, i32)> needs { marrow.Assets } {
+    let land = site.land().grow(64)
+    let (mx, mz) = site.area.middle()
+    let found: Vec<(i64, i32, i32)> = []
+    for x in (land.x0 >> 11).to_i32()..(land.x1 >> 11).to_i32() + 1 {
+        for z in (land.z0 >> 11).to_i32()..(land.z1 >> 11).to_i32() + 1 {
+            let at = m.air_square(folder, x, z)
+            for g in m.air_squares[at].1.groups() {
+                for i in 0i32..16 {
+                    let (cx, cz) = (g.0 + (i & 3), g.1 + (i >> 2))
+                    let (dx, dz) = (cx.to_i64() * 16 + 8 - mx, cz.to_i64() * 16 + 8 - mz)
+                    found.push((dx * dx + dz * dz, cx, cz))
+                }
+            }
+        }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    found.map { c => (c.1, c.2) }
+}
+
+/// The map with the airports that were built onto it since.
+fn MapBuild.with_air(mut m: MapBuild, cx: i32, cz: i32, move b: Option<ic_site.Built>) -> Option<ic_site.Built> needs { marrow.Assets } {
+    let out = b
+    let (x, z) = (cx.to_i64() * 16, cz.to_i64() * 16)
+    let chunk = ic_site.Area { x0: x, z0: z, x1: x + 15, z1: z + 15 }
+    for i in 0..m.air.len() {
+        if !m.air[i].area.meets(chunk) || !m.air[i].whole && !m.air[i].done.contains((cx, cz)) { continue }
+        let folder = m.air[i].folder.clone()
+        let .Some(top) = m.air_at(folder, cx, cz) else { continue }
+        out = .Some(match out { .Some(under) => under.under(top), .None => top })
+    }
+    out
+}
+
+/// Tells the map which airports stand, after a save was read.
+pub fn Game.lay_airfields(mut g: Game) {
+    g.built.air = []
+    for a in g.realty.fields.all {
+        if !a.whole && a.done.is_empty() { continue }
+        let .Some(s) = g.realty.works.site(a.id) else { continue }
+        g.built.air.push(AirLaid { id: a.id.clone(), folder: g.realty.fields.folder(a.id), area: g.realty.works.sites[s].land().grow(64), whole: a.whole, done: a.done.clone() })
+    }
+}
+
+/// Puts the lots of the airports whose check has passed on sale, where they are by now, and takes those of the closed ones off it.
+pub fn Game.sell_air_lots(mut g: Game) {
+    let shut: Vec<str> = []
+    for (folder, lot) in g.realty.works.lots {
+        let .Some(open) = g.realty.fields.sells(folder) else { continue }
+        if !open { shut.push(lot.key.clone()) }
+        if g.realty.land.lot_named(lot.key) is .Some(i) {
+            if g.realty.land.deed_of(i) is .None { g.realty.land.lots[i] = lot.clone() }
+        } else if open || g.realty.land.deeds.any({ d => d.what == .Lot { key: lot.key.clone() } }) { g.realty.land.put_on_sale(lot) }
+    }
+    g.realty.land.shut = shut
+}
+
+fn Game.air_checked(mut g: Game, id: str, why: str) {
+    g.realty.fields.checked(id, why)
+    g.sell_air_lots()
+}
+
+fn Game.air_stands(mut g: Game, id: str, cx: i32, cz: i32, last: bool) {
+    let at = g.built.air.find_index { a => a.id == id }
+    if at is .None {
+        if g.realty.works.site(id) is .Some(s) {
+            g.built.air.push(AirLaid { id: id.clone(), folder: g.realty.fields.folder(id), area: g.realty.works.sites[s].land().grow(64), whole: false, done: [] })
+            at = .Some(g.built.air.len() - 1)
+        }
+    }
+    if at is .Some(i) {
+        g.built.air[i].done.push((cx, cz))
+        if last { g.built.air[i].whole = true }
+    }
+    g.realty.fields.stands(id, (cx, cz), last)
+}
+
+// ---- the work of a tick ----
+
+/// Looks over or builds a bit of the airport whose turn it is.
+pub fn Game.work_airfields(mut g: Game) needs { marrow.Core, marrow.Data, marrow.Assets, marrow.WorldRead, marrow.WorldWrite } {
+    if !g.realty.open || g.built.names.is_empty() { return }
+    let .Some(i) = g.realty.fields.next() else { return }
+    let now = ic_host.tick()
+    // Towns players come to go first.
+    if !g.built.todo.is_empty() && now % 4 != 0 { return }
+    if g.built.floor is .None { return }
+    let id = g.realty.fields.all[i].id.clone()
+    let checking = g.realty.fields.all[i].stage == .Checking
+    let .Some(s) = g.realty.works.site(id) else {
+        g.realty.fields.checked(id, "there is no such airport")
+        return
+    }
+    if g.realty.works.id != id || g.realty.works.checking != checking {
+        let done = g.realty.fields.all[i].done.clone()
+        let all = if checking { g.realty.works.sites[s].chunks() } else { g.built.air_chunks(g.realty.fields.folder(id), g.realty.works.sites[s]) }
+        if !checking { g.realty.fields.all[i].total = all.len() }
+        g.realty.works.order = all.filter { c => !done.contains(c) }
+        g.realty.works.id = id.clone()
+        g.realty.works.checking = checking
+        g.realty.works.next = 0
+        g.realty.works.until = 0
+        g.realty.works.scan = .None
+        ic_host.log("$id: ${if checking { "check started" } else { "being built" }}, ${g.realty.works.order.len()} chunks")
+        return
+    }
+    let next = g.realty.works.next
+    if next >= g.realty.works.order.len() {
+        // Nothing was left of it.
+        if checking { g.air_checked(id, "") } else { g.air_stands(id, 0, 0, true) }
+        return
+    }
+    let (cx, cz) = g.realty.works.order[next]
+    if !checking && g.built.air_at(g.realty.fields.folder(id), cx, cz) is .None {
+        g.air_next(id, cx, cz)
+        return
+    }
+    if now >= g.realty.works.until {
+        for k in next..std.num.min(next + AIR_AHEAD, g.realty.works.order.len()) {
+            let (x, z) = g.realty.works.order[k]
+            let _ = marrow.WorldWrite.chunk_ticket(0, x, z, 1, AIR_HOLD.to_u32())
+        }
+        g.realty.works.until = now + AIR_HOLD / 2
+    }
+    if !is_amid(cx, cz) || !g.built.is_done(cx, cz) { return }
+    if checking {
+        let .Some(why) = g.air_look(s, id, cx, cz) else { return }
+        if why != "" {
+            ic_host.warn("$id held, not built: $why stands there (/indc air open $id looks again)")
+            g.realty.fields.checked(id, why)
+            g.realty.works.id = ""
+            return
+        }
+        g.realty.works.next += 1
+        g.realty.works.until = 0
+        if g.realty.works.next >= g.realty.works.order.len() {
+            ic_host.log("$id: check passed")
+            g.air_checked(id, "")
+        }
+    } else if g.air_build(id, cx, cz) { g.air_next(id, cx, cz) }
+}
+
+fn Game.air_next(mut g: Game, id: str, cx: i32, cz: i32) needs { marrow.Core } {
+    g.realty.works.next += 1
+    g.realty.works.until = 0
+    let last = g.realty.works.next >= g.realty.works.order.len()
+    g.air_stands(id, cx, cz, last)
+    if last { ic_host.log("$id built") }
+}
+
+/// Writes what a chunk of it has; false when some of it has to wait for the next tick.
+fn Game.air_build(mut g: Game, id: str, cx: i32, cz: i32) -> bool needs { marrow.Core, marrow.Data, marrow.Assets, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(top) = g.built.air_at(g.realty.fields.folder(id), cx, cz) else { return true }
+    let (first, tall) = top.layers()
+    let now = Vec.filled<u32>(tall << 8, 0)
+    if marrow.WorldRead.get_blocks(0, cx * 16, first.to_i32() + WORLD_FLOOR, cz * 16, 16, tall.to_u32(), 16, mut now).to_u64() != now.len() { return false }
+    g.built.meet(now)
+    let cells = top.changes(now, g.built.ids, g.built.late, 0, g.built.ground, { s => g.built.matter(s).stuff })
+    let kept = g.air_kept(id, cx, cz, now)
+    if kept.any({ k => k }) { cells = cells.filter { c => !kept[c.0 & 255] } }
+    if !write_cells(cx, cz, cells, TICK_ROOM) { return false }
+    g.built.note_signs(cx, cz, top)
+    // Its files lack the boards of twelve lots, which hung before it was opened in the original.
+    let folder = g.realty.fields.folder(id)
+    for (of, lot) in g.realty.works.lots {
+        let (x, y, z) = (lot.board.0.to_i32(), lot.board.1.to_i32(), lot.board.2.to_i32())
+        if of == folder && x >> 4 == cx && z >> 4 == cz && !ic_host.block_name(0, x, y, z).starts_with(BOARD_ID) { let _ = ic_host.set_named_block(0, x, y, z, "$BOARD_ID[facing=north,sold=false]") }
+    }
+    let its = g.built.look_over(cx, cz, top)
+    // Its lamps and windows shine with those of the map, and its models are drawn.
+    let whole = match g.built.on_map(cx, cz) { .Some(under) => under.under(top), .None => top }
+    let finds = g.built.look_over(cx, cz, whole)
+    // Those the map had there are drawn already.
+    finds.bare = std.mem.take(mut its.bare)
+    g.built.found.insert((cx, cz), finds)
+    g.built.lights.forget(cx, cz)
+    g.built.unlit.push((cx, cz))
+    g.chunk_stands(cx, cz)
+    true
+}
+
+/// Columns of a chunk that are left alone: ground that became somebody's meanwhile, and on a lot of the airport what its owner built.
+fn Game.air_kept(mut g: Game, id: str, cx: i32, cz: i32, now: [u32]) -> Vec<bool> needs { marrow.WorldRead } {
+    let out = Vec.filled<bool>(256, false)
+    let (x, z) = (cx.to_i64() * 16, cz.to_i64() * 16)
+    let chunk = ic_site.Area { x0: x, z0: z, x1: x + 15, z1: z + 15 }
+    for d in 0..g.realty.land.deeds.len() {
+        let area = g.realty.land.deeds[d].area
+        if !area.meets(chunk) { continue }
+        let own = g.air_lot(id, g.realty.land.deeds[d].what)
+        for c in 0..256 {
+            if !area.has(x + (c & 15).to_i64(), z + (c >> 4).to_i64()) { continue }
+            if !own { out[c] = true }
+            let at = c
+            while own && !out[c] && at < now.len() {
+                if g.realty.works.kind(now[at]).origin == .Other { out[c] = true }
+                at += 256
+            }
+        }
+    }
+    out
+}
+
+/// Whether it is one of this airport's own lots.
+fn Game.air_lot(g: Game, id: str, what: ic_site.What) -> bool {
+    let folder = g.realty.fields.folder(id)
+    match what { .Lot { key } => g.realty.works.lots.any({ l => l.0 == folder && l.1.key == key }), _ => false }
+}
+
+// ---- the check ----
+
+/// Looks a chunk over: what holds the airport there, "" when nothing does, `.None` when the tick is over before the end.
+fn Game.air_look(mut g: Game, site: u64, id: str, cx: i32, cz: i32) -> Option<str> needs { marrow.Core, marrow.Assets, marrow.WorldRead } {
+    let begun = ic_host.clock_ns()
+    let scan = match std.mem.replace(mut g.realty.works.scan, .None) {
+        .Some(s) if s.cx == cx && s.cz == cz => s,
+        _ => {
+            let covers = Vec.filled<bool>(256, false)
+            for c in 0..256 { covers[c] = g.realty.works.sites[site].covers(cx.to_i64() * 16 + (c & 15).to_i64(), cz.to_i64() * 16 + (c >> 4).to_i64()) }
+            if !covers.any({ c => c }) { return .Some("") }
+            let owned = g.air_owned(id, cx, cz, covers)
+            if owned != "" { return .Some(owned) }
+            let refs: [u64; 64] = [0; 64]
+            let n = marrow.WorldRead.chunk_structure_refs(0, cx, cz, mut refs).to_u64()
+            let near = refs[0..std.num.min(n, 64)].to_vec()
+            AirScan { cx: cx, cz: cz, top: AIR_TOP, covers: covers, depth: Vec.filled<u8>(256, 0), map: g.built.what(cx, cz),
+                shaft: SHAFT_IDS.any({ s => near.contains(std.hash.xxh64(s, 0)) }), chamber: CHAMBER_IDS.any({ s => near.contains(std.hash.xxh64(s, 0)) }), clear: Set.new() }
+        }
+    }
+    let now = Vec.filled<u32>(AIR_SLAB.to_u64() * 256, 0)
+    while scan.top > WORLD_FLOOR {
+        let low = scan.top - AIR_SLAB
+        if marrow.WorldRead.get_blocks(0, cx * 16, low, cz * 16, 16, AIR_SLAB.to_u32(), 16, mut now).to_u64() != now.len() { break }
+        let at = now.len()
+        while at > 0 {
+            at -= 1
+            let state = now[at]
+            let c = at & 255
+            if state == 0 || !scan.covers[c] { continue }
+            let k = g.realty.works.kind(state)
+            if k.origin != .World {
+                let (x, y, z) = (cx * 16 + (c & 15).to_i32(), low + (at >> 8).to_i32(), cz * 16 + (c >> 4).to_i32())
+                if !g.air_free(site, mut scan, k.origin, state, x, y, z) { return .Some("${bare_name(ic_host.block_name(0, x, y, z))} at $x $y $z") }
+            }
+            if k.solid && scan.depth[c] < 255 { scan.depth[c] += 1 }
+        }
+        scan.top = low
+        if ic_host.clock_ns() - begun > AIR_NS { break }
+    }
+    if scan.top <= WORLD_FLOOR { return .Some("") }
+    g.realty.works.scan = .Some(scan)
+    .None
+}
+
+/// Land and vehicles of players in the part of a chunk the airport works.
+fn Game.air_owned(g: Game, id: str, cx: i32, cz: i32, covers: Vec<bool>) -> str {
+    let (x, z) = (cx.to_i64() * 16, cz.to_i64() * 16)
+    for v in g.garage.m.v {
+        if v.extra.owner == 0 || v.dim != 0 || v.removed != 0 { continue }
+        let (vx, vz) = (std.f64.floor(v.x).to_i64(), std.f64.floor(v.z).to_i64())
+        if vx >> 4 != cx.to_i64() || vz >> 4 != cz.to_i64() { continue }
+        if covers[((vz & 15) << 4 | vx & 15).to_u64()] { return "a player's vehicle at $vx ${std.f64.floor(v.y).to_i64()} $vz" }
+    }
+    let chunk = ic_site.Area { x0: x, z0: z, x1: x + 15, z1: z + 15 }
+    for d in g.realty.land.deeds {
+        if !d.area.meets(chunk) || g.air_lot(id, d.what) { continue }
+        for c in 0..256 {
+            let (px, pz) = (x + (c & 15).to_i64(), z + (c >> 4).to_i64())
+            if !covers[c] || !d.area.has(px, pz) { continue }
+            let kind = match d.what { .Lot { .. } => "lot", .Chunk => "claim", .Parcel { .. } => "parcel", .Oil { .. } => "oil plot" }
+            return "an owned $kind of ${d.owner.name} at $px $pz"
+        }
+    }
+    ""
+}
+
+/// Whether the map or an airport on it put this block there. Lamps go on and off and doors open: only the block counts.
+fn Game.air_ours(mut g: Game, map: Option<ic_site.Built>, state: u32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    let cell = (y - WORLD_FLOOR).to_u64() << 8 | (z & 15).to_u64() << 4 | (x & 15).to_u64()
+    let line = match map { .Some(b) => b.state_at(cell) ?? ic_site.NOTHING, .None => ic_site.NOTHING }
+    if line == ic_site.NOTHING { return false }
+    g.built.ids[line.to_u64()] == state || bare_name(g.built.names[line.to_u64()]) == bare_name(ic_host.block_name(0, x, y, z))
+}
+
+/// Whether a block that is no plain ground may stand on the site.
+fn Game.air_free(mut g: Game, site: u64, mut scan: AirScan, origin: ic_site.Origin, state: u32, x: i32, y: i32, z: i32) -> bool needs { marrow.Assets, marrow.WorldRead } {
+    if g.air_ours(scan.map, state, x, y, z) || scan.clear.contains((x, y, z)) { return true }
+    let deep = scan.depth[((z & 15) << 4 | x & 15).to_u64()] >= AIR_COVER
+    match origin {
+        .World => true,
+        .Other => false,
+        .Paving => g.realty.works.sites[site].joins(x.to_i64(), z.to_i64()),
+        .Shaft => deep && (scan.shaft || scan.chamber),
+        .Chamber => deep && scan.chamber,
+        .Spawner => deep,
+        // One nobody opened yet still has to be filled by the game.
+        .Chest => deep && std.text.from_utf8_lossy(ic_host.block_holds(0, x, y, z, 4096)).contains("LootTable"),
+        .Rock => deep && scan.chamber || g.air_rock(mut scan, x, y, z),
+    }
+}
+
+/// A clump of (mossy) cobblestone: a boulder, the walls of a dungeon, or what water and lava made of each other.
+fn Game.air_rock(mut g: Game, mut scan: AirScan, x: i32, y: i32, z: i32) -> bool needs { marrow.Assets, marrow.WorldRead } {
+    let cells: Vec<(i32, i32, i32)> = [(x, y, z)]
+    let seen: Set<(i32, i32, i32)> = Set.new()
+    let _ = seen.insert((x, y, z))
+    let (water, lava, ground, built, spawner) = (false, false, false, false, false)
+    let i: u64 = 0
+    while i < cells.len() && cells.len() <= POURED {
+        let c = cells[i]
+        i += 1
+        for dx in -1i32..2 { for dy in -1i32..2 { for dz in -1i32..2 {
+            let p = (c.0 + dx, c.1 + dy, c.2 + dz)
+            if seen.contains(p) { continue }
+            let _ = seen.insert(p)
+            let state = marrow.WorldRead.get_block(0, p.0, p.1, p.2)
+            if state == 0 || state == marrow.BLOCK_UNLOADED { continue }
+            let k = g.realty.works.kind(state)
+            if k.origin == .Rock { cells.push(p) }
+            if k.origin == .Spawner { spawner = true }
+            if k.origin == .World && k.solid && dy < 0 { ground = true }
+            if k.origin == .World && !k.solid {
+                let name = ic_host.block_name(0, p.0, p.1, p.2)
+                if name.starts_with("minecraft:water") { water = true }
+                if name.starts_with("minecraft:lava") { lava = true }
+            }
+            if (k.origin == .Other || k.origin == .Chest || k.origin == .Paving || k.origin == .Shaft) && !built {
+                let there = g.built.what(p.0 >> 4, p.2 >> 4)
+                built = !g.air_ours(there, state, p.0, p.1, p.2)
+            }
+        } } }
+    }
+    let small = cells.len() <= POURED
+    let deep = scan.depth[((z & 15) << 4 | x & 15).to_u64()] >= AIR_COVER
+    let free = small && water && lava || spawner || deep && dungeon_near(x, y, z)
+    if !free && small && ground && !built && cells.len() <= ic_site.BOULDER {
+        free = ic_site.is_boulder(cells.map({ c => (c.0.to_i64(), c.1.to_i64(), c.2.to_i64()) }))
+    }
+    if free { for c in cells { if c.0 >> 4 == scan.cx && c.2 >> 4 == scan.cz { let _ = scan.clear.insert(c) } } }
+    free
+}
+
+/// The walls of a dungeon reach five blocks from its spawner.
+fn dungeon_near(x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    let .Some(spawner) = marrow.WorldRead.block_state_id("minecraft:spawner") else { return false }
+    let near = Vec.filled<u32>(11 * 11 * 7, 0)
+    marrow.WorldRead.get_blocks(0, x - 5, y - 4, z - 5, 11, 7, 11, mut near) > 0 && near.contains(spawner)
+}
+
+// ---- the commands ----
+
+/// Whether one of the three lots a park takes from its nation's airport is somebody's.
+fn Game.park_lots_owned(g: Game, park: str) -> bool {
+    if !park.ends_with("_park") { return false }
+    let home = ic_site.home_of(park)
+    g.realty.land.deeds.any { d => match d.what { .Lot { key } => key == "${home}_hangar1" || key == "${home}_aero1" || key == "${home}_test1", _ => false } }
+}
+
+const AIR_USAGE: str = "/indc air list, /indc air open|close|build|tp ID (or nearest)"
+
+fn air_command(mut g: Game, player: u32, words: Vec<str>) -> str needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if !g.realty.open { return "Only the world of the nation map has these airports." }
+    if words.len() < 3 { return AIR_USAGE }
+    if words[2] == "list" {
+        let out = ""
+        for s in g.realty.works.sites {
+            let (x, z) = s.area.middle()
+            if out != "" { out.push("\n") }
+            let (built, total) = match g.realty.fields.all.find_index({ a => a.id == s.id }) { .Some(i) => (if g.realty.fields.all[i].whole { g.realty.fields.all[i].total } else { g.realty.fields.all[i].done.len() }, g.realty.fields.all[i].total), .None => (0u64, 0u64) }
+            out.push("${s.id}  ${s.name} (${s.nation}, ${s.kind})  at $x ${s.y} $z  ${if total > 0 { "built $built/$total  " } else { "" }}${g.realty.fields.state_text(s.id)}")
+        }
+        return out
+    }
+    if words.len() < 4 { return AIR_USAGE }
+    let at = g.realty.works.site(words[3])
+    if words[3] == "nearest" {
+        let .Some((_dim, px, _py, pz, _yaw)) = ic_host.server_player_pose(player) else { return "run it as a player" }
+        let best: i64 = std.i64.MAX
+        for i in 0..g.realty.works.sites.len() {
+            let (x, z) = g.realty.works.sites[i].area.middle()
+            let (dx, dz) = (x - px.to_i64(), z - pz.to_i64())
+            if dx * dx + dz * dz < best {
+                best = dx * dx + dz * dz
+                at = .Some(i)
+            }
+        }
+    }
+    let .Some(s) = at else { return "no airport '${words[3]}' (see /indc air list)" }
+    let id = g.realty.works.sites[s].id.clone()
+    let name = g.realty.works.sites[s].name.clone()
+    match words[2] {
+        "open" => {
+            let owned = g.park_lots_owned(id)
+            let why = g.realty.fields.open(id, owned)
+            g.sell_air_lots()
+            if why != "" { why } else { "$id opened: the whole site is checked first, then built. Tickets and lots sell once the check passes (/indc air list)" }
+        }
+        "close" => {
+            let owned = g.park_lots_owned(id)
+            g.realty.fields.close(id, owned)
+            g.sell_air_lots()
+            if g.realty.works.id == id { g.realty.works.id = "" }
+            "$id closed: no building, no tickets, no lot sales. What stands stays."
+        }
+        "build" => {
+            if !g.realty.fields.passed(id) { return "$id is not open and checked (/indc air open $id, then /indc air list)" }
+            g.realty.fields.hurry(id)
+            "building $name: nearest its middle first, over the next minutes (/indc air list shows progress)"
+        }
+        "tp" => {
+            let link = g.realty.works.sites[s].link.clone()
+            let (x, z) = if link.is_empty() { g.realty.works.sites[s].area.middle() } else { link[0] }
+            if player == 0 || !ic_host.teleport(player, 0, x.to_f64() + 0.5, g.realty.works.sites[s].y.to_f64() + 1.0, z.to_f64() + 0.5) { return "run it as a player" }
+            "at $name (where its access road begins)"
+        }
+        _ => AIR_USAGE,
+    }
+}

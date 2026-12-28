@@ -1,0 +1,241 @@
+namespace ic_people
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The office staff of a person or a company: manager, drivers, couriers, technicians, launch crew. They are paid
+// for each day on which an owner or partner is online. What a manager may do offline belongs to the market.
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Staff {
+    Manager,
+    Driver,
+    Courier,
+    Technician,
+    LaunchDirector,
+    FlightController,
+    PadCrew,
+}
+
+pub const STAFF: [Staff; 7] = [
+    .Manager, .Driver, .Courier, .Technician, .LaunchDirector, .FlightController, .PadCrew,
+]
+
+pub struct StaffKind {
+    pub title: str
+    pub wage: i64
+    pub skin: str
+    pub most: i64
+}
+
+pub fn staff_kind(tables: Tables, staff: Staff) -> StaffKind {
+    for row in 0..tables.staff.len() {
+        if tables.staff.text(row, 0) == staff_key(staff) {
+            return StaffKind {
+                title: tables.staff.text(row, 1).to_owned(), wage: table_int(tables.staff, row, 2),
+                skin: tables.staff.text(row, 3).to_owned(), most: table_int(tables.staff, row, 4),
+            }
+        }
+    }
+    StaffKind { title: "", wage: 0, skin: "", most: 0 }
+}
+
+/// The name in tables.
+pub fn staff_key(staff: Staff) -> str {
+    match staff {
+        .Manager => "MANAGER",
+        .Driver => "DRIVER",
+        .Courier => "COURIER",
+        .Technician => "TECHNICIAN",
+        .LaunchDirector => "LAUNCH_DIRECTOR",
+        .FlightController => "FLIGHT_CONTROLLER",
+        .PadCrew => "PAD_CREW",
+    }
+}
+
+const LOG_LINES: u64 = 10
+const PARTNER: i64 = 1
+const OWNER: i64 = 2
+
+@derive(Copy, bind.Pack)
+pub struct Hire {
+    pub id: i64
+    pub staff: Staff
+    pub last_day: i64
+    pub owed: i64
+    pub warned: i64
+}
+
+pub fn Hire.name(hire: Hire, tables: Tables) -> str {
+    tables.staff_names.text(hire.id.to_u64() % tables.staff_names.len(), 0).to_owned()
+}
+
+/// Who employs: a company if `biz` is not empty, else the person.
+@derive(bind.Pack)
+pub struct Employer {
+    pub player: u64
+    pub biz: str
+    pub hires: Vec<Hire>
+    /// What the staff may spend per day.
+    pub limit: i64
+    pub spent_day: i64
+    pub spent: i64
+    pub log: Vec<str>
+}
+
+@derive(bind.Pack)
+pub struct Roster {
+    pub next_id: i64
+    pub employers: Vec<Employer>
+}
+
+pub fn Roster.new() -> Roster { Roster { next_id: 1, employers: [] } }
+
+/// The entry of a company, or of a person if `biz` is empty.
+pub fn Roster.of(mut roster: Roster, tables: Tables, player: u64, biz: str) -> u64 {
+    let person = if biz == "" { player } else { 0 }
+    for index in 0..roster.employers.len() {
+        if roster.employers[index].player == person && roster.employers[index].biz == biz { return index }
+    }
+    roster.employers.push(Employer {
+        player: person, biz: biz.clone(), hires: [], limit: tables.staff_rules.spending_limit, spent_day: -1, spent: 0, log: [],
+    })
+    roster.employers.len() - 1
+}
+
+/// The staff of a company that closes works for its heir. Entries keep their places: movers know them by number.
+pub fn Roster.company_passes(mut roster: Roster, biz: str, heir: u64) {
+    let first: Option<u64> = .None
+    for i in 0..roster.employers.len() {
+        if roster.employers[i].biz == biz {
+            roster.employers[i].biz = ""
+            roster.employers[i].player = heir
+        }
+        if roster.employers[i].biz != "" || roster.employers[i].player != heir { continue }
+        if first is .Some(at) { for hire in std.mem.replace(mut roster.employers[i].hires, []) { roster.employers[at].hires.push(hire) } } else { first = .Some(i) }
+    }
+}
+
+pub fn Employer.note(mut employer: Employer, line: str) {
+    // the newest first
+    let lines: Vec<str> = [line.clone()]
+    for old in employer.log { if lines.len() < LOG_LINES { lines.push(old.clone()) } }
+    employer.log = lines
+}
+
+pub fn Employer.count(employer: Employer, staff: Staff) -> i64 {
+    let count: i64 = 0
+    for hire in employer.hires { if hire.staff == staff { count += 1 } }
+    count
+}
+
+/// 2 owner, 1 partner, 0 employee, -1 nobody.
+pub fn Employer.standing(employer: Employer, market: ic_market.Market, player: u64) -> i64 {
+    if employer.biz == "" { return if employer.player == player { OWNER } else { -1 } }
+    if market.biz_find(employer.biz) is .Some(at) { market.biz.list[at].role(player) } else { -1 }
+}
+
+pub fn Employer.balance(employer: Employer, market: ic_market.Market) -> i64 {
+    if employer.biz == "" { return market.personal_balance(employer.player) }
+    if market.biz_find(employer.biz) is .Some(at) { market.biz.list[at].balance } else { 0 }
+}
+
+/// Takes money for the staff's work, whoever asks for it.
+pub fn Employer.debit(employer: Employer, mut market: ic_market.Market, amount: i64, why: str, day: i64) -> bool {
+    if amount <= 0 { return true }
+    if employer.balance(market) < amount { return false }
+    if employer.biz == "" {
+        market.add_personal(employer.player, -amount, why, day)
+        return true
+    }
+    let .Some(at) = market.biz_find(employer.biz) else { return false }
+    market.biz_cost(at, amount, "D$day  -${ic_core.money(amount)}  $why", day) == ""
+}
+
+/// "" when hired.
+pub fn Roster.hire(mut roster: Roster, tables: Tables, at: u64, mut market: ic_market.Market, player: u64,
+    staff: Staff, day: i64) -> str {
+    let kind = staff_kind(tables, staff)
+    if roster.employers[at].standing(market, player) < PARTNER { return "Only the owner or a partner can hire." }
+    if roster.employers[at].count(staff) >= kind.most {
+        return "You already have ${kind.most} of this job, which is the most."
+    }
+    if !roster.employers[at].debit(mut market, kind.wage, "First day's wage: ${kind.title}", day) {
+        return "You need ${ic_core.money(kind.wage)} for the first day's wage."
+    }
+    roster.employers[at].hires.push(Hire { id: roster.next_id, staff: staff, last_day: day, owed: 0, warned: 0 })
+    roster.next_id += 1
+    ""
+}
+
+/// Lets go whoever was hired last for that job. "" when done.
+pub fn Roster.fire(mut roster: Roster, at: u64, market: ic_market.Market, player: u64, staff: Staff) -> str {
+    if roster.employers[at].standing(market, player) < PARTNER { return "Only the owner or a partner can fire." }
+    let index = roster.employers[at].hires.len()
+    while index > 0 {
+        index -= 1
+        if roster.employers[at].hires[index].staff == staff {
+            let _ = roster.employers[at].hires.try_remove(index)
+            return ""
+        }
+    }
+    "Nobody has that job."
+}
+
+/// The owner who is online, or else a partner: without one the staff neither work nor are paid. 0: nobody.
+pub fn Employer.boss(employer: Employer, market: ic_market.Market, online: [u64]) -> u64 {
+    let partner: u64 = 0
+    for player in online {
+        let standing = employer.standing(market, player)
+        if standing == OWNER { return player }
+        if standing == PARTNER { partner = player }
+    }
+    partner
+}
+
+/// The wages of a day at work, with what the boss has to be told. One unpaid day is a warning, with the second they go.
+pub fn Roster.wages(mut roster: Roster, tables: Tables, at: u64, mut market: ic_market.Market, day: i64) -> Vec<str> {
+    let told: Vec<str> = []
+    let kept: Vec<Hire> = []
+    for index in 0..roster.employers[at].hires.len() {
+        let hire = roster.employers[at].hires[index]
+        if hire.last_day == day {
+            kept.push(hire)
+            continue
+        }
+        hire.last_day = day
+        hire.owed += 1
+        let kind = staff_kind(tables, hire.staff)
+        let who = "${hire.name(tables)} (${kind.title})"
+        if roster.employers[at].debit(mut market, hire.owed * kind.wage, "Wages: ${hire.name(tables)}, ${kind.title}", day) {
+            hire.owed = 0
+            hire.warned = 0
+        } else if hire.warned == 0 {
+            hire.warned = hire.owed
+            told.push("[Staff] $who was not paid. One more unpaid day and they leave.")
+        } else if hire.owed > hire.warned && hire.owed >= 2 {
+            roster.employers[at].note("$who left: wages not paid.")
+            told.push("[Staff] $who left because the wages were not paid.")
+            continue
+        }
+        kept.push(hire)
+    }
+    roster.employers[at].hires = kept
+    told
+}
+
+/// What the staff may still spend today.
+pub fn Employer.room(employer: Employer, day: i64) -> i64 {
+    std.num.max(0, employer.limit - if employer.spent_day == day { employer.spent } else { 0 })
+}
+
+/// Staff buys something for the work: inside the day's limit or not at all.
+pub fn Employer.spend(mut employer: Employer, mut market: ic_market.Market, amount: i64, why: str, day: i64) -> bool {
+    if amount < 0 || amount > employer.room(day) || !employer.debit(mut market, amount, "Staff: $why", day) {
+        return false
+    }
+    if employer.spent_day != day {
+        employer.spent_day = day
+        employer.spent = 0
+    }
+    employer.spent += amount
+    employer.note("Spent ${ic_core.money(amount)}: $why")
+    true
+}

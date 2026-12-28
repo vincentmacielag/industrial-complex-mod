@@ -1,0 +1,254 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The app "Services": three firms that come to the player. Machines near them are greased, what they carry is set up, and
+// a doctor makes a house call.
+
+const SERVICES: u32 = 5
+const DO_SERVICE: u32 = 80
+const DO_INSTALL: u32 = 81
+const DO_PROGRAM: u32 = 82
+const DO_CALL: u32 = 83
+
+const SERVICE_FEE: i64 = 400
+const MACHINE_FEE: i64 = 250
+const ROBOT_FEE: i64 = 150
+const PROGRAM_FEE: i64 = 100
+const CALL_FEE: i64 = 150
+const SERVICE_REACH: i64 = 32
+const SERVICE_DAY: i64 = 24000
+
+/// Every effect the game itself calls harmful.
+const HARMS: [str; 15] = ["minecraft:poison", "minecraft:wither", "minecraft:slowness", "minecraft:mining_fatigue", "minecraft:nausea", "minecraft:blindness", "minecraft:hunger", "minecraft:weakness",
+    "minecraft:levitation", "minecraft:unluck", "minecraft:darkness", "minecraft:infested", "minecraft:oozing", "minecraft:weaving", "minecraft:wind_charged"]
+const CHEST_FACES: [str; 4] = ["north", "east", "south", "west"]
+
+/// What a player carries that the installers can set down: the slot, how many, and the kind of machine.
+struct Boxed { slot: u64, count: i64, kind: u32, name: str }
+
+/// Where the player stands and which way a machine in front of them looks.
+@derive(Copy)
+struct Footing { dim: i32, at: ic_work.Pos, face: u8 }
+
+fn footing_of(player: u32) -> Option<Footing> needs { marrow.WorldRead } {
+    let (dim, x, y, z, yaw) = ic_host.server_player_pose(player)?
+    .Some(Footing { dim: dim, at: ic_work.Pos.new(whole(x), whole(y + 0.1), whole(z)), face: face_from_yaw(yaw) })
+}
+
+/// The land office has nothing against this player building there.
+fn yours_to_build(g: Game, who: ic_site.Who, dim: i32, x: i64, z: i64) -> bool { !g.realty.asked || dim != 0 || g.realty.land.refuses(who, x, z) == "" }
+
+/// Nothing within reach is held, for sale or the park's.
+fn wild_around(land: ic_site.Land, s: Footing) -> bool {
+    let near = ic_site.Area { x0: s.at.x, z0: s.at.z, x1: s.at.x, z1: s.at.z }.grow(SERVICE_REACH)
+    !land.deeds.any({ d => d.area.meets(near) }) && !land.lots.any({ l => l.area.meets(near) }) && !(land.park is .Some(p) && p.meets(near))
+}
+
+/// Machines near the player that no service visit speeds up now.
+fn service_due(g: Game, who: ic_site.Who, s: Footing) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // The land office looks through every lot for each question about open land, and a factory has hundreds of machines.
+    let wild = wild_around(g.realty.land, s)
+    for i in 0..g.work.machines.len() {
+        let m = g.work.machines[i]
+        if m.dim == s.dim && m.pos.dist_sqr(s.at) < SERVICE_REACH * SERVICE_REACH && m.serviced_until <= g.work.time && (wild || yours_to_build(g, who, m.dim, m.pos.x, m.pos.z)) { out.push(i) }
+    }
+    out
+}
+
+fn boxed(g: Game, player: u32) -> Vec<Boxed> needs { marrow.WorldRead } {
+    let out: Vec<Boxed> = []
+    for h in g.trade.held(player) {
+        let .Some(kind) = kind_of(g, content.id_hash("indcomplex", h.item)) else { continue }
+        let def = g.work.t.machines[kind.to_u64()]
+        let installs = match def.role { .Machine | .Smelter | .Generator | .Pump | .Refinery => true, _ => false }
+        if installs { out.push(Boxed { slot: h.slot, count: h.count, kind: kind, name: def.display.clone() }) }
+    }
+    out
+}
+
+/// Slots with robots, and how many are in each.
+fn boxed_robots(g: Game, player: u32) -> Vec<(u64, i64)> needs { marrow.WorldRead } {
+    let out: Vec<(u64, i64)> = []
+    for s in 0..HANDS {
+        let h = ic_host.player_stack_get(player, s.to_u16())
+        if h.count > 0 && g.work.t.robot_item(stack_of(g, h).id) is .Some(_) { out.push((s, h.count.to_i64())) }
+    }
+    out
+}
+
+/// Robots of the player near them that are not on Auto.
+fn idle_robots(g: Game, key: u64, s: Footing) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..g.work.bots.len() {
+        let b = g.work.bots[i]
+        if !b.packed && b.owner == key && b.dim == s.dim && b.auto_at is .None && b.block().dist_sqr(s.at) < SERVICE_REACH * SERVICE_REACH { out.push(i) }
+    }
+    out
+}
+
+fn hurt(player: u32) -> bool needs { marrow.WorldRead } { match marrow.WorldRead.player_vitals(player) { .Some(v) => v.health < v.max_health, .None => false } }
+
+fn charge_for(mut g: Game, key: u64, n: i64, why: str) -> bool { g.trade.market.charge(key, n, why, market_day(g)) }
+
+fn services_page(mut g: Game, player: u32) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let s = footing_of(player)?
+    let who = who_is(g, player, key)
+    let due = service_due(g, who, s).len().to_i64()
+    let (machines, robots) = (0i64, 0i64)
+    for b in boxed(g, player) { machines += b.count }
+    for r in boxed_robots(g, player) { robots += r.1 }
+    let idle = idle_robots(g, key, s).len()
+    let p = ic_ui.Page.new("Services")
+    p.heading("Bellwether Machine Service")
+    p.text("Greases your machines within $SERVICE_REACH blocks: 8% faster for a game day.", .Muted)
+    p.button_if(DO_SERVICE, due, 0, if due == 0 { "Service" } else { "Service $due ${if due == 1 { "machine" } else { "machines" }} for ${ic_core.money(SERVICE_FEE * due)}" }, if due == 0 { "No machine of yours near here needs a service." } else { "" })
+    p.heading("Cogwright Automation")
+    p.text("Sets down the machines and robots you carry, in front of you. Carry chests and charging docks too.", .Muted)
+    let fee = MACHINE_FEE * machines + ROBOT_FEE * robots
+    p.button_if(DO_INSTALL, 0, 0, if fee == 0 { "Install" } else { "Install $machines ${if machines == 1 { "machine" } else { "machines" }} and $robots ${if robots == 1 { "robot" } else { "robots" }} for ${ic_core.money(fee)}" }, if fee == 0 { "You are not carrying any machine or robot." } else { "" })
+    p.button_if(DO_PROGRAM, 0, 0, if idle == 0 { "Program robots" } else { "Program $idle stopped ${if idle == 1 { "robot" } else { "robots" }} for ${ic_core.money(PROGRAM_FEE)}" }, if idle == 0 { "No stopped robot of yours is near here." } else { "" })
+    p.heading("Civic Health")
+    p.button(DO_CALL, 0, 0, "House call, full health, for ${ic_core.money(CALL_FEE)}")
+    .Some(p)
+}
+
+fn services_act(mut g: Game, player: u32, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let .Some(s) = footing_of(player) else { return "" }
+    match act.verb {
+        DO_SERVICE => {
+            let who = who_is(g, player, key)
+            let list = service_due(g, who, s)
+            if list.is_empty() { return "No machine of yours near here needs a service." }
+            let fee = SERVICE_FEE * list.len().to_i64()
+            if !charge_for(mut g, key, fee, "Bellwether Machine Service, ${list.len()} machines") { return "You cannot pay ${ic_core.money(fee)}." }
+            for i in list { g.work.machines[i].serviced_until = g.work.time + SERVICE_DAY }
+            return "Serviced ${list.len()} machines: 8% faster for one game day."
+        },
+        DO_INSTALL => { return install(mut g, player, key, s) },
+        DO_PROGRAM => {
+            let list = idle_robots(g, key, s)
+            if list.is_empty() { return "No stopped robot of yours is near here." }
+            if !charge_for(mut g, key, PROGRAM_FEE, "Cogwright robot programming") { return "You cannot pay ${ic_core.money(PROGRAM_FEE)}." }
+            for i in list { let _ = g.work.start_auto(i) }
+            return "Programmed ${list.len()} robots."
+        },
+        DO_CALL => {
+            let harms = ic_host.effects_of(player, HARMS)
+            if !hurt(player) && harms.is_empty() { return "You are healthy. No charge." }
+            if !charge_for(mut g, key, CALL_FEE, "Civic Health house call") { return "You cannot pay ${ic_core.money(CALL_FEE)}." }
+            ic_host.make_whole(player)
+            for h in harms { ic_host.effect(player, h, 0) }
+            return "Patched up."
+        },
+        _ => {},
+    }
+    ""
+}
+
+/// Empty, theirs, with nobody in it, and with firm ground when it is to stand there.
+fn clear_floor(g: Game, who: ic_site.Who, dim: i32, q: ic_work.Pos, floor: bool) -> bool needs { marrow.WorldRead } {
+    if !is_free(dim, q.x, q.y, q.z) || floor && !ic_host.is_firm(dim, q.x.to_i32(), (q.y - 1).to_i32(), q.z.to_i32()) || !yours_to_build(g, who, dim, q.x, q.z) { return false }
+    if g.work.bots.any({ b => !b.packed && b.dim == dim && (b.block() == q || b.block() == q.offset(0, -1, 0)) }) { return false }
+    let (x, y, z) = (q.x.to_f64(), q.y.to_f64(), q.z.to_f64())
+    let there: [u64; 1] = [0]
+    ic_host.living_in(dim, (x + 0.01, y + 0.01, z + 0.01), (x + 0.99, y + 0.99, z + 0.99), g.garage.hulls[0..g.garage.hulls.len()], mut there) == 0
+}
+
+/// A machine on ground that is known to be clear. Its blocks are drawn with the next tick.
+fn set_machine(mut g: Game, kind: u32, at: ic_work.Pos, s: Footing, key: u64) -> bool {
+    if g.work.cell_at(s.dim, at) is .Some(_) { return false }
+    let _ = g.work.put(ic_work.Place { kind: kind, pos: at, face: s.face, dim: s.dim })
+    g.work.belongs(s.dim, at, key)
+    true
+}
+
+/// Sets the carried machines in a row in front of the player, a chest beside each while there are any, then the robots.
+fn install(mut g: Game, player: u32, key: u64, s: Footing) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let who = who_is(g, player, key)
+    let ahead = ic_work.dir_vec(ic_work.face_opposite(s.face))
+    let right = ic_work.dir_vec(ic_work.face_right(s.face))
+    let (machines, chests, robots) = (0i64, 0i64, 0i64)
+    let stopped = ""
+    let along: i64 = 0
+    while machines < 24 && stopped == "" {
+        let have = boxed(g, player)
+        if have.is_empty() { break }
+        let (slot, kind, name) = (have[0].slot, have[0].kind, have[0].name.clone())
+        let wide = g.work.t.machines[kind.to_u64()].w.to_i64()
+        let spot: Option<ic_work.Pos> = .None
+        while along < 40 && spot is .None {
+            let o = s.at.offset(ahead.x * 3 + right.x * along, 0, ahead.z * 3 + right.z * along)
+            along += 1
+            let fits = true
+            for q in ic_work.cells(g.work.t.machines[kind.to_u64()], o, s.face) { if !clear_floor(g, who, s.dim, q, q.y == o.y) { fits = false } }
+            if fits { spot = .Some(o) }
+        }
+        let .Some(at) = spot else {
+            stopped = if yours_to_build(g, who, s.dim, s.at.x, s.at.z) { "No clear floor left for the $name." } else { "You may not build here." }
+            break
+        }
+        if !charge_for(mut g, key, MACHINE_FEE, "Cogwright installation") {
+            stopped = "You cannot pay the next fee."
+            break
+        }
+        let marks = ic_host.marks_read(ic_host.player_stack_get(player, slot.to_u16()).meta).0
+        if !take_stack(player, slot, 1) || !set_machine(mut g, kind, at, s, key) {
+            if g.trade.market.payer(key) is .Some(at) { g.trade.market.biz_income(at, key, MACHINE_FEE, "Cogwright installation refund", market_day(g)) } else { g.trade.market.pay(key, MACHINE_FEE, "Cogwright installation refund", market_day(g)) }
+            stopped = "The $name cannot be placed here."
+            break
+        }
+        stamp_machine(mut g, ic_work.Place { kind: kind, pos: at, face: s.face, dim: s.dim }, marks)
+        machines += 1
+        // The chest goes just right of the machine, where it feeds it.
+        let beside = at.offset(right.x * wide, 0, right.z * wide)
+        if clear_floor(g, who, s.dim, beside, true) && take_chest(g, player) {
+            if marrow.WorldRead.block_state_id("minecraft:chest[facing=${CHEST_FACES[s.face.to_u64()]},type=single,waterlogged=false]") is .Some(state) {
+                marrow.WorldWrite.set_block(s.dim, beside.x.to_i32(), beside.y.to_i32(), beside.z.to_i32(), state)
+                chests += 1
+            }
+        }
+        along += wide + 1
+    }
+    let step: i64 = 0
+    while robots < 8 && stopped == "" {
+        let have = boxed_robots(g, player)
+        if have.is_empty() { break }
+        let robot = stack_of(g, ic_host.player_stack_get(player, have[0].0.to_u16()))
+        if g.work.robots_full(robot.id, key) {
+            stopped = robots_full_text()
+            break
+        }
+        let spot: Option<ic_work.Pos> = .None
+        while step < 12 && spot is .None {
+            let q = s.at.offset(ahead.x + right.x * step, 0, ahead.z + right.z * step)
+            step += 1
+            if clear_floor(g, who, s.dim, q, true) && clear_floor(g, who, s.dim, q.offset(0, 1, 0), false) { spot = .Some(q) }
+        }
+        let .Some(at) = spot else {
+            stopped = if yours_to_build(g, who, s.dim, s.at.x, s.at.z) { "No clear floor left for a robot." } else { "You may not build here." }
+            break
+        }
+        if !charge_for(mut g, key, ROBOT_FEE, "Cogwright robot setup") {
+            stopped = "You cannot pay the next fee."
+            break
+        }
+        for h in g.trade.held(player) {
+            if h.item != "charging_dock" { continue }
+            if kind_of(g, content.id_hash("indcomplex", h.item)) is .Some(dock) && take_stack(player, h.slot, 1) { let _ = set_machine(mut g, dock, at, s, key) }
+            break
+        }
+        if take_stack(player, have[0].0, 1) && g.work.place_robot(robot, key, ic_host.player_name(player), s.dim, at) is .Some(_) { robots += 1 } else {
+            g.trade.market.pay(key, ROBOT_FEE, "Cogwright robot setup refund", market_day(g))
+            stopped = "A robot could not be set down."
+        }
+    }
+    if machines + robots == 0 && stopped == "" { return "You are not carrying any machine or robot." }
+    "Installed $machines machines, $chests chests, $robots robots. $stopped"
+}
+
+fn take_chest(g: Game, player: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    for h in g.trade.held(player) { if h.item == "minecraft:chest" { return take_stack(player, h.slot, 1) } }
+    false
+}

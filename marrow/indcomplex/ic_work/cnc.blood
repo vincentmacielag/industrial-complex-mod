@@ -1,0 +1,2012 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// G-code parser and lathe/mill desktop simulator for the original's supported subset.
+pub const CNC_LATHE: u8 = 0
+
+pub const CNC_MILL: u8 = 1
+
+const PI: f64 = 3.141592653589793
+
+const TAU: f64 = 6.283185307179586
+
+const G_IGNORE: [i64; 10] = [40, 171, 181, 191, 400, 490, 530, 610, 640, 800]
+
+const M_IGNORE: [i64; 8] = [0, 1, 6, 7, 8, 9, 48, 49]
+
+@derive(Copy)
+struct P3 {
+    x: f64,
+    y: f64,
+    z: f64
+}
+
+fn point3(x: f64, y: f64, z: f64) -> P3 {
+    P3 { x: x, y: y, z: z }
+}
+
+// Formatting uses integer scaling so decimal output matches the original Java text.
+fn pow10(n: u64) -> i64 {
+    let result: i64 = 1
+    for _i in 0..n {
+        result *= 10
+    }
+    result
+}
+
+pub fn fmt_fixed(value: f64, places: u64) -> str {
+    let neg = value < 0.0 && std.f64.abs(value) > 1.0e-12
+    let scale = pow10(places)
+    let n = std.f64.round(std.f64.abs(value) * scale.to_f64()).to_i64()
+    let s = ""
+    if neg {
+        s.push("-")
+    }
+    s.push_u64((n / scale).to_u64())
+    if places > 0 {
+        s.push(".")
+        let frac = n % scale
+        let div = scale / 10
+        for _i in 0..places {
+            s.push_u64(((frac / div) % 10).to_u64())
+            div /= 10
+            if div == 0 {
+                div = 1
+            }
+        }
+    }
+    s
+}
+
+fn trim_zeros(text: str, dot_mode: i64) -> str {
+    let bytes: [u8] = text
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == '0' {
+        end -= 1
+    }
+    if end > 0 && bytes[end - 1] == '.' {
+        if dot_mode == 0 {
+            end -= 1
+        } else {
+            end += 1
+        }
+    }
+    if end == 0 {
+        return if dot_mode == 0 {
+            "0"
+        } else {
+            "0.0"
+        }
+    }
+    std.text.from_utf8_lossy(bytes[0..end])
+}
+
+pub fn fixed3(value: f64) -> str {
+    trim_zeros(fmt_fixed(value, 3), 0)
+}
+
+fn java_dbl(value: f64) -> str {
+    trim_zeros(fmt_fixed(value, 6), 1)
+}
+
+fn f32r(value: f64) -> f64 {
+    value.to_f32().to_f64()
+}
+
+fn chr(code: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(1)
+    b.push_byte(code)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// Result bytes store big-endian f32 values, like the original DataOutputStream format.
+fn read_be_f32(data: Vec<u8>, offset: u64) -> f64 {
+    let bits = (data[offset].to_u32() << 24) | (data[offset + 1].to_u32() << 16)
+    | (data[offset + 2].to_u32() << 8) | data[offset + 3].to_u32()
+    std.f32.from_bits(bits).to_f64()
+}
+
+fn push_be_f32(mut out: std.bytes.Bytes, value: f64) {
+    let bits = std.f32.to_bits(value.to_f32())
+    out.push_u32_be(bits)
+}
+
+@derive(Copy)
+pub struct Stock {
+    pub kind: u8,
+    pub d: f64,
+    pub l: f64,
+    pub sx: f64,
+    pub sy: f64,
+    pub sz: f64,
+    pub x_min: f64,
+    pub y_min: f64,
+    pub center: bool,
+    pub inferred: bool,
+}
+
+fn stock_desc(stock: Stock) -> str {
+    if stock.kind == CNC_LATHE {
+        "STOCK D${fmt_fixed(stock.d, 2)} L${fmt_fixed(stock.l, 2)}"
+    } else {
+        let corner = if stock.center {
+            "CENTER"
+        } else {
+            "CORNER"
+        }
+        "STOCK X${fmt_fixed(stock.sx, 2)} Y${fmt_fixed(stock.sy, 2)} Z${fmt_fixed(stock.sz, 2)} ${corner}"
+    }
+}
+
+@derive(Copy)
+struct Tool {
+    num: u8,
+    kind: u8,
+    diameter: f64,
+    nose: f64
+}
+
+const TOOL_KINDS: [str; 8] = [
+    "FLAT", "BALL", "ENGRAVER", "FACE", "OD", "GROOVE", "DRILL", "BORE",
+]
+
+// 0 FLAT, 1 BALL, 2 ENGRAVER, 3 FACE, 4 OD, 5 GROOVE, 6 DRILL, 7 BORE.
+fn tool_code(name: str) -> u8 {
+    for i in 0..8 {
+        if name == TOOL_KINDS[i] {
+            return i.to_u8()
+        }
+    }
+    0
+}
+
+pub struct Path {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    pub z: Vec<f64>,
+    pub cum: Vec<f64>,
+    pub flags: Vec<u8>,
+    pub tool: Vec<u16>,
+    pub line: Vec<u32>,
+    pub warnings: Vec<str>,
+    pub errors: Vec<str>,
+    pub any_feed: bool,
+    pub min_x: f64,
+    pub max_x: f64,
+    pub min_y: f64,
+    pub max_y: f64,
+    pub min_z: f64,
+    pub max_z: f64,
+}
+
+fn Path.new() -> Path {
+    Path {
+        x: [],
+        y: [],
+        z: [],
+        cum: [],
+        flags: [],
+        tool: [],
+        line: [],
+        warnings: [],
+        errors: [],
+        any_feed: false,
+        min_x: 1.0e300,
+        max_x: -1.0e300,
+        min_y: 1.0e300,
+        max_y: -1.0e300,
+        min_z: 1.0e300,
+        max_z: -1.0e300,
+    }
+}
+
+struct Parser {
+    kind: u8
+    stock: Stock
+    path: Path
+    cur: P3
+    motion: u8
+    plane: u8
+    abs: bool
+    arc_abs: bool
+    diam: bool
+    inch: bool
+    tool: u16
+    spindle: bool
+    end: bool
+    seen: Map<str, bool>
+}
+
+fn upper_bytes(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for byte_value in bytes {
+        out.push(if byte_value >= 97 && byte_value <= 122 {
+            byte_value - 32
+        } else {
+            byte_value
+        })
+    }
+    out
+}
+
+// Parenthesized comments are upper-cased; unsupported letters warn like the original.
+pub fn comments_upper(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '(' {
+            let j = i + 1
+            while j < bytes.len() && bytes[j] != ')' && bytes[j] != '\n' {
+                j += 1
+            }
+            let raw = upper_bytes(bytes[i + 1..j])
+            out.push(std.text.from_utf8_lossy(raw).trim().clone())
+            i = if j < bytes.len() && bytes[j] == ')' {
+                j + 1
+            } else {
+                j
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+fn prev_ok(bytes: [u8], i: u64) -> bool {
+    if i == 0 {
+        return true
+    }
+    let prev_byte = bytes[i - 1]
+    !((prev_byte >= 65 && prev_byte <= 90) || (prev_byte >= 48 && prev_byte <= 57) || prev_byte == '_')
+}
+
+fn find_key_after(bytes: [u8], key_bytes: [u8], start: u64) -> Option<u64> {
+    if key_bytes.len() == 0 || start >= bytes.len() || key_bytes.len() > bytes.len() {
+        return Option.None
+    }
+    for i in start..(bytes.len() - key_bytes.len() + 1) {
+        let good = for j in 0..key_bytes.len() {
+            if bytes[i + j] != key_bytes[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if !good || !prev_ok(bytes, i) {
+            continue
+        }
+        if key_bytes.len() == 1 && i + 1 < bytes.len() {
+            let n = bytes[i + 1]
+            if (n >= 65 && n <= 90) || n == '_' {
+                continue
+            }
+        }
+        return Option.Some(i + key_bytes.len())
+    }
+    Option.None
+}
+
+fn num_at(bytes: [u8], index: u64) -> Option<(f64, u64)> {
+    let pos = index
+    while pos < bytes.len() && (bytes[pos] == ' ' || bytes[pos] == '\t' || bytes[pos] == '=' || bytes[pos] == ':') {
+        pos += 1
+    }
+    if pos >= bytes.len() {
+        return Option.None
+    }
+    let start = pos
+    if bytes[pos] == '-' {
+        pos += 1
+    } else if bytes[pos] == '+' {
+        pos += 1
+    }
+    let any = false
+    let dot = false
+    while pos < bytes.len() {
+        let byte = bytes[pos]
+        if byte >= 48 && byte <= 57 {
+            any = true
+            pos += 1
+        } else if byte == '.' && !dot {
+            dot = true
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if !any {
+        return Option.None
+    }
+    let text = std.text.from_utf8_lossy(bytes[start..pos])
+    let val = std.num.parse_f64(text) ?? 0.0
+    Option.Some((val, pos))
+}
+
+fn key_num(bytes: [u8], key_bytes: [u8]) -> Option<f64> {
+    if find_key_after(bytes, key_bytes, 0) is .Some(at) {
+        if num_at(bytes, at) is .Some((value, _e)) {
+            return Option.Some(value)
+        }
+    }
+    Option.None
+}
+
+fn parse_stock_explicit(text: str, kind: u8) -> Option<Stock> {
+    for comment in comments_upper(text) {
+        if !comment.contains("STOCK") {
+            continue
+        }
+        let bytes: [u8] = comment
+        if kind == CNC_LATHE {
+            let diameter = key_num(bytes, ['D']) ?? -1.0
+            let length = key_num(bytes, ['L']) ?? -1.0
+            if diameter > 0.0 && length > 0.0 {
+                return Option.Some(Stock {
+                    kind: kind,
+                    d: diameter,
+                    l: length,
+                    sx: 0.0,
+                    sy: 0.0,
+                    sz: 0.0,
+                    x_min: 0.0,
+                    y_min: 0.0,
+                    center: true,
+                    inferred: false,
+                })
+            }
+        } else {
+            let x = key_num(bytes, ['X']) ?? -1.0
+            let y = key_num(bytes, ['Y']) ?? -1.0
+            let z = key_num(bytes, ['Z']) ?? -1.0
+            if x > 0.0 && y > 0.0 && z > 0.0 {
+                let center = !comment.contains("CORNER")
+                return Option.Some(Stock {
+                    kind: kind,
+                    d: 0.0,
+                    l: 0.0,
+                    sx: x,
+                    sy: y,
+                    sz: z,
+                    x_min: if center {
+                        -x / 2.0
+                    } else {
+                        0.0
+                    },
+                    y_min: if center {
+                        -y / 2.0
+                    } else {
+                        -y
+                    },
+                    center: center,
+                    inferred: false,
+                })
+            }
+        }
+    }
+    Option.None
+}
+
+fn default_tools(tools: ic_core.Table, kind: u8) -> Vec<Tool> {
+    let out: Vec<Tool> = []
+    let want = if kind == CNC_LATHE {
+        "LATHE"
+    } else {
+        "MILL"
+    }
+    for r in 0..tools.len() {
+        if tools.text(r, tools.col("machine_kind")) == want {
+            out.push(Tool {
+                num: tools.int(r, tools.col("tool")).to_u8(),
+                kind: tool_code(tools.text(r, tools.col("type"))),
+                diameter: tools.num(r, tools.col("diameter_mm")),
+                nose: tools.num(r, tools.col("nose_radius_mm")),
+            })
+        }
+    }
+    out
+}
+
+fn opt_num(bytes: [u8], key_bytes: [u8]) -> Option<f64> {
+    if find_key_after(bytes, key_bytes, 0) is .Some(at) {
+        if num_at(bytes, at) is .Some((value, _e)) {
+            return Option.Some(value)
+        }
+    }
+    Option.None
+}
+
+// TOOL n or Tn descriptors map D/DIA/W/R/NOSE to tool kinds; unknown tools default by kind.
+fn parse_tools(table: ic_core.Table, text: str, kind: u8) -> Vec<Tool> {
+    let tools = default_tools(table, kind)
+    for comment in comments_upper(text) {
+        if comment.contains("STOCK") {
+            continue
+        }
+        let bytes: [u8] = comment
+        let num2: i64 = -1
+        let pos: u64 = 0
+        if find_key_after(bytes, ['T', 'O', 'O', 'L'], 0) is .Some(at) {
+            if num_at(bytes, at) is .Some((value, end_pos)) {
+                num2 = std.f64.round(value).to_i64()
+                pos = end_pos
+            }
+        } else if find_key_after(bytes, ['T'], 0) is .Some(at) {
+            if num_at(bytes, at) is .Some((value, end_pos)) {
+                num2 = std.f64.round(value).to_i64()
+                pos = end_pos
+            }
+        }
+        if num2 < 0 || num2 > 99 {
+            continue
+        }
+        let upper_text = std.text.from_utf8_lossy(upper_bytes(bytes[pos..bytes.len()]))
+        let rest_bytes: [u8] = upper_text
+        let dia = if opt_num(rest_bytes, ['D', 'I', 'A']) is .Some(_) {
+            opt_num(rest_bytes, ['D', 'I', 'A'])
+        } else {
+            opt_num(rest_bytes, ['D'])
+        }
+        let wid = opt_num(rest_bytes, ['W'])
+        let nose2: Option<f64> = if kind == CNC_LATHE {
+            if opt_num(rest_bytes, ['N', 'O', 'S', 'E']) is .Some(_) {
+                opt_num(rest_bytes, ['N', 'O', 'S', 'E'])
+            } else {
+                opt_num(rest_bytes, ['R'])
+            }
+        } else {
+            Option.None
+        }
+        let typ = tool_keyword(upper_text, kind)
+        if dia.is_none() && wid.is_none() && nose2.is_none() && typ == 255 {
+            continue
+        }
+        let want_num = num2.to_u8()
+        let idx: i64 = -1
+        for i in 0..tools.len() {
+            if tools[i].num == want_num {
+                idx = i.to_i64()
+            }
+        }
+        if idx < 0 {
+            tools.push(if kind == CNC_LATHE {
+                Tool {
+                    num: want_num,
+                    kind: if typ != 255 {
+                        typ
+                    } else {
+                        4
+                    },
+                    diameter: 0.0,
+                    nose: 0.4
+                }
+            } else {
+                Tool {
+                    num: want_num,
+                    kind: if typ != 255 {
+                        typ
+                    } else {
+                        0
+                    },
+                    diameter: 6.0,
+                    nose: 0.0
+                }
+            })
+            idx = (tools.len() - 1).to_i64()
+        } else if typ != 255 {
+            tools[idx.to_u64()].kind = typ
+        }
+        let tool_index = idx.to_u64()
+        if kind == CNC_LATHE {
+            if tools[tool_index].kind == 5 && tools[tool_index].diameter <= 0.0 {
+                tools[tool_index].diameter = 2.0
+            }
+            if tools[tool_index].kind == 6 && tools[tool_index].diameter <= 0.0 {
+                tools[tool_index].diameter = 6.0
+            }
+            if tools[tool_index].kind == 5 && wid is .Some(width_value) {
+                tools[tool_index].diameter = width_value
+            } else if dia is .Some(diameter_value) && (tools[tool_index].kind == 5 || tools[tool_index].kind == 6) {
+                tools[tool_index].diameter = diameter_value
+            }
+            if nose2 is .Some(nose_value) && (tools[tool_index].kind == 4 || tools[tool_index].kind == 7) {
+                tools[tool_index].nose = nose_value
+            }
+        } else if dia is .Some(diameter_value) && diameter_value > 0.0 {
+            tools[tool_index].diameter = diameter_value
+        }
+    }
+    tools
+}
+
+fn tool_keyword(upper: str, kind: u8) -> u8 {
+    if kind == CNC_MILL {
+        if upper.contains("BALL") {
+            1
+        } else if upper.contains("ENGRAV") || upper.contains("V-BIT") || upper.contains("VBIT")
+            || upper.contains("CHAMFER") {
+            2
+        } else if upper.contains("FACE") {
+            3
+        } else if upper.contains("FLAT") || upper.contains("END MILL") || upper.contains("ENDMILL")
+            || upper.contains("DRILL") {
+            0
+        } else {
+            255
+        }
+    } else {
+        if upper.contains("DRILL") {
+            6
+        } else if upper.contains("GROOV") || upper.contains("PART") || upper.contains("CUT-OFF")
+            || upper.contains("CUTOFF") {
+            5
+        } else if upper.contains("BORING") || upper.contains("BORE") {
+            7
+        } else if upper.contains("OD") || upper.contains("TURN") {
+            4
+        } else {
+            255
+        }
+    }
+}
+
+fn tool_find(tools: Vec<Tool>, tool_num: u16) -> Option<Tool> {
+    for i in 0..tools.len() {
+        if tools[i].num.to_u16() == tool_num {
+            return Option.Some(tools[i])
+        }
+    }
+    Option.None
+}
+
+// STOCK with X/Y/Z is a mill; STOCK with D/L is a lathe.
+pub fn guess_kind(text: str) -> i8 {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let start = i
+        while i < bytes.len() && bytes[i] != '\n' {
+            i += 1
+        }
+        let line = std.text.from_utf8_lossy(upper_bytes(bytes[start..i]))
+        if line.contains("STOCK") && line.contains("(") {
+            let line_bytes: [u8] = line
+            if find_key_after(line_bytes, ['S', 'T', 'O', 'C', 'K'], 0) is .Some(at) {
+                let rest_bytes: [u8] = std.text.from_utf8_lossy(line_bytes[at..line_bytes.len()])
+                let x_value = key_num(rest_bytes, ['X'])
+                let y_value = key_num(rest_bytes, ['Y'])
+                let z_value = key_num(rest_bytes, ['Z'])
+                if x_value is .Some(_) && y_value is .Some(_) && z_value is .Some(_) {
+                    return CNC_MILL.to_i8()
+                }
+                let diameter_value = key_num(rest_bytes, ['D'])
+                let length_value = key_num(rest_bytes, ['L'])
+                if diameter_value is .Some(_) && length_value is .Some(_) {
+                    return CNC_LATHE.to_i8()
+                }
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+fn word_val(has: [bool; 26], vals: [f64; 26], letter: u8) -> f64 {
+    let index = (letter - 65).to_u64()
+    if index < 26 && has[index] {
+        vals[index]
+    } else {
+        0.0
+    }
+}
+
+fn word_has(has: [bool; 26], letter: u8) -> bool {
+    let index = (letter - 65).to_u64()
+    index < 26 && has[index]
+}
+
+fn Parser.warn(mut parser: Parser, line: u32, key: str, msg: str) {
+    if parser.seen.contains(key) || parser.path.warnings.len() >= 200 {
+        return
+    }
+    parser.seen.insert(key.clone(), true)
+    if line > 0 {
+        parser.path.warnings.push("L${line}: ${msg}")
+    } else {
+        parser.path.warnings.push(msg.clone())
+    }
+}
+
+fn Parser.add_point(mut parser: Parser, point: P3, rapid: bool, line: u32) {
+    let out_x = if parser.kind == CNC_LATHE {
+        point.x
+    } else {
+        point.x - parser.stock.x_min
+    }
+    let out_y = if parser.kind == CNC_LATHE {
+        0.0
+    } else {
+        point.y - parser.stock.y_min
+    }
+    let out_z = point.z
+    let n = parser.path.x.len()
+    let d: f64 = 0.0
+    if n > 0 {
+        let dx = out_x - parser.path.x[n - 1]
+        let dy = out_y - parser.path.y[n - 1]
+        let dz = out_z - parser.path.z[n - 1]
+        d = ic_core.sqrt(dx * dx + dy * dy + dz * dz)
+        if d < 1.0e-9 {
+            return
+        }
+    }
+    parser.path.x.push(out_x)
+    parser.path.y.push(out_y)
+    parser.path.z.push(out_z)
+    parser.path.cum.push(if n == 0 {
+        0.0
+    } else {
+        parser.path.cum[n - 1] + d
+    })
+    parser.path.flags.push((if rapid {
+        1
+    } else {
+        0
+    }) | (if parser.spindle {
+        2
+    } else {
+        0
+    }))
+    parser.path.tool.push(parser.tool)
+    parser.path.line.push(line)
+    if !rapid && n > 0 {
+        parser.path.any_feed = true
+        parser.path.min_x = std.num.min(parser.path.min_x, point.x)
+        parser.path.max_x = std.num.max(parser.path.max_x, point.x)
+        parser.path.min_y = std.num.min(parser.path.min_y, point.y)
+        parser.path.max_y = std.num.max(parser.path.max_y, point.y)
+        parser.path.min_z = std.num.min(parser.path.min_z, point.z)
+        parser.path.max_z = std.num.max(parser.path.max_z, point.z)
+    }
+}
+
+fn home_of(stock: Stock) -> P3 {
+    if stock.kind == CNC_LATHE {
+        point3(stock.d / 2.0 + 10.0, 0.0, 10.0)
+    } else {
+        point3(stock.x_min + stock.sx / 2.0, stock.y_min + stock.sy / 2.0, 25.0)
+    }
+}
+
+fn has_axes(parser: Parser, has: [bool; 26]) -> bool {
+    if parser.kind == CNC_LATHE {
+        word_has(has, 'X') || word_has(has, 'Z') || word_has(has, 'U') || word_has(has, 'W')
+    } else {
+        word_has(has, 'X') || word_has(has, 'Y') || word_has(has, 'Z')
+    }
+}
+
+// Lathe X is diameter by default (halved for radius); mill AXES are direct absolute/incremental.
+fn target_of(parser: Parser, has: [bool; 26], vals: [f64; 26]) -> P3 {
+    let conv = if parser.inch {
+        25.4
+    } else {
+        1.0
+    }
+    let target = parser.cur
+    if parser.kind == CNC_LATHE {
+        let scale = conv * (if parser.diam {
+            0.5
+        } else {
+            1.0
+        })
+        if word_has(has, 'X') {
+            let word_value = word_val(has, vals, 'X') * scale
+            target.x = if parser.abs {
+                word_value
+            } else {
+                parser.cur.x + word_value
+            }
+        }
+        if word_has(has, 'U') {
+            target.x = parser.cur.x + word_val(has, vals, 'U') * scale
+        }
+        if word_has(has, 'Z') {
+            let word_value = word_val(has, vals, 'Z') * conv
+            target.z = if parser.abs {
+                word_value
+            } else {
+                parser.cur.z + word_value
+            }
+        }
+        if word_has(has, 'W') {
+            target.z = parser.cur.z + word_val(has, vals, 'W') * conv
+        }
+    } else {
+        if word_has(has, 'X') {
+            let word_value = word_val(has, vals, 'X') * conv
+            target.x = if parser.abs {
+                word_value
+            } else {
+                parser.cur.x + word_value
+            }
+        }
+        if word_has(has, 'Y') {
+            let word_value = word_val(has, vals, 'Y') * conv
+            target.y = if parser.abs {
+                word_value
+            } else {
+                parser.cur.y + word_value
+            }
+        }
+        if word_has(has, 'Z') {
+            let word_value = word_val(has, vals, 'Z') * conv
+            target.z = if parser.abs {
+                word_value
+            } else {
+                parser.cur.z + word_value
+            }
+        }
+    }
+    target
+}
+
+fn axis_get(point: P3, axis: u64) -> f64 {
+    if axis == 0 {
+        point.x
+    } else if axis == 1 {
+        point.y
+    } else {
+        point.z
+    }
+}
+
+fn axis_set(point: P3, axis: u64, value: f64) -> P3 {
+    if axis == 0 {
+        point3(value, point.y, point.z)
+    } else if axis == 1 {
+        point3(point.x, value, point.z)
+    } else {
+        point3(point.x, point.y, value)
+    }
+}
+
+fn do_home(mut parser: Parser, has: [bool; 26], vals: [f64; 26], line: u32) {
+    let home = home_of(parser.stock)
+    if has_axes(parser, has) {
+        let midpoint = target_of(parser, has, vals)
+        parser.add_point(midpoint, true, line)
+        parser.cur = midpoint
+    }
+    let target = parser.cur
+    let all = !has_axes(parser, has)
+    if parser.kind == CNC_LATHE {
+        if all || word_has(has, 'X') || word_has(has, 'U') {
+            target.x = home.x
+        }
+        if all || word_has(has, 'Z') || word_has(has, 'W') {
+            target.z = home.z
+        }
+    } else {
+        if all || word_has(has, 'Z') {
+            target.z = home.z
+        }
+        if target.z != parser.cur.z {
+            let midpoint = axis_set(parser.cur, 2, home.z)
+            parser.add_point(midpoint, true, line)
+            parser.cur = midpoint
+            target = axis_set(target, 2, home.z)
+        }
+        if all || word_has(has, 'X') {
+            target.x = home.x
+        }
+        if all || word_has(has, 'Y') {
+            target.y = home.y
+        }
+    }
+    parser.add_point(target, true, line)
+    parser.cur = target
+}
+
+fn sweep_of(th0: f64, th1: f64, ccw: bool) -> f64 {
+    let sweep = th1 - th0
+    if ccw {
+        while sweep <= 1.0e-9 {
+            sweep += TAU
+        }
+        while sweep > 6.283185308179586 {
+            sweep -= TAU
+        }
+    } else {
+        while sweep >= -1.0e-9 {
+            sweep -= TAU
+        }
+        while sweep < -6.283185308179586 {
+            sweep += TAU
+        }
+    }
+    sweep
+}
+
+// Arc plane picks two axes; R arcs derive the center from chord and radius, negative R flips side.
+fn do_arc(mut parser: Parser, target: P3, ccw: bool, has: [bool; 26], vals: [f64; 26], line: u32, line_number: u32) {
+    let axis_a: u64 = if parser.plane == 0 {
+        0
+    } else if parser.plane == 1 {
+        2
+    } else {
+        1
+    }
+    let axis_b: u64 = if parser.plane == 0 {
+        1
+    } else if parser.plane == 1 {
+        0
+    } else {
+        2
+    }
+    let axis_c: u64 = if parser.plane == 0 {
+        2
+    } else if parser.plane == 1 {
+        1
+    } else {
+        0
+    }
+    let letter_a: u8 = if parser.plane == 0 {
+        'I'
+    } else if parser.plane == 1 {
+        'K'
+    } else {
+        'J'
+    }
+    let letter_b: u8 = if parser.plane == 0 {
+        'J'
+    } else if parser.plane == 1 {
+        'I'
+    } else {
+        'K'
+    }
+    let conv = if parser.inch {
+        25.4
+    } else {
+        1.0
+    }
+    let start_a = axis_get(parser.cur, axis_a)
+    let start_b = axis_get(parser.cur, axis_b)
+    let end_a = axis_get(target, axis_a)
+    let end_b = axis_get(target, axis_b)
+    let center_start = axis_get(parser.cur, axis_c)
+    let center_end = axis_get(target, axis_c)
+    let center_a = 0.0
+    let center_b = 0.0
+    if word_has(has, 'R') {
+        let radius = word_val(has, vals, 'R') * conv
+        let dx = end_a - start_a
+        let dy = end_b - start_b
+        let chord = ic_core.hypot(dx, dy)
+        if chord < 1.0e-9 {
+            parser.warn(line_number, "Rarc0", "R arc with identical start and end ignored")
+            return
+        }
+        let height_sq = radius * radius - chord * chord / 4.0
+        if height_sq < 0.0 {
+            let lim = 0.05 * std.num.max(std.f64.abs(radius), 1.0)
+            if -height_sq > lim {
+                parser.warn(line_number, "Rsmall${line_number}",
+                    "arc radius too small for chord (R${java_dbl(radius)}, chord ${fmt_fixed(chord, 3)})")
+            }
+        }
+        let height = ic_core.sqrt(std.num.max(height_sq, 0.0))
+        let unit_a = -dy / chord
+        let unit_b = dx / chord
+        let sign: f64 = if ccw {
+            1.0
+        } else {
+            -1.0
+        }
+        if radius < 0.0 {
+            sign = -sign
+        }
+        center_a = start_a + dx / 2.0 + sign * unit_a * height
+        center_b = start_b + dy / 2.0 + sign * unit_b * height
+    } else {
+        if !word_has(has, letter_a) && !word_has(has, letter_b) {
+            parser.warn(line_number, "arcnocentre", "arc without center or radius, treated as a line")
+            parser.add_point(target, false, line)
+            return
+        }
+        let offset_a = if word_has(has, letter_a) {
+            word_val(has, vals, letter_a) * conv
+        } else {
+            0.0
+        }
+        let offset_b = if word_has(has, letter_b) {
+            word_val(has, vals, letter_b) * conv
+        } else {
+            0.0
+        }
+        if parser.arc_abs {
+            center_a = if word_has(has, letter_a) {
+                offset_a
+            } else {
+                start_a
+            }
+            center_b = if word_has(has, letter_b) {
+                offset_b
+            } else {
+                start_b
+            }
+        } else {
+            center_a = start_a + offset_a
+            center_b = start_b + offset_b
+        }
+    }
+    let radius_start = ic_core.hypot(start_a - center_a, start_b - center_b)
+    let radius_end = ic_core.hypot(end_a - center_a, end_b - center_b)
+    if std.f64.abs(radius_start - radius_end) > 0.05 {
+        let message = "arc radius mismatch ${fmt_fixed(std.f64.abs(radius_start - radius_end), 3)} mm"
+        message.push(" (start ${fmt_fixed(radius_start, 3)}, end ${fmt_fixed(radius_end, 3)})")
+        parser.warn(line_number, "arcmis${line_number}", message)
+    }
+    let angle_start = ic_core.atan2(start_b - center_b, start_a - center_a)
+    let angle_end = ic_core.atan2(end_b - center_b, end_a - center_a)
+    let sweep = if ic_core.hypot(end_a - start_a, end_b - start_b) < 1.0e-6 {
+        if ccw {
+            TAU
+        } else {
+            -TAU
+        }
+    } else {
+        sweep_of(angle_start, angle_end, ccw)
+    }
+    // Chord error stays <=0.02 mm; segment count is clamped to 20000.
+    let max_radius = std.num.max(radius_start, radius_end)
+    let segment_count: i64 = 1
+    if max_radius > 0.02 {
+        let arg = 1.0 - 0.02 / max_radius
+        let step_angle = 2.0 * ic_core.acos(std.num.clamp(arg, -1.0, 1.0))
+        if step_angle > 1.0e-12 {
+            segment_count = std.num.clamp(std.f64.ceil(std.f64.abs(sweep) / step_angle).to_i64(), 1, 20000)
+        }
+    }
+    let segment_index: i64 = 1
+    while segment_index <= segment_count {
+        if segment_index == segment_count {
+            parser.add_point(target, false, line)
+        } else {
+            let fraction = segment_index.to_f64() / segment_count.to_f64()
+            let angle = angle_start + sweep * fraction
+            let radius_at = radius_start + (radius_end - radius_start) * fraction
+            let point = point3(0.0, 0.0, 0.0)
+            point = axis_set(point, axis_a, center_a + radius_at * ic_core.cos(angle))
+            point = axis_set(point, axis_b, center_b + radius_at * ic_core.sin(angle))
+            point = axis_set(point, axis_c, center_start + (center_end - center_start) * fraction)
+            parser.add_point(point, false, line)
+        }
+        segment_index += 1
+    }
+}
+
+// Parse a line into word values; M codes first, then G codes, then motion.
+fn parse_line(mut parser: Parser, raw: [u8], line_number: u32) {
+    let stripped: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let byte = raw[i]
+        if byte == ';' {
+            break
+        }
+        if byte == '(' {
+            i += 1
+            while i < raw.len() && raw[i] != ')' {
+                i += 1
+            }
+            if i < raw.len() {
+                i += 1
+            }
+            stripped.push(' ')
+        } else {
+            stripped.push(if byte >= 97 && byte <= 122 {
+                byte - 32
+            } else {
+                byte
+            })
+            i += 1
+        }
+    }
+    for scan_index in 0..stripped.len() {
+        let byte = stripped[scan_index]
+        if byte == '#' || byte == '[' || byte == ']' || byte == '=' {
+            parser.warn(line_number, "expr${line_number}", "expressions / parameters are not supported, line skipped")
+            return
+        }
+    }
+    let has: [bool; 26] = [false; 26]
+    let vals: [f64; 26] = [0.0; 26]
+    let gvals: Vec<f64> = Vec.with_capacity<f64>(24)
+    let mvals: Vec<f64> = Vec.with_capacity<f64>(16)
+    let cursor: u64 = 0
+    while cursor < stripped.len() {
+        let byte = stripped[cursor]
+        if byte == ' ' || byte == '\t' || byte == '\r' || byte == '%' || byte == '/' {
+            cursor += 1
+            continue
+        }
+        if byte >= 65 && byte <= 90 {
+            cursor += 1
+            while cursor < stripped.len() && (stripped[cursor] == ' ' || stripped[cursor] == '\t') {
+                cursor += 1
+            }
+            let neg = false
+            if cursor < stripped.len() && stripped[cursor] == '-' {
+                neg = true
+                cursor += 1
+            } else if cursor < stripped.len() && stripped[cursor] == '+' {
+                cursor += 1
+            }
+            let any = false
+            let dot = false
+            let bad = false
+            let num_start = cursor
+            while cursor < stripped.len() {
+                let digit = stripped[cursor]
+                if digit >= 48 && digit <= 57 {
+                    any = true
+                    cursor += 1
+                } else if digit == '.' {
+                    if dot {
+                        bad = true
+                        break
+                    }
+                    dot = true
+                    cursor += 1
+                } else {
+                    break
+                }
+            }
+            if bad {
+                parser.warn(line_number, "badnum${line_number}:${byte}", "bad number after '${chr(byte)}'")
+            } else if !any {
+                parser.warn(line_number, "nonum${line_number}:${byte}", "word '${chr(byte)}' has no number, ignored")
+            } else {
+                let number = std.num.parse_f64(std.text.from_utf8_lossy(stripped[num_start..cursor])) ?? 0.0
+                let value = if neg {
+                    -number
+                } else {
+                    number
+                }
+                if byte == 'G' {
+                    if gvals.len() < 24 {
+                        gvals.push(value)
+                    }
+                } else if byte == 'M' {
+                    if mvals.len() < 16 {
+                        mvals.push(value)
+                    }
+                } else {
+                    let k = (byte - 65).to_u64()
+                    has[k] = true
+                    vals[k] = value
+                }
+            }
+        } else {
+            parser.warn(line_number, "char${line_number}:${byte}", "unexpected character '${chr(byte)}' ignored")
+            cursor += 1
+        }
+    }
+    // M3/M4 start the spindle, M5 stops it, M2/M30 end the program; unknown M codes warn.
+    for m_value in mvals {
+        let m_code = std.f64.round(m_value).to_i64()
+        if m_code == 3 || m_code == 4 {
+            parser.spindle = true
+        } else if m_code == 5 {
+            parser.spindle = false
+        } else if m_code == 2 || m_code == 30 {
+            parser.end = true
+        } else if list_has_m(M_IGNORE, m_code) {
+            continue
+        } else {
+            parser.warn(line_number, "M${m_code}", "M${m_code} not supported, ignored")
+        }
+    }
+    let skip = false
+    // G codes follow the original's supported set; unsupported motion/canned cycles warn or skip.
+    for g_value in gvals {
+        let g_code = std.f64.round(g_value * 10.0).to_i64()
+        if g_code <= 30 && g_code >= 0 && g_code % 10 == 0 {
+            parser.motion = (g_code / 10).to_u8()
+        } else if g_code == 70 {
+            if parser.kind == CNC_LATHE {
+                parser.diam = true
+            } else {
+                parser.warn(line_number, "G7mill", "G7 ignored on the mill")
+            }
+        } else if g_code == 80 {
+            if parser.kind == CNC_LATHE {
+                parser.diam = false
+            } else {
+                parser.warn(line_number, "G8mill", "G8 ignored on the mill")
+            }
+        } else if g_code == 170 {
+            parser.plane = 0
+        } else if g_code == 180 {
+            parser.plane = 1
+        } else if g_code == 190 {
+            parser.plane = 2
+        } else if g_code == 200 {
+            parser.inch = true
+        } else if g_code == 210 {
+            parser.inch = false
+        } else if g_code == 280 || g_code == 300 {
+            do_home(mut parser, has, vals, line_number)
+            skip = true
+        } else if g_code == 281 || g_code == 301 {
+            skip = true
+        } else if g_code == 410 || g_code == 420 {
+            parser.warn(line_number, "comp", "cutter compensation (G41/G42) ignored")
+        } else if g_code == 430 || g_code == 440 {
+            parser.warn(line_number, "tooloff", "tool length offset ignored")
+        } else if g_code == 900 {
+            parser.abs = true
+        } else if g_code == 910 {
+            parser.abs = false
+        } else if g_code == 901 {
+            parser.arc_abs = true
+        } else if g_code == 911 {
+            parser.arc_abs = false
+        } else if list_has(G_IGNORE, g_code) {
+            continue
+        } else if (g_code >= 540 && g_code <= 590 && g_code % 10 == 0)
+            || (g_code >= 591 && g_code <= 593)
+            || (g_code >= 940 && g_code <= 990 && g_code % 10 == 0) {
+            continue
+        } else if g_code == 100 || g_code == 500 || g_code == 520 || g_code == 920 {
+            parser.warn(line_number, "offs${g_code}", "G${java_dbl(g_value)} ignored (no offsets simulated)")
+            skip = true
+        } else if g_code == 700 || g_code == 710 || g_code == 730 || g_code == 760
+            || (g_code >= 810 && g_code <= 890 && g_code % 10 == 0) {
+            parser.warn(line_number, "cyc${g_code}",
+                "canned cycle G${java_dbl(g_value)} is not simulated, line skipped")
+            skip = true
+        } else {
+            parser.warn(line_number, "unk${g_code}", "unknown code G${java_dbl(g_value)} ignored")
+        }
+    }
+    // T word: 4-digit lathe tool /100, 2-digit /10; mill uses the number directly.
+    if word_has(has, 'T') {
+        let tool_number = std.f64.round(word_val(has, vals, 'T')).to_i64()
+        if parser.kind == CNC_LATHE {
+            if tool_number >= 100 {
+                tool_number /= 100
+            } else if tool_number >= 10 {
+                tool_number /= 10
+            }
+        }
+        parser.tool = if tool_number < 0 {
+            0
+        } else {
+            tool_number.to_u16()
+        }
+    }
+    if word_has(has, 'A') || word_has(has, 'B') || word_has(has, 'C') && parser.kind != CNC_LATHE {
+        parser.warn(line_number, "rotary", "rotary axes A/B/C are ignored")
+    }
+    if skip || !has_axes(parser, has) {
+        return
+    }
+    let target = target_of(parser, has, vals)
+    if parser.motion <= 1 {
+        parser.add_point(target, parser.motion == 0, line_number)
+    } else if parser.motion == 2 || parser.motion == 3 {
+        do_arc(mut parser, target, parser.motion == 3, has, vals, line_number, line_number)
+    }
+    parser.cur = target
+}
+
+fn list_has(values: [i64; 10], value: i64) -> bool {
+    for x in values {
+        if x == value {
+            return true
+        }
+    }
+    false
+}
+
+fn list_has_m(values: [i64; 8], value: i64) -> bool {
+    for x in values {
+        if x == value {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_path(kind: u8, text: str, stock: Stock) -> Path {
+    let path = Path.new()
+    let parser = Parser {
+        kind: kind,
+        stock: stock,
+        path: path,
+        cur: home_of(stock),
+        motion: 0,
+        plane: if kind == CNC_LATHE {
+            1
+        } else {
+            0
+        },
+        abs: true,
+        arc_abs: false,
+        diam: true,
+        inch: false,
+        tool: 1,
+        spindle: false,
+        end: false,
+        seen: Map.new(),
+    }
+    parser.add_point(parser.cur, true, 0)
+    let bytes: [u8] = text
+    let line: u32 = 1
+    let i: u64 = 0
+    while i < bytes.len() && !parser.end {
+        let start = i
+        while i < bytes.len() && bytes[i] != '\n' {
+            i += 1
+        }
+        let end = i
+        if end > start && bytes[end - 1] == '\r' {
+            end -= 1
+        }
+        parse_line(mut parser, bytes[start..end], line)
+        line += 1
+        if i < bytes.len() {
+            i += 1
+        }
+    }
+    parser.path
+}
+
+// Without a STOCK header, infer bounds from the path plus 10 mm clear (lathe: diameter and +5 length).
+fn infer_stock(kind: u8, text: str) -> Stock {
+    let provisional = if kind == CNC_LATHE {
+        Stock { kind: kind, d: 100.0, l: 100.0, sx: 0.0, sy: 0.0, sz: 0.0, x_min: 0.0, y_min: 0.0, center: true,
+            inferred: true }
+    } else {
+        Stock {
+            kind: kind,
+            d: 0.0,
+            l: 0.0,
+            sx: 200.0,
+            sy: 200.0,
+            sz: 50.0,
+            x_min: -100.0,
+            y_min: -100.0,
+            center: true,
+            inferred: true
+        }
+    }
+    let path = parse_path(kind, text, provisional)
+    if kind == CNC_LATHE {
+        if !path.any_feed {
+            return Stock { kind: kind, d: 25.0, l: 40.0, sx: 0.0, sy: 0.0, sz: 0.0, x_min: 0.0, y_min: 0.0,
+                center: true, inferred: true }
+        }
+        let max_abs_x = std.num.max(std.f64.abs(path.max_x), std.f64.abs(path.min_x))
+        let diameter = std.num.max(std.f64.ceil(2.0 * max_abs_x + 2.0), 4.0)
+        let length = std.f64.ceil(std.num.max(-path.min_z + 3.0, 5.0))
+        Stock {
+            kind: kind,
+            d: diameter,
+            l: length,
+            sx: 0.0,
+            sy: 0.0,
+            sz: 0.0,
+            x_min: 0.0,
+            y_min: 0.0,
+            center: true,
+            inferred: true
+        }
+    } else {
+        if !path.any_feed {
+            return Stock { kind: kind, d: 0.0, l: 0.0, sx: 50.0, sy: 50.0, sz: 10.0, x_min: -25.0, y_min: -25.0,
+                center: true, inferred: true }
+        }
+        let size_x = std.f64.ceil(path.max_x - path.min_x + 10.0)
+        let size_y = std.f64.ceil(path.max_y - path.min_y + 10.0)
+        let size_z = std.num.max(std.f64.ceil(-path.min_z + 2.0), 4.0)
+        Stock {
+            kind: kind,
+            d: 0.0,
+            l: 0.0,
+            sx: size_x,
+            sy: size_y,
+            sz: size_z,
+            x_min: path.min_x - 5.0,
+            y_min: path.min_y - 5.0,
+            center: true,
+            inferred: true
+        }
+    }
+}
+
+fn stock_for(kind: u8, text: str) -> Stock {
+    if parse_stock_explicit(text, kind) is .Some(stock_value) {
+        return stock_value
+    }
+    infer_stock(kind, text)
+}
+
+pub struct LatheProfile {
+    pub d: f64,
+    pub l: f64,
+    pub cutoff_at: f64,
+    pub outer: Vec<f64>,
+    pub inner: Vec<f64>,
+    /// A boring bar has just cut where no hole was.
+    pub no_hole: bool = false,
+}
+
+fn LatheProfile.new(diameter: f64, length: f64) -> LatheProfile {
+    let radius = f32r(diameter / 2.0)
+    let outer: Vec<f64> = Vec.with_capacity<f64>(96)
+    let inner: Vec<f64> = Vec.with_capacity<f64>(96)
+    for _i in 0..96 {
+        outer.push(radius)
+        inner.push(0.0)
+    }
+    LatheProfile { d: diameter, l: length, cutoff_at: -1.0, outer: outer, inner: inner }
+}
+
+fn LatheProfile.has_material(profile: LatheProfile, i: u64) -> bool {
+    (profile.outer[i].to_f32() - profile.inner[i].to_f32()) > 0.01
+}
+
+pub fn LatheProfile.parted(profile: LatheProfile) -> bool {
+    profile.cutoff_at >= 0.0
+}
+
+// 96 radial slices model outer/inner radius; part-off depth limits the kept slices.
+pub fn LatheProfile.piece_slices(profile: LatheProfile) -> u64 {
+    if !profile.parted() {
+        return 96
+    }
+    let slice_count = std.f64.floor(profile.cutoff_at / (profile.l / 96.0) + 1.0e-6).to_i64()
+    std.num.clamp(slice_count, 0, 96).to_u64()
+}
+
+fn LatheProfile.empty(profile: LatheProfile) -> bool {
+    for i in 0..profile.piece_slices() {
+        if profile.has_material(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub struct MillField {
+    pub sx: f64,
+    pub sy: f64,
+    pub sz: f64,
+    pub top: Vec<f64>
+}
+
+// Mill heightfield is a 64x64 grid of top Z values.
+fn MillField.new(size_x: f64, size_y: f64, size_z: f64) -> MillField {
+    let top: Vec<f64> = Vec.with_capacity<f64>(4096)
+    let initial_top = f32r(size_z)
+    for _i in 0..4096 {
+        top.push(initial_top)
+    }
+    MillField { sx: size_x, sy: size_y, sz: size_z, top: top }
+}
+
+fn MillField.empty(mill: MillField) -> bool {
+    for value in mill.top {
+        if value.to_f32() > 0.01 {
+            return false
+        }
+    }
+    true
+}
+
+pub struct Sim {
+    pub kind: u8,
+    pub stock: Stock,
+    pub tools: Vec<Tool>,
+    pub path: Path,
+    pub lathe: LatheProfile,
+    pub mill: MillField,
+    pub warnings: Vec<str>,
+    pub errors: Vec<str>,
+    pub seg: u64,
+    pub seg_off: f64,
+    pub dist: f64,
+    pub total: f64,
+    pub spacing: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub cz: f64,
+    pub last_tool: u16,
+    pub last_rapid: bool,
+    pub last_spindle: bool,
+    pub last_cutting: bool,
+}
+
+fn push_warn(mut warnings: Vec<str>, msg: str) {
+    if warnings.len() < 300 && !warnings.contains(msg) {
+        warnings.push(msg.clone())
+    }
+}
+
+// Sampling spacing follows stock size and path length so simulation stays fast.
+pub fn Sim.new(tables: Tables, kind: u8, text: str) -> Sim { Sim.cut(tables.tools_t, kind, text) }
+
+/// The same with nothing but the table of tools, for the player's own side of the game.
+pub fn Sim.cut(table: ic_core.Table, kind: u8, text: str) -> Sim {
+    let stock = stock_for(kind, text)
+    let tools = parse_tools(table, text, kind)
+    let path = parse_path(kind, text, stock)
+    let warnings: Vec<str> = Vec.with_capacity<str>(path.warnings.len() + 4)
+    if stock.inferred {
+        push_warn(mut warnings, "No (STOCK ...) header: stock inferred from toolpath as ${stock_desc(stock)}")
+    }
+    for wmsg in path.warnings {
+        push_warn(mut warnings, wmsg)
+    }
+    let errors: Vec<str> = []
+    for emsg in path.errors {
+        errors.push(emsg.clone())
+    }
+    let seen_tool: Map<u16, bool> = Map.new()
+    for tool_index in 1..path.tool.len() {
+        let tool_number = path.tool[tool_index]
+        if !seen_tool.contains(tool_number) {
+            seen_tool.insert(tool_number, true)
+            if tool_find(tools, tool_number).is_none() {
+                push_warn(mut warnings, "Tool T${tool_number} is not defined, using T1")
+            }
+        }
+    }
+    if path.x.len() <= 1 {
+        push_warn(mut warnings, "Program contains no moves")
+    }
+    let lathe = LatheProfile.new(stock.d, stock.l)
+    let mill = MillField.new(stock.sx, stock.sy, stock.sz)
+    let total = if path.x.len() > 1 {
+        path.cum[path.x.len() - 1]
+    } else {
+        0.0
+    }
+    let spacing = if kind == CNC_LATHE {
+        std.num.clamp(stock.l / 96.0 * 0.5, 0.05, 0.25)
+    } else {
+        std.num.clamp(0.8 * std.num.min(stock.sx / 64.0, stock.sy / 64.0), 0.1, 2.0)
+    }
+    let center_x = if path.x.len() > 0 {
+        path.x[0]
+    } else {
+        0.0
+    }
+    let center_y = if path.y.len() > 0 {
+        path.y[0]
+    } else {
+        0.0
+    }
+    let center_z = if path.z.len() > 0 {
+        path.z[0]
+    } else {
+        0.0
+    }
+    Sim {
+        kind: kind,
+        stock: stock,
+        tools: tools,
+        path: path,
+        lathe: lathe,
+        mill: mill,
+        warnings: warnings,
+        errors: errors,
+        seg: 1,
+        seg_off: 0.0,
+        dist: 0.0,
+        total: total,
+        spacing: spacing,
+        cx: center_x,
+        cy: center_y,
+        cz: center_z,
+        last_tool: 1,
+        last_rapid: false,
+        last_spindle: false,
+        last_cutting: false,
+    }
+}
+
+pub fn Sim.done(sim: Sim) -> bool {
+    sim.seg >= sim.path.x.len()
+}
+
+pub fn Sim.progress(sim: Sim) -> f64 {
+    if sim.total > 0.0 && !sim.done() {
+        std.num.min(sim.dist / sim.total, 1.0)
+    } else {
+        1.0
+    }
+}
+
+pub fn Sim.current_line(sim: Sim) -> u32 {
+    let n = sim.path.x.len()
+    if n > 1 {
+        let idx = std.num.min(sim.seg, n - 1)
+        sim.path.line[idx]
+    } else {
+        0
+    }
+}
+
+pub fn Sim.result_empty(sim: Sim) -> bool {
+    if sim.kind == CNC_LATHE {
+        sim.lathe.empty()
+    } else {
+        sim.mill.empty()
+    }
+}
+
+fn sim_warn(mut sim: Sim, msg: str) {
+    if sim.warnings.len() < 300 && !sim.warnings.contains(msg) {
+        sim.warnings.push(msg.clone())
+    }
+}
+
+fn tool_eff_dia(tool: Tool) -> f64 {
+    if tool.kind == 2 {
+        tool.diameter * 0.5
+    } else {
+        tool.diameter
+    }
+}
+
+fn tool_eff_rad(tool: Tool) -> f64 {
+    tool_eff_dia(tool) * 0.5
+}
+
+/// The radius that the tool in the spindle cuts with.
+pub fn Sim.tool_radius(sim: Sim) -> f64 { tool_eff_rad(tool_find(sim.tools, sim.last_tool) ?? return 0.0) }
+
+// Groove/drill/bore cut the 96-slice profile; OD/groove use half-slice offsets.
+fn cut_lathe(mut profile: LatheProfile, x_pos: f64, z_pos: f64, tool: Tool, commit: bool) -> bool {
+    let r_stock = profile.d / 2.0
+    let dz = profile.l / 96.0
+    let kind = tool.kind
+    if z_pos >= 0.0 && kind != 5 {
+        return false
+    }
+    let imax = std.num.min(std.f64.floor(-z_pos / dz - 0.5).to_i64(), 95)
+    let changed = false
+    if kind == 5 {
+        let groove_width = if tool.diameter > 0.0 {
+            tool.diameter
+        } else {
+            2.0
+        }
+        if x_pos >= r_stock {
+            return false
+        }
+        let low_bound = std.num.max(0, std.f64.ceil(-z_pos / dz - 0.5).to_i64())
+        let high_bound = std.num.min(95, std.f64.floor((groove_width - z_pos) / dz - 0.5).to_i64())
+        let center_x = std.num.max(x_pos, 0.0)
+        let index = low_bound
+        while index <= high_bound {
+            if center_x < profile.outer[index.to_u64()] - 1.0e-4 {
+                changed = true
+                if commit {
+                    profile.outer[index.to_u64()] = f32r(center_x)
+                }
+            }
+            index += 1
+        }
+        if commit && changed && high_bound >= low_bound && profile.cutoff_at < 0.0 && -z_pos > 0.01 {
+            let all = true
+            let scan_index = low_bound
+            while scan_index <= high_bound {
+                let outer_value = profile.outer[scan_index.to_u64()].to_f32()
+                let inner_value = profile.inner[scan_index.to_u64()].to_f32()
+                let limit = (inner_value + 0.02f32).to_f64()
+                if !(outer_value.to_f64() <= limit || outer_value < 0.05f32) {
+                    all = false
+                }
+                scan_index += 1
+            }
+            if all {
+                profile.cutoff_at = f32r(-z_pos)
+            }
+        }
+        return changed
+    }
+    if kind == 6 {
+        if imax < 0 || std.f64.abs(x_pos) > 0.6 {
+            return false
+        }
+        let tool_radius = tool.diameter / 2.0
+        let tan59 = 1.66427948
+        let index: i64 = 0
+        while index <= imax {
+            let z_at = -(index.to_f64() + 0.5) * dz
+            let radius_at = std.num.min((z_at - z_pos) * tan59, tool_radius)
+            if radius_at > profile.inner[index.to_u64()] + 1.0e-4 {
+                changed = true
+                if commit {
+                    profile.inner[index.to_u64()] = f32r(radius_at)
+                }
+            }
+            index += 1
+        }
+        return changed
+    }
+    if kind == 7 {
+        if imax < 0 || x_pos >= r_stock {
+            return false
+        }
+        let nose_radius = if tool.nose > 0.0 {
+            tool.nose
+        } else {
+            0.2
+        }
+        let center_x = x_pos - nose_radius
+        let center_z = z_pos + nose_radius
+        let index = imax
+        while index >= 0 {
+            let z_at = -(index.to_f64() + 0.5) * dz
+            let rho = 0.0
+            if z_at >= center_z {
+                rho = x_pos - 0.7 * (z_at - center_z)
+                if rho <= 0.0 {
+                    break
+                }
+            } else {
+                let offset_z = z_at - center_z
+                rho = center_x + ic_core.sqrt(std.num.max(nose_radius * nose_radius - offset_z * offset_z, 0.0))
+            }
+            if rho > profile.inner[index.to_u64()] + 1.0e-4 {
+                changed = true
+                if commit {
+                    if profile.inner[index.to_u64()] < 1.0e-4 && rho > 0.8 { profile.no_hole = true }
+                    profile.inner[index.to_u64()] = f32r(rho)
+                }
+            }
+            index -= 1
+        }
+        return changed
+    }
+    if imax < 0 || x_pos >= r_stock {
+        return false
+    }
+    let nose_radius = if tool.nose > 0.0 {
+        tool.nose
+    } else {
+        0.4
+    }
+    let center_x = x_pos + nose_radius
+    let center_z = z_pos + nose_radius
+    let index = imax
+    while index >= 0 {
+        let zix = -(index.to_f64() + 0.5) * dz
+        let rho = 0.0
+        if zix >= center_z {
+            rho = x_pos + 0.7 * (zix - center_z)
+            if rho >= r_stock {
+                break
+            }
+        } else {
+            let offset_z = zix - center_z
+            rho = center_x - ic_core.sqrt(std.num.max(nose_radius * nose_radius - offset_z * offset_z, 0.0))
+            if rho < 0.0 {
+                rho = 0.0
+            }
+        }
+        if rho < profile.outer[index.to_u64()] - 1.0e-4 {
+            changed = true
+            if commit {
+                profile.outer[index.to_u64()] = f32r(rho)
+            }
+        }
+        index -= 1
+    }
+    changed
+}
+
+// Ball nose uses sphere height per cell; flat endmills clamp to the flat depth.
+fn cut_mill(mut mill: MillField, x: f64, y: f64, z: f64, tool: Tool, commit: bool) -> bool {
+    if z >= 0.0 {
+        return false
+    }
+    let cell_x = mill.sx / 64.0
+    let cell_y = mill.sy / 64.0
+    let tool_radius = std.num.max(tool_eff_rad(tool), 0.05)
+    let ball = tool.kind == 1
+    let reach = if ball {
+        tool_radius
+    } else {
+        std.num.max(0.55 * std.num.max(cell_x, cell_y), tool_radius)
+    }
+    let i_min = std.num.max(0, std.f64.floor((x - reach) / cell_x - 0.5).to_i64())
+    let i_max = std.num.min(63, std.f64.ceil((x + reach) / cell_x - 0.5).to_i64())
+    let j_min = std.num.max(0, std.f64.floor((y - reach) / cell_y - 0.5).to_i64())
+    let j_max = std.num.min(63, std.f64.ceil((y + reach) / cell_y - 0.5).to_i64())
+    if i_max < i_min || j_max < j_min {
+        return false
+    }
+    let reach2 = reach * reach
+    let surface_z = std.num.max(mill.sz + z, 0.0)
+    let flat_top: f32 = surface_z.to_f32()
+    let changed = false
+    let j = j_min
+    while j <= j_max {
+        let i = i_min
+        while i <= i_max {
+            let dx = (i.to_f64() + 0.5) * cell_x - x
+            let dy = (j.to_f64() + 0.5) * cell_y - y
+            let dist_sq = dx * dx + dy * dy
+            if dist_sq <= reach2 {
+                let new_top: f32 = 0.0
+                if ball {
+                    let height = z + tool_radius - ic_core.sqrt(std.num.max(tool_radius * tool_radius - dist_sq, 0.0))
+                    let new_value = mill.sz + height
+                    new_top = std.num.clamp(new_value, 0.0, mill.sz).to_f32()
+                } else {
+                    new_top = flat_top
+                }
+                let idx = (j * 64 + i).to_u64()
+                if new_top < mill.top[idx].to_f32() - 1.0e-4 {
+                    changed = true
+                    if commit {
+                        mill.top[idx] = new_top.to_f64()
+                    }
+                }
+            }
+            i += 1
+        }
+        j += 1
+    }
+    changed
+}
+
+fn carve(mut sim: Sim, x: f64, y: f64, z: f64, tool: Tool, commit: bool) -> bool {
+    if sim.kind == CNC_LATHE {
+        if commit && tool.kind == 6 && std.f64.abs(x) > 0.6 && z < -0.01 {
+            sim_warn(mut sim, "Drill T${tool.num} is off the centerline (X${fmt_fixed(x * 2.0, 2)}), no hole made")
+        }
+        let cut = cut_lathe(mut sim.lathe, x, z, tool, commit)
+        if sim.lathe.no_hole {
+            sim.lathe.no_hole = false
+            sim_warn(mut sim, "Boring bar T${tool.num} cutting solid material (no pilot hole drilled)")
+        }
+        cut
+    } else {
+        cut_mill(mut sim.mill, x, y, z, tool, commit)
+    }
+}
+
+// Sample a path segment at s.spacing; collision checks run without commit first.
+fn stretch(mut sim: Sim, seg: u64, start_fraction: f64, end_fraction: f64) -> bool {
+    let a_x = sim.path.x[seg - 1]
+    let a_y = sim.path.y[seg - 1]
+    let a_z = sim.path.z[seg - 1]
+    let b_x = sim.path.x[seg]
+    let b_y = sim.path.y[seg]
+    let b_z = sim.path.z[seg]
+    let seg_len = sim.path.cum[seg] - sim.path.cum[seg - 1]
+    let sample_count = std.num.max(std.f64.ceil((end_fraction - start_fraction) * seg_len / sim.spacing).to_i64(), 1)
+    let rapid = (sim.path.flags[seg] & 1) != 0
+    let spindle = (sim.path.flags[seg] & 2) != 0
+    let tool_number = sim.path.tool[seg]
+    let line_number = sim.path.line[seg]
+    let tool_value = tool_find(sim.tools, tool_number)
+    if tool_value.is_none() {
+        tool_value = tool_find(sim.tools, 1)
+    }
+    let cut = false
+    let k: i64 = 1
+    let last_x = 0.0
+    let last_y = 0.0
+    let last_z = 0.0
+    while k <= sample_count {
+        let fraction = start_fraction + (end_fraction - start_fraction) * (k.to_f64() / sample_count.to_f64())
+        let point_x = a_x + (b_x - a_x) * fraction
+        let point_y = a_y + (b_y - a_y) * fraction
+        let point_z = a_z + (b_z - a_z) * fraction
+        last_x = point_x
+        last_y = point_y
+        last_z = point_z
+        if tool_value is .Some(tool) {
+            if !spindle {
+                if carve(mut sim, point_x, point_y, point_z, tool, false) {
+                    let message = "L${line_number}: tool T${tool_number} contacts stock with spindle OFF (crash), "
+                    message.push("no material removed")
+                    sim_warn(mut sim, message)
+                }
+            } else if carve(mut sim, point_x, point_y, point_z, tool, true) {
+                cut = true
+                if rapid {
+                    sim_warn(mut sim, "L${line_number}: G0 rapid into stock")
+                }
+            }
+        }
+        k += 1
+    }
+    sim.cx = last_x
+    sim.cy = last_y
+    sim.cz = last_z
+    sim.last_rapid = rapid
+    sim.last_spindle = spindle
+    sim.last_tool = tool_number
+    cut
+}
+
+// Advance travel along path segments; returns true while work remains.
+pub fn Sim.step(mut sim: Sim, travel: f64) -> bool {
+    sim.last_cutting = false
+    let rem = travel
+    let n = sim.path.x.len()
+    while rem > 0.0 && sim.seg < n {
+        let seg_len = sim.path.cum[sim.seg] - sim.path.cum[sim.seg - 1]
+        let left = seg_len - sim.seg_off
+        if seg_len <= 0.0 {
+            sim.seg += 1
+            sim.seg_off = 0.0
+            continue
+        }
+        let adv = std.num.min(rem, left)
+        if adv > 0.0 {
+            let start_fraction = sim.seg_off / seg_len
+            let end_fraction = (sim.seg_off + adv) / seg_len
+            if stretch(mut sim, sim.seg, start_fraction, end_fraction) {
+                sim.last_cutting = true
+            }
+            sim.seg_off += adv
+            rem -= adv
+            sim.dist += adv
+        }
+        if sim.seg_off >= seg_len - 1.0e-12 {
+            sim.seg += 1
+            sim.seg_off = 0.0
+        }
+    }
+    if sim.seg >= n && n > 0 {
+        sim.cx = sim.path.x[n - 1]
+        sim.cy = sim.path.y[n - 1]
+        sim.cz = sim.path.z[n - 1]
+    }
+    !sim.done()
+}
+
+fn round255(value: f64) -> u8 {
+    std.num.clamp(std.f64.round(value * 255.0).to_i64(), 0, 255).to_u8()
+}
+
+pub fn encode_lathe(profile: LatheProfile) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(210)
+    bytes.push_byte(1)
+    bytes.push_byte(1)
+    push_be_f32(mut bytes, profile.d)
+    push_be_f32(mut bytes, profile.l)
+    push_be_f32(mut bytes, profile.cutoff_at)
+    let radius = profile.d / 2.0
+    for i in 0..96 {
+        bytes.push_byte(round255(if radius > 0.0 {
+            profile.outer[i] / radius
+        } else {
+            0.0
+        }))
+    }
+    for i in 0..96 {
+        bytes.push_byte(round255(if radius > 0.0 {
+            profile.inner[i] / radius
+        } else {
+            0.0
+        }))
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+// Result blobs: version, dimensions, then quantized 0..255 profile or grid values.
+pub fn decode_lathe(data: Vec<u8>) -> Result<LatheProfile, str> {
+    if data.len() < 206 {
+        return .Err("short lathe result")
+    }
+    if data[0] != 1 || data[1] != 1 {
+        return .Err("bad lathe profile")
+    }
+    let diameter = read_be_f32(data, 2)
+    let length = read_be_f32(data, 6)
+    let profile = LatheProfile.new(diameter, length)
+    profile.cutoff_at = read_be_f32(data, 10)
+    let radius = diameter / 2.0
+    for i in 0..96 {
+        profile.outer[i] = f32r((data[14 + i].to_f64() / 255.0) * radius)
+        profile.inner[i] = f32r((data[110 + i].to_f64() / 255.0) * radius)
+    }
+    .Ok(profile)
+}
+
+// 4096 grid bytes are run-length encoded only when that is smaller.
+pub fn encode_mill(mill: MillField) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(4096)
+    for i in 0..4096 {
+        raw.push(round255(if mill.sz > 0.0 {
+            mill.top[i] / mill.sz
+        } else {
+            0.0
+        }))
+    }
+    let rle: Vec<u8> = Vec.with_capacity<u8>(128)
+    let index: u64 = 0
+    while index < 4096 {
+        let value = raw[index]
+        let run_count: u64 = 1
+        while index + run_count < 4096 && run_count < 255 && raw[index + run_count] == value {
+            run_count += 1
+        }
+        rle.push(run_count.to_u8())
+        rle.push(value)
+        index += run_count
+    }
+    let use_rle = rle.len() < 4096
+    let bytes = std.bytes.Bytes.with_capacity(20 + 4096)
+    bytes.push_byte(1)
+    bytes.push_byte(2)
+    push_be_f32(mut bytes, mill.sx)
+    push_be_f32(mut bytes, mill.sy)
+    push_be_f32(mut bytes, mill.sz)
+    bytes.push_byte(if use_rle {
+        1
+    } else {
+        0
+    })
+    if use_rle {
+        bytes.push_bytes(rle)
+    } else {
+        bytes.push_bytes(raw)
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+pub fn decode_mill(data: Vec<u8>) -> Result<MillField, str> {
+    if data.len() < 17 {
+        return .Err("short mill result")
+    }
+    if data[0] != 1 || data[1] != 2 {
+        return .Err("bad mill heightfield")
+    }
+    let size_x = read_be_f32(data, 2)
+    let size_y = read_be_f32(data, 6)
+    let size_z = read_be_f32(data, 10)
+    let mill = MillField.new(size_x, size_y, size_z)
+    if data[14] == 1 {
+        let k: u64 = 0
+        let pos: u64 = 15
+        while pos + 1 < data.len() && k < 4096 {
+            let run_count = data[pos].to_u64()
+            let value = data[pos + 1]
+            let j: u64 = 0
+            while j < run_count && k < 4096 {
+                mill.top[k] = f32r((value.to_f64() / 255.0) * size_z)
+                k += 1
+                j += 1
+            }
+            pos += 2
+        }
+    } else {
+        let i: u64 = 0
+        while i < 4096 && 15 + i < data.len() {
+            mill.top[i] = f32r((data[15 + i].to_f64() / 255.0) * size_z)
+            i += 1
+        }
+    }
+    .Ok(mill)
+}
+
+pub fn encode_result(sim: Sim, kind: u8) -> Vec<u8> {
+    if kind == CNC_LATHE {
+        encode_lathe(sim.lathe)
+    } else {
+        encode_mill(sim.mill)
+    }
+}
