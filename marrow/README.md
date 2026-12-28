@@ -58,6 +58,7 @@ Start the instance `indcomplex` in PrismLauncher, make a **new world** and open 
 - The land office does not see chests and furnaces of others in land that is not loaded. Go there before you buy.
 - Robots know a chest that was there before them once somebody has opened it.
 - A chest renamed "keep" or "private" does not keep sorters out. Sneak and click it with an empty hand instead.
+- The shore batteries that belong to the nation map do not fire.
 - A robot cannot be beaten down. `Pick up` on its screen gives it back with all it carries.
 - The webcast of a launch shows booster and upper stage by turns, not side by side.
 - Some roads of the nation map end early, most of them in Ironhaven, as in the world the map was taken from.
@@ -85,7 +86,6 @@ Not in this version: repairs for worlds made with older versions, and the origin
 
 Everything is in `indcomplex`: the mod's own code, its `assets` and `data`, and one folder for each part, such as `ic_work` for machines or `ic_rail` for trains.
 The code is written in [Blood](https://github.com/anomalyco/blood). Large tables are code too, in the files named `*_table.blood` and `*_tables.blood`.
-Comments that name `ic/data` or `tools/` mean the scripts such tables were first made with. They are not here, and the mod does not need them.
 
 ## Credits and licence
 
